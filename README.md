@@ -159,7 +159,7 @@ elephant-cli --json hash ./county-outputs --output-car county.car | jq -r .car.r
 elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 ```
 
-The lexicon manifest and every schema fetched are kept in the schema cache, so a later run with `--offline` needs no network. Without `--offline` the manifest is fetched on every run, and a fetch that fails stops the command (exit `2`): a copy from an earlier run is never used unasked.
+The lexicon manifest and every schema fetched are kept in the schema cache, so a later run with `--offline` needs no network. Without `--offline` the manifest is fetched at most once an hour per schema cache, however many runs share the cache and however many start at once: one run fetches it, records when in `manifest.fetched`, and the others use its copy. `ELEPHANT_MANIFEST_TTL_SECONDS` changes the hour (`0` fetches on every run). A fetch the lexicon answers with a 5xx, or that fails on the network, is tried three more times; if it still fails, the copy in the cache is used and one `warning:` line on stderr says so. The command stops (exit `2`) only when the cache holds no copy. A schema is named by its CID and never changes, so it is fetched once and kept for good.
 
 `--schema-cache` and `--offline` belong to the commands that read lexicon schemas: `transform`, `validate`, `hash` and `export-tables`. Given on the command line to `prepare` or `upload` they are refused; set through the environment they are ignored there.
 
@@ -593,6 +593,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `validate`, `hash`, `transform` | The lexicon manifest; a URL or a local file path. Default `https://lexicon.elephant.xyz/api/manifest`. |
+| `ELEPHANT_MANIFEST_TTL_SECONDS` | `validate`, `hash`, `transform` | How long a fetched manifest is reused before it is fetched again. Default `3600`. |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |

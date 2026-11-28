@@ -200,16 +200,163 @@ fn names_the_types_a_value_may_have_in_the_order_the_schema_does() {
     assert_eq!(sorted(found(&scratch)), sorted(golden("type-list")));
 }
 
+/// A manifest server that counts requests to `/manifest`, answering each with `reply` after a short wait.
+fn lexicon_server(reply: fn(usize) -> u16) -> (support::http::Server, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use support::http::{ok, serve, status};
+    let manifest = std::fs::read(fixtures().join("lexicon/manifest.json")).unwrap();
+    let count = AtomicUsize::new(0);
+    let server = serve(move |request| {
+        if request.path != "/manifest" {
+            return status(404);
+        }
+        // slow enough that concurrent runs overlap
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        match reply(count.fetch_add(1, Ordering::Relaxed)) {
+            200 => ok(manifest.clone()),
+            code => status(code),
+        }
+    });
+    let url = format!("{}/manifest", server.url);
+    (server, url)
+}
+
+fn manifest_requests(server: &support::http::Server) -> usize {
+    server.requests().iter().filter(|request| request.path == "/manifest").count()
+}
+
 #[test]
-fn does_not_validate_against_an_old_manifest_when_the_fetch_fails() {
+fn fifty_concurrent_runs_fetch_the_manifest_once() {
     let scratch = prepared("clean");
-    // online, the lexicon unreachable, and a manifest from an earlier run in the cache
-    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", "http://127.0.0.1:1/manifest")];
-    assert!(scratch.path("schemas/manifest.json").is_file());
+    let (server, url) = lexicon_server(|_| 200);
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    let codes: Vec<(i32, String)> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..50)
+            .map(|at| {
+                let (scratch, online) = (&scratch, &online);
+                scope.spawn(move || {
+                    let csv = format!("errors-{at}.csv");
+                    let ran = scratch.run_with(&["validate", "clean", "--output-csv", &csv], online);
+                    (ran.code, ran.stderr)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    assert!(codes.iter().all(|(code, _)| *code == 0), "{codes:?}");
+    assert_eq!(manifest_requests(&server), 1);
+    assert!(scratch.path("schemas/manifest.fetched").is_file());
+}
+
+#[test]
+fn does_not_wait_for_a_lock_left_by_a_run_that_is_gone() {
+    let scratch = prepared("clean");
+    let lock = std::fs::File::create(scratch.path("schemas/manifest.lock")).unwrap();
+    lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+    let (server, url) = lexicon_server(|_| 200);
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    let start = std::time::Instant::now();
+    let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], &online);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "waited {:?}", start.elapsed());
+    assert_eq!(manifest_requests(&server), 1);
+    assert!(!scratch.path("schemas/manifest.lock").exists());
+}
+
+#[test]
+fn falls_back_to_the_cached_manifest_when_the_lexicon_answers_502() {
+    // a manifest from an earlier run in the cache, and the lexicon failing
+    let scratch = prepared("clean");
+    let (server, url) = lexicon_server(|_| 502);
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], &online);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(manifest_requests(&server), 4, "one request and three retries");
+    assert_eq!(ran.stderr.matches("warning:").count(), 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains("using the copy in"), "{}", ran.stderr);
+}
+
+#[test]
+fn retries_a_502_and_uses_the_manifest_that_follows() {
+    let scratch = prepared("clean");
+    std::fs::remove_file(scratch.path("schemas/manifest.json")).unwrap();
+    let (server, url) = lexicon_server(|count| if count < 2 { 502 } else { 200 });
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], &online);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(manifest_requests(&server), 3);
+    assert!(!ran.stderr.contains("warning:"), "{}", ran.stderr);
+}
+
+#[test]
+fn fails_when_the_lexicon_is_unreachable_and_nothing_is_cached() {
+    let scratch = prepared("clean");
+    std::fs::remove_file(scratch.path("schemas/manifest.json")).unwrap();
+    let (server, url) = lexicon_server(|_| 502);
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
     let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], &online);
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert!(ran.stderr.contains("Failed to load schema manifest from Elephant Network"), "{}", ran.stderr);
-    // asked to stay offline, the copy in the cache is what there is
-    let ran = scratch.run_with(&["--offline", "validate", "clean", "--output-csv", "errors.csv"], &online);
+    assert_eq!(manifest_requests(&server), 4);
+}
+
+#[test]
+fn does_not_retry_a_manifest_the_lexicon_says_is_not_there() {
+    let scratch = prepared("clean");
+    std::fs::remove_file(scratch.path("schemas/manifest.json")).unwrap();
+    let (server, url) = lexicon_server(|_| 404);
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], &online);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(manifest_requests(&server), 1);
+}
+
+#[test]
+fn reuses_the_cached_manifest_until_its_ttl_expires() {
+    let scratch = prepared("clean");
+    let (server, url) = lexicon_server(|_| 200);
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    let validate = |env: &[(&str, &str)]| {
+        let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], env);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+    };
+    // the copy left by an earlier run says nothing of when it was fetched: it is fetched again
+    validate(&online);
+    assert_eq!(manifest_requests(&server), 1);
+    // within the hour: the cache
+    validate(&online);
+    assert_eq!(manifest_requests(&server), 1);
+    // fetched more than an hour ago: fetched again
+    let fetched = scratch.path("schemas/manifest.fetched");
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&fetched).unwrap()).unwrap();
+    let old = json!({ "url": kept["url"], "fetched_at": kept["fetched_at"].as_u64().unwrap() - 3601 });
+    std::fs::write(&fetched, old.to_string()).unwrap();
+    validate(&online);
+    assert_eq!(manifest_requests(&server), 2);
+    // a TTL of 0 seconds fetches every run
+    let zero = [online[0], online[1], ("ELEPHANT_MANIFEST_TTL_SECONDS", "0")];
+    validate(&zero);
+    assert_eq!(manifest_requests(&server), 3);
+    // a copy fetched from another URL is not this URL's manifest
+    let (other, url) = lexicon_server(|_| 200);
+    validate(&[online[0], ("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())]);
+    assert_eq!(manifest_requests(&other), 1);
+}
+
+#[test]
+fn offline_reads_the_cached_manifest_and_never_the_network() {
+    let scratch = prepared("clean");
+    let (server, url) = lexicon_server(|_| 200);
+    let env = [("ELEPHANT_SCHEMA_MANIFEST_URL", url.as_str())];
+    // however old the copy, offline uses it, and records no fetch
+    let ran = scratch.run_with(&["validate", "clean", "--output-csv", "errors.csv"], &env);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(!ran.stderr.contains("warning:"), "{}", ran.stderr);
+    assert!(!scratch.path("schemas/manifest.fetched").exists());
+    // without a copy, offline fails as it did
+    std::fs::remove_file(scratch.path("schemas/manifest.json")).unwrap();
+    let ran = scratch.run_with(&["--offline", "validate", "clean", "--output-csv", "errors.csv"], &env);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("--offline is set; no copy in"), "{}", ran.stderr);
+    assert_eq!(server.requests().len(), 0);
 }
