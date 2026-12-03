@@ -29,6 +29,7 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const MIN_MEMORY_LIMIT_BYTES: usize = 1024 * 1024;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
+const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT_FILES: usize = 512;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT_NAME_LEN: usize = 128;
@@ -246,28 +247,66 @@ fn rows_to_findings(rows: Vec<Row>, fallback_property_cid: &str, data_dir_name: 
         .collect()
 }
 
-/// Remove stale artifacts from a reused `--output-dir` so a failed run never leaves
-/// previous outputs behind. Only removes regular files; leaves subdirectories intact
-/// (which `publish_artifacts` will reject cleanly before modifying anything).
-fn clear_stale_artifacts(output_dir: &Path) {
-    if !output_dir.is_dir() {
-        return;
-    }
-    for name in ARTIFACTS {
-        let target = output_dir.join(name);
-        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_file()) {
-            let _ = std::fs::remove_file(&target);
+/// Advisory exclusive lock file in `--output-dir` serializing stale cleanup and
+/// 3-artifact publication across concurrent `package` processes targeting the same directory.
+struct OutputLock(std::path::PathBuf);
+
+impl OutputLock {
+    fn acquire(output_dir: &Path, work_dir: Option<&Path>) -> Result<OutputLock, Fail> {
+        let lock_path = output_dir.join(".package.lock");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(OutputLock(lock_path));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        return Err(sanitize("output directory is locked by another package process", work_dir).into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    return Err(sanitize(&format!("cannot lock output directory: {error}"), work_dir).into());
+                }
+            }
         }
     }
 }
 
-/// Publish all three artifacts into `output_dir` as a consistent set:
-/// 1. Pre-check that no destination path is a directory or symlink.
-/// 2. Stage copies into hidden `.tmp` files inside `output_dir` (same filesystem as destination).
-/// 3. Rename all three `.tmp` files into place; roll back everything if any step fails.
+impl Drop for OutputLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Remove stale artifacts from a reused `--output-dir` so a failed run never leaves
+/// previous outputs behind. Only removes regular files; propagates removal errors.
+fn clear_stale_artifacts(output_dir: &Path) -> Result<(), Fail> {
+    if !output_dir.is_dir() {
+        return Ok(());
+    }
+    let _lock = OutputLock::acquire(output_dir, None)?;
+    for name in ARTIFACTS {
+        let target = output_dir.join(name);
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_file()) {
+            std::fs::remove_file(&target)
+                .map_err(|error| sanitize(&format!("cannot remove stale artifact {name}: {error}"), None))?;
+        }
+    }
+    Ok(())
+}
+
+/// Publish all three artifacts into `output_dir` as a consistent, serialized set:
+/// 1. Acquire exclusive `.package.lock` inside `output_dir`.
+/// 2. Pre-check that no destination path is a directory or symlink.
+/// 3. Exclusively create unique hidden `.tmp` files (`create_new(true)`) and copy via file handles.
+/// 4. Rename all three into place; remove only files created by this invocation if any step fails.
 fn publish_artifacts(staged_out: &Path, output_dir: &Path, work_dir: &Path) -> Result<(), Fail> {
     std::fs::create_dir_all(output_dir)
         .map_err(|error| sanitize(&format!("cannot create output directory: {error}"), Some(work_dir)))?;
+    let _lock = OutputLock::acquire(output_dir, Some(work_dir))?;
     for name in ARTIFACTS {
         let dst = output_dir.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&dst) {
@@ -277,23 +316,41 @@ fn publish_artifacts(staged_out: &Path, output_dir: &Path, work_dir: &Path) -> R
         }
     }
     let pid = std::process::id();
-    let temps: Vec<_> = ARTIFACTS.iter().map(|name| output_dir.join(format!(".{name}.tmp-{pid}"))).collect();
-    let cleanup_temps = |temps: &[std::path::PathBuf]| {
-        for temp in temps {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut created_temps: Vec<(&str, std::path::PathBuf)> = Vec::with_capacity(ARTIFACTS.len());
+    let cleanup = |temps: &[(&str, std::path::PathBuf)]| {
+        for (_, temp) in temps {
             let _ = std::fs::remove_file(temp);
         }
     };
-    for (name, temp) in ARTIFACTS.iter().zip(&temps) {
-        if let Err(error) = std::fs::copy(staged_out.join(name), temp) {
-            cleanup_temps(&temps);
+    for name in ARTIFACTS {
+        let temp_path = output_dir.join(format!(".{name}.tmp-{pid}-{stamp:x}"));
+        let mut dst_file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+            Ok(file) => file,
+            Err(error) => {
+                cleanup(&created_temps);
+                return Err(sanitize(&format!("cannot create staging file for {name}: {error}"), Some(work_dir)).into());
+            }
+        };
+        created_temps.push((name, temp_path));
+        let mut src_file = match File::open(staged_out.join(name)) {
+            Ok(file) => file,
+            Err(error) => {
+                cleanup(&created_temps);
+                return Err(sanitize(&format!("cannot read staged {name}: {error}"), Some(work_dir)).into());
+            }
+        };
+        if let Err(error) = std::io::copy(&mut src_file, &mut dst_file) {
+            drop(dst_file);
+            cleanup(&created_temps);
             return Err(sanitize(&format!("cannot stage output {name}: {error}"), Some(work_dir)).into());
         }
     }
     let mut published = Vec::new();
-    for (name, temp) in ARTIFACTS.iter().zip(&temps) {
+    for (name, temp) in &created_temps {
         let dst = output_dir.join(name);
         if let Err(error) = std::fs::rename(temp, &dst) {
-            cleanup_temps(&temps);
+            cleanup(&created_temps);
             for done in published {
                 let _ = std::fs::remove_file(done);
             }
@@ -319,19 +376,19 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
         None => DEFAULT_MEMORY_LIMIT_BYTES,
     };
     // Clear any stale artifacts from a reused --output-dir before running checks.
-    clear_stale_artifacts(options.output_dir);
+    clear_stale_artifacts(options.output_dir)?;
 
     if options.data_group.trim().is_empty() {
         return Ok(fail_done(ErrorKind::InvalidInput, "--data-group must not be empty".to_string(), Vec::new(), None));
     }
 
-    // 1. Read handler source from disk (IO errors -> exit 2).
-    let handler_source = read_handler_source(options.handler)?;
+    // 1. Read handler source from disk (IO errors -> exit 2, sanitized).
+    let handler_source = read_handler_source(options.handler).map_err(|error| sanitize(&error.to_string(), None))?;
 
     // 2. Safely load input ZIP or input directory into bounded in-memory map.
     let loaded_input = match options.input {
-        Input::Zip(path) => property::read_input_zip(path)?,
-        Input::Dir(path) => property::read_input_dir(path)?,
+        Input::Zip(path) => property::read_input_zip(path).map_err(|error| sanitize(&error.to_string(), None))?,
+        Input::Dir(path) => property::read_input_dir(path).map_err(|error| sanitize(&error.to_string(), None))?,
     };
     let input_files = match loaded_input {
         Ok(files) => files,
@@ -429,7 +486,7 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
     let mut effective_timeout_ms = flag_timeout_ms;
     let mut host_io_error: Option<String> = None;
 
-    let mut bridge = |name: &str, arguments: Value| -> Result<Value, String> {
+    let mut bridge = |name: &str, mut arguments: Value| -> Result<Value, String> {
         let text = |at: usize| arguments[at].as_str().unwrap_or_default().to_string();
         let validate_name = |candidate: &str, written: &HashSet<String>| -> Result<(), String> {
             if candidate.len() > MAX_OUTPUT_NAME_LEN {
@@ -481,9 +538,10 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
                 if output_files_count >= MAX_OUTPUT_FILES {
                     return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
                 }
-                let output_name = text(0);
+                let output_name = arguments.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
                 validate_name(&output_name, &written)?;
-                let stamped = stamp_entity(arguments[1].clone(), &parcel)?;
+                let payload = arguments.as_array_mut().and_then(|items| items.get_mut(1)).map(Value::take).unwrap_or(Value::Null);
+                let stamped = stamp_entity(payload, &parcel)?;
                 let serialized = stringify(&stamped);
                 if output_total_bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
                     return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
@@ -587,6 +645,7 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
         timeout: Duration::from_millis(flag_timeout_ms),
         memory_limit,
         output_cap: OUTPUT_BUFFER_CAP,
+        call_arg_cap: MAX_CALL_ARG_BYTES,
         watchdog: Some(watchdog_state.clone()),
     };
     let ran = js::run_strict(&handler_source, PACKAGE_HANDLER, &sandbox, &mut bridge);

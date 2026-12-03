@@ -1088,3 +1088,137 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
     }
 }
+
+#[test]
+fn bounds_bridge_payloads_buffer_allocations_minified_esm_and_exit_2_json() {
+    // 1. Oversized bridge-call JSON payload (nested array expansion attack) is rejected BEFORE serde_json parse.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ writeJson }) {
+  const a = new Array(1000).fill(0);
+  const b = new Array(1000).fill(a);
+  const c = new Array(10).fill(b);
+  await writeJson('big', { c });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["error_kind"], json!("script"), "{doc}");
+        assert!(doc["message"].as_str().unwrap().contains("payload exceeds"), "{doc}");
+    }
+
+    // 2. Host-created Buffers (Buffer.from -> utf8Encode -> TypedArray::new_copy) are charged to CappedAllocator.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler() {
+  const bufs = [];
+  const chunk = 'x'.repeat(256 * 1024);
+  for (let i = 0; i < 200; i++) {
+    bufs.push(Buffer.from(chunk));
+  }
+}
+"#,
+            &["--memory-limit-bytes", "16777216"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("memory"), "stdout={}", ran.stdout);
+    }
+
+    // 3. Single-line minified ES module (`const ...; export async function handler...`) loads and succeeds.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            "const legal='LOT 1';export async function handler({input,writeJson,writeRelationship}){await writeJson('property',{parcel_identifier:input.parcel.parcel_identifier,property_legal_description_text:legal,property_type:'SingleFamily'});await writeRelationship({type:'property_has_address',name:'rel_prop_addr',from:'property',to:'address'});}",
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+    }
+
+    // 4. Rejection tracker re-entrancy (getter on rejected reason rejects another promise) never panics RefCell.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler() {
+  const err = new Error('outer');
+  Object.defineProperty(err, 'cause', {
+    get() {
+      Promise.reject(new Error('inner'));
+      return new Error('nested');
+    },
+  });
+  Promise.reject(err);
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("script"), "{:?}", ran.stdout);
+        assert!(!ran.stderr.contains("already borrowed"), "RefCell panic leaked: {}", ran.stderr);
+    }
+
+    // 5. Trailing slash on --input-dir symlink does not bypass root symlink rejection.
+    #[cfg(unix)]
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        scratch.copy("transform/v2/input", "real-dir");
+        std::os::unix::fs::symlink(scratch.path("real-dir"), scratch.path("link-dir")).unwrap();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-dir",
+            "link-dir/",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("invalid_input"), "stdout={}", ran.stdout);
+    }
+
+    // 6. Exit 2 JSON contract: clap arg error emits {"error": ...} on stdout; missing /tmp input is sanitized.
+    {
+        let scratch = Scratch::new();
+        let missing_flag = scratch.run(&["package", "--input-zip", "prepared.zip", "--json"]);
+        assert_eq!(missing_flag.code, 2, "stdout={} stderr={}", missing_flag.stdout, missing_flag.stderr);
+        assert!(missing_flag.json()["error"].as_str().is_some_and(|m| !m.is_empty()), "{}", missing_flag.stdout);
+
+        scratch.lexicon();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let missing_tmp = scratch.run(&[
+            "package",
+            "--input-zip",
+            "/tmp/definitely-missing-elephant-package-input.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(missing_tmp.code, 2, "stdout={} stderr={}", missing_tmp.stdout, missing_tmp.stderr);
+        let msg = missing_tmp.json()["error"].as_str().unwrap().to_string();
+        assert!(!msg.contains("/tmp/"), "exit 2 error leaked /tmp path: {msg}");
+    }
+}

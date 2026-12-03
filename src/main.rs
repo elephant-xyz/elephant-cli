@@ -176,10 +176,10 @@ struct Package {
     /// Directory receiving property.car, hashed.zip, and hash-results.csv on success
     #[arg(long, value_name = "DIR")]
     output_dir: PathBuf,
-    /// Hard JavaScript heap memory limit in bytes
+    /// Hard JavaScript heap memory limit in bytes (minimum 1 MiB) [default: 268435456]
     #[arg(long, value_name = "BYTES")]
     memory_limit_bytes: Option<u64>,
-    /// Hard JavaScript execution time ceiling in milliseconds
+    /// Hard JavaScript execution time ceiling in milliseconds (1..=600000)
     #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS)]
     timeout_ms: u64,
 }
@@ -773,8 +773,30 @@ fn say(text: &str) {
 }
 
 fn main() -> ExitCode {
-    let matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let json_flag = std::env::args_os().any(|arg| arg == "--json");
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            if json_flag && error.exit_code() != 0 {
+                let message = error.render().to_string();
+                eprint!("{message}");
+                let concise = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
+                say(&format!("{}\n", json!({ "error": concise })));
+                return ExitCode::from(2);
+            }
+            error.exit();
+        }
+    };
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| {
+        if json_flag && error.exit_code() != 0 {
+            let message = error.render().to_string();
+            eprint!("{message}");
+            let concise = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
+            say(&format!("{}\n", json!({ "error": concise })));
+            std::process::exit(2);
+        }
+        error.exit();
+    });
     match stray(&cli, &matches).map_or_else(|| run(&cli), |reason| Err(reason.into())) {
         Ok(done) => {
             match (piped(&cli), cli.json) {

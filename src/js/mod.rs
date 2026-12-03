@@ -12,7 +12,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declarations, Declared, Exports, ModuleDef};
 use rquickjs::promise::PromiseState;
-use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Promise, Runtime, TypedArray, Value};
+use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Persistent, Promise, Runtime, TypedArray, Value};
 use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -96,11 +96,12 @@ pub struct Deadline {
 }
 
 /// Strict sandbox configuration for `package`: no filesystem, no network,
-/// hard memory ceiling, hard timeout, and bounded console buffers.
+/// hard memory ceiling, hard timeout, bounded bridge-call payloads, and bounded console buffers.
 pub struct StrictSandbox {
     pub timeout: Duration,
     pub memory_limit: usize,
     pub output_cap: usize,
+    pub call_arg_cap: usize,
     pub watchdog: Option<Arc<(Mutex<Deadline>, Condvar)>>,
 }
 
@@ -476,7 +477,8 @@ fn build<'js>(
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
-            TypedArray::<u8>::new(ctx, <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes)).to_vec())
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes));
+            TypedArray::<u8>::new_copy(ctx, digest.as_slice())
         })?,
     )?;
     host.set(
@@ -490,7 +492,7 @@ fn build<'js>(
     )?;
     host.set(
         "utf8Encode",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new(ctx, text.into_bytes()))?,
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
     )?;
     host.set(
         "utf8Decode",
@@ -745,6 +747,10 @@ unsafe impl Allocator for CappedAllocator {
         if ptr.is_null() {
             return self.alloc(new_size);
         }
+        if new_size == 0 {
+            self.dealloc(ptr);
+            return std::ptr::null_mut();
+        }
         // SAFETY: caller guarantees `ptr` came from this allocator (`RustAllocator`).
         let old = accounted(RustAllocator::usable_size(ptr));
         let Some(needed) = round_size(new_size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
@@ -946,7 +952,8 @@ fn build_strict<'js>(
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
-            TypedArray::<u8>::new(ctx, <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes)).to_vec())
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes));
+            TypedArray::<u8>::new_copy(ctx, digest.as_slice())
         })?,
     )?;
     host.set(
@@ -960,7 +967,7 @@ fn build_strict<'js>(
     )?;
     host.set(
         "utf8Encode",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new(ctx, text.into_bytes()))?,
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
     )?;
     host.set(
         "utf8Decode",
@@ -995,9 +1002,16 @@ fn build_strict<'js>(
         })?,
     )?;
     let offered = bridge.clone();
+    let call_arg_cap = sandbox.call_arg_cap;
     host.set(
         "call",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, arguments: String| -> rquickjs::Result<String> {
+            if arguments.len() > call_arg_cap {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    &format!("Bridge call payload exceeds maximum size ({call_arg_cap} bytes)"),
+                ));
+            }
             let arguments = serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
             let mut offered = offered.borrow_mut();
             let Some(bridge) = offered.as_mut() else {
@@ -1019,26 +1033,29 @@ const MAX_REJECTION_BYTES: usize = 2048;
 
 #[derive(Default)]
 struct UnhandledRejections {
-    entries: Vec<(usize, String)>,
+    /// Bounded retained `(promise_ptr, live_promise, truncated_reason)` entries; retaining the
+    /// promise prevents QuickJS from recycling its address while tracked (eliminating ABA).
+    entries: Vec<(usize, Persistent<Value<'static>>, String)>,
     overflow: usize,
 }
 
 impl UnhandledRejections {
-    fn record(&mut self, id: usize, reason: String) {
-        if self.entries.iter().any(|(known, _)| *known == id) {
+    fn record<'js>(&mut self, ctx: &Ctx<'js>, promise: Value<'js>, id: usize, reason: String) {
+        if self.entries.iter().any(|(known, _, _)| *known == id) {
             return;
         }
         if self.entries.len() < MAX_REJECTION_ENTRIES {
             let mut capped = String::new();
             push_capped(&mut capped, &reason, MAX_REJECTION_BYTES);
-            self.entries.push((id, capped));
+            let kept = Persistent::save(ctx, promise);
+            self.entries.push((id, kept, capped));
         } else {
             self.overflow += 1;
         }
     }
 
     fn resolve(&mut self, id: usize) {
-        if let Some(pos) = self.entries.iter().position(|(known, _)| *known == id) {
+        if let Some(pos) = self.entries.iter().position(|(known, _, _)| *known == id) {
             self.entries.remove(pos);
         } else if self.overflow > 0 {
             self.overflow -= 1;
@@ -1046,10 +1063,15 @@ impl UnhandledRejections {
     }
 
     fn first(&self) -> Option<&str> {
-        if let Some((_, reason)) = self.entries.first() {
+        if let Some((_, _, reason)) = self.entries.first() {
             return Some(reason.as_str());
         }
         (self.overflow > 0).then_some("Unhandled promise rejection")
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.overflow = 0;
     }
 }
 
@@ -1096,14 +1118,16 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     runtime.set_interrupt_handler(Some(Box::new(move || oom_flag.load(Ordering::Relaxed) || Instant::now() >= stop.get())));
     runtime.set_loader(StrictResolver, StrictLoader);
     let rejections = unhandled.clone();
-    runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, promise, reason, handled| {
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, reason, handled| {
         // SAFETY: `promise` is a live JS object passed by QuickJS; we only read its pointer address as an opaque identity key.
         let id = unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(promise.as_raw()) } as usize;
-        let mut waiting = rejections.borrow_mut();
         if handled {
-            waiting.resolve(id);
+            rejections.borrow_mut().resolve(id);
             return;
         }
+        // Build the error description BEFORE borrowing `rejections` so a user-defined
+        // getter on `reason.cause`/`message`/`stack` that rejects another promise cannot
+        // re-entrantly panic `RefCell::borrow_mut`.
         let cause = reason
             .as_object()
             .and_then(|error| error.get::<_, Value>("cause").ok())
@@ -1114,7 +1138,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             .as_exception()
             .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
             .unwrap_or_else(|| format!("{reason:?}"));
-        waiting.record(id, described);
+        rejections.borrow_mut().record(&ctx, promise, id, described);
     })));
     let context = Context::full(&runtime).map_err(broken)?;
     // SAFETY: The bridge lives on this stack frame; JavaScript reaches it only while `run_strict` is on it,
@@ -1214,7 +1238,21 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 }
             };
 
-            let loaded: Value = if module(source) {
+            // Syntax-aware CJS vs ESM detection using QuickJS's own parser inside our capped
+            // context (no uncapped side runtime): compile as a CommonJS function body without
+            // executing user code; any `import`/`export` syntax (including minified single-line
+            // ES modules) fails CJS parsing and falls through cleanly to `Module::declare`.
+            let try_cjs: Function = host.get("tryCompileCjs").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+            let compiled_cjs: Value =
+                try_cjs.call(("handler.js", source)).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+            let loaded: Value = if compiled_cjs.is_function() {
+                let run_cjs: Function = host.get("runCompiledCjs").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+                match run_cjs.call::<_, Value>(("handler.js", compiled_cjs)) {
+                    Ok(value) => value,
+                    Err(_) if exit.get() == Some(0) => return Ok(()),
+                    Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),
+                }
+            } else {
                 let declared = Module::declare(ctx.clone(), "handler.js", source)
                     .map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
                 let (evaluated, eval_promise) = declared.eval().map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
@@ -1238,13 +1276,6 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                     }
                 }
                 evaluated.namespace().map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?.into_value()
-            } else {
-                let eval_cjs: Function = host.get("evalCjs").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-                match eval_cjs.call::<_, Value>(("handler.js", source)) {
-                    Ok(value) => value,
-                    Err(_) if exit.get() == Some(0) => return Ok(()),
-                    Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),
-                }
             };
 
             let invoke: Function = host.get("invokeLoaded").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
@@ -1278,6 +1309,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             Ok(())
         })();
         let _ = ctx.remove_userdata::<Function<'_>>();
+        unhandled.borrow_mut().clear();
         result
     });
     drop(context);

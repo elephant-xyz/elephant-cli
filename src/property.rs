@@ -401,35 +401,58 @@ pub fn read_input_zip(file: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, S
     Ok(Ok(files))
 }
 
+/// Strip trailing slashes so `symlink_metadata("symlink/")` cannot follow a symlink on Unix.
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(trimmed)
+}
+
 /// Safely read a prepared input directory into memory with strict entry-count, size, path, and symlink checks.
 /// Outer `Err` means the directory could not be opened on disk (I/O error);
 /// inner `Err` means the directory violates safety constraints (`invalid_input`).
 pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, String>, Fail> {
-    let root_lstat = std::fs::symlink_metadata(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    let dir = strip_trailing_slashes(dir);
+    let root_lstat = std::fs::symlink_metadata(&dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
     if root_lstat.file_type().is_symlink() {
         return Ok(Err("Input directory must not be a symbolic link".to_string()));
     }
     if !root_lstat.is_dir() {
         return Ok(Err("Input directory path is not a directory".to_string()));
     }
-    #[cfg(unix)]
-    let _root_guard = match open_nofollow(dir) {
-        Ok(opened) => {
-            let fstat = opened.metadata().map_err(|error| format!("cannot inspect {}: {error}", dir.display()))?;
-            if !fstat.is_dir() || !same_inode(&root_lstat, &fstat) {
+    let open_verified_dir = |path: &Path, expected: &std::fs::Metadata| -> Result<Result<Option<std::fs::File>, String>, Fail> {
+        #[cfg(unix)]
+        {
+            let opened = match open_nofollow(path) {
+                Ok(opened) => opened,
+                Err(error) if is_eloop(&error) => return Ok(Err("Input directory contains a symbolic link".to_string())),
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display()).into()),
+            };
+            let fstat = opened.metadata().map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+            if !fstat.is_dir() || !same_inode(expected, &fstat) {
                 return Ok(Err("Input directory changed or is not a directory".to_string()));
             }
-            opened
+            Ok(Ok(Some(opened)))
         }
-        Err(error) if is_eloop(&error) => return Ok(Err("Input directory must not be a symbolic link".to_string())),
-        Err(error) => return Err(format!("cannot read {}: {error}", dir.display()).into()),
+        #[cfg(not(unix))]
+        {
+            let _ = (path, expected);
+            Ok(Ok(None))
+        }
+    };
+    let root_handle = match open_verified_dir(&dir, &root_lstat)? {
+        Ok(handle) => handle,
+        Err(reason) => return Ok(Err(reason)),
     };
 
     let mut files = BTreeMap::new();
     let mut entries_seen: usize = 0;
     let mut total_bytes: u64 = 0;
-    let mut stack = vec![(dir.to_path_buf(), String::new(), root_lstat)];
-    while let Some((current, prefix, expected_dir_stat)) = stack.pop() {
+    let mut stack = vec![(dir, String::new(), root_lstat, root_handle)];
+    while let Some((current, prefix, expected_dir_stat, _dir_handle)) = stack.pop() {
         let current_lstat =
             std::fs::symlink_metadata(&current).map_err(|error| format!("cannot read {}: {error}", current.display()))?;
         if current_lstat.file_type().is_symlink() || !current_lstat.is_dir() || !same_inode(&current_lstat, &expected_dir_stat) {
@@ -472,7 +495,11 @@ pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, St
                 if !child_lstat.is_dir() {
                     return Ok(Err("Input directory entry changed during reading".to_string()));
                 }
-                stack.push((child_path, normalized, child_lstat));
+                let child_handle = match open_verified_dir(&child_path, &child_lstat)? {
+                    Ok(handle) => handle,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                stack.push((child_path, normalized, child_lstat, child_handle));
                 continue;
             }
             if !file_type.is_file() || !child_lstat.is_file() {
@@ -487,7 +514,9 @@ pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, St
                 Err(error) => return Err(format!("cannot read {}: {error}", child_path.display()).into()),
             };
             let fstat = opened.metadata().map_err(|error| format!("cannot inspect {}: {error}", child_path.display()))?;
-            if !fstat.is_file() || !same_inode(&child_lstat, &fstat) {
+            let parent_check =
+                std::fs::symlink_metadata(&current).map_err(|error| format!("cannot inspect {}: {error}", current.display()))?;
+            if !fstat.is_file() || !same_inode(&child_lstat, &fstat) || !same_inode(&parent_check, &expected_dir_stat) {
                 return Ok(Err("Input file changed or is not a regular file".to_string()));
             }
             if fstat.len() > MAX_INPUT_ENTRY_BYTES {

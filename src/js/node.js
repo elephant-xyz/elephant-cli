@@ -559,7 +559,22 @@
 
   host.builtin = builtin;
   host.main = (file) => run(file);
-  host.evalCjs = (file, source) => runSource(file, source);
+  host.tryCompileCjs = (file, source) => {
+    try {
+      const body = `(function (exports, require, module, __filename, __dirname) {${source.replace(/^#!.*/, '')}\n})`;
+      return host.compile(body, file);
+    } catch (_error) {
+      return null;
+    }
+  };
+  host.runCompiledCjs = (file, fn) => {
+    const module = { exports: {}, filename: file, id: file, path: path.dirname(file), paths: [], children: [], loaded: false };
+    main = main || module;
+    loaded.set(file, module);
+    fn(module.exports, requirer(path.dirname(file)), module, file, path.dirname(file));
+    module.loaded = true;
+    return module.exports;
+  };
   // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
   // the host supplies as source text, together with `call(name, ...args)`.
   host.invoke = async (file, entry, esm) => {
