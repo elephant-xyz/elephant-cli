@@ -200,7 +200,11 @@ pub fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), Stri
         std::fs::create_dir_all(parent).map_err(|error| failed(&error))?;
     }
     let mut writer = zip::ZipWriter::new(File::create(file).map_err(|error| failed(&error))?);
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(fixed_epoch)
+        .unix_permissions(0o644);
     for (name, bytes) in entries {
         writer.start_file(name, options).map_err(|error| failed(&error))?;
         writer.write_all(&bytes).map_err(|error| failed(&error))?;

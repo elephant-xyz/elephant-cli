@@ -18,6 +18,7 @@ mod flow;
 mod hash;
 mod js;
 mod lexicon;
+mod package;
 mod packed;
 mod prepare;
 mod property;
@@ -70,6 +71,8 @@ enum Command {
     Prepare(Prepare),
     /// Turn prepared source content into lexicon data-group files with county scripts or a handler package
     Transform(Transform),
+    /// Transform, validate, hash (packed), and self-verify one property in a single strict sandbox process
+    Package(Package),
     /// Check property outputs or a county CAR against the lexicon
     Validate(Validate),
     /// Give property outputs their CIDs and pack them into hashed ZIPs, a CSV and a county CAR
@@ -151,6 +154,31 @@ struct Transform {
     /// Label of the data group a handler package builds
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
+}
+
+#[derive(Args)]
+#[command(
+    after_help = "Runs a Transform v2 handler in a strict QuickJS sandbox (no network, no filesystem, hard memory and time ceilings), validates against the lexicon, hashes in packed layout, self-validates the CAR, and writes property.car, hashed.zip and hash-results.csv into --output-dir only on complete success.\n\nExample:\n  elephant-cli package --input-zip prepared.zip --handler handler.js --data-group County --output-dir ./out --json"
+)]
+struct Package {
+    /// Prepared input ZIP (parcel.json, address.json, captures.json, captures/*)
+    #[arg(long, value_name = "PATH", conflicts_with = "input_dir", required_unless_present = "input_dir")]
+    input_zip: Option<PathBuf>,
+    /// Prepared input directory (parcel.json, address.json, captures.json, captures/*)
+    #[arg(long, value_name = "PATH", conflicts_with = "input_zip", required_unless_present = "input_zip")]
+    input_dir: Option<PathBuf>,
+    /// Path to the Transform v2 handler.js file
+    #[arg(long, value_name = "PATH")]
+    handler: PathBuf,
+    /// Label of the data group the handler builds (for example, County)
+    #[arg(long, value_name = "LABEL")]
+    data_group: String,
+    /// Directory receiving property.car, hashed.zip, and hash-results.csv on success
+    #[arg(long, value_name = "DIR")]
+    output_dir: PathBuf,
+    /// Hard JavaScript execution time ceiling in milliseconds (1..=600000)
+    #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=600_000))]
+    timeout_ms: u64,
 }
 
 #[derive(Args)]
@@ -673,6 +701,24 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
     })
 }
 
+fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
+    let input = match (&args.input_zip, &args.input_dir) {
+        (Some(zip), None) => package::Input::Zip(zip),
+        (None, Some(dir)) => package::Input::Dir(dir),
+        _ => return Err("exactly one of --input-zip or --input-dir is required".into()),
+    };
+    let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
+    let options = package::Options {
+        input,
+        handler: &args.handler,
+        data_group: &args.data_group,
+        output_dir: &args.output_dir,
+        timeout_ms: args.timeout_ms,
+        json_output: cli.json,
+    };
+    package::run(&options, &mut schemas)
+}
+
 fn run(cli: &Cli) -> Result<Done, Fail> {
     match &cli.command {
         Command::Validate(args) => validate(args, cli),
@@ -680,6 +726,7 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
         Command::ExportTables(args) => export_tables(args, cli),
         Command::Upload(args) => upload(args).map_err(|error| format!("Upload failed: {error}").into()),
         Command::Transform(args) => transform(args, cli),
+        Command::Package(args) => package_cmd(args, cli),
         Command::Prepare(args) => prepare(args),
     }
 }
@@ -688,7 +735,12 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
 fn piped(cli: &Cli) -> bool {
     match &cli.command {
         Command::Validate(args) => args.output_csv == Path::new("-"),
-        Command::Hash(_) | Command::ExportTables(_) | Command::Upload(_) | Command::Transform(_) | Command::Prepare(_) => false,
+        Command::Hash(_)
+        | Command::ExportTables(_)
+        | Command::Upload(_)
+        | Command::Transform(_)
+        | Command::Package(_)
+        | Command::Prepare(_) => false,
     }
 }
 
@@ -697,7 +749,9 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
     let name = match &cli.command {
         Command::Prepare(_) => "prepare",
         Command::Upload(_) => "upload",
-        Command::Validate(_) | Command::Hash(_) | Command::ExportTables(_) | Command::Transform(_) => return None,
+        Command::Validate(_) | Command::Hash(_) | Command::ExportTables(_) | Command::Transform(_) | Command::Package(_) => {
+            return None
+        }
     };
     let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     let given = |id: &str| typed(matches, id) || matches.subcommand().is_some_and(|(_, inner)| typed(inner, id));
@@ -714,7 +768,20 @@ fn say(text: &str) {
 }
 
 fn main() -> ExitCode {
-    let matches = Cli::command().get_matches();
+    let json_flag = std::env::args_os().any(|arg| arg == "--json");
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            if json_flag && error.exit_code() != 0 {
+                let message = error.render().to_string();
+                eprint!("{message}");
+                let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
+                say(&format!("{}\n", json!({ "error": package::sanitize_error(raw) })));
+                return ExitCode::from(2);
+            }
+            error.exit();
+        }
+    };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     match stray(&cli, &matches).map_or_else(|| run(&cli), |reason| Err(reason.into())) {
         Ok(done) => {

@@ -365,16 +365,18 @@ fn finish(work: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
 }
 
 /// What a Transform v2 handler is given, built around `call` into the CLI.
-const HANDLER: &str = r#"(async (module, call) => {
-  const exported = module.handler ? module : module.default || {};
+pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit) => {
+  const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
   if (typeof exported.handler !== 'function') throw new Error('Transform v2 package must export a handler function');
-  const limit = (exported.config || module.config || {}).timeoutMs;
-  globalThis.__host.limit(call('limit', limit === undefined ? null : limit));
+  const limit = ((exported && exported.config) || (module && module.config) || {}).timeoutMs;
+  clampLimit(call('limit', limit === undefined ? null : limit));
   const input = call('input');
   const readCapture = async (name) => call('readCapture', name);
   const writeJson = async (name, value) => {
-    const record = { ...value, source_http_request: value.source_http_request ?? input.source_http_request, request_identifier: input.request_identifier };
-    call('writeJson', name, JSON.stringify(record, null, 2));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError('writeJson value must be a JSON object');
+    }
+    call('writeJson', name, value);
   };
   const writeRelationship = async (relationship) => void call('writeRelationship', relationship);
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
@@ -382,9 +384,22 @@ const HANDLER: &str = r#"(async (module, call) => {
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
-fn stem(name: &str) -> bool {
+pub(crate) fn stem(name: &str) -> bool {
     let part = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
     name.starts_with(|first: char| first.is_ascii_lowercase()) && name.split('_').all(part)
+}
+
+/// Stamp `source_http_request` (when missing/null) and force `request_identifier`
+/// from the pre-loaded `parcel.json` in Rust rather than JS glue.
+pub(crate) fn stamp_entity(value: Value, parcel: &Value) -> Result<Value, String> {
+    let Value::Object(mut fields) = value else {
+        return Err("writeJson value must be a JSON object".to_string());
+    };
+    if fields.get("source_http_request").is_none_or(Value::is_null) {
+        fields.insert("source_http_request".to_string(), parcel["source_http_request"].clone());
+    }
+    fields.insert("request_identifier".to_string(), parcel["request_identifier"].clone());
+    Ok(Value::Object(fields))
 }
 
 /// Handler mode: run the package's handler and build the data-group root from the relationships it wrote.
@@ -450,7 +465,9 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
             }
             "writeJson" => {
                 let name = claim(text(0))?;
-                std::fs::write(data.join(format!("{name}.json")), text(1)).map_err(|error| error.to_string())?;
+                let stamped = stamp_entity(arguments[1].clone(), &parcel)?;
+                let pretty = crate::canonical::pretty(&stamped);
+                std::fs::write(data.join(format!("{name}.json")), pretty).map_err(|error| error.to_string())?;
                 entities.push(name);
                 Ok(Value::Null)
             }

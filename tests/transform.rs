@@ -142,6 +142,22 @@ fn gives_handlers_cheerio() {
 }
 
 #[test]
+fn preserves_ecmascript_number_formatting_in_handler_write_json() {
+    let scratch = Scratch::new();
+    let ran = handle(
+        &scratch,
+        "export async function handler({ writeJson }) {\n\
+           await writeJson('property', { whole: 1.0, big: 1e21, small: 0.1e-6 });\n\
+         }\n",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let raw = String::from_utf8(entries(&scratch.path("out.zip"))["data/property.json"].clone()).unwrap();
+    assert!(raw.contains("\"whole\": 1,"), "{raw}");
+    assert!(raw.contains("\"big\": 1e+21,"), "{raw}");
+    assert!(raw.contains("\"small\": 1e-7,"), "{raw}");
+}
+
+#[test]
 fn keeps_a_handler_inside_its_working_directory() {
     for read in
         ["fs.readFileSync('/etc/hostname', 'utf8')", "fs.readFileSync('../../../../etc/hostname', 'utf8')", "fs.readdirSync('/')"]
