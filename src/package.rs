@@ -25,7 +25,6 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
-pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT_FILES: usize = 512;
@@ -50,7 +49,6 @@ pub struct Options<'a> {
     pub handler: &'a Path,
     pub data_group: &'a str,
     pub output_dir: &'a Path,
-    pub memory_limit_bytes: u64,
     pub timeout_ms: u64,
     pub json_output: bool,
 }
@@ -59,7 +57,6 @@ pub struct Options<'a> {
 pub enum ErrorKind {
     InvalidInput,
     Timeout,
-    Memory,
     Script,
     Validation,
     Hash,
@@ -72,7 +69,6 @@ impl ErrorKind {
         match self {
             ErrorKind::InvalidInput => "invalid_input",
             ErrorKind::Timeout => "timeout",
-            ErrorKind::Memory => "memory",
             ErrorKind::Script => "script",
             ErrorKind::Validation => "validation",
             ErrorKind::Hash => "hash",
@@ -417,7 +413,6 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<Done, Fail> {
 }
 
 fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Option<PathBuf>) -> Result<Done, Fail> {
-    let memory_limit = usize::try_from(options.memory_limit_bytes).unwrap_or(usize::MAX);
     // Refuse to delete caller inputs/handler if they collide with output artifact paths.
     check_output_collisions(options)?;
     // Clear any stale artifacts from a reused --output-dir before running checks.
@@ -701,7 +696,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
 
     let sandbox = StrictSandbox {
         timeout: Duration::from_millis(flag_timeout_ms),
-        memory_limit,
         output_cap: OUTPUT_BUFFER_CAP,
         call_arg_cap: MAX_CALL_ARG_BYTES,
         watchdog: Some(watchdog_state.clone()),
@@ -719,15 +713,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         return Err(io_err.into());
     }
     if let Err(failed) = ran {
-        if failed.out_of_memory {
-            return Ok(fail_done(
-                ErrorKind::Memory,
-                format!("JavaScript memory limit exceeded ({memory_limit} bytes)"),
-                Vec::new(),
-                None,
-                Some(&work_dir),
-            ));
-        }
         if failed.timed_out {
             return Ok(fail_done(
                 ErrorKind::Timeout,

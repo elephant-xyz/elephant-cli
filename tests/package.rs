@@ -326,61 +326,8 @@ fn enforces_timeouts_before_module_load_and_clamps_config_timeout_ms() {
 }
 
 #[test]
-fn enforces_memory_limit_even_inside_try_catch_and_bounds_console_and_write_json_floods() {
-    // 1. Direct allocation loop hits --memory-limit-bytes under rust-alloc -> error_kind: "memory".
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(
-            &scratch,
-            r#"
-export async function handler() {
-  const chunks = [];
-  for (let i = 0; i < 1000; i++) {
-    chunks.push('x'.repeat(256 * 1024));
-  }
-}
-"#,
-            &["--memory-limit-bytes", "16777216"],
-            &[],
-        );
-        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["error_kind"], json!("memory"), "stdout={}", ran.stdout);
-        assert!(!scratch.path("out").exists());
-    }
-
-    // 2. Allocation loop wrapped in try/catch that swallows OOM and tries to emit valid output ->
-    // STILL reports error_kind: "memory" via the Rust OOM flag, and writes no output files!
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(
-            &scratch,
-            r#"
-export async function handler({ input, writeJson, writeRelationship }) {
-  try {
-    const chunks = [];
-    for (let i = 0; i < 1000; i++) {
-      chunks.push('x'.repeat(256 * 1024));
-    }
-  } catch (_ignored) {
-    // Attempt to swallow OOM and return cleanly
-  }
-  await writeJson('property', {
-    parcel_identifier: input.parcel.parcel_identifier,
-    property_legal_description_text: 'LOT 1',
-    property_type: 'SingleFamily',
-  });
-  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
-}
-"#,
-            &["--memory-limit-bytes", "16777216"],
-            &[],
-        );
-        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["error_kind"], json!("memory"), "stdout={}", ran.stdout);
-        assert!(!scratch.path("out").exists());
-    }
-
-    // 3. console.log flood (several MiB) stays bounded in Rust and never pollutes CLI stdout.
+fn bounds_console_and_write_json_floods() {
+    // 1. console.log flood (several MiB) stays bounded in Rust and never pollutes CLI stdout.
     {
         let scratch = Scratch::new();
         let ran = run_package(
@@ -400,7 +347,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
   await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
 }
 "#,
-            &["--memory-limit-bytes", "33554432"],
+            &[],
             &[],
         );
         assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
@@ -408,7 +355,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert!(!ran.stdout.contains("LLLLLLLL"));
     }
 
-    // 4. writeJson file-count flood is bounded and rejected cleanly.
+    // 2. writeJson file-count flood is bounded and rejected cleanly.
     {
         let scratch = Scratch::new();
         let ran = run_package(
@@ -877,43 +824,8 @@ export async function handler({ input, writeJson, writeRelationship }) {
 }
 
 #[test]
-fn handles_single_large_oom_hard_native_timeout_eval_hijack_and_timer_overflow() {
-    // 1. Single oversized allocation (uncaught AND inside try/catch) must hit CappedAllocator -> error_kind: "memory".
-    for (label, source) in [
-        ("uncaught single ArrayBuffer", "export async function handler() { new ArrayBuffer(300 * 1024 * 1024); }\n"),
-        (
-            "swallowed single ArrayBuffer",
-            r#"
-export async function handler({ input, writeJson, writeRelationship }) {
-  try {
-    new ArrayBuffer(300 * 1024 * 1024);
-  } catch (_ignored) {}
-  await writeJson('property', {
-    parcel_identifier: input.parcel.parcel_identifier,
-    property_legal_description_text: 'LOT 1',
-    property_type: 'SingleFamily',
-  });
-  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
-}
-"#,
-        ),
-    ] {
-        let scratch = Scratch::new();
-        let ran = run_package(&scratch, source, &[], &[]);
-        assert_eq!(ran.code, 1, "{label}: stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["error_kind"], json!("memory"), "{label}: {}", ran.stdout);
-        assert!(!scratch.path("out").exists(), "{label}");
-    }
-
-    // 2. Tiny --memory-limit-bytes below 1 MiB floor returns clean exit 2 JSON (no segfault).
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--memory-limit-bytes", "1024"], &[]);
-        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert!(ran.json()["error"].as_str().unwrap().contains("1048576"), "{}", ran.stdout);
-    }
-
-    // 3. Native builtin blocking QuickJS interrupt polling is stopped by the hard-timeout watchdog.
+fn handles_hard_native_timeout_eval_hijack_and_timer_overflow() {
+    // 1. Native builtin blocking QuickJS interrupt polling is stopped by the hard-timeout watchdog.
     {
         let scratch = Scratch::new();
         let started = std::time::Instant::now();
@@ -1113,28 +1025,7 @@ export async function handler({ writeJson }) {
         assert!(doc["message"].as_str().unwrap().contains("payload exceeds"), "{doc}");
     }
 
-    // 2. Host-created Buffers (Buffer.from -> utf8Encode -> TypedArray::new_copy) are charged to CappedAllocator.
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(
-            &scratch,
-            r#"
-export async function handler() {
-  const bufs = [];
-  const chunk = 'x'.repeat(256 * 1024);
-  for (let i = 0; i < 200; i++) {
-    bufs.push(Buffer.from(chunk));
-  }
-}
-"#,
-            &["--memory-limit-bytes", "16777216"],
-            &[],
-        );
-        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["error_kind"], json!("memory"), "stdout={}", ran.stdout);
-    }
-
-    // 3. Single-line minified ES module (`const ...; export async function handler...`) loads and succeeds.
+    // 2. Single-line minified ES module (`const ...; export async function handler...`) loads and succeeds.
     {
         let scratch = Scratch::new();
         let ran = run_package(

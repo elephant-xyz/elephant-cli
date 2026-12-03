@@ -7,7 +7,6 @@
 //! only through HTTP requests the sandbox allows, and is stopped at its
 //! deadline.
 
-use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declarations, Declared, Exports, ModuleDef};
@@ -16,7 +15,6 @@ use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Persistent, Pr
 use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -96,10 +94,9 @@ pub struct Deadline {
 }
 
 /// Strict sandbox configuration for `package`: no filesystem, no network,
-/// hard memory ceiling, hard timeout, bounded bridge-call payloads, and bounded console buffers.
+/// hard timeout, bounded bridge-call payloads, and bounded console buffers.
 pub struct StrictSandbox {
     pub timeout: Duration,
-    pub memory_limit: usize,
     pub output_cap: usize,
     pub call_arg_cap: usize,
     pub watchdog: Option<Arc<(Mutex<Deadline>, Condvar)>>,
@@ -107,10 +104,9 @@ pub struct StrictSandbox {
 
 #[derive(Debug)]
 pub struct Failed {
-    /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline or OOM.
+    /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline.
     pub code: i32,
     pub timed_out: bool,
-    pub out_of_memory: bool,
     /// Dedicated failure reason, separate from capped `console.error` output.
     pub error: Option<String>,
     pub stdout: String,
@@ -297,14 +293,7 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
             out.stderr.push_str(&text);
             out.stderr.push('\n');
         }
-        Failed {
-            code,
-            timed_out,
-            out_of_memory: false,
-            error,
-            stdout: std::mem::take(&mut out.stdout),
-            stderr: std::mem::take(&mut out.stderr),
-        }
+        Failed { code, timed_out, error, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
     let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
     let runtime = Runtime::new().map_err(broken)?;
@@ -672,117 +661,6 @@ fn build<'js>(
     Ok(host)
 }
 
-const ALLOC_ALIGN: usize = std::mem::align_of::<u64>();
-const HEADER_SIZE: usize = if std::mem::size_of::<usize>() > ALLOC_ALIGN { std::mem::size_of::<usize>() } else { ALLOC_ALIGN };
-
-fn round_size(size: usize) -> Option<usize> {
-    size.checked_add(ALLOC_ALIGN - 1).map(|n| (n / ALLOC_ALIGN) * ALLOC_ALIGN)
-}
-
-fn accounted(usable: usize) -> usize {
-    usable.saturating_add(HEADER_SIZE)
-}
-
-/// Rust global allocator wrapper that enforces a hard byte ceiling for QuickJS
-/// and records OOM in a Rust flag that JavaScript `try/catch` cannot hide.
-/// (We deliberately do not also call `runtime.set_memory_limit`, because QuickJS's
-/// own `malloc_limit` check rejects oversized allocations before reaching this
-/// allocator, which would bypass the Rust OOM flag.)
-struct CappedAllocator {
-    limit: usize,
-    used: usize,
-    oom: Arc<AtomicBool>,
-}
-
-// SAFETY: Every allocation delegates to `RustAllocator` (which guarantees
-// `ALLOC_ALIGN` alignment and `usable_size` tracking) and returns null on
-// limit breach without corrupting previously allocated blocks.
-unsafe impl Allocator for CappedAllocator {
-    fn alloc(&mut self, size: usize) -> *mut u8 {
-        let Some(needed) = round_size(size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        };
-        if self.used.checked_add(needed).is_none_or(|total| total > self.limit) {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        }
-        let ptr = RustAllocator.alloc(size);
-        if ptr.is_null() {
-            if size > 0 {
-                self.oom.store(true, Ordering::Relaxed);
-            }
-            return std::ptr::null_mut();
-        }
-        // SAFETY: `ptr` was just returned by `RustAllocator::alloc`.
-        self.used += accounted(unsafe { RustAllocator::usable_size(ptr) });
-        ptr
-    }
-
-    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
-        if count == 0 || size == 0 {
-            return std::ptr::null_mut();
-        }
-        let Some(needed) = count.checked_mul(size).and_then(round_size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        };
-        if self.used.checked_add(needed).is_none_or(|total| total > self.limit) {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        }
-        let ptr = RustAllocator.calloc(count, size);
-        if ptr.is_null() {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        }
-        // SAFETY: `ptr` was just returned by `RustAllocator::calloc`.
-        self.used += accounted(unsafe { RustAllocator::usable_size(ptr) });
-        ptr
-    }
-
-    unsafe fn dealloc(&mut self, ptr: *mut u8) {
-        if ptr.is_null() {
-            return;
-        }
-        // SAFETY: caller guarantees `ptr` came from this allocator (`RustAllocator`).
-        let old = accounted(RustAllocator::usable_size(ptr));
-        self.used = self.used.saturating_sub(old);
-        RustAllocator.dealloc(ptr);
-    }
-
-    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
-        if ptr.is_null() {
-            return self.alloc(new_size);
-        }
-        if new_size == 0 {
-            self.dealloc(ptr);
-            return std::ptr::null_mut();
-        }
-        // SAFETY: caller guarantees `ptr` came from this allocator (`RustAllocator`).
-        let old = accounted(RustAllocator::usable_size(ptr));
-        let Some(needed) = round_size(new_size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        };
-        if self.used.saturating_sub(old).checked_add(needed).is_none_or(|total| total > self.limit) {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        }
-        let res = RustAllocator.realloc(ptr, new_size);
-        if res.is_null() {
-            self.oom.store(true, Ordering::Relaxed);
-            return std::ptr::null_mut();
-        }
-        self.used = self.used.saturating_sub(old) + accounted(RustAllocator::usable_size(res));
-        res
-    }
-
-    unsafe fn usable_size(ptr: *mut u8) -> usize {
-        RustAllocator::usable_size(ptr)
-    }
-}
-
 /// Allowlist-only ES module resolver for `package`: only bundled built-ins may be imported.
 struct StrictResolver;
 
@@ -1111,8 +989,7 @@ fn describe_rejection_value(value: &Value<'_>) -> String {
 }
 
 /// Run a handler module in the strict `package` sandbox: no filesystem, no network,
-/// no `globalThis.__host`, hard memory cap with Rust OOM tracking, hard timeout
-/// applied before module load, and bounded console buffers.
+/// no `globalThis.__host`, hard timeout applied before module load, and bounded console buffers.
 pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Bridge<'_>) -> Result<Ran, Failed> {
     let out = Rc::new(RefCell::new(Ran::default()));
     let exit: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
@@ -1120,47 +997,26 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     let started = Instant::now();
     let initial_deadline = started.checked_add(sandbox.timeout).unwrap_or(started);
     let limit = Rc::new(Cell::new(initial_deadline));
-    let oom = Arc::new(AtomicBool::new(false));
-    let failed = |code: i32, timed_out: bool, out_of_memory: bool, text: String| {
+    let failed = |code: i32, timed_out: bool, text: String| {
         let mut out = out.borrow_mut();
         let error = (!text.is_empty()).then_some(text);
-        Failed {
-            code,
-            timed_out,
-            out_of_memory,
-            error,
-            stdout: std::mem::take(&mut out.stdout),
-            stderr: std::mem::take(&mut out.stderr),
-        }
+        Failed { code, timed_out, error, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
-    let oom_failed = || failed(-1, false, true, format!("JavaScript memory limit exceeded ({} bytes)", sandbox.memory_limit));
-    let timed_out = || failed(-1, true, false, format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()));
+    let timed_out = || failed(-1, true, format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()));
     let check_exit = |code: i32| -> Result<(), Failed> {
         if code == 0 {
             Ok(())
         } else {
-            Err(failed(code, false, false, format!("Handler exited with code {code}")))
+            Err(failed(code, false, format!("Handler exited with code {code}")))
         }
     };
-    let broken = |error: rquickjs::Error| {
-        if oom.load(Ordering::Relaxed) {
-            return oom_failed();
-        }
-        failed(1, false, false, format!("JavaScript engine error: {error}"))
-    };
-    let allocator = CappedAllocator { limit: sandbox.memory_limit, used: 0, oom: oom.clone() };
-    let runtime = Runtime::new_with_alloc(allocator).map_err(broken)?;
-    // NOTE: Do NOT call `runtime.set_memory_limit`: QuickJS checks its own `malloc_limit`
-    // before invoking our `CappedAllocator`, which would bypass the Rust `oom` flag on
-    // single oversized allocations (e.g. `new ArrayBuffer(300 << 20)`). `CappedAllocator`
-    // is the sole authoritative byte-cap enforcer.
-    runtime.set_gc_threshold((sandbox.memory_limit / 4).clamp(64 * 1024, 16 * 1024 * 1024));
+    let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
+    let runtime = Runtime::new().map_err(broken)?;
     // Keep JS call stack ceiling well below the 8 MiB OS main-thread stack while leaving
     // ample depth for real handlers; unbounded JS recursion throws RangeError instead of SIGABRT.
     runtime.set_max_stack_size(2 << 20);
     let stop = limit.clone();
-    let oom_flag = oom.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || oom_flag.load(Ordering::Relaxed) || Instant::now() >= stop.get())));
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= stop.get())));
     runtime.set_loader(StrictResolver, StrictLoader);
     let rejections = unhandled.clone();
     let inspecting = Rc::new(Cell::new(false));
@@ -1215,15 +1071,12 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
 
     let outcome = context.with(|ctx| -> Result<(), Failed> {
         let fail = |described: String| -> Failed {
-            if oom.load(Ordering::Relaxed) {
-                return oom_failed();
-            }
             if Instant::now() >= limit.get() {
                 return timed_out();
             }
             match exit.get() {
-                Some(code) => failed(code, false, false, format!("Handler exited with code {code}")),
-                None => failed(1, false, false, described),
+                Some(code) => failed(code, false, format!("Handler exited with code {code}")),
+                None => failed(1, false, described),
             }
         };
         let result = (|| -> Result<(), Failed> {
@@ -1237,18 +1090,12 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             let drive = |promise: &Promise<'_>, stop_on_settled: bool| -> Result<(), Failed> {
                 loop {
                     while ctx.execute_pending_job() {
-                        if oom.load(Ordering::Relaxed) {
-                            return Err(oom_failed());
-                        }
                         if Instant::now() >= limit.get() {
                             return Err(timed_out());
                         }
                         if let Some(code) = exit.get() {
                             return check_exit(code);
                         }
-                    }
-                    if oom.load(Ordering::Relaxed) {
-                        return Err(oom_failed());
                     }
                     if let Some(code) = exit.get() {
                         return check_exit(code);
@@ -1259,9 +1106,6 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                     let wait: f64 = timers.call(()).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
                     if ctx.execute_pending_job() {
                         continue;
-                    }
-                    if oom.load(Ordering::Relaxed) {
-                        return Err(oom_failed());
                     }
                     if Instant::now() >= limit.get() {
                         return Err(timed_out());
@@ -1282,15 +1126,12 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 }
             };
 
-            // Syntax-only CJS vs ESM detection using QuickJS's `JS_EVAL_FLAG_COMPILE_ONLY`
-            // inside our capped context: strips any ES2023 shebang once and checks CJS
-            // function-body syntax without executing a single instruction (allowing top-level
-            // `return;` while rejecting `import`/`export` ESM and unbalanced wrapper escapes).
+            // Syntax-only CJS vs ESM detection using QuickJS's `JS_EVAL_FLAG_COMPILE_ONLY`:
+            // strips any ES2023 shebang once and checks CJS function-body syntax without
+            // executing a single instruction (allowing top-level `return;` while rejecting
+            // `import`/`export` ESM and unbalanced wrapper escapes).
             let stripped = strip_shebang(source);
             let is_cjs_body = is_valid_cjs_body(&ctx, stripped);
-            if oom.load(Ordering::Relaxed) {
-                return Err(oom_failed());
-            }
             if Instant::now() >= limit.get() {
                 return Err(timed_out());
             }
@@ -1314,7 +1155,6 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                     PromiseState::Pending => {
                         return Err(failed(
                             1,
-                            false,
                             false,
                             "The handler module stopped without finishing: a top-level promise never settles.".to_string(),
                         ));
@@ -1343,7 +1183,6 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                     return Err(failed(
                         1,
                         false,
-                        false,
                         "The handler stopped without finishing: a promise it awaits never settles.".to_string(),
                     ));
                 }
@@ -1358,7 +1197,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 } else {
                     format!("Unhandled promise rejection: {reason}")
                 };
-                return Err(failed(1, false, false, detail));
+                return Err(failed(1, false, detail));
             }
             Ok(())
         })();
@@ -1368,10 +1207,6 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     });
     drop(context);
     drop(runtime);
-    // Catch OOM even if JS swallowed the exception in try/catch and returned normally.
-    if oom.load(Ordering::Relaxed) {
-        return Err(oom_failed());
-    }
     outcome?;
     let ran = std::mem::take(&mut *out.borrow_mut());
     Ok(ran)

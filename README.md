@@ -367,7 +367,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 **Strict sandbox & guarantees**
 
 - No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`).
-- Hard memory limit (`--memory-limit-bytes`) enforced by a Rust allocator wrapper (catches OOM even inside JS `try/catch`) and hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
+- Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
 - Packed-only enforcement: fails with `not_packed` if any non-Seed data group stays linked, and `empty_group` if 0 relationships are emitted.
@@ -387,7 +387,6 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--handler <PATH>` | Path to `handler.js`. Required. | None |
 | `--data-group <LABEL>` | Data-group label to build. Required. | None |
 | `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
-| `--memory-limit-bytes <BYTES>` | Hard JavaScript heap ceiling (minimum 1 MiB). | `268435456` (256 MiB) |
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 

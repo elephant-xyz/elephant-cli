@@ -176,9 +176,6 @@ struct Package {
     /// Directory receiving property.car, hashed.zip, and hash-results.csv on success
     #[arg(long, value_name = "DIR")]
     output_dir: PathBuf,
-    /// Hard JavaScript heap memory limit in bytes (minimum 1 MiB)
-    #[arg(long, value_name = "BYTES", default_value_t = package::DEFAULT_MEMORY_LIMIT_BYTES as u64, value_parser = clap::value_parser!(u64).range(1_048_576..))]
-    memory_limit_bytes: u64,
     /// Hard JavaScript execution time ceiling in milliseconds (1..=600000)
     #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=600_000))]
     timeout_ms: u64,
@@ -716,7 +713,6 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         handler: &args.handler,
         data_group: &args.data_group,
         output_dir: &args.output_dir,
-        memory_limit_bytes: args.memory_limit_bytes,
         timeout_ms: args.timeout_ms,
         json_output: cli.json,
     };
