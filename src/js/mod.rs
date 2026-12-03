@@ -330,7 +330,7 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
         let described = reason
             .as_exception()
             .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
-            .unwrap_or_else(|| format!("{reason:?}"));
+            .unwrap_or_else(|| describe_rejection_value(&reason));
         waiting.push(described);
     })));
     let context = Context::full(&runtime).map_err(broken)?;
@@ -652,7 +652,8 @@ fn build<'js>(
     host.set(
         "call",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, arguments: String| -> rquickjs::Result<String> {
-            let arguments = serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
+            let arguments = serde_json::from_str(&arguments)
+                .map_err(|error| Exception::throw_message(&ctx, &format!("Invalid bridge call arguments: {error}")))?;
             let mut offered = offered.borrow_mut();
             let Some(bridge) = offered.as_mut() else {
                 return Err(Exception::throw_message(&ctx, &format!("{name} is not available here")));
@@ -1010,7 +1011,8 @@ fn build_strict<'js>(
                     &format!("Bridge call payload exceeds maximum size ({call_arg_cap} bytes)"),
                 ));
             }
-            let arguments = serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
+            let arguments = serde_json::from_str(&arguments)
+                .map_err(|error| Exception::throw_message(&ctx, &format!("Invalid bridge call arguments: {error}")))?;
             let mut offered = offered.borrow_mut();
             let Some(bridge) = offered.as_mut() else {
                 return Err(Exception::throw_message(&ctx, &format!("{name} is not available here")));
@@ -1080,21 +1082,29 @@ impl UnhandledRejections {
     }
 }
 
-/// Syntax-only check: returns `true` iff `source` (ignoring any leading shebang line)
-/// parses cleanly as a standalone JavaScript script under QuickJS `JS_EVAL_FLAG_COMPILE_ONLY`,
-/// without executing a single instruction. Rejects `import`/`export` syntax (ESM) and
-/// unbalanced wrapper-escape payloads (`}); evil();`) at parse time.
-fn is_valid_script(ctx: &Ctx<'_>, source: &str) -> bool {
-    let stripped = if source.starts_with("#!") { source.find('\n').map_or("", |at| &source[at..]) } else { source };
-    let Ok(code) = std::ffi::CString::new(stripped) else {
+/// Strip an optional ES2023 Hashbang (`#!...`) line once, stopping at any ECMAScript
+/// LineTerminator (`\n`, `\r`, `\u{2028}`, `\u{2029}`), so syntax probing and CJS
+/// compilation always see the exact same source string.
+fn strip_shebang(source: &str) -> &str {
+    if !source.starts_with("#!") {
+        return source;
+    }
+    source.find(['\n', '\r', '\u{2028}', '\u{2029}']).map_or("", |at| &source[at..])
+}
+
+/// Compile `code` under QuickJS `JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY`
+/// without executing a single instruction. Frees the compiled bytecode or clears any
+/// pending exception before returning.
+fn compiles_as_global(ctx: &Ctx<'_>, code: &str) -> bool {
+    let Ok(c_code) = std::ffi::CString::new(code) else {
         return false;
     };
     let filename = c"handler.js";
     let flags = (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY) as std::ffi::c_int;
-    // SAFETY: `ctx.as_raw()` is a live JSContext; `code` and `filename` are NUL-terminated.
+    // SAFETY: `ctx.as_raw()` is a live JSContext; `c_code` and `filename` are NUL-terminated.
     // `JS_EVAL_FLAG_COMPILE_ONLY` compiles bytecode without executing any user statements.
     let val =
-        unsafe { rquickjs::qjs::JS_Eval(ctx.as_raw().as_ptr(), code.as_ptr(), stripped.len() as _, filename.as_ptr(), flags) };
+        unsafe { rquickjs::qjs::JS_Eval(ctx.as_raw().as_ptr(), c_code.as_ptr(), code.len() as _, filename.as_ptr(), flags) };
     let is_exc = unsafe { rquickjs::qjs::JS_IsException(val) };
     if is_exc {
         let _ = ctx.catch();
@@ -1103,6 +1113,47 @@ fn is_valid_script(ctx: &Ctx<'_>, source: &str) -> bool {
     // SAFETY: `val` is a newly created bytecode value owned by this call.
     unsafe { rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), val) };
     true
+}
+
+/// Syntax-only CommonJS function-body check: allows top-level `return;` while
+/// rejecting `import`/`export` (ESM) and mathematically preventing any wrapper-escape
+/// payload (`}); ...`, `} ...`, etc.) without executing a single instruction.
+///
+/// Any unmatched `}` escaping the body closes an ObjectLiteral MethodDefinition in
+/// probe 2 (where ONLY `,` or `}` can legally follow) and closes a top-level
+/// FunctionDeclaration in probe 1 (where neither `,` nor `}` can legally follow),
+/// so no unbalanced payload can satisfy both compile-only checks.
+fn is_valid_cjs_body(ctx: &Ctx<'_>, stripped: &str) -> bool {
+    if stripped.as_bytes().contains(&0) {
+        return false;
+    }
+    let fn_decl = format!("function __cjs(exports, require, module, __filename, __dirname) {{\n{stripped}\n}}");
+    if !compiles_as_global(ctx, &fn_decl) {
+        return false;
+    }
+    let obj_method = format!("({{ __cjs(exports, require, module, __filename, __dirname) {{\n{stripped}\n}} }})");
+    compiles_as_global(ctx, &obj_method)
+}
+
+/// Format a non-Error promise rejection value deterministically without leaking QuickJS
+/// internal pointer addresses (`Object(0x...)`).
+fn describe_rejection_value(value: &Value<'_>) -> String {
+    if value.is_undefined() {
+        return "undefined".to_string();
+    }
+    if value.is_null() {
+        return "null".to_string();
+    }
+    if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
+        return text;
+    }
+    if let Some(flag) = value.as_bool() {
+        return flag.to_string();
+    }
+    if let Some(num) = value.as_number() {
+        return num.to_string();
+    }
+    "[object]".to_string()
 }
 
 /// Run a handler module in the strict `package` sandbox: no filesystem, no network,
@@ -1190,7 +1241,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
         let described = reason
             .as_exception()
             .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
-            .unwrap_or_else(|| format!("{reason:?}"));
+            .unwrap_or_else(|| describe_rejection_value(&reason));
         let _ = ctx.catch();
         rejections.borrow_mut().update(id, described);
     })));
@@ -1293,11 +1344,11 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             };
 
             // Syntax-only CJS vs ESM detection using QuickJS's `JS_EVAL_FLAG_COMPILE_ONLY`
-            // inside our capped context: parses `source` as a standalone script without
-            // executing a single instruction. Any `import`/`export` syntax (including minified
-            // single-line ES modules) or unbalanced wrapper-escape payload (`}); evil();`)
-            // fails script parsing cleanly and falls through to `Module::declare`.
-            let is_cjs_script = is_valid_script(&ctx, source);
+            // inside our capped context: strips any ES2023 shebang once and checks CJS
+            // function-body syntax without executing a single instruction (allowing top-level
+            // `return;` while rejecting `import`/`export` ESM and unbalanced wrapper escapes).
+            let stripped = strip_shebang(source);
+            let is_cjs_body = is_valid_cjs_body(&ctx, stripped);
             if oom.load(Ordering::Relaxed) {
                 return Err(oom_failed());
             }
@@ -1309,9 +1360,9 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                     format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
                 ));
             }
-            let loaded: Value = if is_cjs_script {
+            let loaded: Value = if is_cjs_body {
                 let run_cjs: Function = host.get("runCjsSource").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-                match run_cjs.call::<_, Value>(("handler.js", source)) {
+                match run_cjs.call::<_, Value>(("handler.js", stripped)) {
                     Ok(value) => value,
                     Err(_) if exit.get() == Some(0) => return Ok(()),
                     Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),

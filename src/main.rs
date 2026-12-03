@@ -772,9 +772,28 @@ fn say(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
+fn is_package_subcommand() -> bool {
+    let mut skip_value = false;
+    for arg in std::env::args_os().skip(1) {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if arg == "--schema-cache" {
+            skip_value = true;
+            continue;
+        }
+        if arg.to_string_lossy().starts_with('-') {
+            continue;
+        }
+        return arg == "package";
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let json_flag = std::env::args_os().any(|arg| arg == "--json");
-    let is_package = std::env::args_os().skip(1).any(|arg| arg == "package");
+    let is_package = is_package_subcommand();
     let emit_arg_error = |error: &clap::Error| {
         let message = error.render().to_string();
         eprint!("{message}");

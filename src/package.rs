@@ -254,7 +254,11 @@ fn rows_to_findings(rows: Vec<Row>, fallback_property_cid: &str, data_dir_name: 
 /// `--output-dir` directory descriptor. Serializes concurrent `package` processes
 /// targeting the same destination regardless of `TMPDIR`, creates zero lock files on
 /// disk, and is released automatically by the OS kernel if a writer terminates.
-struct OutputLock(#[allow(dead_code)] File);
+struct OutputLock(
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    File,
+);
 
 #[cfg(unix)]
 extern "C" {
@@ -266,16 +270,17 @@ const OUTPUT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl OutputLock {
     fn acquire(output_dir: &Path, work_dir: Option<&Path>) -> Result<OutputLock, Fail> {
-        let dir = File::open(output_dir)
-            .map_err(|error| sanitize(&format!("cannot open output directory for locking: {error}"), work_dir))?;
-        let meta =
-            dir.metadata().map_err(|error| sanitize(&format!("cannot stat output directory for locking: {error}"), work_dir))?;
-        if !meta.is_dir() {
-            return Err("output path is not a directory".into());
-        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            let dir = File::open(output_dir)
+                .map_err(|error| sanitize(&format!("cannot open output directory for locking: {error}"), work_dir))?;
+            let meta = dir
+                .metadata()
+                .map_err(|error| sanitize(&format!("cannot stat output directory for locking: {error}"), work_dir))?;
+            if !meta.is_dir() {
+                return Err("output path is not a directory".into());
+            }
             // `LOCK_EX` (2) and `LOCK_NB` (4) are identical across macOS, BSD, and Linux (x86_64 & aarch64).
             const LOCK_EX: std::ffi::c_int = 2;
             const LOCK_NB: std::ffi::c_int = 4;
@@ -299,8 +304,16 @@ impl OutputLock {
                 }
                 return Err(sanitize(&format!("cannot lock output directory: {err}"), work_dir).into());
             }
+            Ok(OutputLock(dir))
         }
-        Ok(OutputLock(dir))
+        #[cfg(not(unix))]
+        {
+            let _ = work_dir;
+            if !output_dir.is_dir() {
+                return Err("output path is not a directory".into());
+            }
+            Ok(OutputLock())
+        }
     }
 }
 
@@ -318,27 +331,30 @@ fn same_path_or_inode(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Resolve a path for directory-overlap checks, canonicalizing the deepest existing
-/// ancestor so symlinks and `..` segments cannot hide an overlapping destination.
+/// Resolve a path left-to-right for directory-overlap checks: canonicalizes every
+/// existing prefix and collapses `.` / `..` segments even across not-yet-existing
+/// parents (such as `missing/../prepared/out`).
 fn resolve_for_overlap(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
-    }
     let abs = std::path::absolute(path).ok()?;
-    let mut suffix = Vec::new();
-    let mut cur = abs.as_path();
-    while let Some(name) = cur.file_name() {
-        suffix.push(name.to_os_string());
-        let Some(parent) = cur.parent() else { break };
-        cur = parent;
-        if let Ok(mut canon) = std::fs::canonicalize(cur) {
-            for part in suffix.into_iter().rev() {
-                canon.push(part);
+    let mut resolved = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
             }
-            return Some(canon);
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
         }
     }
-    Some(abs)
+    Some(resolved)
 }
 
 /// Refuse to proceed if `--output-dir` overlaps `--input-dir` or if any supplied input

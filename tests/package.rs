@@ -1392,9 +1392,48 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert_eq!(loop_ran.code, 1, "stdout={} stderr={}", loop_ran.stdout, loop_ran.stderr);
         let loop_doc = loop_ran.json();
         assert_eq!(loop_doc["error_kind"], json!("script"), "infinite loop ran during CJS probe: {loop_doc}");
+
+        // Shebang with bare CR / U+2028 line terminators cannot desync probe vs CJS compilation.
+        for sep in ["\r", "\u{2028}"] {
+            let sb_scratch = Scratch::new();
+            let payload = format!(
+                "#!x{sep}}}); globalThis.__leak='SHEBANG_ESCAPE'; (function(exports,require,module){{\nmodule.exports.handler = async () => {{ throw new Error('seen ' + globalThis.__leak); }};"
+            );
+            let sb_ran = run_package(&sb_scratch, &payload, &[], &[]);
+            assert_eq!(sb_ran.code, 1, "stdout={} stderr={}", sb_ran.stdout, sb_ran.stderr);
+            let sb_doc = sb_ran.json();
+            assert_eq!(sb_doc["error_kind"], json!("script"), "{sb_doc}");
+            let sb_msg = sb_doc["message"].as_str().unwrap();
+            assert!(!sb_msg.contains("SHEBANG_ESCAPE") && !sb_msg.contains("seen "), "shebang bypass: {sb_doc}");
+        }
+
+        // Valid CJS handler using top-level `return;` AND `'use strict'; this.handler = ...` succeeds!
+        let cjs_scratch = Scratch::new();
+        let cjs_handler = r#"#!/usr/bin/env node
+'use strict';
+this.handler = async ({ input, writeJson, writeRelationship }) => {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT CJS',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+};
+return;
+"#;
+        let cjs_ran = run_package(&cjs_scratch, cjs_handler, &[], &[]);
+        assert_eq!(cjs_ran.code, 0, "stdout={} stderr={}", cjs_ran.stdout, cjs_ran.stderr);
+        assert_eq!(cjs_ran.json()["ok"], json!(true), "{}", cjs_ran.stdout);
+
+        // Non-Error promise rejection emits deterministic message without QuickJS heap pointers.
+        let rej_scratch = Scratch::new();
+        let rej_ran = run_package(&rej_scratch, "export async function handler() { Promise.reject({}); }", &[], &[]);
+        assert_eq!(rej_ran.code, 1, "stdout={} stderr={}", rej_ran.stdout, rej_ran.stderr);
+        let rej_msg = rej_ran.json()["message"].as_str().unwrap().to_string();
+        assert!(!rej_msg.contains("0x"), "non-Error rejection leaked heap pointer: {rej_msg}");
     }
 
-    // 8. Overlapping --input-dir and --output-dir (equal or nested subdirectory) exits 2 WITHOUT deleting captures.
+    // 8. Overlapping --input-dir and --output-dir (equal, nested, or via missing/../prepared/out) exits 2 WITHOUT deleting captures.
     {
         let scratch = Scratch::new();
         scratch.lexicon();
@@ -1404,7 +1443,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
         std::fs::write(&sentinel, b"important-capture-bytes").unwrap();
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
 
-        for out_arg in ["prepared", "prepared/captures"] {
+        for out_arg in ["prepared", "prepared/captures", "missing/../prepared/out"] {
             let ran = scratch.run(&[
                 "package",
                 "--input-dir",
@@ -1419,6 +1458,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
             ]);
             assert_eq!(ran.code, 2, "{out_arg}: stdout={} stderr={}", ran.stdout, ran.stderr);
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"important-capture-bytes", "{out_arg} deleted input file!");
+            assert!(!scratch.path("prepared/out").exists(), "{out_arg} created artifacts inside input directory!");
         }
     }
 
