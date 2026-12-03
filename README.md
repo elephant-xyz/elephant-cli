@@ -14,6 +14,7 @@
 - [Commands](#commands)
   - [prepare](#prepare)
   - [transform](#transform)
+  - [package](#package)
   - [validate](#validate)
   - [hash](#hash)
     - [Packed data groups](#packed-data-groups)
@@ -26,12 +27,13 @@
 
 ## Overview
 
-A county dataset moves through six steps. Each step is one command; the output of one is the input of the next.
+A county dataset moves through six steps (plus `package` for single-property strict-sandbox runs). Each step is one command; the output of one is the input of the next.
 
 | Step | Command | Input | Output |
 | --- | --- | --- | --- |
 | 1 | [`prepare`](#prepare) | A seed ZIP naming the request for one parcel | The seed ZIP plus the fetched source content |
 | 2 | [`transform`](#transform) | The prepared ZIP and county scripts or a handler package | A ZIP of lexicon data-group files |
+| 2b | [`package`](#package) | Prepared ZIP or directory and a single `handler.js` | Verified `property.car`, deterministic `hashed.zip`, and `hash-results.csv` |
 | 3 | [`validate`](#validate) | Property outputs, or a county CAR | A CSV of findings |
 | 4 | [`hash`](#hash) | A directory of property outputs | Hashed ZIPs, a CSV of CIDs and a county CAR |
 | 5 | [`export-tables`](#export-tables) | A county CAR | Parquet tables, `tables.car` and an Atlas page entry |
@@ -350,6 +352,56 @@ elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --ou
 ```
 
 When a script fails, the reason on stderr names the script, its exit code, and the last lines it printed.
+
+### package
+
+**Purpose:** run a Transform v2 `handler.js` in a strict QuickJS sandbox, validate against the lexicon, hash in packed layout, self-verify the generated CAR, and write the three outputs into `--output-dir` in one process.
+
+**Required inputs**
+
+- `--input-zip <PATH>` or `--input-dir <PATH>`: prepared property input (`parcel.json`, `address.json`, `captures.json`, and `captures/*`).
+- `--handler <PATH>`: path to a single `handler.js` file (ESM or CommonJS).
+- `--data-group <LABEL>`: lexicon data-group label the handler builds (for example, `County`).
+- `--output-dir <DIR>`: destination directory for outputs.
+
+**Strict sandbox & guarantees**
+
+- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`).
+- Hard memory limit (`--memory-limit-bytes`) enforced by a Rust allocator wrapper (catches OOM even inside JS `try/catch`) and hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
+- Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
+- Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
+- Packed-only enforcement: fails with `not_packed` if any non-Seed data group stays linked, and `empty_group` if 0 relationships are emitted.
+
+**Outputs** (written to `--output-dir` only when all stages succeed)
+
+- `property.car`: verified single-property CARv1 archive.
+- `hashed.zip`: deterministic ZIP (`1980-01-01T00:00:00Z` mtime, sorted entries).
+- `hash-results.csv`: data-group CID summary CSV.
+
+**Options**
+
+| Option | Description | Default |
+| --- | --- | --- |
+| `--input-zip <PATH>` | Prepared input ZIP (mutually exclusive with `--input-dir`). | None |
+| `--input-dir <PATH>` | Prepared input directory (mutually exclusive with `--input-zip`). | None |
+| `--handler <PATH>` | Path to `handler.js`. Required. | None |
+| `--data-group <LABEL>` | Data-group label to build. Required. | None |
+| `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
+| `--memory-limit-bytes <BYTES>` | Hard JavaScript heap ceiling (minimum 1 MiB). | `268435456` (256 MiB) |
+| `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
+| `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
+
+**Example**
+
+```bash
+ELEPHANT_OFFLINE=1 ELEPHANT_SCHEMA_CACHE_DIR=/opt/lexicon \
+  elephant-cli package \
+    --input-zip prepared.zip \
+    --handler handler.js \
+    --data-group County \
+    --output-dir ./out \
+    --json
+```
 
 ### validate
 

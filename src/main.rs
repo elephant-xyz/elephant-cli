@@ -718,6 +718,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         output_dir: &args.output_dir,
         memory_limit_bytes: args.memory_limit_bytes,
         timeout_ms: args.timeout_ms,
+        json_output: cli.json,
     };
     let done = package::run(&options, &mut schemas)?;
     Ok(Done { json: done.json, text: done.text, passed: done.passed })

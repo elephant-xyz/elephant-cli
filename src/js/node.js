@@ -9,6 +9,7 @@
   'use strict';
   const toJson = JSON.stringify;
   const fromJson = JSON.parse;
+  const globalEval = eval;
   const strict = Boolean(host.strict);
 
   // ---- path (POSIX) ----
@@ -564,13 +565,16 @@
   host.invoke = async (file, entry, esm) => {
     const loaded = esm ? await import(file) : run(file);
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
-    return (0, eval)(entry)(loaded, call);
+    return globalEval(entry)(loaded, call);
   };
-  // Strict mode: module was already loaded by Rust; expose `call` and `clampLimit` only to `entry`.
-  host.invokeLoaded = async (loaded, entry) => {
+  // Compile a trusted entry wrapper before any user module code executes.
+  host.prepareEntry = (entry) => globalEval(entry);
+  // Strict mode: module was already loaded by Rust and `runner` was pre-compiled
+  // before user code ran; expose `call` and `clampLimit` only to `runner`.
+  host.invokeLoaded = async (loaded, runner) => {
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
     const clampLimit = (ms) => host.limit(ms);
-    return (0, eval)(entry)(loaded, call, clampLimit);
+    return runner(loaded, call, clampLimit);
   };
   // an error as Node prints it: name and message, the stack, and what caused it
   host.describe = (error) => {

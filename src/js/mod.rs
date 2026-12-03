@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const NODE: &str = include_str!("node.js");
@@ -88,12 +88,20 @@ pub struct Ran {
     pub stderr: String,
 }
 
+/// Shared deadline state for an optional hard-timeout watchdog thread.
+pub struct Deadline {
+    pub done: bool,
+    pub at: Instant,
+    pub timeout_ms: u64,
+}
+
 /// Strict sandbox configuration for `package`: no filesystem, no network,
 /// hard memory ceiling, hard timeout, and bounded console buffers.
 pub struct StrictSandbox {
     pub timeout: Duration,
     pub memory_limit: usize,
     pub output_cap: usize,
+    pub watchdog: Option<Arc<(Mutex<Deadline>, Condvar)>>,
 }
 
 #[derive(Debug)]
@@ -102,6 +110,8 @@ pub struct Failed {
     pub code: i32,
     pub timed_out: bool,
     pub out_of_memory: bool,
+    /// Dedicated failure reason, separate from capped `console.error` output.
+    pub error: Option<String>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -281,6 +291,7 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
     let limit = Rc::new(Cell::new(Instant::now() + sandbox.timeout));
     let failed = |code: i32, timed_out: bool, text: String| {
         let mut out = out.borrow_mut();
+        let error = (!text.is_empty()).then(|| text.clone());
         if !text.is_empty() {
             out.stderr.push_str(&text);
             out.stderr.push('\n');
@@ -289,6 +300,7 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
             code,
             timed_out,
             out_of_memory: false,
+            error,
             stdout: std::mem::take(&mut out.stdout),
             stderr: std::mem::take(&mut out.stderr),
         }
@@ -383,7 +395,9 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
             if wait < 0.0 {
                 break;
             }
-            std::thread::sleep(Duration::from_secs_f64(wait / 1000.0).min(limit.get().saturating_duration_since(Instant::now())));
+            let remaining = limit.get().saturating_duration_since(Instant::now());
+            let nap = Duration::try_from_secs_f64(wait / 1000.0).map_or(remaining, |delay| delay.min(remaining));
+            std::thread::sleep(nap);
         }
         if let Some(promise) = promise {
             match promise.state() {
@@ -452,7 +466,11 @@ fn build<'js>(
     host.set(
         "limit",
         Function::new(ctx.clone(), move |milliseconds: f64| {
-            stop.set(stop.get().min(Instant::now() + Duration::from_secs_f64(milliseconds.max(0.0) / 1000.0)));
+            if let Ok(delay) = Duration::try_from_secs_f64(milliseconds.max(0.0) / 1000.0) {
+                if let Some(target) = Instant::now().checked_add(delay) {
+                    stop.set(stop.get().min(target));
+                }
+            }
         })?,
     )?;
     host.set(
@@ -714,6 +732,9 @@ unsafe impl Allocator for CappedAllocator {
     }
 
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
         // SAFETY: caller guarantees `ptr` came from this allocator (`RustAllocator`).
         let old = accounted(RustAllocator::usable_size(ptr));
         self.used = self.used.saturating_sub(old);
@@ -895,11 +916,30 @@ fn build_strict<'js>(
     let code = exit.clone();
     host.set("exit", Function::new(ctx.clone(), move |status: i32| code.set(Some(status)))?)?;
     let stop = limit.clone();
+    let watchdog = sandbox.watchdog.clone();
     host.set(
         "limit",
         Function::new(ctx.clone(), move |milliseconds: f64| {
-            if milliseconds.is_finite() && milliseconds >= 0.0 {
-                stop.set(stop.get().min(started + Duration::from_secs_f64(milliseconds / 1000.0)));
+            if !milliseconds.is_finite() || milliseconds < 0.0 {
+                return;
+            }
+            let Ok(delay) = Duration::try_from_secs_f64(milliseconds / 1000.0) else {
+                return;
+            };
+            let Some(target) = started.checked_add(delay) else {
+                return;
+            };
+            let clamped = stop.get().min(target);
+            stop.set(clamped);
+            if let Some(pair) = &watchdog {
+                let (lock, cvar) = &**pair;
+                if let Ok(mut state) = lock.lock() {
+                    if clamped < state.at {
+                        state.at = clamped;
+                        state.timeout_ms = (milliseconds as u64).min(state.timeout_ms);
+                        cvar.notify_all();
+                    }
+                }
             }
         })?,
     )?;
@@ -974,26 +1014,64 @@ fn build_strict<'js>(
     Ok(host)
 }
 
+const MAX_REJECTION_ENTRIES: usize = 32;
+const MAX_REJECTION_BYTES: usize = 2048;
+
+#[derive(Default)]
+struct UnhandledRejections {
+    entries: Vec<(usize, String)>,
+    overflow: usize,
+}
+
+impl UnhandledRejections {
+    fn record(&mut self, id: usize, reason: String) {
+        if self.entries.iter().any(|(known, _)| *known == id) {
+            return;
+        }
+        if self.entries.len() < MAX_REJECTION_ENTRIES {
+            let mut capped = String::new();
+            push_capped(&mut capped, &reason, MAX_REJECTION_BYTES);
+            self.entries.push((id, capped));
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    fn resolve(&mut self, id: usize) {
+        if let Some(pos) = self.entries.iter().position(|(known, _)| *known == id) {
+            self.entries.remove(pos);
+        } else if self.overflow > 0 {
+            self.overflow -= 1;
+        }
+    }
+
+    fn first(&self) -> Option<&str> {
+        if let Some((_, reason)) = self.entries.first() {
+            return Some(reason.as_str());
+        }
+        (self.overflow > 0).then_some("Unhandled promise rejection")
+    }
+}
+
 /// Run a handler module in the strict `package` sandbox: no filesystem, no network,
 /// no `globalThis.__host`, hard memory cap with Rust OOM tracking, hard timeout
 /// applied before module load, and bounded console buffers.
 pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Bridge<'_>) -> Result<Ran, Failed> {
     let out = Rc::new(RefCell::new(Ran::default()));
     let exit: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
-    let unhandled: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let unhandled: Rc<RefCell<UnhandledRejections>> = Rc::new(RefCell::new(UnhandledRejections::default()));
     let started = Instant::now();
-    let limit = Rc::new(Cell::new(started + sandbox.timeout));
+    let initial_deadline = started.checked_add(sandbox.timeout).unwrap_or(started);
+    let limit = Rc::new(Cell::new(initial_deadline));
     let oom = Arc::new(AtomicBool::new(false));
     let failed = |code: i32, timed_out: bool, out_of_memory: bool, text: String| {
         let mut out = out.borrow_mut();
-        if !text.is_empty() {
-            push_capped(&mut out.stderr, &text, sandbox.output_cap);
-            push_capped(&mut out.stderr, "\n", sandbox.output_cap);
-        }
+        let error = (!text.is_empty()).then_some(text);
         Failed {
             code,
             timed_out,
             out_of_memory,
+            error,
             stdout: std::mem::take(&mut out.stdout),
             stderr: std::mem::take(&mut out.stderr),
         }
@@ -1007,7 +1085,10 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     };
     let allocator = CappedAllocator { limit: sandbox.memory_limit, used: 0, oom: oom.clone() };
     let runtime = Runtime::new_with_alloc(allocator).map_err(broken)?;
-    runtime.set_memory_limit(sandbox.memory_limit);
+    // NOTE: Do NOT call `runtime.set_memory_limit`: QuickJS checks its own `malloc_limit`
+    // before invoking our `CappedAllocator`, which would bypass the Rust `oom` flag on
+    // single oversized allocations (e.g. `new ArrayBuffer(300 << 20)`). `CappedAllocator`
+    // is the sole authoritative byte-cap enforcer.
     runtime.set_gc_threshold((sandbox.memory_limit / 4).clamp(64 * 1024, 16 * 1024 * 1024));
     runtime.set_max_stack_size(8 << 20);
     let stop = limit.clone();
@@ -1015,10 +1096,12 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     runtime.set_interrupt_handler(Some(Box::new(move || oom_flag.load(Ordering::Relaxed) || Instant::now() >= stop.get())));
     runtime.set_loader(StrictResolver, StrictLoader);
     let rejections = unhandled.clone();
-    runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, promise, reason, handled| {
+        // SAFETY: `promise` is a live JS object passed by QuickJS; we only read its pointer address as an opaque identity key.
+        let id = unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(promise.as_raw()) } as usize;
         let mut waiting = rejections.borrow_mut();
         if handled {
-            waiting.pop();
+            waiting.resolve(id);
             return;
         }
         let cause = reason
@@ -1031,7 +1114,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             .as_exception()
             .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
             .unwrap_or_else(|| format!("{reason:?}"));
-        waiting.push(described);
+        waiting.record(id, described);
     })));
     let context = Context::full(&runtime).map_err(broken)?;
     // SAFETY: The bridge lives on this stack frame; JavaScript reaches it only while `run_strict` is on it,
@@ -1053,22 +1136,49 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 );
             }
             match exit.get() {
-                Some(code) => failed(code, false, false, String::new()),
+                Some(code) => failed(code, false, false, format!("Handler exited with code {code}")),
                 None => failed(1, false, false, described),
             }
         };
         let result = (|| -> Result<(), Failed> {
             let host = build_strict(&ctx, sandbox, started, &out, &exit, &limit, &bridge)
                 .map_err(|error| fail(thrown(&ctx, None, &error)))?;
+            // Pre-compile the trusted entry wrapper BEFORE any user module code runs
+            // so user code cannot hijack `globalThis.eval`.
+            let prepare_entry: Function = host.get("prepareEntry").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+            let runner: Function = prepare_entry.call((entry,)).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
             let timers: Function = host.get("timers").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
             let drive = |promise: &Promise<'_>, stop_on_settled: bool| -> Result<(), Failed> {
                 loop {
-                    while ctx.execute_pending_job() {}
+                    while ctx.execute_pending_job() {
+                        if oom.load(Ordering::Relaxed) {
+                            return Err(oom_failed());
+                        }
+                        if Instant::now() >= limit.get() {
+                            return Err(failed(
+                                -1,
+                                true,
+                                false,
+                                format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
+                            ));
+                        }
+                        if let Some(code) = exit.get() {
+                            return if code == 0 {
+                                Ok(())
+                            } else {
+                                Err(failed(code, false, false, format!("Handler exited with code {code}")))
+                            };
+                        }
+                    }
                     if oom.load(Ordering::Relaxed) {
                         return Err(oom_failed());
                     }
                     if let Some(code) = exit.get() {
-                        return if code == 0 { Ok(()) } else { Err(failed(code, false, false, String::new())) };
+                        return if code == 0 {
+                            Ok(())
+                        } else {
+                            Err(failed(code, false, false, format!("Handler exited with code {code}")))
+                        };
                     }
                     if stop_on_settled && !matches!(promise.state(), PromiseState::Pending) {
                         return Ok(());
@@ -1094,9 +1204,13 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                     if wait < 0.0 {
                         return Ok(());
                     }
-                    std::thread::sleep(
-                        Duration::from_secs_f64(wait / 1000.0).min(limit.get().saturating_duration_since(Instant::now())),
-                    );
+                    let remaining = limit.get().saturating_duration_since(Instant::now());
+                    let nap = if wait.is_finite() {
+                        Duration::try_from_secs_f64(wait / 1000.0).map_or(remaining, |delay| delay.min(remaining))
+                    } else {
+                        remaining
+                    };
+                    std::thread::sleep(nap);
                 }
             };
 
@@ -1134,7 +1248,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             };
 
             let invoke: Function = host.get("invokeLoaded").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-            let promise: Promise = match invoke.call::<_, Promise>((loaded, entry)) {
+            let promise: Promise = match invoke.call::<_, Promise>((loaded, runner)) {
                 Ok(promise) => promise,
                 Err(_) if exit.get() == Some(0) => return Ok(()),
                 Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),

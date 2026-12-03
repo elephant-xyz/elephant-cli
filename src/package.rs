@@ -7,7 +7,7 @@ use crate::canonical::{canonical, stringify};
 use crate::cids;
 use crate::county;
 use crate::hash;
-use crate::js::{self, StrictSandbox};
+use crate::js::{self, Deadline, StrictSandbox};
 use crate::lexicon::Group;
 use crate::property::{self, Property, Work};
 use crate::report::{Report, Row};
@@ -21,17 +21,22 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+const MIN_MEMORY_LIMIT_BYTES: usize = 1024 * 1024;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_OUTPUT_FILES: usize = 512;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OUTPUT_NAME_LEN: usize = 128;
 const MAX_FINDINGS: usize = 50;
 const MAX_HANDLER_BYTES: u64 = 16 * 1024 * 1024;
+const WATCHDOG_GRACE: Duration = Duration::from_millis(250);
 const RESERVED_OUTPUTS: [&str; 3] = ["address", "parcel", "address_has_parcel"];
+const ARTIFACTS: [&str; 3] = ["property.car", "hashed.zip", "hash-results.csv"];
 
 static TEMP_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/(?:private/)?(?:tmp|var/folders)/[^\s'`,:)\x22]+").expect("valid temp path regex"));
@@ -48,6 +53,7 @@ pub struct Options<'a> {
     pub output_dir: &'a Path,
     pub memory_limit_bytes: Option<u64>,
     pub timeout_ms: u64,
+    pub json_output: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +97,7 @@ pub struct PackageDone {
     pub passed: bool,
 }
 
-/// Entrypoint glue evaluated inside strict QuickJS closure; `clampLimit` is
+/// Entrypoint glue pre-compiled before user module code executes; `clampLimit` is
 /// never exposed on `globalThis` or passed to user handler code.
 const PACKAGE_HANDLER: &str = r#"(async (module, call, clampLimit) => {
   const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
@@ -240,12 +246,61 @@ fn rows_to_findings(rows: Vec<Row>, fallback_property_cid: &str, data_dir_name: 
         .collect()
 }
 
-fn publish_file(src: &Path, dst: &Path) -> Result<(), Fail> {
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
+/// Remove stale artifacts from a reused `--output-dir` so a failed run never leaves
+/// previous outputs behind. Only removes regular files; leaves subdirectories intact
+/// (which `publish_artifacts` will reject cleanly before modifying anything).
+fn clear_stale_artifacts(output_dir: &Path) {
+    if !output_dir.is_dir() {
+        return;
     }
-    std::fs::copy(src, dst).map_err(|error| format!("cannot write {}: {error}", dst.display()))?;
-    let _ = std::fs::remove_file(src);
+    for name in ARTIFACTS {
+        let target = output_dir.join(name);
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = std::fs::remove_file(&target);
+        }
+    }
+}
+
+/// Publish all three artifacts into `output_dir` as a consistent set:
+/// 1. Pre-check that no destination path is a directory or symlink.
+/// 2. Stage copies into hidden `.tmp` files inside `output_dir` (same filesystem as destination).
+/// 3. Rename all three `.tmp` files into place; roll back everything if any step fails.
+fn publish_artifacts(staged_out: &Path, output_dir: &Path, work_dir: &Path) -> Result<(), Fail> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|error| sanitize(&format!("cannot create output directory: {error}"), Some(work_dir)))?;
+    for name in ARTIFACTS {
+        let dst = output_dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(format!("output path {name} already exists and is not a regular file").into());
+            }
+        }
+    }
+    let pid = std::process::id();
+    let temps: Vec<_> = ARTIFACTS.iter().map(|name| output_dir.join(format!(".{name}.tmp-{pid}"))).collect();
+    let cleanup_temps = |temps: &[std::path::PathBuf]| {
+        for temp in temps {
+            let _ = std::fs::remove_file(temp);
+        }
+    };
+    for (name, temp) in ARTIFACTS.iter().zip(&temps) {
+        if let Err(error) = std::fs::copy(staged_out.join(name), temp) {
+            cleanup_temps(&temps);
+            return Err(sanitize(&format!("cannot stage output {name}: {error}"), Some(work_dir)).into());
+        }
+    }
+    let mut published = Vec::new();
+    for (name, temp) in ARTIFACTS.iter().zip(&temps) {
+        let dst = output_dir.join(name);
+        if let Err(error) = std::fs::rename(temp, &dst) {
+            cleanup_temps(&temps);
+            for done in published {
+                let _ = std::fs::remove_file(done);
+            }
+            return Err(sanitize(&format!("cannot publish output {name}: {error}"), Some(work_dir)).into());
+        }
+        published.push(dst);
+    }
     Ok(())
 }
 
@@ -253,14 +308,19 @@ fn publish_file(src: &Path, dst: &Path) -> Result<(), Fail> {
 /// Returns `Ok(PackageDone)` for exit 0 (`passed: true`) and typed exit 1 (`passed: false`),
 /// and `Err(Fail)` for exit 2 (unexpected runtime, schema cache/network, or I/O errors).
 pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, Fail> {
-    if options.timeout_ms == 0 {
-        return Err("--timeout-ms must be greater than 0".into());
+    if options.timeout_ms == 0 || options.timeout_ms > MAX_TIMEOUT_MS {
+        return Err(format!("--timeout-ms must be between 1 and {MAX_TIMEOUT_MS}").into());
     }
     let memory_limit = match options.memory_limit_bytes {
-        Some(0) => return Err("--memory-limit-bytes must be greater than 0".into()),
+        Some(bytes) if bytes < MIN_MEMORY_LIMIT_BYTES as u64 => {
+            return Err(format!("--memory-limit-bytes must be at least {MIN_MEMORY_LIMIT_BYTES} (1 MiB)").into());
+        }
         Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
         None => DEFAULT_MEMORY_LIMIT_BYTES,
     };
+    // Clear any stale artifacts from a reused --output-dir before running checks.
+    clear_stale_artifacts(options.output_dir);
+
     if options.data_group.trim().is_empty() {
         return Ok(fail_done(ErrorKind::InvalidInput, "--data-group must not be empty".to_string(), Vec::new(), None));
     }
@@ -357,7 +417,7 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
     let seed_property_cid =
         cid_of_value(&json!({ "label": "Seed", "relationships": { "address_has_parcel": { "/": seed_rel_cid } } }));
 
-    // 6. Execute handler inside strict rquickjs sandbox.
+    // 6. Execute handler inside strict rquickjs sandbox with a hard-timeout watchdog thread.
     let reserved: HashSet<String> =
         RESERVED_OUTPUTS.iter().map(|name| (*name).to_string()).chain([seed_cid.clone(), group_cid.clone()]).collect();
     let mut written: HashSet<String> = HashSet::new();
@@ -367,20 +427,24 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
     let mut effective_timeout_ms = flag_timeout_ms;
+    let mut host_io_error: Option<String> = None;
 
     let mut bridge = |name: &str, arguments: Value| -> Result<Value, String> {
         let text = |at: usize| arguments[at].as_str().unwrap_or_default().to_string();
-        let mut claim = |candidate: String| -> Result<String, String> {
-            if reserved.contains(&candidate) {
+        let validate_name = |candidate: &str, written: &HashSet<String>| -> Result<(), String> {
+            if candidate.len() > MAX_OUTPUT_NAME_LEN {
+                return Err(format!("Output name exceeds maximum length ({MAX_OUTPUT_NAME_LEN} bytes)"));
+            }
+            if reserved.contains(candidate) {
                 return Err(format!("Reserved output name: {candidate}"));
             }
-            if !stem(&candidate) {
+            if !stem(candidate) {
                 return Err(format!("Invalid output name \"{candidate}\". Output names must be snake_case stems."));
             }
-            if !written.insert(candidate.clone()) {
+            if written.contains(candidate) {
                 return Err(format!("Duplicate output name: {candidate}"));
             }
-            Ok(candidate)
+            Ok(())
         };
         match name {
             "limit" => {
@@ -417,13 +481,18 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
                 if output_files_count >= MAX_OUTPUT_FILES {
                     return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
                 }
-                let output_name = claim(text(0))?;
+                let output_name = text(0);
+                validate_name(&output_name, &written)?;
                 let stamped = stamp_entity(arguments[1].clone(), &parcel)?;
                 let serialized = stringify(&stamped);
                 if output_total_bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
                     return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
                 }
-                std::fs::write(data.join(format!("{output_name}.json")), &serialized).map_err(|error| error.to_string())?;
+                if let Err(error) = std::fs::write(data.join(format!("{output_name}.json")), &serialized) {
+                    host_io_error = Some(format!("Failed writing staged entity {output_name}.json: {error}"));
+                    return Err("Host staging I/O error".to_string());
+                }
+                written.insert(output_name.clone());
                 output_files_count += 1;
                 output_total_bytes += serialized.len();
                 entities.insert(output_name);
@@ -437,8 +506,12 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
                     return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
                 }
                 let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-                let output_name = claim(field("name"))?;
+                let output_name = field("name");
+                validate_name(&output_name, &written)?;
                 let (from, to, kind) = (field("from"), field("to"), field("type"));
+                if kind.len() > MAX_OUTPUT_NAME_LEN {
+                    return Err(format!("Relationship type exceeds maximum length ({MAX_OUTPUT_NAME_LEN} bytes)"));
+                }
                 if !entities.contains(&from) {
                     return Err(format!("Unknown relationship source: {from}"));
                 }
@@ -450,7 +523,11 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
                 if output_total_bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
                     return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
                 }
-                std::fs::write(data.join(format!("{output_name}.json")), &serialized).map_err(|error| error.to_string())?;
+                if let Err(error) = std::fs::write(data.join(format!("{output_name}.json")), &serialized) {
+                    host_io_error = Some(format!("Failed writing staged relationship {output_name}.json: {error}"));
+                    return Err("Host staging I/O error".to_string());
+                }
+                written.insert(output_name.clone());
                 output_files_count += 1;
                 output_total_bytes += serialized.len();
                 match relations.iter_mut().find(|(known, _)| *known == kind) {
@@ -463,8 +540,68 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
         }
     };
 
-    let sandbox = StrictSandbox { timeout: Duration::from_millis(flag_timeout_ms), memory_limit, output_cap: OUTPUT_BUFFER_CAP };
-    if let Err(failed) = js::run_strict(&handler_source, PACKAGE_HANDLER, &sandbox, &mut bridge) {
+    let watchdog_state = Arc::new((
+        Mutex::new(Deadline {
+            done: false,
+            at: Instant::now() + Duration::from_millis(flag_timeout_ms),
+            timeout_ms: flag_timeout_ms,
+        }),
+        Condvar::new(),
+    ));
+    let watchdog_thread = {
+        let pair = watchdog_state.clone();
+        let cleanup_dir = work_dir.clone();
+        let json_output = options.json_output;
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*pair;
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if guard.done {
+                    return;
+                }
+                let hard_at = guard.at + WATCHDOG_GRACE;
+                let now = Instant::now();
+                if now >= hard_at {
+                    let ms = guard.timeout_ms;
+                    drop(guard);
+                    let _ = std::fs::remove_dir_all(&cleanup_dir);
+                    let done =
+                        fail_done(ErrorKind::Timeout, format!("Handler timed out after {ms}ms"), Vec::new(), Some(&cleanup_dir));
+                    let mut stdout = std::io::stdout().lock();
+                    if json_output {
+                        let _ = writeln!(stdout, "{}", done.json);
+                    } else {
+                        let _ = write!(stdout, "{}", done.text);
+                    }
+                    let _ = stdout.flush();
+                    std::process::exit(1);
+                }
+                let wait = hard_at.saturating_duration_since(now);
+                let (next, _) = cvar.wait_timeout(guard, wait).unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next;
+            }
+        })
+    };
+
+    let sandbox = StrictSandbox {
+        timeout: Duration::from_millis(flag_timeout_ms),
+        memory_limit,
+        output_cap: OUTPUT_BUFFER_CAP,
+        watchdog: Some(watchdog_state.clone()),
+    };
+    let ran = js::run_strict(&handler_source, PACKAGE_HANDLER, &sandbox, &mut bridge);
+    {
+        let (lock, cvar) = &*watchdog_state;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.done = true;
+        cvar.notify_all();
+    }
+    let _ = watchdog_thread.join();
+
+    if let Some(io_err) = host_io_error {
+        return Err(sanitize(&io_err, Some(&work_dir)).into());
+    }
+    if let Err(failed) = ran {
         if failed.out_of_memory {
             return Ok(fail_done(
                 ErrorKind::Memory,
@@ -481,7 +618,12 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
                 Some(&work_dir),
             ));
         }
-        let reason = failed.stderr.trim().lines().next().filter(|line| !line.is_empty()).unwrap_or("Handler execution failed");
+        let reason = failed
+            .error
+            .as_deref()
+            .and_then(|err| err.trim().lines().next())
+            .filter(|line| !line.is_empty())
+            .unwrap_or("Handler execution failed");
         return Ok(fail_done(ErrorKind::Script, reason.trim_start_matches("Error: ").to_string(), Vec::new(), Some(&work_dir)));
     }
 
@@ -540,7 +682,7 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
         for cid in [&seed_cid, &group_cid] {
             match &*lexicon.group(cid, cached) {
                 Group::Missing(reason) | Group::Broken(reason) => {
-                    return Err(format!("Schema error for {cid}: {reason}").into());
+                    return Err(sanitize(&format!("Schema error for {cid}: {reason}"), Some(&work_dir)).into());
                 }
                 Group::Invalid => {
                     return Err(format!("Schema CID {cid} is not a valid data group schema").into());
@@ -551,8 +693,10 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
     }
 
     // 9. Validate property files against lexicon.
-    let opened = Property::open(&data).map_err(|error| format!("Cannot open staged property: {error}"))?;
-    let checked = validate::property(&opened, &shared).map_err(|error| format!("Property validation error: {error}"))?;
+    let opened =
+        Property::open(&data).map_err(|error| sanitize(&format!("Cannot open staged property: {error}"), Some(&work_dir)))?;
+    let checked = validate::property(&opened, &shared)
+        .map_err(|error| sanitize(&format!("Property validation error: {error}"), Some(&work_dir)))?;
     if !checked.rows.is_empty() {
         let count = checked.rows.len();
         let findings = rows_to_findings(checked.rows, &seed_property_cid, &opened.name);
@@ -608,7 +752,8 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
     archive.add(&hashed)?;
     let (blocks, root_cid) = archive.close()?;
 
-    hash::zip(&staged_zip, &opened, &hashed).map_err(|error| format!("Failed writing hashed.zip: {error}"))?;
+    hash::zip(&staged_zip, &opened, &hashed)
+        .map_err(|error| sanitize(&format!("Failed writing hashed.zip: {error}"), Some(&work_dir)))?;
     {
         let mut csv = BufWriter::new(File::create(&staged_csv)?);
         writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
@@ -622,7 +767,8 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
     let mut car_report = Report::collect();
     let car_summary = {
         let mut guard = shared.lock().expect("shared state");
-        county::validate(&staged_car, &mut guard.schemas, &mut car_report, 1)?
+        county::validate(&staged_car, &mut guard.schemas, &mut car_report, 1)
+            .map_err(|error| sanitize(&format!("CAR self-validation error: {error}"), Some(&work_dir)))?
     };
     let car_errors: u64 = car_summary.errors.iter().sum();
     if car_errors > 0 {
@@ -635,12 +781,8 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
         ));
     }
 
-    // 13. All stages succeeded: publish the exact three artifacts into --output-dir.
-    std::fs::create_dir_all(options.output_dir)
-        .map_err(|error| format!("cannot create output directory {}: {error}", options.output_dir.display()))?;
-    for name in ["property.car", "hashed.zip", "hash-results.csv"] {
-        publish_file(&staged_out.join(name), &options.output_dir.join(name))?;
-    }
+    // 13. All stages succeeded: publish the exact three artifacts into --output-dir as a consistent set.
+    publish_artifacts(&staged_out, options.output_dir, &work_dir)?;
 
     let linked = hashed.groups.len().saturating_sub(hashed.packed);
     let groups_json: Vec<Value> = hashed

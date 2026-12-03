@@ -466,7 +466,7 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
             "writeJson" => {
                 let name = claim(text(0))?;
                 let stamped = stamp_entity(arguments[1].clone(), &parcel)?;
-                let pretty = serde_json::to_string_pretty(&stamped).map_err(|error| error.to_string())?;
+                let pretty = crate::canonical::pretty(&stamped);
                 std::fs::write(data.join(format!("{name}.json")), pretty).map_err(|error| error.to_string())?;
                 entities.push(name);
                 Ok(Value::Null)

@@ -4,7 +4,7 @@
 
 - Version 2 of elephant-cli, developed on the `v2` branch with its own releases (tags `v2.*`); `main` is 1.x (TypeScript). Pull requests for this code go to `v2`.
 - One Rust crate that builds one binary, `elephant-cli`. There is no npm package: the binary is distributed through GitHub releases and `cargo install`.
-- Six commands, in workflow order: `prepare`, `transform`, `validate`, `hash`, `export-tables`, `upload`. `README.md` documents them in that order; keep it that way.
+- Seven commands, in workflow order: `prepare`, `transform`, `package`, `validate`, `hash`, `export-tables`, `upload`. `README.md` documents them in that order; keep it that way.
 - `CONTEXT.md` defines the domain terms. Use them in code, tests and docs.
 
 ## Commands
@@ -18,7 +18,7 @@
 ## Layout
 
 - `src/main.rs`: the clap definitions, the exit codes and what each command prints. Every command module returns a `Done { json, text, passed }`.
-- One module per command: `prepare.rs` (with `flow.rs`, `browser.rs`), `transform.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs`, `upload.rs`.
+- One module per command: `prepare.rs` (with `flow.rs`, `browser.rs`), `transform.rs`, `package.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs`, `upload.rs`.
 - Shared code: `lexicon.rs` and `schemas.rs` (manifest, schema cache, validation), `property.rs` (a property directory or ZIP), `packed.rs` (pack and unpack a packed data group), `car.rs`, `cids.rs`, `canonical.rs`, `unixfs.rs`, `report.rs`, `js/` (the QuickJS runtime and its Node shim `js/node.js`).
 - `assets/`: JavaScript embedded in the binary (`cheerio.js`). `scripts/bundle-cheerio.sh` rebuilds the cheerio bundle.
 - `.github/workflows`: `ci.yml` (pull requests), `build.yml` (binaries of every commit on `v2`, as pre-release `build-<commit>`), `release.yml` (a `v2.*` tag: GitHub release, never marked "Latest"), `binaries.yml` (the build matrix both use).
@@ -34,7 +34,7 @@
 ## CLI rules
 
 - stdout is the result: a text report, or exactly one JSON document with `--json`. Everything else goes to stderr.
-- Every `--json` document names its `command` and `input` and uses snake_case keys. The `--output-json` files of `export-tables` and `upload` keep the camelCase record 1.x wrote, because publication notes hold them.
+- Every `--json` document names its `command` and `input` and uses snake_case keys, except `package` which uses the frozen `schema_version: 1` envelope (`ok`, `property_cid`/`root_cid`/`counts`/`groups`/`files` on exit 0; `ok: false`, `error_kind`, `message`, optional `findings`/`total_findings` on exit 1). The `--output-json` files of `export-tables` and `upload` keep the camelCase record 1.x wrote, because publication notes hold them.
 - A reader that closes stdout early (`| head`) does not change the exit code or print an error.
 - Exit `0` success, `1` the input failed its checks, `2` the command could not run.
 - No prompts, no colour, no emoji, no progress bars, no network call that the command does not need.

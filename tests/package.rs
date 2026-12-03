@@ -875,3 +875,216 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert!(!scratch.path("out").exists());
     }
 }
+
+#[test]
+fn handles_single_large_oom_hard_native_timeout_eval_hijack_and_timer_overflow() {
+    // 1. Single oversized allocation (uncaught AND inside try/catch) must hit CappedAllocator -> error_kind: "memory".
+    for (label, source) in [
+        ("uncaught single ArrayBuffer", "export async function handler() { new ArrayBuffer(300 * 1024 * 1024); }\n"),
+        (
+            "swallowed single ArrayBuffer",
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  try {
+    new ArrayBuffer(300 * 1024 * 1024);
+  } catch (_ignored) {}
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, source, &[], &[]);
+        assert_eq!(ran.code, 1, "{label}: stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("memory"), "{label}: {}", ran.stdout);
+        assert!(!scratch.path("out").exists(), "{label}");
+    }
+
+    // 2. Tiny --memory-limit-bytes below 1 MiB floor returns clean exit 2 JSON (no segfault).
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--memory-limit-bytes", "1024"], &[]);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert!(ran.json()["error"].as_str().unwrap().contains("at least"), "{}", ran.stdout);
+    }
+
+    // 3. Native builtin blocking QuickJS interrupt polling is stopped by the hard-timeout watchdog.
+    {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran = run_package(
+            &scratch,
+            "export async function handler() { new Array(2 ** 32 - 1).join(''); }\n",
+            &["--timeout-ms", "400"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"), "stdout={}", ran.stdout);
+        assert!(started.elapsed().as_secs() < 5, "elapsed {:?}", started.elapsed());
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 4. Top-level globalThis.eval hijack cannot intercept wrapper or panic clampLimit.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+globalThis.eval = () => async (_mod, _call, clampLimit) => { clampLimit(1e300); };
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+    }
+
+    // 5. Extreme timer delays (Infinity, 1e30) never panic Duration::from_secs_f64; they time out cleanly.
+    for delay in ["Infinity", "1e30"] {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran = run_package(
+            &scratch,
+            &format!("export async function handler() {{ await new Promise((r) => setTimeout(r, {delay})); }}\n"),
+            &["--timeout-ms", "200"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "{delay}: stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"), "{delay}: {}", ran.stdout);
+        assert!(started.elapsed().as_secs() < 5, "{delay}: elapsed {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn separates_exception_from_console_keeps_outputs_consistent_and_rejects_duplicate_zip_entries() {
+    // 1. >64 KiB of console.error noise before throwing does not mask or truncate the real exception message.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler() {
+  for (let i = 0; i < 100; i++) console.error('NOISE_LINE_' + 'x'.repeat(1000));
+  throw new Error('REAL_BOOM');
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["error_kind"], json!("script"));
+        assert_eq!(doc["message"], json!("REAL_BOOM"), "{doc}");
+    }
+
+    // 2. Failed oversized writeJson does not permanently claim the output name; a corrected retry succeeds.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  try {
+    await writeJson('property', { parcel_identifier: '12345', huge: 'X'.repeat(17 * 1024 * 1024) });
+  } catch (_tooBig) {}
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+    }
+
+    // 3. Reused --output-dir clears stale artifacts when a subsequent run fails.
+    {
+        let scratch = Scratch::new();
+        let ok = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &[], &[]);
+        assert_eq!(ok.code, 0, "{}", ok.stderr);
+        assert!(scratch.path("out/property.car").is_file());
+        assert!(scratch.path("out/hashed.zip").is_file());
+        assert!(scratch.path("out/hash-results.csv").is_file());
+
+        let bad = run_package(&scratch, "export async function handler() { throw new Error('boom'); }\n", &[], &[]);
+        assert_eq!(bad.code, 1);
+        assert!(!scratch.path("out/property.car").exists(), "stale property.car survived failed run");
+        assert!(!scratch.path("out/hashed.zip").exists(), "stale hashed.zip survived failed run");
+        assert!(!scratch.path("out/hash-results.csv").exists(), "stale hash-results.csv survived failed run");
+    }
+
+    // 4. Existing directory at out/hashed.zip prevents publishing property.car or leaving temp files behind.
+    {
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(scratch.path("out/hashed.zip")).unwrap();
+        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &[], &[]);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert!(ran.json()["error"].as_str().unwrap().contains("hashed.zip"), "{}", ran.stdout);
+        assert!(!scratch.path("out/property.car").exists(), "partial property.car must not be published");
+        assert!(!scratch.path("out/hash-results.csv").exists(), "partial hash-results.csv must not be published");
+        let left: Vec<_> = std::fs::read_dir(scratch.path("out"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["hashed.zip"]);
+    }
+
+    // 5. Duplicate raw entry names inside a ZIP archive are rejected as invalid_input.
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        // Craft a raw ZIP containing two identical `"parcel.json"` entries (bypassing ZipWriter's own duplicate guard).
+        let zip_path = scratch.path("dup.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("parcel.json", opts).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.start_file("parce2.json", opts).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut raw = std::fs::read(&zip_path).unwrap();
+        let needle = b"parce2.json";
+        let replacement = b"parcel.json";
+        for start in 0..raw.len().saturating_sub(needle.len()) {
+            if &raw[start..start + needle.len()] == needle {
+                raw[start..start + needle.len()].copy_from_slice(replacement);
+            }
+        }
+        std::fs::write(&zip_path, raw).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "dup.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
+    }
+}
