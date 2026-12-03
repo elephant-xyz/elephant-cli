@@ -560,14 +560,8 @@
 
   host.builtin = builtin;
   host.main = (file) => run(file);
-  host.tryCompileCjs = (_file, source) => {
-    try {
-      return new FunctionCtor('exports', 'require', 'module', '__filename', '__dirname', source.replace(/^#!.*/, ''));
-    } catch (_error) {
-      return null;
-    }
-  };
-  host.runCompiledCjs = (file, fn) => {
+  host.runCjsSource = (file, source) => {
+    const fn = new FunctionCtor('exports', 'require', 'module', '__filename', '__dirname', source.replace(/^#!.*/, ''));
     const module = { exports: {}, filename: file, id: file, path: path.dirname(file), paths: [], children: [], loaded: false };
     main = main || module;
     loaded.set(file, module);

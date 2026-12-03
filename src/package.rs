@@ -17,11 +17,10 @@ use crate::validate::{self, Shared};
 use crate::Fail;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -170,31 +169,34 @@ fn sanitize(text: &str, work_dir: Option<&Path>) -> String {
     format!("{}...", &trimmed[..end])
 }
 
+/// Sanitize an error message for `package` output, stripping temp paths and bounding length.
+pub fn sanitize_error(text: &str) -> String {
+    sanitize(text, None)
+}
+
 fn fail_done(kind: ErrorKind, message: String, findings: Vec<PackageFinding>, work_dir: Option<&Path>) -> PackageDone {
     let message = sanitize(&message, work_dir);
     let total_findings = findings.len();
+    let listed: Vec<Value> = findings
+        .into_iter()
+        .take(MAX_FINDINGS)
+        .map(|finding| {
+            json!({
+                "property_cid": sanitize(&finding.property_cid, work_dir),
+                "data_group_cid": sanitize(&finding.data_group_cid, work_dir),
+                "file_path": sanitize(&finding.file_path, work_dir),
+                "error_path": sanitize(&finding.error_path, work_dir),
+                "error_message": sanitize(&finding.error_message, work_dir),
+            })
+        })
+        .collect();
     let mut doc = Map::new();
     doc.insert("schema_version".to_string(), json!(1));
     doc.insert("ok".to_string(), json!(false));
     doc.insert("error_kind".to_string(), json!(kind.as_str()));
     doc.insert("message".to_string(), json!(message));
-    if total_findings > 0 {
-        let listed: Vec<Value> = findings
-            .into_iter()
-            .take(MAX_FINDINGS)
-            .map(|finding| {
-                json!({
-                    "property_cid": sanitize(&finding.property_cid, work_dir),
-                    "data_group_cid": sanitize(&finding.data_group_cid, work_dir),
-                    "file_path": sanitize(&finding.file_path, work_dir),
-                    "error_path": sanitize(&finding.error_path, work_dir),
-                    "error_message": sanitize(&finding.error_message, work_dir),
-                })
-            })
-            .collect();
-        doc.insert("findings".to_string(), Value::Array(listed));
-        doc.insert("total_findings".to_string(), json!(total_findings));
-    }
+    doc.insert("findings".to_string(), Value::Array(listed));
+    doc.insert("total_findings".to_string(), json!(total_findings));
     let text = format!("Package failed ({}): {message}\n", kind.as_str());
     PackageDone { json: Value::Object(doc), text, passed: false }
 }
@@ -248,11 +250,10 @@ fn rows_to_findings(rows: Vec<Row>, fallback_property_cid: &str, data_dir_name: 
         .collect()
 }
 
-/// OS-released exclusive advisory lock (`flock` on Unix) keyed by canonical `--output-dir`
-/// in the system temp directory. Serializes concurrent `package` processes targeting the
-/// same `--output-dir` without leaving lock files in `--output-dir` and without ever
-/// permanently locking the directory if a writer is killed (the kernel releases `flock`
-/// automatically when the file descriptor closes on process exit).
+/// OS-released exclusive advisory lock (`flock` on Unix) held directly on the open
+/// `--output-dir` directory descriptor. Serializes concurrent `package` processes
+/// targeting the same destination regardless of `TMPDIR`, creates zero lock files on
+/// disk, and is released automatically by the OS kernel if a writer terminates.
 struct OutputLock(#[allow(dead_code)] File);
 
 #[cfg(unix)]
@@ -260,44 +261,28 @@ extern "C" {
     fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
 }
 
+#[cfg(unix)]
+const OUTPUT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl OutputLock {
     fn acquire(output_dir: &Path, work_dir: Option<&Path>) -> Result<OutputLock, Fail> {
-        let canonical_dir = std::fs::canonicalize(output_dir)
-            .or_else(|_| std::path::absolute(output_dir))
-            .unwrap_or_else(|_| output_dir.to_path_buf());
-        let digest = Sha256::digest(canonical_dir.as_os_str().as_encoded_bytes());
-        let mut hex = String::with_capacity(32);
-        for byte in &digest[..16] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        let lock_path = std::env::temp_dir().join(format!("elephant-package-lock-{hex}.lock"));
-        let mut open_opts = std::fs::OpenOptions::new();
-        open_opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // `O_NOFOLLOW` prevents following a symlink planted in the shared temp directory.
-            #[cfg(target_os = "linux")]
-            const O_NOFOLLOW: i32 = 0x20000;
-            #[cfg(not(target_os = "linux"))]
-            const O_NOFOLLOW: i32 = 0x0100;
-            open_opts.custom_flags(O_NOFOLLOW);
-        }
-        let file =
-            open_opts.open(&lock_path).map_err(|error| sanitize(&format!("cannot open output lock: {error}"), work_dir))?;
-        let meta = file.metadata().map_err(|error| sanitize(&format!("cannot stat output lock: {error}"), work_dir))?;
-        if !meta.is_file() {
-            return Err("output lock path is not a regular file".into());
+        let dir = File::open(output_dir)
+            .map_err(|error| sanitize(&format!("cannot open output directory for locking: {error}"), work_dir))?;
+        let meta =
+            dir.metadata().map_err(|error| sanitize(&format!("cannot stat output directory for locking: {error}"), work_dir))?;
+        if !meta.is_dir() {
+            return Err("output path is not a directory".into());
         }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            // `LOCK_EX` is 2 across macOS, BSD, and Linux (glibc & musl, x86_64 & aarch64).
+            // `LOCK_EX` (2) and `LOCK_NB` (4) are identical across macOS, BSD, and Linux (x86_64 & aarch64).
             const LOCK_EX: std::ffi::c_int = 2;
+            const LOCK_NB: std::ffi::c_int = 4;
+            let deadline = Instant::now() + OUTPUT_LOCK_TIMEOUT;
             loop {
-                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
-                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+                // SAFETY: `dir.as_raw_fd()` is a valid open directory descriptor owned by `dir`.
+                let rc = unsafe { flock(dir.as_raw_fd(), LOCK_EX | LOCK_NB) };
                 if rc == 0 {
                     break;
                 }
@@ -305,10 +290,17 @@ impl OutputLock {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for output directory lock".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 return Err(sanitize(&format!("cannot lock output directory: {err}"), work_dir).into());
             }
         }
-        Ok(OutputLock(file))
+        Ok(OutputLock(dir))
     }
 }
 
@@ -322,17 +314,50 @@ fn same_path_or_inode(a: &Path, b: &Path) -> bool {
     }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
-        _ => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
+        _ => matches!((std::path::absolute(a), std::path::absolute(b)), (Ok(pa), Ok(pb)) if pa == pb),
     }
 }
 
-/// Refuse to proceed if any supplied input or handler path collides with one of the
-/// three output artifact paths inside `--output-dir`, so stale cleanup can never delete
-/// a caller's input or handler file.
+/// Resolve a path for directory-overlap checks, canonicalizing the deepest existing
+/// ancestor so symlinks and `..` segments cannot hide an overlapping destination.
+fn resolve_for_overlap(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let abs = std::path::absolute(path).ok()?;
+    let mut suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for part in suffix.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+    }
+    Some(abs)
+}
+
+/// Refuse to proceed if `--output-dir` overlaps `--input-dir` or if any supplied input
+/// or handler path collides with one of the three output artifact paths inside `--output-dir`,
+/// so stale cleanup can never delete caller inputs or handlers.
 fn check_output_collisions(options: &Options<'_>) -> Result<(), Fail> {
     let input_path = match options.input {
         Input::Zip(path) | Input::Dir(path) => path,
     };
+    if let Input::Dir(input_dir) = options.input {
+        if same_path_or_inode(options.output_dir, input_dir) {
+            return Err("output directory must not overlap input directory".into());
+        }
+        if let (Some(out_path), Some(in_path)) = (resolve_for_overlap(options.output_dir), resolve_for_overlap(input_dir)) {
+            if out_path.starts_with(&in_path) {
+                return Err("output directory must not be inside input directory".into());
+            }
+        }
+    }
     for name in ARTIFACTS {
         let target = options.output_dir.join(name);
         if same_path_or_inode(&target, input_path) {

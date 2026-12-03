@@ -1071,13 +1071,38 @@ impl UnhandledRejections {
         if let Some((_, _, reason)) = self.entries.first() {
             return Some(reason.as_str());
         }
-        (self.overflow > 0).then_some("Unhandled promise rejection")
+        (self.overflow > 0).then_some("")
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.overflow = 0;
     }
+}
+
+/// Syntax-only check: returns `true` iff `source` (ignoring any leading shebang line)
+/// parses cleanly as a standalone JavaScript script under QuickJS `JS_EVAL_FLAG_COMPILE_ONLY`,
+/// without executing a single instruction. Rejects `import`/`export` syntax (ESM) and
+/// unbalanced wrapper-escape payloads (`}); evil();`) at parse time.
+fn is_valid_script(ctx: &Ctx<'_>, source: &str) -> bool {
+    let stripped = if source.starts_with("#!") { source.find('\n').map_or("", |at| &source[at..]) } else { source };
+    let Ok(code) = std::ffi::CString::new(stripped) else {
+        return false;
+    };
+    let filename = c"handler.js";
+    let flags = (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY) as std::ffi::c_int;
+    // SAFETY: `ctx.as_raw()` is a live JSContext; `code` and `filename` are NUL-terminated.
+    // `JS_EVAL_FLAG_COMPILE_ONLY` compiles bytecode without executing any user statements.
+    let val =
+        unsafe { rquickjs::qjs::JS_Eval(ctx.as_raw().as_ptr(), code.as_ptr(), stripped.len() as _, filename.as_ptr(), flags) };
+    let is_exc = unsafe { rquickjs::qjs::JS_IsException(val) };
+    if is_exc {
+        let _ = ctx.catch();
+        return false;
+    }
+    // SAFETY: `val` is a newly created bytecode value owned by this call.
+    unsafe { rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), val) };
+    true
 }
 
 /// Run a handler module in the strict `package` sandbox: no filesystem, no network,
@@ -1117,10 +1142,9 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     // single oversized allocations (e.g. `new ArrayBuffer(300 << 20)`). `CappedAllocator`
     // is the sole authoritative byte-cap enforcer.
     runtime.set_gc_threshold((sandbox.memory_limit / 4).clamp(64 * 1024, 16 * 1024 * 1024));
-    // Keep JS call stack ceiling well below both the 8 MiB OS main-thread stack and
-    // Rust's 2 MiB worker-thread stack so unbounded JS recursion throws a catchable
-    // RangeError instead of triggering SIGABRT.
-    runtime.set_max_stack_size(1 << 20);
+    // Keep JS call stack ceiling well below the 8 MiB OS main-thread stack while leaving
+    // ample depth for real handlers; unbounded JS recursion throws RangeError instead of SIGABRT.
+    runtime.set_max_stack_size(2 << 20);
     let stop = limit.clone();
     let oom_flag = oom.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || oom_flag.load(Ordering::Relaxed) || Instant::now() >= stop.get())));
@@ -1143,7 +1167,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
         // Record the promise BEFORE inspecting user-defined getters on `reason`, so:
         // 1. A getter that attaches `.catch()` to this same promise removes it cleanly.
         // 2. `borrow_mut()` is released before user JS runs (preventing RefCell panics).
-        rejections.borrow_mut().record(&ctx, promise, id, "Unhandled promise rejection".to_string());
+        rejections.borrow_mut().record(&ctx, promise, id, String::new());
         if inspecting.replace(true) {
             // Guard against a self-rejecting `cause`/`message`/`stack` getter recursing infinitely.
             return;
@@ -1151,7 +1175,15 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
         let _reset = Reset(&inspecting);
         let cause = reason
             .as_object()
-            .and_then(|error| error.get::<_, Value>("cause").ok())
+            .and_then(|error| match error.get::<_, Value>("cause") {
+                Ok(val) => Some(val),
+                Err(_) => {
+                    // Clear any exception thrown by a user-defined `cause` getter so QuickJS's
+                    // current exception state stays clean when this void callback returns.
+                    let _ = ctx.catch();
+                    None
+                }
+            })
             .and_then(|cause| cause.as_exception().and_then(|cause| cause.message()))
             .map(|message| format!("  [cause]: {message}\n"))
             .unwrap_or_default();
@@ -1159,6 +1191,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             .as_exception()
             .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
             .unwrap_or_else(|| format!("{reason:?}"));
+        let _ = ctx.catch();
         rejections.borrow_mut().update(id, described);
     })));
     let context = Context::full(&runtime).map_err(broken)?;
@@ -1259,16 +1292,26 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 }
             };
 
-            // Syntax-aware CJS vs ESM detection using QuickJS's own parser inside our capped
-            // context (no uncapped side runtime): compile as a CommonJS function body without
-            // executing user code; any `import`/`export` syntax (including minified single-line
-            // ES modules) fails CJS parsing and falls through cleanly to `Module::declare`.
-            let try_cjs: Function = host.get("tryCompileCjs").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-            let compiled_cjs: Value =
-                try_cjs.call(("handler.js", source)).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-            let loaded: Value = if compiled_cjs.is_function() {
-                let run_cjs: Function = host.get("runCompiledCjs").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-                match run_cjs.call::<_, Value>(("handler.js", compiled_cjs)) {
+            // Syntax-only CJS vs ESM detection using QuickJS's `JS_EVAL_FLAG_COMPILE_ONLY`
+            // inside our capped context: parses `source` as a standalone script without
+            // executing a single instruction. Any `import`/`export` syntax (including minified
+            // single-line ES modules) or unbalanced wrapper-escape payload (`}); evil();`)
+            // fails script parsing cleanly and falls through to `Module::declare`.
+            let is_cjs_script = is_valid_script(&ctx, source);
+            if oom.load(Ordering::Relaxed) {
+                return Err(oom_failed());
+            }
+            if Instant::now() >= limit.get() {
+                return Err(failed(
+                    -1,
+                    true,
+                    false,
+                    format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
+                ));
+            }
+            let loaded: Value = if is_cjs_script {
+                let run_cjs: Function = host.get("runCjsSource").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+                match run_cjs.call::<_, Value>(("handler.js", source)) {
                     Ok(value) => value,
                     Err(_) if exit.get() == Some(0) => return Ok(()),
                     Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),
@@ -1325,7 +1368,12 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 }
             }
             if let Some(reason) = unhandled.borrow().first() {
-                return Err(failed(1, false, false, format!("Unhandled promise rejection: {reason}")));
+                let detail = if reason.trim().is_empty() {
+                    "Unhandled promise rejection".to_string()
+                } else {
+                    format!("Unhandled promise rejection: {reason}")
+                };
+                return Err(failed(1, false, false, detail));
             }
             Ok(())
         })();

@@ -774,14 +774,19 @@ fn say(text: &str) {
 
 fn main() -> ExitCode {
     let json_flag = std::env::args_os().any(|arg| arg == "--json");
+    let is_package = std::env::args_os().skip(1).any(|arg| arg == "package");
+    let emit_arg_error = |error: &clap::Error| {
+        let message = error.render().to_string();
+        eprint!("{message}");
+        let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
+        let concise = if is_package { package::sanitize_error(raw) } else { raw.to_string() };
+        say(&format!("{}\n", json!({ "error": concise })));
+    };
     let matches = match Cli::command().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
             if json_flag && error.exit_code() != 0 {
-                let message = error.render().to_string();
-                eprint!("{message}");
-                let concise = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
-                say(&format!("{}\n", json!({ "error": concise })));
+                emit_arg_error(&error);
                 return ExitCode::from(2);
             }
             error.exit();
@@ -789,10 +794,7 @@ fn main() -> ExitCode {
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| {
         if json_flag && error.exit_code() != 0 {
-            let message = error.render().to_string();
-            eprint!("{message}");
-            let concise = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
-            say(&format!("{}\n", json!({ "error": concise })));
+            emit_arg_error(&error);
             std::process::exit(2);
         }
         error.exit();
@@ -807,9 +809,14 @@ fn main() -> ExitCode {
             ExitCode::from(u8::from(!done.passed))
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            let text = if matches!(cli.command, Command::Package(_)) {
+                package::sanitize_error(&error.to_string())
+            } else {
+                error.to_string()
+            };
+            eprintln!("error: {text}");
             if cli.json {
-                say(&format!("{}\n", json!({ "error": error.to_string() })));
+                say(&format!("{}\n", json!({ "error": text })));
             }
             ExitCode::from(2)
         }

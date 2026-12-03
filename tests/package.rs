@@ -1373,13 +1373,124 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert!(!msg.contains("/tmp/"), "offline cache error leaked /tmp path: {msg}");
     }
 
-    // 7. Malformed handler attempting CJS wrapper escape cannot execute code during syntax probing.
+    // 7. Malformed handler attempting CJS wrapper escape cannot execute code during syntax probing
+    //    (verified via side-effect leak AND infinite loop — both must fail immediately as `script` SyntaxError).
     {
         let scratch = Scratch::new();
-        let ran = run_package(&scratch, "}); throw new Error('probe_exec_leaked'); (function(){", &[], &[]);
+        let leak_handler = "}); globalThis.__leak='PROBE_RAN'; (function(exports,require,module){ module.exports.handler = async () => { throw new Error('seen ' + globalThis.__leak); };";
+        let ran = run_package(&scratch, leak_handler, &[], &[]);
         assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
         let doc = ran.json();
         assert_eq!(doc["error_kind"], json!("script"), "{doc}");
-        assert!(!doc["message"].as_str().unwrap().contains("probe_exec_leaked"), "CJS syntax probe executed handler code: {doc}");
+        assert_eq!(doc["findings"], json!([]), "{doc}");
+        assert_eq!(doc["total_findings"], json!(0), "{doc}");
+        let msg = doc["message"].as_str().unwrap();
+        assert!(!msg.contains("PROBE_RAN") && !msg.contains("seen "), "CJS probe executed payload: {doc}");
+
+        let loop_scratch = Scratch::new();
+        let loop_ran = run_package(&loop_scratch, "}); while(true){}; (function(){", &["--timeout-ms", "1500"], &[]);
+        assert_eq!(loop_ran.code, 1, "stdout={} stderr={}", loop_ran.stdout, loop_ran.stderr);
+        let loop_doc = loop_ran.json();
+        assert_eq!(loop_doc["error_kind"], json!("script"), "infinite loop ran during CJS probe: {loop_doc}");
+    }
+
+    // 8. Overlapping --input-dir and --output-dir (equal or nested subdirectory) exits 2 WITHOUT deleting captures.
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        scratch.copy("transform/v2/input", "prepared");
+        std::fs::create_dir_all(scratch.path("prepared/captures")).unwrap();
+        let sentinel = scratch.path("prepared/captures/hashed.zip");
+        std::fs::write(&sentinel, b"important-capture-bytes").unwrap();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+
+        for out_arg in ["prepared", "prepared/captures"] {
+            let ran = scratch.run(&[
+                "package",
+                "--input-dir",
+                "prepared",
+                "--handler",
+                "handler.js",
+                "--data-group",
+                "County",
+                "--output-dir",
+                out_arg,
+                "--json",
+            ]);
+            assert_eq!(ran.code, 2, "{out_arg}: stdout={} stderr={}", ran.stdout, ran.stderr);
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"important-capture-bytes", "{out_arg} deleted input file!");
+        }
+    }
+
+    // 9. Frozen Exit 1 JSON schema ALWAYS emits `findings: []` and `total_findings: 0` when there are zero findings.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, "export async function handler() {}", &[], &[]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1), "{doc}");
+        assert_eq!(doc["ok"], json!(false), "{doc}");
+        assert_eq!(doc["error_kind"], json!("empty_group"), "{doc}");
+        assert_eq!(doc["findings"], json!([]), "{doc}");
+        assert_eq!(doc["total_findings"], json!(0), "{doc}");
+    }
+
+    // 10. Clap argument-parsing errors on `package` sanitize `/tmp/...` paths from Exit 2 JSON output.
+    {
+        let scratch = Scratch::new();
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "prepared.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--timeout-ms",
+            "/tmp/package-review/value",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let msg = ran.json()["error"].as_str().unwrap().to_string();
+        assert!(!msg.contains("/tmp/"), "clap exit 2 leaked /tmp path: {msg}");
+    }
+
+    // 11. Output directory lock is held directly on `--output-dir` FD with bounded wait (no lock files, no unbounded hang).
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        pack("transform/v2/input", &scratch.path("prepared.zip"));
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let out_dir = scratch.path("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let dir_fd = std::fs::File::open(&out_dir).unwrap();
+        // Acquire LOCK_EX (2) directly on `out` directory descriptor.
+        assert_eq!(unsafe { flock(dir_fd.as_raw_fd(), 2) }, 0);
+        let started = std::time::Instant::now();
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "prepared.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        let elapsed = started.elapsed();
+        drop(dir_fd);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert!(ran.json()["error"].as_str().unwrap().contains("lock"), "{}", ran.stdout);
+        assert!(elapsed < std::time::Duration::from_secs(6), "lock wait did not respect 2s timeout: {elapsed:?}");
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0, "lock left files inside --output-dir");
     }
 }
