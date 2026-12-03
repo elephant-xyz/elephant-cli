@@ -17,6 +17,7 @@ use crate::validate::{self, Shared};
 use crate::Fail;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -247,38 +248,101 @@ fn rows_to_findings(rows: Vec<Row>, fallback_property_cid: &str, data_dir_name: 
         .collect()
 }
 
-/// Advisory exclusive lock file in `--output-dir` serializing stale cleanup and
-/// 3-artifact publication across concurrent `package` processes targeting the same directory.
-struct OutputLock(std::path::PathBuf);
+/// OS-released exclusive advisory lock (`flock` on Unix) keyed by canonical `--output-dir`
+/// in the system temp directory. Serializes concurrent `package` processes targeting the
+/// same `--output-dir` without leaving lock files in `--output-dir` and without ever
+/// permanently locking the directory if a writer is killed (the kernel releases `flock`
+/// automatically when the file descriptor closes on process exit).
+struct OutputLock(#[allow(dead_code)] File);
+
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+}
 
 impl OutputLock {
     fn acquire(output_dir: &Path, work_dir: Option<&Path>) -> Result<OutputLock, Fail> {
-        let lock_path = output_dir.join(".package.lock");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(OutputLock(lock_path));
+        let canonical_dir = std::fs::canonicalize(output_dir)
+            .or_else(|_| std::path::absolute(output_dir))
+            .unwrap_or_else(|_| output_dir.to_path_buf());
+        let digest = Sha256::digest(canonical_dir.as_os_str().as_encoded_bytes());
+        let mut hex = String::with_capacity(32);
+        for byte in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let lock_path = std::env::temp_dir().join(format!("elephant-package-lock-{hex}.lock"));
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // `O_NOFOLLOW` prevents following a symlink planted in the shared temp directory.
+            #[cfg(target_os = "linux")]
+            const O_NOFOLLOW: i32 = 0x20000;
+            #[cfg(not(target_os = "linux"))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            open_opts.custom_flags(O_NOFOLLOW);
+        }
+        let file =
+            open_opts.open(&lock_path).map_err(|error| sanitize(&format!("cannot open output lock: {error}"), work_dir))?;
+        let meta = file.metadata().map_err(|error| sanitize(&format!("cannot stat output lock: {error}"), work_dir))?;
+        if !meta.is_file() {
+            return Err("output lock path is not a regular file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // `LOCK_EX` is 2 across macOS, BSD, and Linux (glibc & musl, x86_64 & aarch64).
+            const LOCK_EX: std::ffi::c_int = 2;
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+                if rc == 0 {
+                    break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if Instant::now() >= deadline {
-                        return Err(sanitize("output directory is locked by another package process", work_dir).into());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
                 }
-                Err(error) => {
-                    return Err(sanitize(&format!("cannot lock output directory: {error}"), work_dir).into());
-                }
+                return Err(sanitize(&format!("cannot lock output directory: {err}"), work_dir).into());
             }
         }
+        Ok(OutputLock(file))
     }
 }
 
-impl Drop for OutputLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+fn same_path_or_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
     }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
+    }
+}
+
+/// Refuse to proceed if any supplied input or handler path collides with one of the
+/// three output artifact paths inside `--output-dir`, so stale cleanup can never delete
+/// a caller's input or handler file.
+fn check_output_collisions(options: &Options<'_>) -> Result<(), Fail> {
+    let input_path = match options.input {
+        Input::Zip(path) | Input::Dir(path) => path,
+    };
+    for name in ARTIFACTS {
+        let target = options.output_dir.join(name);
+        if same_path_or_inode(&target, input_path) {
+            return Err(format!("input path collides with output artifact {name}").into());
+        }
+        if same_path_or_inode(&target, options.handler) {
+            return Err(format!("handler path collides with output artifact {name}").into());
+        }
+    }
+    Ok(())
 }
 
 /// Remove stale artifacts from a reused `--output-dir` so a failed run never leaves
@@ -299,7 +363,7 @@ fn clear_stale_artifacts(output_dir: &Path) -> Result<(), Fail> {
 }
 
 /// Publish all three artifacts into `output_dir` as a consistent, serialized set:
-/// 1. Acquire exclusive `.package.lock` inside `output_dir`.
+/// 1. Acquire OS-released exclusive lock for `output_dir`.
 /// 2. Pre-check that no destination path is a directory or symlink.
 /// 3. Exclusively create unique hidden `.tmp` files (`create_new(true)`) and copy via file handles.
 /// 4. Rename all three into place; remove only files created by this invocation if any step fails.
@@ -363,8 +427,13 @@ fn publish_artifacts(staged_out: &Path, output_dir: &Path, work_dir: &Path) -> R
 
 /// Run the full single-process `package` pipeline.
 /// Returns `Ok(PackageDone)` for exit 0 (`passed: true`) and typed exit 1 (`passed: false`),
-/// and `Err(Fail)` for exit 2 (unexpected runtime, schema cache/network, or I/O errors).
+/// and `Err(Fail)` for exit 2 (unexpected runtime, schema cache/network, or I/O errors),
+/// sanitized so temp/scratch paths never leak on exit 2 either.
 pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, Fail> {
+    run_inner(options, schemas).map_err(|error| sanitize(&error.to_string(), None).into())
+}
+
+fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, Fail> {
     if options.timeout_ms == 0 || options.timeout_ms > MAX_TIMEOUT_MS {
         return Err(format!("--timeout-ms must be between 1 and {MAX_TIMEOUT_MS}").into());
     }
@@ -375,6 +444,8 @@ pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, 
         Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
         None => DEFAULT_MEMORY_LIMIT_BYTES,
     };
+    // Refuse to delete caller inputs/handler if they collide with output artifact paths.
+    check_output_collisions(options)?;
     // Clear any stale artifacts from a reused --output-dir before running checks.
     clear_stale_artifacts(options.output_dir)?;
 

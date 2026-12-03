@@ -763,9 +763,7 @@ unsafe impl Allocator for CappedAllocator {
         }
         let res = RustAllocator.realloc(ptr, new_size);
         if res.is_null() {
-            if new_size > 0 {
-                self.oom.store(true, Ordering::Relaxed);
-            }
+            self.oom.store(true, Ordering::Relaxed);
             return std::ptr::null_mut();
         }
         self.used = self.used.saturating_sub(old) + accounted(RustAllocator::usable_size(res));
@@ -1054,6 +1052,13 @@ impl UnhandledRejections {
         }
     }
 
+    fn update(&mut self, id: usize, reason: String) {
+        if let Some((_, _, slot)) = self.entries.iter_mut().find(|(known, _, _)| *known == id) {
+            slot.clear();
+            push_capped(slot, &reason, MAX_REJECTION_BYTES);
+        }
+    }
+
     fn resolve(&mut self, id: usize) {
         if let Some(pos) = self.entries.iter().position(|(known, _, _)| *known == id) {
             self.entries.remove(pos);
@@ -1112,22 +1117,38 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
     // single oversized allocations (e.g. `new ArrayBuffer(300 << 20)`). `CappedAllocator`
     // is the sole authoritative byte-cap enforcer.
     runtime.set_gc_threshold((sandbox.memory_limit / 4).clamp(64 * 1024, 16 * 1024 * 1024));
-    runtime.set_max_stack_size(8 << 20);
+    // Keep JS call stack ceiling well below both the 8 MiB OS main-thread stack and
+    // Rust's 2 MiB worker-thread stack so unbounded JS recursion throws a catchable
+    // RangeError instead of triggering SIGABRT.
+    runtime.set_max_stack_size(1 << 20);
     let stop = limit.clone();
     let oom_flag = oom.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || oom_flag.load(Ordering::Relaxed) || Instant::now() >= stop.get())));
     runtime.set_loader(StrictResolver, StrictLoader);
     let rejections = unhandled.clone();
+    let inspecting = Rc::new(Cell::new(false));
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, reason, handled| {
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
         // SAFETY: `promise` is a live JS object passed by QuickJS; we only read its pointer address as an opaque identity key.
         let id = unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(promise.as_raw()) } as usize;
         if handled {
             rejections.borrow_mut().resolve(id);
             return;
         }
-        // Build the error description BEFORE borrowing `rejections` so a user-defined
-        // getter on `reason.cause`/`message`/`stack` that rejects another promise cannot
-        // re-entrantly panic `RefCell::borrow_mut`.
+        // Record the promise BEFORE inspecting user-defined getters on `reason`, so:
+        // 1. A getter that attaches `.catch()` to this same promise removes it cleanly.
+        // 2. `borrow_mut()` is released before user JS runs (preventing RefCell panics).
+        rejections.borrow_mut().record(&ctx, promise, id, "Unhandled promise rejection".to_string());
+        if inspecting.replace(true) {
+            // Guard against a self-rejecting `cause`/`message`/`stack` getter recursing infinitely.
+            return;
+        }
+        let _reset = Reset(&inspecting);
         let cause = reason
             .as_object()
             .and_then(|error| error.get::<_, Value>("cause").ok())
@@ -1138,7 +1159,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
             .as_exception()
             .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
             .unwrap_or_else(|| format!("{reason:?}"));
-        rejections.borrow_mut().record(&ctx, promise, id, described);
+        rejections.borrow_mut().update(id, described);
     })));
     let context = Context::full(&runtime).map_err(broken)?;
     // SAFETY: The bridge lives on this stack frame; JavaScript reaches it only while `run_strict` is on it,

@@ -401,21 +401,37 @@ pub fn read_input_zip(file: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, S
     Ok(Ok(files))
 }
 
-/// Strip trailing slashes so `symlink_metadata("symlink/")` cannot follow a symlink on Unix.
-fn strip_trailing_slashes(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return path.to_path_buf();
+/// Strip trailing `/` and `/.` components while preserving raw `OsStr` bytes on Unix,
+/// so `symlink_metadata("symlink/")` or `"symlink/."` cannot follow a trailing symlink.
+fn normalize_dir_root(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = path.as_os_str().as_bytes();
+        loop {
+            while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            if bytes.len() > 2 && bytes.ends_with(b"/.") {
+                bytes = &bytes[..bytes.len() - 2];
+                continue;
+            }
+            break;
+        }
+        PathBuf::from(OsStr::from_bytes(bytes))
     }
-    PathBuf::from(trimmed)
+    #[cfg(not(unix))]
+    {
+        path.to_path_buf()
+    }
 }
 
 /// Safely read a prepared input directory into memory with strict entry-count, size, path, and symlink checks.
 /// Outer `Err` means the directory could not be opened on disk (I/O error);
 /// inner `Err` means the directory violates safety constraints (`invalid_input`).
 pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, String>, Fail> {
-    let dir = strip_trailing_slashes(dir);
+    let dir = normalize_dir_root(dir);
     let root_lstat = std::fs::symlink_metadata(&dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
     if root_lstat.file_type().is_symlink() {
         return Ok(Err("Input directory must not be a symbolic link".to_string()));
@@ -443,16 +459,18 @@ pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, St
             Ok(Ok(None))
         }
     };
-    let root_handle = match open_verified_dir(&dir, &root_lstat)? {
-        Ok(handle) => handle,
-        Err(reason) => return Ok(Err(reason)),
-    };
 
     let mut files = BTreeMap::new();
     let mut entries_seen: usize = 0;
     let mut total_bytes: u64 = 0;
-    let mut stack = vec![(dir, String::new(), root_lstat, root_handle)];
-    while let Some((current, prefix, expected_dir_stat, _dir_handle)) = stack.pop() {
+    // Queue `(path, relative_prefix, expected_lstat)` without holding FDs open for queued
+    // sibling directories (prevents exhausting soft RLIMIT_NOFILE=256 on macOS).
+    let mut stack = vec![(dir, String::new(), root_lstat)];
+    while let Some((current, prefix, expected_dir_stat)) = stack.pop() {
+        let _dir_handle = match open_verified_dir(&current, &expected_dir_stat)? {
+            Ok(handle) => handle,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let current_lstat =
             std::fs::symlink_metadata(&current).map_err(|error| format!("cannot read {}: {error}", current.display()))?;
         if current_lstat.file_type().is_symlink() || !current_lstat.is_dir() || !same_inode(&current_lstat, &expected_dir_stat) {
@@ -495,11 +513,7 @@ pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, St
                 if !child_lstat.is_dir() {
                     return Ok(Err("Input directory entry changed during reading".to_string()));
                 }
-                let child_handle = match open_verified_dir(&child_path, &child_lstat)? {
-                    Ok(handle) => handle,
-                    Err(reason) => return Ok(Err(reason)),
-                };
-                stack.push((child_path, normalized, child_lstat, child_handle));
+                stack.push((child_path, normalized, child_lstat));
                 continue;
             }
             if !file_type.is_file() || !child_lstat.is_file() {

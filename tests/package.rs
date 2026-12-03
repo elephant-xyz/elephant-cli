@@ -1222,3 +1222,164 @@ export async function handler() {
         assert!(!msg.contains("/tmp/"), "exit 2 error leaked /tmp path: {msg}");
     }
 }
+
+#[test]
+fn handles_stack_overflow_self_handling_rejections_collisions_and_offline_cache_sanitization() {
+    // 1. Unbounded JS recursion (direct call, self-recursive getter, recursive JSON.stringify)
+    //    produces exit 1 `script` instead of aborting the process with SIGABRT.
+    for (label, handler) in [
+        ("direct", "export async function handler() { function f(n) { return 1 + f(n + 1); } f(0); }"),
+        ("getter", "export async function handler() { const o = { get x() { return this.x; } }; void o.x; }"),
+        (
+            "toJSON",
+            "export async function handler() { const o = { toJSON() { return JSON.stringify(o); } }; JSON.stringify(o); }",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, handler, &[], &[]);
+        assert_eq!(ran.code, 1, "{label}: stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("script"), "{label}: {}", ran.stdout);
+    }
+
+    // 2. Self-rejecting `cause` getter never recurses infinitely or aborts the process.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler() {
+  const err = new Error('loop');
+  Object.defineProperty(err, 'cause', {
+    get() {
+      Promise.reject(err);
+      return err;
+    },
+  });
+  Promise.reject(err);
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("script"), "{}", ran.stdout);
+    }
+
+    // 3. Rejection whose `cause` getter attaches `.catch()` to that same promise stays handled (exit 0).
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  let rej;
+  const err = new Error('self-handled');
+  const p = new Promise((_, r) => { rej = r; });
+  Object.defineProperty(err, 'cause', {
+    get() {
+      p.catch(() => {});
+      return undefined;
+    },
+  });
+  rej(err);
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true), "{}", ran.stdout);
+    }
+
+    // 4. Input ZIP colliding with an output artifact in `--output-dir` exits 2 WITHOUT deleting the input.
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        std::fs::create_dir_all(scratch.path("out")).unwrap();
+        let colliding_zip = scratch.path("out/hashed.zip");
+        pack("transform/v2/input", &colliding_zip);
+        let before = std::fs::read(&colliding_zip).unwrap();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "out/hashed.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert!(ran.json()["error"].as_str().unwrap().contains("collides"), "{}", ran.stdout);
+        assert_eq!(std::fs::read(&colliding_zip).unwrap(), before, "colliding input zip was deleted or modified!");
+    }
+
+    // 5. `--input-dir link-dir/.` (trailing dot component) still rejects root symlink as invalid_input.
+    #[cfg(unix)]
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        scratch.copy("transform/v2/input", "real-dir");
+        std::os::unix::fs::symlink(scratch.path("real-dir"), scratch.path("link-dir")).unwrap();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-dir",
+            "link-dir/.",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("invalid_input"), "{}", ran.stdout);
+    }
+
+    // 6. Missing offline schema cache under /tmp sanitizes /tmp path from Exit 2 JSON error.
+    {
+        let scratch = Scratch::new();
+        pack("transform/v2/input", &scratch.path("prepared.zip"));
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let missing_cache = "/tmp/elephant-missing-offline-cache-for-test";
+        let ran = scratch.run_with(
+            &[
+                "package",
+                "--input-zip",
+                "prepared.zip",
+                "--handler",
+                "handler.js",
+                "--data-group",
+                "County",
+                "--output-dir",
+                "out",
+                "--json",
+            ],
+            &[("ELEPHANT_SCHEMA_CACHE_DIR", missing_cache), ("ELEPHANT_OFFLINE", "1")],
+        );
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let msg = ran.json()["error"].as_str().unwrap().to_string();
+        assert!(!msg.contains("/tmp/"), "offline cache error leaked /tmp path: {msg}");
+    }
+
+    // 7. Malformed handler attempting CJS wrapper escape cannot execute code during syntax probing.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, "}); throw new Error('probe_exec_leaked'); (function(){", &[], &[]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["error_kind"], json!("script"), "{doc}");
+        assert!(!doc["message"].as_str().unwrap().contains("probe_exec_leaked"), "CJS syntax probe executed handler code: {doc}");
+    }
+}

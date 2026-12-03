@@ -10,6 +10,7 @@
   const toJson = JSON.stringify;
   const fromJson = JSON.parse;
   const globalEval = eval;
+  const FunctionCtor = Function;
   const strict = Boolean(host.strict);
 
   // ---- path (POSIX) ----
@@ -559,10 +560,9 @@
 
   host.builtin = builtin;
   host.main = (file) => run(file);
-  host.tryCompileCjs = (file, source) => {
+  host.tryCompileCjs = (_file, source) => {
     try {
-      const body = `(function (exports, require, module, __filename, __dirname) {${source.replace(/^#!.*/, '')}\n})`;
-      return host.compile(body, file);
+      return new FunctionCtor('exports', 'require', 'module', '__filename', '__dirname', source.replace(/^#!.*/, ''));
     } catch (_error) {
       return null;
     }
