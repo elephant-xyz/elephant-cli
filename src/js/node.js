@@ -10,7 +10,6 @@
   const toJson = JSON.stringify;
   const fromJson = JSON.parse;
   const globalEval = eval;
-  const FunctionCtor = Function;
   const strict = Boolean(host.strict);
 
   // ---- path (POSIX) ----
@@ -529,15 +528,15 @@
     loaded.set(file, module);
     if (file.endsWith('.json')) module.exports = fromJson(source);
     else {
-      const body = `(function (exports, require, module, __filename, __dirname) {${source.replace(/^#!.*/, '')}\n})`;
-      host.compile(body, file)(module.exports, requirer(path.dirname(file)), module, file, path.dirname(file));
+      const body = `(function (exports, require, module, __filename, __dirname) {${source}\n})`;
+      host.compile(body, file).call(module.exports, module.exports, requirer(path.dirname(file)), module, file, path.dirname(file));
     }
     module.loaded = true;
     return module.exports;
   };
   const run = (file) => {
     if (loaded.has(file)) return loaded.get(file).exports;
-    return runSource(file, call(host.readText, file));
+    return runSource(file, call(host.readText, file).replace(/^#!.*/, ''));
   };
   const requirer = (from) => {
     const require = (name) => {
@@ -560,21 +559,13 @@
 
   host.builtin = builtin;
   host.main = (file) => run(file);
-  host.runCjsSource = (file, strippedSource) => {
-    const fn = new FunctionCtor('exports', 'require', 'module', '__filename', '__dirname', strippedSource);
-    const module = { exports: {}, filename: file, id: file, path: path.dirname(file), paths: [], children: [], loaded: false };
-    main = main || module;
-    loaded.set(file, module);
-    fn.call(module.exports, module.exports, requirer(path.dirname(file)), module, file, path.dirname(file));
-    module.loaded = true;
-    return module.exports;
-  };
+  host.runCjsSource = runSource;
   // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
-  // the host supplies as source text, together with `call(name, ...args)`.
+  // the host supplies as source text, together with `call(name, ...args)` and `limit(ms)`.
   host.invoke = async (file, entry, esm) => {
     const loaded = esm ? await import(file) : run(file);
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
-    return globalEval(entry)(loaded, call);
+    return globalEval(entry)(loaded, call, (ms) => host.limit(ms));
   };
   // Compile a trusted entry wrapper before any user module code executes.
   host.prepareEntry = (entry) => globalEval(entry);

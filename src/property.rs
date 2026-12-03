@@ -193,7 +193,6 @@ pub fn load(file: &Path) -> Result<Value, Fail> {
 }
 
 pub const MAX_INPUT_ENTRIES: usize = 256;
-pub const MAX_INPUT_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_INPUT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_INPUT_ZIP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -307,7 +306,7 @@ fn same_inode(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
 }
 
 /// Read up to `limit` bytes from `reader`; fails if the stream produces more than `limit` bytes.
-fn read_bounded(reader: &mut dyn Read, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(reader: &mut dyn Read, limit: u64, label: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut limited = reader.take(limit.saturating_add(1));
     limited.read_to_end(&mut out).map_err(|error| format!("Failed reading {label}: {error}"))?;
@@ -364,9 +363,6 @@ pub fn read_input_zip(file: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, S
         }
         if let Some(mode) = entry.unix_mode() {
             let file_type = mode & 0o170000;
-            if file_type == 0o120000 {
-                return Ok(Err("ZIP archive contains a symbolic link".to_string()));
-            }
             if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
                 return Ok(Err("ZIP archive contains a special file".to_string()));
             }
@@ -375,25 +371,15 @@ pub fn read_input_zip(file: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, S
             Ok(name) => name,
             Err(reason) => return Ok(Err(reason)),
         };
-        if entry.enclosed_name().is_none() {
-            return Ok(Err(format!("ZIP entry path is unsafe: {normalized}")));
-        }
         if entry.is_dir() {
             continue;
         }
-        if entry.size() > MAX_INPUT_ENTRY_BYTES {
-            return Ok(Err(format!("ZIP entry {normalized} exceeds maximum entry size ({MAX_INPUT_ENTRY_BYTES} bytes)")));
-        }
         let remaining = MAX_INPUT_TOTAL_BYTES.saturating_sub(total_bytes);
-        let cap = MAX_INPUT_ENTRY_BYTES.min(remaining);
-        let bytes = match read_bounded(&mut entry, cap, &format!("ZIP entry {normalized}")) {
+        let bytes = match read_bounded(&mut entry, remaining, &format!("ZIP entry {normalized}")) {
             Ok(bytes) => bytes,
             Err(reason) => return Ok(Err(reason)),
         };
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        if total_bytes > MAX_INPUT_TOTAL_BYTES {
-            return Ok(Err(format!("ZIP archive exceeds maximum total decompressed size ({MAX_INPUT_TOTAL_BYTES} bytes)")));
-        }
         if files.insert(normalized.clone(), bytes).is_some() {
             return Ok(Err(format!("ZIP archive contains duplicate entry: {normalized}")));
         }
@@ -519,9 +505,6 @@ pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, St
             if !file_type.is_file() || !child_lstat.is_file() {
                 return Ok(Err("Input directory contains a special file".to_string()));
             }
-            if child_lstat.len() > MAX_INPUT_ENTRY_BYTES {
-                return Ok(Err(format!("Input file {normalized} exceeds maximum entry size ({MAX_INPUT_ENTRY_BYTES} bytes)")));
-            }
             let mut opened = match open_nofollow(&child_path) {
                 Ok(opened) => opened,
                 Err(error) if is_eloop(&error) => return Ok(Err("Input directory contains a symbolic link".to_string())),
@@ -533,19 +516,12 @@ pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, St
             if !fstat.is_file() || !same_inode(&child_lstat, &fstat) || !same_inode(&parent_check, &expected_dir_stat) {
                 return Ok(Err("Input file changed or is not a regular file".to_string()));
             }
-            if fstat.len() > MAX_INPUT_ENTRY_BYTES {
-                return Ok(Err(format!("Input file {normalized} exceeds maximum entry size ({MAX_INPUT_ENTRY_BYTES} bytes)")));
-            }
             let remaining = MAX_INPUT_TOTAL_BYTES.saturating_sub(total_bytes);
-            let cap = MAX_INPUT_ENTRY_BYTES.min(remaining);
-            let bytes = match read_bounded(&mut opened, cap, &format!("Input file {normalized}")) {
+            let bytes = match read_bounded(&mut opened, remaining, &format!("Input file {normalized}")) {
                 Ok(bytes) => bytes,
                 Err(reason) => return Ok(Err(reason)),
             };
             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-            if total_bytes > MAX_INPUT_TOTAL_BYTES {
-                return Ok(Err(format!("Input directory exceeds maximum total size ({MAX_INPUT_TOTAL_BYTES} bytes)")));
-            }
             if files.insert(normalized.clone(), bytes).is_some() {
                 return Ok(Err(format!("Input directory contains duplicate entry: {normalized}")));
             }

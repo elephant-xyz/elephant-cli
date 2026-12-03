@@ -910,7 +910,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
         let scratch = Scratch::new();
         let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--memory-limit-bytes", "1024"], &[]);
         assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert!(ran.json()["error"].as_str().unwrap().contains("at least"), "{}", ran.stdout);
+        assert!(ran.json()["error"].as_str().unwrap().contains("1048576"), "{}", ran.stdout);
     }
 
     // 3. Native builtin blocking QuickJS interrupt polling is stopped by the hard-timeout watchdog.

@@ -365,11 +365,11 @@ fn finish(work: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
 }
 
 /// What a Transform v2 handler is given, built around `call` into the CLI.
-const HANDLER: &str = r#"(async (module, call) => {
-  const exported = module.handler ? module : module.default || {};
+pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit) => {
+  const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
   if (typeof exported.handler !== 'function') throw new Error('Transform v2 package must export a handler function');
-  const limit = (exported.config || module.config || {}).timeoutMs;
-  globalThis.__host.limit(call('limit', limit === undefined ? null : limit));
+  const limit = ((exported && exported.config) || (module && module.config) || {}).timeoutMs;
+  clampLimit(call('limit', limit === undefined ? null : limit));
   const input = call('input');
   const readCapture = async (name) => call('readCapture', name);
   const writeJson = async (name, value) => {

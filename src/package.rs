@@ -12,22 +12,20 @@ use crate::lexicon::Group;
 use crate::property::{self, Property, Work};
 use crate::report::{Report, Row};
 use crate::schemas::Schemas;
-use crate::transform::{stamp_entity, stem};
+use crate::transform::{self, stamp_entity, stem};
 use crate::validate::{self, Shared};
-use crate::Fail;
+use crate::{Done, Fail};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
-const MIN_MEMORY_LIMIT_BYTES: usize = 1024 * 1024;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT_FILES: usize = 512;
@@ -52,7 +50,7 @@ pub struct Options<'a> {
     pub handler: &'a Path,
     pub data_group: &'a str,
     pub output_dir: &'a Path,
-    pub memory_limit_bytes: Option<u64>,
+    pub memory_limit_bytes: u64,
     pub timeout_ms: u64,
     pub json_output: bool,
 }
@@ -84,48 +82,6 @@ impl ErrorKind {
     }
 }
 
-pub struct PackageFinding {
-    pub property_cid: String,
-    pub data_group_cid: String,
-    pub file_path: String,
-    pub error_path: String,
-    pub error_message: String,
-}
-
-pub struct PackageDone {
-    pub json: Value,
-    pub text: String,
-    pub passed: bool,
-}
-
-/// Entrypoint glue pre-compiled before user module code executes; `clampLimit` is
-/// never exposed on `globalThis` or passed to user handler code.
-const PACKAGE_HANDLER: &str = r#"(async (module, call, clampLimit) => {
-  const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
-  if (typeof exported.handler !== 'function') {
-    throw new Error('Transform v2 package must export a handler function');
-  }
-  const requested = ((exported && exported.config) || (module && module.config) || {}).timeoutMs;
-  const effective = call('limit', requested === undefined ? null : requested);
-  clampLimit(effective);
-  const input = call('input');
-  const readCapture = async (name) => call('readCapture', name);
-  const writeJson = async (name, value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new TypeError('writeJson value must be a JSON object');
-    }
-    call('writeJson', name, value);
-  };
-  const writeRelationship = async (relationship) => void call('writeRelationship', relationship);
-  const logger = Object.fromEntries(
-    ['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [
-      level,
-      (...args) => console.log(...args),
-    ])
-  );
-  await exported.handler({ input: { ...input, readCapture }, readCapture, writeJson, writeRelationship, logger });
-})"#;
-
 fn link(name: &str) -> Value {
     json!({ "/": format!("./{name}") })
 }
@@ -151,13 +107,16 @@ fn sanitize(text: &str, work_dir: Option<&Path>) -> String {
             }
         }
     }
+    // Run the full temp-path regex BEFORE stripping `std::env::temp_dir()`, so
+    // `/tmp/elephant-package-.../out/property.car` is redacted as `<temp>` rather
+    // than leaving `elephant-package-...` behind when `work_dir` is None.
+    cleaned = TEMP_PATH_RE.replace_all(&cleaned, "<temp>").into_owned();
     let tmp = std::env::temp_dir();
     let tmp_str = tmp.to_string_lossy();
     if !tmp_str.is_empty() {
         let with_slash = if tmp_str.ends_with('/') { tmp_str.into_owned() } else { format!("{tmp_str}/") };
         cleaned = cleaned.replace(&with_slash, "");
     }
-    cleaned = TEMP_PATH_RE.replace_all(&cleaned, "<temp>").into_owned();
     let trimmed = cleaned.trim();
     if trimmed.len() <= 1024 {
         return trimmed.to_string();
@@ -174,19 +133,29 @@ pub fn sanitize_error(text: &str) -> String {
     sanitize(text, None)
 }
 
-fn fail_done(kind: ErrorKind, message: String, findings: Vec<PackageFinding>, work_dir: Option<&Path>) -> PackageDone {
+fn fail_done(
+    kind: ErrorKind,
+    message: String,
+    rows: Vec<Row>,
+    fallback_property: Option<(&str, &str)>,
+    work_dir: Option<&Path>,
+) -> Done {
     let message = sanitize(&message, work_dir);
-    let total_findings = findings.len();
-    let listed: Vec<Value> = findings
+    let total_findings = rows.len();
+    let listed: Vec<Value> = rows
         .into_iter()
         .take(MAX_FINDINGS)
-        .map(|finding| {
+        .map(|row| {
+            let property_cid = match fallback_property {
+                Some((fallback, dir_name)) if row.property.is_empty() || row.property == dir_name => fallback.to_string(),
+                _ => row.property,
+            };
             json!({
-                "property_cid": sanitize(&finding.property_cid, work_dir),
-                "data_group_cid": sanitize(&finding.data_group_cid, work_dir),
-                "file_path": sanitize(&finding.file_path, work_dir),
-                "error_path": sanitize(&finding.error_path, work_dir),
-                "error_message": sanitize(&finding.error_message, work_dir),
+                "property_cid": sanitize(&property_cid, work_dir),
+                "data_group_cid": sanitize(&row.group, work_dir),
+                "file_path": sanitize(&row.file, work_dir),
+                "error_path": sanitize(&row.path, work_dir),
+                "error_message": sanitize(&row.message, work_dir),
             })
         })
         .collect();
@@ -198,7 +167,7 @@ fn fail_done(kind: ErrorKind, message: String, findings: Vec<PackageFinding>, wo
     doc.insert("findings".to_string(), Value::Array(listed));
     doc.insert("total_findings".to_string(), json!(total_findings));
     let text = format!("Package failed ({}): {message}\n", kind.as_str());
-    PackageDone { json: Value::Object(doc), text, passed: false }
+    Done { json: Value::Object(doc), text, passed: false }
 }
 
 fn read_handler_source(path: &Path) -> Result<String, Fail> {
@@ -206,17 +175,8 @@ fn read_handler_source(path: &Path) -> Result<String, Fail> {
     if !meta.is_file() {
         return Err(format!("handler {} is not a regular file", path.display()).into());
     }
-    if meta.len() > MAX_HANDLER_BYTES {
-        return Err(format!("handler {} exceeds maximum size ({MAX_HANDLER_BYTES} bytes)", path.display()).into());
-    }
-    let file = File::open(path).map_err(|error| format!("cannot read handler {}: {error}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take(MAX_HANDLER_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|error| format!("cannot read handler {}: {error}", path.display()))?;
-    if (buf.len() as u64) > MAX_HANDLER_BYTES {
-        return Err(format!("handler {} exceeds maximum size ({MAX_HANDLER_BYTES} bytes)", path.display()).into());
-    }
+    let mut file = File::open(path).map_err(|error| format!("cannot read handler {}: {error}", path.display()))?;
+    let buf = property::read_bounded(&mut file, MAX_HANDLER_BYTES, &format!("handler {}", path.display()))?;
     String::from_utf8(buf).map_err(|error| format!("handler {} is not valid UTF-8: {error}", path.display()).into())
 }
 
@@ -229,25 +189,6 @@ fn parse_required_object(files: &BTreeMap<String, Vec<u8>>, name: &str) -> Resul
         return Err(format!("{name} must be a JSON object"));
     }
     Ok(parsed)
-}
-
-fn rows_to_findings(rows: Vec<Row>, fallback_property_cid: &str, data_dir_name: &str) -> Vec<PackageFinding> {
-    rows.into_iter()
-        .map(|row| {
-            let property_cid = if row.property.is_empty() || row.property == data_dir_name {
-                fallback_property_cid.to_string()
-            } else {
-                row.property
-            };
-            PackageFinding {
-                property_cid,
-                data_group_cid: row.group,
-                file_path: row.file,
-                error_path: row.path,
-                error_message: row.message,
-            }
-        })
-        .collect()
 }
 
 /// OS-released exclusive advisory lock (`flock` on Unix) held directly on the open
@@ -470,47 +411,39 @@ fn publish_artifacts(staged_out: &Path, output_dir: &Path, work_dir: &Path) -> R
 /// Returns `Ok(PackageDone)` for exit 0 (`passed: true`) and typed exit 1 (`passed: false`),
 /// and `Err(Fail)` for exit 2 (unexpected runtime, schema cache/network, or I/O errors),
 /// sanitized so temp/scratch paths never leak on exit 2 either.
-pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, Fail> {
-    run_inner(options, schemas).map_err(|error| sanitize(&error.to_string(), None).into())
+pub fn run(options: &Options<'_>, schemas: &mut Schemas) -> Result<Done, Fail> {
+    let mut work_dir: Option<PathBuf> = None;
+    run_inner(options, schemas, &mut work_dir).map_err(|error| sanitize(&error.to_string(), work_dir.as_deref()).into())
 }
 
-fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone, Fail> {
-    if options.timeout_ms == 0 || options.timeout_ms > MAX_TIMEOUT_MS {
-        return Err(format!("--timeout-ms must be between 1 and {MAX_TIMEOUT_MS}").into());
-    }
-    let memory_limit = match options.memory_limit_bytes {
-        Some(bytes) if bytes < MIN_MEMORY_LIMIT_BYTES as u64 => {
-            return Err(format!("--memory-limit-bytes must be at least {MIN_MEMORY_LIMIT_BYTES} (1 MiB)").into());
-        }
-        Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
-        None => DEFAULT_MEMORY_LIMIT_BYTES,
-    };
+fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Option<PathBuf>) -> Result<Done, Fail> {
+    let memory_limit = usize::try_from(options.memory_limit_bytes).unwrap_or(usize::MAX);
     // Refuse to delete caller inputs/handler if they collide with output artifact paths.
     check_output_collisions(options)?;
     // Clear any stale artifacts from a reused --output-dir before running checks.
     clear_stale_artifacts(options.output_dir)?;
 
     if options.data_group.trim().is_empty() {
-        return Ok(fail_done(ErrorKind::InvalidInput, "--data-group must not be empty".to_string(), Vec::new(), None));
+        return Ok(fail_done(ErrorKind::InvalidInput, "--data-group must not be empty".to_string(), Vec::new(), None, None));
     }
 
-    // 1. Read handler source from disk (IO errors -> exit 2, sanitized).
-    let handler_source = read_handler_source(options.handler).map_err(|error| sanitize(&error.to_string(), None))?;
+    // 1. Read handler source from disk (IO errors -> exit 2).
+    let handler_source = read_handler_source(options.handler)?;
 
     // 2. Safely load input ZIP or input directory into bounded in-memory map.
     let loaded_input = match options.input {
-        Input::Zip(path) => property::read_input_zip(path).map_err(|error| sanitize(&error.to_string(), None))?,
-        Input::Dir(path) => property::read_input_dir(path).map_err(|error| sanitize(&error.to_string(), None))?,
+        Input::Zip(path) => property::read_input_zip(path)?,
+        Input::Dir(path) => property::read_input_dir(path)?,
     };
     let input_files = match loaded_input {
         Ok(files) => files,
-        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None)),
+        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
     };
 
     // 3. Parse and validate mandatory input files before running the handler.
     let captures = match parse_required_object(&input_files, "captures.json") {
         Ok(value) => value,
-        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None)),
+        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
     };
     if !captures.get("captures").is_some_and(Value::is_array) {
         return Ok(fail_done(
@@ -518,21 +451,23 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
             "captures.json must contain a \"captures\" array".to_string(),
             Vec::new(),
             None,
+            None,
         ));
     }
     let address = match parse_required_object(&input_files, "address.json") {
         Ok(value) => value,
-        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None)),
+        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
     };
     let parcel = match parse_required_object(&input_files, "parcel.json") {
         Ok(value) => value,
-        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None)),
+        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
     };
     if !parcel.get("source_http_request").is_some_and(Value::is_object) {
         return Ok(fail_done(
             ErrorKind::InvalidInput,
             "parcel.json missing required object field: source_http_request".to_string(),
             Vec::new(),
+            None,
             None,
         ));
     }
@@ -541,6 +476,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
             ErrorKind::InvalidInput,
             "parcel.json missing required string field: request_identifier".to_string(),
             Vec::new(),
+            None,
             None,
         ));
     }
@@ -558,17 +494,25 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                 format!("Unknown data group label: {}", options.data_group),
                 Vec::new(),
                 None,
+                None,
             ));
         }
     };
     if group_cid == seed_cid || options.data_group.eq_ignore_ascii_case("Seed") {
-        return Ok(fail_done(ErrorKind::InvalidInput, "Data group label \"Seed\" is reserved".to_string(), Vec::new(), None));
+        return Ok(fail_done(
+            ErrorKind::InvalidInput,
+            "Data group label \"Seed\" is reserved".to_string(),
+            Vec::new(),
+            None,
+            None,
+        ));
     }
     let group_schema = schemas.get(&group_cid).map_err(|error| format!("Schema error: {error}"))?;
 
     // 5. Stage immutable Seed files in temp workspace BEFORE running the handler.
     let work = Work::new("package")?;
     let work_dir = work.0.clone();
+    *active_work = Some(work_dir.clone());
     let data = work_dir.join("data");
     std::fs::create_dir_all(&data)?;
     save_compact(&data.join("address.json"), &address)?;
@@ -592,7 +536,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     let mut written: HashSet<String> = HashSet::new();
     let mut entities: HashSet<String> = ["address", "parcel"].into_iter().map(str::to_string).collect();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
-    let mut output_files_count: usize = 0;
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
     let mut effective_timeout_ms = flag_timeout_ms;
@@ -647,7 +590,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                 Ok(json!(String::from_utf8_lossy(bytes)))
             }
             "writeJson" => {
-                if output_files_count >= MAX_OUTPUT_FILES {
+                if written.len() >= MAX_OUTPUT_FILES {
                     return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
                 }
                 let output_name = arguments.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -663,7 +606,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                     return Err("Host staging I/O error".to_string());
                 }
                 written.insert(output_name.clone());
-                output_files_count += 1;
                 output_total_bytes += serialized.len();
                 entities.insert(output_name);
                 Ok(Value::Null)
@@ -672,7 +614,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                 let Some(obj) = arguments[0].as_object() else {
                     return Err("writeRelationship requires an object argument".to_string());
                 };
-                if output_files_count >= MAX_OUTPUT_FILES {
+                if written.len() >= MAX_OUTPUT_FILES {
                     return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
                 }
                 let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -698,7 +640,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                     return Err("Host staging I/O error".to_string());
                 }
                 written.insert(output_name.clone());
-                output_files_count += 1;
                 output_total_bytes += serialized.len();
                 match relations.iter_mut().find(|(known, _)| *known == kind) {
                     Some((_, files)) => files.push(format!("{output_name}.json")),
@@ -735,8 +676,13 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                     let ms = guard.timeout_ms;
                     drop(guard);
                     let _ = std::fs::remove_dir_all(&cleanup_dir);
-                    let done =
-                        fail_done(ErrorKind::Timeout, format!("Handler timed out after {ms}ms"), Vec::new(), Some(&cleanup_dir));
+                    let done = fail_done(
+                        ErrorKind::Timeout,
+                        format!("Handler timed out after {ms}ms"),
+                        Vec::new(),
+                        None,
+                        Some(&cleanup_dir),
+                    );
                     let mut stdout = std::io::stdout().lock();
                     if json_output {
                         let _ = writeln!(stdout, "{}", done.json);
@@ -760,7 +706,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
         call_arg_cap: MAX_CALL_ARG_BYTES,
         watchdog: Some(watchdog_state.clone()),
     };
-    let ran = js::run_strict(&handler_source, PACKAGE_HANDLER, &sandbox, &mut bridge);
+    let ran = js::run_strict(&handler_source, transform::HANDLER, &sandbox, &mut bridge);
     {
         let (lock, cvar) = &*watchdog_state;
         let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -770,7 +716,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     let _ = watchdog_thread.join();
 
     if let Some(io_err) = host_io_error {
-        return Err(sanitize(&io_err, Some(&work_dir)).into());
+        return Err(io_err.into());
     }
     if let Err(failed) = ran {
         if failed.out_of_memory {
@@ -778,6 +724,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                 ErrorKind::Memory,
                 format!("JavaScript memory limit exceeded ({memory_limit} bytes)"),
                 Vec::new(),
+                None,
                 Some(&work_dir),
             ));
         }
@@ -786,6 +733,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
                 ErrorKind::Timeout,
                 format!("Handler timed out after {effective_timeout_ms}ms"),
                 Vec::new(),
+                None,
                 Some(&work_dir),
             ));
         }
@@ -795,7 +743,13 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
             .and_then(|err| err.trim().lines().next())
             .filter(|line| !line.is_empty())
             .unwrap_or("Handler execution failed");
-        return Ok(fail_done(ErrorKind::Script, reason.trim_start_matches("Error: ").to_string(), Vec::new(), Some(&work_dir)));
+        return Ok(fail_done(
+            ErrorKind::Script,
+            reason.trim_start_matches("Error: ").to_string(),
+            Vec::new(),
+            None,
+            Some(&work_dir),
+        ));
     }
 
     // 7. Enforce non-empty data group and build data-group root.
@@ -804,6 +758,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
             ErrorKind::EmptyGroup,
             format!("Handler emitted no relationships for data group \"{}\"", options.data_group),
             Vec::new(),
+            None,
             Some(&work_dir),
         ));
     }
@@ -812,24 +767,26 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     for (kind, files) in relations {
         let declared = &group_schema["properties"]["relationships"]["properties"][&kind];
         if !declared.is_object() {
-            root_findings.push(PackageFinding {
-                property_cid: seed_property_cid.clone(),
-                data_group_cid: group_cid.clone(),
-                file_path: format!("{group_cid}.json"),
-                error_path: format!("/relationships/{kind}"),
-                error_message: format!("Relationship type \"{kind}\" is not valid for {}", options.data_group),
+            root_findings.push(Row {
+                property: seed_property_cid.clone(),
+                group: group_cid.clone(),
+                file: format!("{group_cid}.json"),
+                path: format!("/relationships/{kind}"),
+                message: format!("Relationship type \"{kind}\" is not valid for {}", options.data_group),
+                value: String::new(),
             });
             continue;
         }
         let many = declared["type"] == "array"
             || declared["type"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "array"));
         if !many && files.len() > 1 {
-            root_findings.push(PackageFinding {
-                property_cid: seed_property_cid.clone(),
-                data_group_cid: group_cid.clone(),
-                file_path: format!("{group_cid}.json"),
-                error_path: format!("/relationships/{kind}"),
-                error_message: format!("Relationship type \"{kind}\" only allows one relationship"),
+            root_findings.push(Row {
+                property: seed_property_cid.clone(),
+                group: group_cid.clone(),
+                file: format!("{group_cid}.json"),
+                path: format!("/relationships/{kind}"),
+                message: format!("Relationship type \"{kind}\" only allows one relationship"),
+                value: String::new(),
             });
             continue;
         }
@@ -837,8 +794,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
         relationships.insert(kind, if many { Value::Array(links) } else { links[0].clone() });
     }
     if !root_findings.is_empty() {
-        let first = root_findings[0].error_message.clone();
-        return Ok(fail_done(ErrorKind::Validation, first, root_findings, Some(&work_dir)));
+        let first = root_findings[0].message.clone();
+        return Ok(fail_done(ErrorKind::Validation, first, root_findings, None, Some(&work_dir)));
     }
     save_compact(
         &data.join(format!("{group_cid}.json")),
@@ -853,7 +810,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
         for cid in [&seed_cid, &group_cid] {
             match &*lexicon.group(cid, cached) {
                 Group::Missing(reason) | Group::Broken(reason) => {
-                    return Err(sanitize(&format!("Schema error for {cid}: {reason}"), Some(&work_dir)).into());
+                    return Err(format!("Schema error for {cid}: {reason}").into());
                 }
                 Group::Invalid => {
                     return Err(format!("Schema CID {cid} is not a valid data group schema").into());
@@ -864,17 +821,15 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     }
 
     // 9. Validate property files against lexicon.
-    let opened =
-        Property::open(&data).map_err(|error| sanitize(&format!("Cannot open staged property: {error}"), Some(&work_dir)))?;
-    let checked = validate::property(&opened, &shared)
-        .map_err(|error| sanitize(&format!("Property validation error: {error}"), Some(&work_dir)))?;
+    let opened = Property::open(&data).map_err(|error| format!("Cannot open staged property: {error}"))?;
+    let checked = validate::property(&opened, &shared).map_err(|error| format!("Property validation error: {error}"))?;
     if !checked.rows.is_empty() {
         let count = checked.rows.len();
-        let findings = rows_to_findings(checked.rows, &seed_property_cid, &opened.name);
         return Ok(fail_done(
             ErrorKind::Validation,
             format!("Property failed validation with {count} finding(s)"),
-            findings,
+            checked.rows,
+            Some((&seed_property_cid, &opened.name)),
             Some(&work_dir),
         ));
     }
@@ -882,24 +837,26 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     // 10. Hash property with packed=true and enforce packed-only layout for non-Seed groups.
     let hashed = match hash::property(&opened, &shared, true) {
         Ok(hashed) => hashed,
-        Err(reason) => return Ok(fail_done(ErrorKind::Hash, reason, Vec::new(), Some(&work_dir))),
+        Err(reason) => return Ok(fail_done(ErrorKind::Hash, reason, Vec::new(), None, Some(&work_dir))),
     };
     if !hashed.errors.is_empty() {
-        let findings: Vec<PackageFinding> = hashed
+        let findings: Vec<Row> = hashed
             .errors
             .iter()
-            .map(|(file, reason)| PackageFinding {
-                property_cid: hashed.cid.clone(),
-                data_group_cid: String::new(),
-                file_path: file.clone(),
-                error_path: "hash".to_string(),
-                error_message: reason.clone(),
+            .map(|(file, reason)| Row {
+                property: hashed.cid.clone(),
+                group: String::new(),
+                file: file.clone(),
+                path: "hash".to_string(),
+                message: reason.clone(),
+                value: String::new(),
             })
             .collect();
         return Ok(fail_done(
             ErrorKind::Hash,
             format!("Hashing failed with {} error(s)", hashed.errors.len()),
             findings,
+            None,
             Some(&work_dir),
         ));
     }
@@ -908,6 +865,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
             ErrorKind::NotPacked,
             format!("Data group(s) could not be packed and stayed linked: {}", hashed.left.join(", ")),
             Vec::new(),
+            None,
             Some(&work_dir),
         ));
     }
@@ -923,8 +881,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     archive.add(&hashed)?;
     let (blocks, root_cid) = archive.close()?;
 
-    hash::zip(&staged_zip, &opened, &hashed)
-        .map_err(|error| sanitize(&format!("Failed writing hashed.zip: {error}"), Some(&work_dir)))?;
+    hash::zip(&staged_zip, &opened, &hashed).map_err(|error| format!("Failed writing hashed.zip: {error}"))?;
     {
         let mut csv = BufWriter::new(File::create(&staged_csv)?);
         writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
@@ -939,15 +896,15 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
     let car_summary = {
         let mut guard = shared.lock().expect("shared state");
         county::validate(&staged_car, &mut guard.schemas, &mut car_report, 1)
-            .map_err(|error| sanitize(&format!("CAR self-validation error: {error}"), Some(&work_dir)))?
+            .map_err(|error| format!("CAR self-validation error: {error}"))?
     };
     let car_errors: u64 = car_summary.errors.iter().sum();
     if car_errors > 0 {
-        let findings = rows_to_findings(car_report.into_rows(), &hashed.cid, &opened.name);
         return Ok(fail_done(
             ErrorKind::Validation,
             format!("Generated CAR failed self-validation with {car_errors} error(s)"),
-            findings,
+            car_report.into_rows(),
+            Some((&hashed.cid, &opened.name)),
             Some(&work_dir),
         ));
     }
@@ -993,5 +950,5 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas) -> Result<PackageDone
         hashed.packed,
         options.output_dir.display()
     );
-    Ok(PackageDone { json: doc, text, passed: true })
+    Ok(Done { json: doc, text, passed: true })
 }

@@ -429,51 +429,11 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
     Ok(ran)
 }
 
-/// Install the host functions and the Node built-ins; returns the host object.
-fn build<'js>(
-    ctx: &Ctx<'js>,
-    sandbox: &Sandbox,
-    out: &Rc<RefCell<Ran>>,
-    exit: &Rc<Cell<Option<i32>>>,
-    limit: &Rc<Cell<Instant>>,
-    bridge: &Rc<RefCell<Option<Bridge<'static>>>>,
-    start: &Start<'_>,
-) -> rquickjs::Result<Object<'js>> {
-    let host = Object::new(ctx.clone())?;
-    let entry = match start {
-        Start::Script(file) | Start::Call { file, .. } => file.to_string_lossy().into_owned(),
-    };
-    host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
-    host.set("entry", entry)?;
-    let begun = Instant::now();
+/// Host helpers shared verbatim between `build` (`transform`) and `build_strict` (`package`).
+fn install_common_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>, started: Instant) -> rquickjs::Result<()> {
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
-    host.set("now", Function::new(ctx.clone(), move || clock + begun.elapsed().as_secs_f64() * 1000.0)?)?;
+    host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
     host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
-    let streams = out.clone();
-    host.set(
-        "print",
-        Function::new(ctx.clone(), move |stream: i32, text: String| {
-            let mut out = streams.borrow_mut();
-            match stream {
-                1 => out.stdout.push_str(&text),
-                _ => out.stderr.push_str(&text),
-            }
-        })?,
-    )?;
-    let code = exit.clone();
-    host.set("exit", Function::new(ctx.clone(), move |status: i32| code.set(Some(status)))?)?;
-    // A script may shorten its own deadline, never extend it.
-    let stop = limit.clone();
-    host.set(
-        "limit",
-        Function::new(ctx.clone(), move |milliseconds: f64| {
-            if let Ok(delay) = Duration::try_from_secs_f64(milliseconds.max(0.0) / 1000.0) {
-                if let Some(target) = Instant::now().checked_add(delay) {
-                    stop.set(stop.get().min(target));
-                }
-            }
-        })?,
-    )?;
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
@@ -525,6 +485,51 @@ fn build<'js>(
                 "queryText": text,
             });
             Some(parts.to_string())
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Install the host functions and the Node built-ins; returns the host object.
+fn build<'js>(
+    ctx: &Ctx<'js>,
+    sandbox: &Sandbox,
+    out: &Rc<RefCell<Ran>>,
+    exit: &Rc<Cell<Option<i32>>>,
+    limit: &Rc<Cell<Instant>>,
+    bridge: &Rc<RefCell<Option<Bridge<'static>>>>,
+    start: &Start<'_>,
+) -> rquickjs::Result<Object<'js>> {
+    let host = Object::new(ctx.clone())?;
+    let entry = match start {
+        Start::Script(file) | Start::Call { file, .. } => file.to_string_lossy().into_owned(),
+    };
+    host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
+    host.set("entry", entry)?;
+    install_common_host(ctx, &host, Instant::now())?;
+    let streams = out.clone();
+    host.set(
+        "print",
+        Function::new(ctx.clone(), move |stream: i32, text: String| {
+            let mut out = streams.borrow_mut();
+            match stream {
+                1 => out.stdout.push_str(&text),
+                _ => out.stderr.push_str(&text),
+            }
+        })?,
+    )?;
+    let code = exit.clone();
+    host.set("exit", Function::new(ctx.clone(), move |status: i32| code.set(Some(status)))?)?;
+    // A script may shorten its own deadline, never extend it.
+    let stop = limit.clone();
+    host.set(
+        "limit",
+        Function::new(ctx.clone(), move |milliseconds: f64| {
+            if let Ok(delay) = Duration::try_from_secs_f64(milliseconds.max(0.0) / 1000.0) {
+                if let Some(target) = Instant::now().checked_add(delay) {
+                    stop.set(stop.get().min(target));
+                }
+            }
         })?,
     )?;
     // `http.get` and `https.get`: one blocking exchange, within the script's deadline.
@@ -679,8 +684,10 @@ fn accounted(usable: usize) -> usize {
 }
 
 /// Rust global allocator wrapper that enforces a hard byte ceiling for QuickJS
-/// (since `JS_SetMemoryLimit` is a no-op under `rquickjs`'s `rust-alloc` feature)
 /// and records OOM in a Rust flag that JavaScript `try/catch` cannot hide.
+/// (We deliberately do not also call `runtime.set_memory_limit`, because QuickJS's
+/// own `malloc_limit` check rejects oversized allocations before reaching this
+/// allocator, which would bypass the Rust OOM flag.)
 struct CappedAllocator {
     limit: usize,
     used: usize,
@@ -903,9 +910,7 @@ fn build_strict<'js>(
     host.set("strict", true)?;
     host.set("cwd", "/sandbox")?;
     host.set("entry", "handler.js")?;
-    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
-    host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
-    host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
+    install_common_host(ctx, &host, started)?;
     let streams = out.clone();
     let cap = sandbox.output_cap;
     host.set(
@@ -946,58 +951,6 @@ fn build_strict<'js>(
                     }
                 }
             }
-        })?,
-    )?;
-    host.set(
-        "sha256",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
-            let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes));
-            TypedArray::<u8>::new_copy(ctx, digest.as_slice())
-        })?,
-    )?;
-    host.set(
-        "compile",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, body: String, file: String| -> rquickjs::Result<Function<'js>> {
-            let mut options = EvalOptions::default();
-            options.strict = false;
-            options.filename = Some(file);
-            ctx.eval_with_options(body, options)
-        })?,
-    )?;
-    host.set(
-        "utf8Encode",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
-    )?;
-    host.set(
-        "utf8Decode",
-        Function::new(ctx.clone(), |bytes: TypedArray<'js, u8>| String::from_utf8_lossy(bytes_of(&bytes)).into_owned())?,
-    )?;
-    host.set(
-        "url",
-        Function::new(ctx.clone(), |text: String, base: Option<String>| -> Option<String> {
-            let base = match base {
-                Some(base) => Some(url::Url::parse(&base).ok()?),
-                None => None,
-            };
-            let url = url::Url::options().base_url(base.as_ref()).parse(&text).ok()?;
-            let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-            let text = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(&query).finish();
-            let parts = serde_json::json!({
-                "href": url::quirks::href(&url),
-                "origin": url::quirks::origin(&url),
-                "protocol": url::quirks::protocol(&url),
-                "username": url::quirks::username(&url),
-                "password": url::quirks::password(&url),
-                "host": url::quirks::host(&url),
-                "hostname": url::quirks::hostname(&url),
-                "port": url::quirks::port(&url),
-                "pathname": url::quirks::pathname(&url),
-                "search": url::quirks::search(&url),
-                "hash": url::quirks::hash(&url),
-                "query": query,
-                "queryText": text,
-            });
-            Some(parts.to_string())
         })?,
     )?;
     let offered = bridge.clone();
@@ -1105,6 +1058,7 @@ fn compiles_as_global(ctx: &Ctx<'_>, code: &str) -> bool {
     // `JS_EVAL_FLAG_COMPILE_ONLY` compiles bytecode without executing any user statements.
     let val =
         unsafe { rquickjs::qjs::JS_Eval(ctx.as_raw().as_ptr(), c_code.as_ptr(), code.len() as _, filename.as_ptr(), flags) };
+    // SAFETY: `val` is the JSValue just returned by `JS_Eval` above.
     let is_exc = unsafe { rquickjs::qjs::JS_IsException(val) };
     if is_exc {
         let _ = ctx.catch();
@@ -1180,6 +1134,14 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
         }
     };
     let oom_failed = || failed(-1, false, true, format!("JavaScript memory limit exceeded ({} bytes)", sandbox.memory_limit));
+    let timed_out = || failed(-1, true, false, format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()));
+    let check_exit = |code: i32| -> Result<(), Failed> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(failed(code, false, false, format!("Handler exited with code {code}")))
+        }
+    };
     let broken = |error: rquickjs::Error| {
         if oom.load(Ordering::Relaxed) {
             return oom_failed();
@@ -1257,12 +1219,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 return oom_failed();
             }
             if Instant::now() >= limit.get() {
-                return failed(
-                    -1,
-                    true,
-                    false,
-                    format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
-                );
+                return timed_out();
             }
             match exit.get() {
                 Some(code) => failed(code, false, false, format!("Handler exited with code {code}")),
@@ -1284,30 +1241,17 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                             return Err(oom_failed());
                         }
                         if Instant::now() >= limit.get() {
-                            return Err(failed(
-                                -1,
-                                true,
-                                false,
-                                format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
-                            ));
+                            return Err(timed_out());
                         }
                         if let Some(code) = exit.get() {
-                            return if code == 0 {
-                                Ok(())
-                            } else {
-                                Err(failed(code, false, false, format!("Handler exited with code {code}")))
-                            };
+                            return check_exit(code);
                         }
                     }
                     if oom.load(Ordering::Relaxed) {
                         return Err(oom_failed());
                     }
                     if let Some(code) = exit.get() {
-                        return if code == 0 {
-                            Ok(())
-                        } else {
-                            Err(failed(code, false, false, format!("Handler exited with code {code}")))
-                        };
+                        return check_exit(code);
                     }
                     if stop_on_settled && !matches!(promise.state(), PromiseState::Pending) {
                         return Ok(());
@@ -1320,12 +1264,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                         return Err(oom_failed());
                     }
                     if Instant::now() >= limit.get() {
-                        return Err(failed(
-                            -1,
-                            true,
-                            false,
-                            format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
-                        ));
+                        return Err(timed_out());
                     }
                     if stop_on_settled && !matches!(promise.state(), PromiseState::Pending) {
                         return Ok(());
@@ -1353,12 +1292,7 @@ pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Br
                 return Err(oom_failed());
             }
             if Instant::now() >= limit.get() {
-                return Err(failed(
-                    -1,
-                    true,
-                    false,
-                    format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
-                ));
+                return Err(timed_out());
             }
             let loaded: Value = if is_cjs_body {
                 let run_cjs: Function = host.get("runCjsSource").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;

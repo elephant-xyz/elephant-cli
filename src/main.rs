@@ -176,11 +176,11 @@ struct Package {
     /// Directory receiving property.car, hashed.zip, and hash-results.csv on success
     #[arg(long, value_name = "DIR")]
     output_dir: PathBuf,
-    /// Hard JavaScript heap memory limit in bytes (minimum 1 MiB) [default: 268435456]
-    #[arg(long, value_name = "BYTES")]
-    memory_limit_bytes: Option<u64>,
+    /// Hard JavaScript heap memory limit in bytes (minimum 1 MiB)
+    #[arg(long, value_name = "BYTES", default_value_t = package::DEFAULT_MEMORY_LIMIT_BYTES as u64, value_parser = clap::value_parser!(u64).range(1_048_576..))]
+    memory_limit_bytes: u64,
     /// Hard JavaScript execution time ceiling in milliseconds (1..=600000)
-    #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS)]
+    #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=600_000))]
     timeout_ms: u64,
 }
 
@@ -720,8 +720,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         timeout_ms: args.timeout_ms,
         json_output: cli.json,
     };
-    let done = package::run(&options, &mut schemas)?;
-    Ok(Done { json: done.json, text: done.text, passed: done.passed })
+    package::run(&options, &mut schemas)
 }
 
 fn run(cli: &Cli) -> Result<Done, Fail> {
@@ -772,52 +771,22 @@ fn say(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
-fn is_package_subcommand() -> bool {
-    let mut skip_value = false;
-    for arg in std::env::args_os().skip(1) {
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        if arg == "--schema-cache" {
-            skip_value = true;
-            continue;
-        }
-        if arg.to_string_lossy().starts_with('-') {
-            continue;
-        }
-        return arg == "package";
-    }
-    false
-}
-
 fn main() -> ExitCode {
     let json_flag = std::env::args_os().any(|arg| arg == "--json");
-    let is_package = is_package_subcommand();
-    let emit_arg_error = |error: &clap::Error| {
-        let message = error.render().to_string();
-        eprint!("{message}");
-        let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
-        let concise = if is_package { package::sanitize_error(raw) } else { raw.to_string() };
-        say(&format!("{}\n", json!({ "error": concise })));
-    };
     let matches = match Cli::command().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
             if json_flag && error.exit_code() != 0 {
-                emit_arg_error(&error);
+                let message = error.render().to_string();
+                eprint!("{message}");
+                let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
+                say(&format!("{}\n", json!({ "error": package::sanitize_error(raw) })));
                 return ExitCode::from(2);
             }
             error.exit();
         }
     };
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| {
-        if json_flag && error.exit_code() != 0 {
-            emit_arg_error(&error);
-            std::process::exit(2);
-        }
-        error.exit();
-    });
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     match stray(&cli, &matches).map_or_else(|| run(&cli), |reason| Err(reason.into())) {
         Ok(done) => {
             match (piped(&cli), cli.json) {
@@ -828,14 +797,9 @@ fn main() -> ExitCode {
             ExitCode::from(u8::from(!done.passed))
         }
         Err(error) => {
-            let text = if matches!(cli.command, Command::Package(_)) {
-                package::sanitize_error(&error.to_string())
-            } else {
-                error.to_string()
-            };
-            eprintln!("error: {text}");
+            eprintln!("error: {error}");
             if cli.json {
-                say(&format!("{}\n", json!({ "error": text })));
+                say(&format!("{}\n", json!({ "error": error.to_string() })));
             }
             ExitCode::from(2)
         }
