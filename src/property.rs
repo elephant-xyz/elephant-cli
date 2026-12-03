@@ -191,3 +191,190 @@ pub fn load(file: &Path) -> Result<Value, Fail> {
     let bytes = std::fs::read(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
     Ok(serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", file.display()))?)
 }
+
+pub const MAX_INPUT_ENTRIES: usize = 256;
+pub const MAX_INPUT_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_INPUT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Validate a relative entry path: rejects NUL bytes, backslashes/drive prefixes,
+/// absolute paths, and `..` traversal segments; returns normalized `/`-separated path.
+pub(crate) fn validate_entry_path(raw_bytes: &[u8]) -> Result<String, String> {
+    if raw_bytes.contains(&0) {
+        return Err("Input contains a path with a NUL byte".to_string());
+    }
+    let raw = std::str::from_utf8(raw_bytes).map_err(|_| "Input contains a non-UTF-8 entry path".to_string())?;
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!("Input contains an absolute path: {raw}"));
+    }
+    // Reject Windows drive prefixes such as `C:...`.
+    if raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes()[0].is_ascii_alphabetic() {
+        return Err(format!("Input contains a drive-prefixed path: {raw}"));
+    }
+    let mut parts = Vec::new();
+    for segment in raw.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(format!("Input contains path traversal: {raw}"));
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Err(format!("Input contains an empty entry path: {raw}"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Read up to `limit` bytes from `reader`; fails if the stream produces more than `limit` bytes.
+fn read_bounded(reader: &mut dyn Read, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut limited = reader.take(limit.saturating_add(1));
+    limited.read_to_end(&mut out).map_err(|error| format!("Failed reading {label}: {error}"))?;
+    if (out.len() as u64) > limit {
+        return Err(format!("{label} exceeds maximum allowed size ({limit} bytes)"));
+    }
+    Ok(out)
+}
+
+/// Safely read a prepared input ZIP into memory with strict entry-count, size, path, and symlink checks.
+/// Outer `Err` means the file could not be opened on disk (I/O error);
+/// inner `Err` means the ZIP content is corrupt or violates safety constraints (`invalid_input`).
+pub fn read_input_zip(file: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, String>, Fail> {
+    let meta = std::fs::symlink_metadata(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(Err("Input ZIP must not be a symbolic link".to_string()));
+    }
+    if !meta.is_file() {
+        return Ok(Err("Input ZIP path is not a regular file".to_string()));
+    }
+    let opened = std::fs::File::open(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    let mut archive = match zip::ZipArchive::new(opened) {
+        Ok(archive) => archive,
+        Err(error) => return Ok(Err(format!("Invalid ZIP archive: {error}"))),
+    };
+    if archive.len() > MAX_INPUT_ENTRIES {
+        return Ok(Err(format!("ZIP archive exceeds maximum entry count ({MAX_INPUT_ENTRIES})")));
+    }
+    let mut files = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+    for at in 0..archive.len() {
+        let mut entry = match archive.by_index(at) {
+            Ok(entry) => entry,
+            Err(error) => return Ok(Err(format!("Corrupt ZIP entry: {error}"))),
+        };
+        let raw_name = entry.name_raw().to_vec();
+        // Reject symlinks and Unix special files (FIFOs, devices, sockets).
+        if entry.is_symlink() {
+            return Ok(Err("ZIP archive contains a symbolic link".to_string()));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let file_type = mode & 0o170000;
+            if file_type == 0o120000 {
+                return Ok(Err("ZIP archive contains a symbolic link".to_string()));
+            }
+            if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
+                return Ok(Err("ZIP archive contains a special file".to_string()));
+            }
+        }
+        let normalized = match validate_entry_path(&raw_name) {
+            Ok(name) => name,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if entry.enclosed_name().is_none() {
+            return Ok(Err(format!("ZIP entry path is unsafe: {normalized}")));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > MAX_INPUT_ENTRY_BYTES {
+            return Ok(Err(format!("ZIP entry {normalized} exceeds maximum entry size ({MAX_INPUT_ENTRY_BYTES} bytes)")));
+        }
+        let remaining = MAX_INPUT_TOTAL_BYTES.saturating_sub(total_bytes);
+        let cap = MAX_INPUT_ENTRY_BYTES.min(remaining);
+        let bytes = match read_bounded(&mut entry, cap, &format!("ZIP entry {normalized}")) {
+            Ok(bytes) => bytes,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_INPUT_TOTAL_BYTES {
+            return Ok(Err(format!("ZIP archive exceeds maximum total decompressed size ({MAX_INPUT_TOTAL_BYTES} bytes)")));
+        }
+        if files.insert(normalized.clone(), bytes).is_some() {
+            return Ok(Err(format!("ZIP archive contains duplicate entry: {normalized}")));
+        }
+    }
+    Ok(Ok(files))
+}
+
+/// Safely read a prepared input directory into memory with strict entry-count, size, path, and symlink checks.
+/// Outer `Err` means the directory could not be opened on disk (I/O error);
+/// inner `Err` means the directory violates safety constraints (`invalid_input`).
+pub fn read_input_dir(dir: &Path) -> Result<Result<BTreeMap<String, Vec<u8>>, String>, Fail> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(Err("Input directory must not be a symbolic link".to_string()));
+    }
+    if !meta.is_dir() {
+        return Ok(Err("Input directory path is not a directory".to_string()));
+    }
+    let mut files = BTreeMap::new();
+    let mut entries_seen: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((current, prefix)) = stack.pop() {
+        let mut children: Vec<_> = std::fs::read_dir(&current)
+            .map_err(|error| format!("cannot read {}: {error}", current.display()))?
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("cannot read {}: {error}", current.display()))?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            entries_seen += 1;
+            if entries_seen > MAX_INPUT_ENTRIES {
+                return Ok(Err(format!("Input directory exceeds maximum entry count ({MAX_INPUT_ENTRIES})")));
+            }
+            let file_type = child.file_type().map_err(|error| format!("cannot inspect entry: {error}"))?;
+            if file_type.is_symlink() {
+                return Ok(Err("Input directory contains a symbolic link".to_string()));
+            }
+            let name_os = child.file_name();
+            let Some(name_str) = name_os.to_str() else {
+                return Ok(Err("Input directory contains a non-UTF-8 entry name".to_string()));
+            };
+            let rel = if prefix.is_empty() { name_str.to_string() } else { format!("{prefix}/{name_str}") };
+            let normalized = match validate_entry_path(rel.as_bytes()) {
+                Ok(name) => name,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if file_type.is_dir() {
+                stack.push((child.path(), normalized));
+                continue;
+            }
+            if !file_type.is_file() {
+                return Ok(Err("Input directory contains a special file".to_string()));
+            }
+            let child_meta = std::fs::symlink_metadata(child.path())
+                .map_err(|error| format!("cannot inspect {}: {error}", child.path().display()))?;
+            if child_meta.file_type().is_symlink() {
+                return Ok(Err("Input directory contains a symbolic link".to_string()));
+            }
+            if child_meta.len() > MAX_INPUT_ENTRY_BYTES {
+                return Ok(Err(format!("Input file {normalized} exceeds maximum entry size ({MAX_INPUT_ENTRY_BYTES} bytes)")));
+            }
+            let remaining = MAX_INPUT_TOTAL_BYTES.saturating_sub(total_bytes);
+            let cap = MAX_INPUT_ENTRY_BYTES.min(remaining);
+            let mut opened =
+                std::fs::File::open(child.path()).map_err(|error| format!("cannot read {}: {error}", child.path().display()))?;
+            let bytes = match read_bounded(&mut opened, cap, &format!("Input file {normalized}")) {
+                Ok(bytes) => bytes,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > MAX_INPUT_TOTAL_BYTES {
+                return Ok(Err(format!("Input directory exceeds maximum total size ({MAX_INPUT_TOTAL_BYTES} bytes)")));
+            }
+            files.insert(normalized, bytes);
+        }
+    }
+    Ok(Ok(files))
+}

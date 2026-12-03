@@ -19,6 +19,7 @@ pub struct Row {
 
 pub struct Report {
     out: BufWriter<Box<dyn Write>>,
+    captured: Option<Vec<Row>>,
     pub rows: u64,
 }
 
@@ -70,11 +71,24 @@ impl Report {
         };
         let mut out = BufWriter::new(out);
         writeln!(out, "property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp")?;
-        Ok(Report { out, rows: 0 })
+        Ok(Report { out, captured: None, rows: 0 })
+    }
+
+    /// Collect findings in memory without writing a CSV file.
+    pub fn collect() -> Report {
+        Report { out: BufWriter::new(Box::new(std::io::sink())), captured: Some(Vec::new()), rows: 0 }
+    }
+
+    pub fn into_rows(self) -> Vec<Row> {
+        self.captured.unwrap_or_default()
     }
 
     pub fn write(&mut self, row: &Row) -> Result<(), Fail> {
         self.rows += 1;
+        if let Some(captured) = self.captured.as_mut() {
+            captured.push(row.clone());
+            return Ok(());
+        }
         let line = format!(
             "{},{},{},{},{},{},{}",
             row.property,

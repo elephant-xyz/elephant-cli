@@ -1,0 +1,877 @@
+//! `elephant-cli package`: single-process strict-sandbox transform -> validate -> packed hash -> CAR verify.
+
+mod support;
+
+use serde_json::{json, Value};
+use std::io::Write;
+use support::http::{self, Reply};
+use support::{entries, pack, zip_of, Scratch};
+
+const CHEERIO_COUNTY_HANDLER: &str = r#"
+import * as cheerio from 'cheerio';
+import { createHash } from 'node:crypto';
+
+export const config = { timeoutMs: 30000 };
+
+const types = { 'Single Family': 'SingleFamily' };
+
+export async function handler({ input, readCapture, writeJson, writeRelationship, logger }) {
+  const html = await readCapture('property-detail');
+  console.log('STDOUT_POLLUTION_MUST_NOT_LEAK');
+  console.error('STDERR_POLLUTION_MUST_NOT_LEAK');
+  logger.info(`capture sha256 ${createHash('sha256').update(html).digest('hex')}`);
+
+  const $ = cheerio.load(html);
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: $('#legal').text().trim(),
+    property_type: types[$('#use').text().trim()],
+  });
+  await writeRelationship({
+    type: 'property_has_address',
+    name: 'relationship_property_address',
+    from: 'property',
+    to: 'address',
+  });
+}
+"#;
+
+#[test]
+fn packages_input_zip_and_input_dir_deterministically_with_cheerio() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+    scratch.copy("transform/v2/input", "prepared-dir");
+    std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+
+    // Independent expected Seed property_cid computed by running `hash` on just the Seed files.
+    let seed_dir = scratch.path("seed-only");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::copy(scratch.path("prepared-dir/address.json"), seed_dir.join("address.json")).unwrap();
+    std::fs::copy(scratch.path("prepared-dir/parcel.json"), seed_dir.join("parcel.json")).unwrap();
+    std::fs::write(seed_dir.join("address_has_parcel.json"), r#"{"from":{"/":"./address.json"},"to":{"/":"./parcel.json"}}"#)
+        .unwrap();
+    std::fs::write(
+        seed_dir.join("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu.json"),
+        r#"{"label":"Seed","relationships":{"address_has_parcel":{"/":"./address_has_parcel.json"}}}"#,
+    )
+    .unwrap();
+    let seed_hash =
+        scratch.run(&["--json", "hash", "seed-only", "--output-zip", "seed-hashed.zip", "--output-csv", "seed-hash.csv"]);
+    assert_eq!(seed_hash.code, 0, "{}", seed_hash.stderr);
+    let expected_property_cid = seed_hash.json()["property_cid"].as_str().unwrap().to_string();
+
+    // Run 1: --input-zip
+    let run_zip = scratch.run(&[
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-zip",
+        "--json",
+    ]);
+    assert_eq!(run_zip.code, 0, "stderr: {}\nstdout: {}", run_zip.stderr, run_zip.stdout);
+    assert!(!run_zip.stdout.contains("STDOUT_POLLUTION_MUST_NOT_LEAK"));
+    assert!(!run_zip.stdout.contains("STDERR_POLLUTION_MUST_NOT_LEAK"));
+
+    let doc: Value = run_zip.json();
+    assert_eq!(doc["schema_version"], json!(1));
+    assert_eq!(doc["ok"], json!(true));
+    assert_eq!(doc["layout"], json!("packed"));
+    assert_eq!(doc["property_cid"], json!(expected_property_cid));
+    assert!(doc["root_cid"].as_str().unwrap().starts_with("baguqeera"));
+    assert_eq!(doc["counts"]["data_groups"], json!(2));
+    assert_eq!(doc["counts"]["packed"], json!(1));
+    assert_eq!(doc["counts"]["linked"], json!(1));
+    assert!(doc["counts"]["blocks"].as_u64().unwrap() >= 4);
+    assert_eq!(doc["files"], json!({ "car": "property.car", "hashed_zip": "hashed.zip", "hash_csv": "hash-results.csv" }));
+    let groups = doc["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["data_group_cid"], json!("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu"));
+    assert_eq!(groups[0]["data_cid"], json!(expected_property_cid));
+    assert_eq!(groups[1]["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+
+    // Exactly three files written in --output-dir
+    let mut out_files: Vec<String> = std::fs::read_dir(scratch.path("out-zip"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    out_files.sort();
+    assert_eq!(out_files, vec!["hash-results.csv", "hashed.zip", "property.car"]);
+
+    // Verify CAR passes `elephant-cli validate`
+    let validated = scratch.run(&["--json", "validate", "out-zip/property.car", "--output-csv", "car-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("car-errors.csv"));
+    assert_eq!(validated.json()["valid"], json!(true));
+    assert_eq!(validated.json()["blocks"], doc["counts"]["blocks"]);
+
+    // Verify hashed.zip has sorted entries and fixed 1980-01-01T00:00:00Z mtime
+    {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(scratch.path("out-zip/hashed.zip")).unwrap()).unwrap();
+        let mut names = Vec::new();
+        for at in 0..archive.len() {
+            let entry = archive.by_index(at).unwrap();
+            names.push(entry.name().unwrap().to_string());
+            let dt = entry.last_modified().unwrap();
+            assert_eq!((dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second()), (1980, 1, 1, 0, 0, 0));
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert!(!entries(&scratch.path("out-zip/hashed.zip")).is_empty());
+    }
+
+    // Run 2: --input-dir -> byte-identical outputs and JSON
+    let run_dir = scratch.run(&[
+        "package",
+        "--input-dir",
+        "prepared-dir",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-dir",
+        "--json",
+    ]);
+    assert_eq!(run_dir.code, 0, "stderr: {}\nstdout: {}", run_dir.stderr, run_dir.stdout);
+    assert_eq!(run_dir.json(), doc);
+    for file in ["property.car", "hashed.zip", "hash-results.csv"] {
+        assert_eq!(
+            std::fs::read(scratch.path(&format!("out-zip/{file}"))).unwrap(),
+            std::fs::read(scratch.path(&format!("out-dir/{file}"))).unwrap(),
+            "{file} differed between --input-zip and --input-dir"
+        );
+    }
+}
+
+/// Helper to run `package` against the standard v2 input ZIP with custom handler source and extra flags.
+fn run_package(scratch: &Scratch, handler_source: &str, extra_args: &[&str], env: &[(&str, &str)]) -> support::Ran {
+    scratch.lexicon();
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+    std::fs::write(scratch.path("handler.js"), handler_source).unwrap();
+    let mut args = vec![
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out",
+        "--json",
+    ];
+    args.extend(extra_args);
+    scratch.run_with(&args, env)
+}
+
+#[test]
+fn hides_host_global_and_blocks_fs_http_fetch_and_file_imports() {
+    // 1. Verify globalThis.__host and fetch are completely absent inside the handler.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  if (typeof globalThis.__host !== 'undefined') throw new Error('__host leaked');
+  if ('__host' in globalThis) throw new Error('__host key present');
+  if (Object.getOwnPropertyNames(globalThis).includes('__host')) throw new Error('__host own prop');
+  if (typeof globalThis.fetch !== 'undefined') throw new Error('fetch leaked');
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 0, "stderr: {}\nstdout: {}", ran.stderr, ran.stdout);
+        assert_eq!(ran.json()["ok"], json!(true));
+    }
+
+    // 2. Every disallowed module (ESM static, ESM dynamic, CJS require, relative/absolute files) is blocked.
+    let cases = [
+        ("esm fs", "import fs from 'fs'; export async function handler() { fs.readFileSync('/etc/hostname'); }"),
+        ("esm node:fs", "import fs from 'node:fs'; export async function handler() { fs.readFileSync('/etc/hostname'); }"),
+        (
+            "esm fs/promises",
+            "import fsp from 'fs/promises'; export async function handler() { await fsp.readFile('/etc/hostname'); }",
+        ),
+        ("esm http", "import http from 'http'; export async function handler() { http.get('http://127.0.0.1:1'); }"),
+        ("esm https", "import https from 'node:https'; export async function handler() { https.get('https://example.com'); }"),
+        ("esm vm", "import vm from 'vm'; export async function handler() { vm.runInNewContext('1+1'); }"),
+        ("esm relative", "import './other.js'; export async function handler() {}"),
+        ("esm absolute", "import '/etc/hostname'; export async function handler() {}"),
+        ("dynamic import fs", "export async function handler() { await import('node:fs'); }"),
+        ("dynamic import relative", "export async function handler() { await import('./other.js'); }"),
+        ("cjs require fs", "module.exports = { async handler() { require('fs').readFileSync('/etc/hostname'); } };"),
+        ("cjs require node:fs", "module.exports = { async handler() { require('node:fs'); } };"),
+        ("cjs require http", "module.exports = { async handler() { require('http'); } };"),
+        ("cjs require https", "module.exports = { async handler() { require('https'); } };"),
+        ("cjs require vm", "module.exports = { async handler() { require('vm'); } };"),
+        ("cjs require relative", "module.exports = { async handler() { require('./other.js'); } };"),
+        ("cjs require absolute", "module.exports = { async handler() { require('/etc/hostname'); } };"),
+    ];
+    for (label, source) in cases {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path("other.js"), "export const x = 1;").unwrap();
+        let ran = run_package(&scratch, source, &[], &[]);
+        assert_eq!(ran.code, 1, "{label}: stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1), "{label}");
+        assert_eq!(doc["ok"], json!(false), "{label}");
+        assert_eq!(doc["error_kind"], json!("script"), "{label}: {doc}");
+        assert!(!scratch.path("out").exists(), "{label}: output dir must not be created on failure");
+    }
+
+    // 3. Network stays unconditionally blocked EVEN when schemas are online (ELEPHANT_OFFLINE=0).
+    let server = http::serve(|_| Reply { status: 200, headers: vec![], body: b"secret".to_vec() });
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    let manifest = scratch.path("schemas/manifest.json");
+    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", manifest.to_str().unwrap())];
+    let ran = run_package(
+        &scratch,
+        &format!("module.exports = {{ async handler() {{ require('http').get('{}/leak'); }} }};", server.url),
+        &[],
+        &online,
+    );
+    assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    assert_eq!(ran.json()["error_kind"], json!("script"));
+    assert!(server.requests().is_empty(), "sandbox must never reach network: {:?}", server.requests());
+}
+
+#[test]
+fn enforces_timeouts_before_module_load_and_clamps_config_timeout_ms() {
+    // 1. Top-level infinite loop in ESM module before handler export even finishes loading.
+    {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran = run_package(
+            &scratch,
+            "export const config = { timeoutMs: 30000 };\nfor (;;) {}\nexport async function handler() {}\n",
+            &["--timeout-ms", "200"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"));
+        assert!(started.elapsed().as_secs() < 5, "elapsed {:?}", started.elapsed());
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 2. Top-level infinite loop in CommonJS module.
+    {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran =
+            run_package(&scratch, "while (true) {}\nmodule.exports = { async handler() {} };\n", &["--timeout-ms", "200"], &[]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"));
+        assert!(started.elapsed().as_secs() < 5, "elapsed {:?}", started.elapsed());
+    }
+
+    // 3. Handler infinite loop with config.timeoutMs > --timeout-ms -> clamped to --timeout-ms.
+    {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran = run_package(
+            &scratch,
+            "export const config = { timeoutMs: 60000 };\nexport async function handler() { for (;;) {} }\n",
+            &["--timeout-ms", "250"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"));
+        assert!(started.elapsed().as_secs() < 5, "elapsed {:?}", started.elapsed());
+    }
+
+    // 4. Handler infinite loop with config.timeoutMs < --timeout-ms -> clamped down to config.timeoutMs.
+    {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran = run_package(
+            &scratch,
+            "export const config = { timeoutMs: 150 };\nexport async function handler() { for (;;) {} }\n",
+            &["--timeout-ms", "5000"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"));
+        assert!(started.elapsed().as_secs() < 3, "elapsed {:?}", started.elapsed());
+    }
+
+    // 5. Async setTimeout exceeding --timeout-ms -> timed out without waiting for the timer.
+    {
+        let scratch = Scratch::new();
+        let started = std::time::Instant::now();
+        let ran = run_package(
+            &scratch,
+            "export async function handler() { await new Promise((resolve) => setTimeout(resolve, 30000)); }\n",
+            &["--timeout-ms", "200"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("timeout"));
+        assert!(started.elapsed().as_secs() < 5, "elapsed {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn enforces_memory_limit_even_inside_try_catch_and_bounds_console_and_write_json_floods() {
+    // 1. Direct allocation loop hits --memory-limit-bytes under rust-alloc -> error_kind: "memory".
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler() {
+  const chunks = [];
+  for (let i = 0; i < 1000; i++) {
+    chunks.push('x'.repeat(256 * 1024));
+  }
+}
+"#,
+            &["--memory-limit-bytes", "16777216"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("memory"), "stdout={}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 2. Allocation loop wrapped in try/catch that swallows OOM and tries to emit valid output ->
+    // STILL reports error_kind: "memory" via the Rust OOM flag, and writes no output files!
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  try {
+    const chunks = [];
+    for (let i = 0; i < 1000; i++) {
+      chunks.push('x'.repeat(256 * 1024));
+    }
+  } catch (_ignored) {
+    // Attempt to swallow OOM and return cleanly
+  }
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &["--memory-limit-bytes", "16777216"],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("memory"), "stdout={}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 3. console.log flood (several MiB) stays bounded in Rust and never pollutes CLI stdout.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  const line = 'L'.repeat(4096);
+  for (let i = 0; i < 1000; i++) {
+    console.log(line);
+    console.error(line);
+  }
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &["--memory-limit-bytes", "33554432"],
+            &[],
+        );
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+        assert!(!ran.stdout.contains("LLLLLLLL"));
+    }
+
+    // 4. writeJson file-count flood is bounded and rejected cleanly.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ writeJson }) {
+  for (let i = 0; i < 600; i++) {
+    await writeJson(`item_${i}`, { value: i });
+  }
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("script"), "stdout={}", ran.stdout);
+        assert!(ran.json()["message"].as_str().unwrap().contains("file count limit"), "{}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 5. writeJson total-bytes flood is bounded and rejected cleanly.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ writeJson }) {
+  const payload = 'A'.repeat(1024 * 1024);
+  for (let i = 0; i < 25; i++) {
+    await writeJson(`blob_${i}`, { payload });
+  }
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("script"), "stdout={}", ran.stdout);
+        assert!(ran.json()["message"].as_str().unwrap().contains("size limit"), "{}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+}
+
+#[test]
+fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
+    let run_zip_case = |label: &str, build_zip: &dyn Fn(&std::path::Path)| {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        build_zip(&scratch.path("bad.zip"));
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "bad.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 1, "{label}: stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1), "{label}");
+        assert_eq!(doc["ok"], json!(false), "{label}");
+        assert_eq!(doc["error_kind"], json!("invalid_input"), "{label}: {doc}");
+        assert!(!doc["message"].as_str().unwrap().contains("/tmp/"), "{label}: {doc}");
+        assert!(!scratch.path("out").exists(), "{label}: output dir must not exist");
+    };
+
+    // 1. Corrupt ZIP
+    run_zip_case("corrupt zip", &|path| {
+        std::fs::write(path, b"not a zip file at all").unwrap();
+    });
+
+    // 2. ZIP bomb: highly compressed >64 MiB payload (just ~65 KiB compressed)
+    run_zip_case("zip bomb", &|path| {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("bomb.bin", opts).unwrap();
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..66 {
+            writer.write_all(&zeros).unwrap();
+        }
+        writer.finish().unwrap();
+    });
+
+    // 3. Entry-count bomb (>256 entries)
+    run_zip_case("entry count bomb", &|path| {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for i in 0..260 {
+            writer.start_file(format!("f_{i}.txt"), opts).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+    });
+
+    // 4. Zip Slip traversal (`../evil.txt`)
+    run_zip_case("zip slip", &|path| {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        writer.start_file("../evil.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"pwned").unwrap();
+        writer.finish().unwrap();
+    });
+
+    // 5. Absolute path (`/etc/passwd`)
+    run_zip_case("absolute path", &|path| {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        writer.start_file("/etc/passwd", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"root").unwrap();
+        writer.finish().unwrap();
+    });
+
+    // 6. Symlink entry in ZIP (Unix mode S_IFLNK = 0o120000)
+    run_zip_case("zip symlink", &|path| {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o120777);
+        writer.start_file("captures/link.html", opts).unwrap();
+        writer.write_all(b"/etc/passwd").unwrap();
+        writer.finish().unwrap();
+    });
+
+    // 6b. NUL byte in ZIP entry name
+    run_zip_case("zip nul byte", &|path| {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        writer.start_file("evil\0.json", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"{}").unwrap();
+        writer.finish().unwrap();
+    });
+
+    // 7. Missing mandatory input files (`captures.json`, `parcel.json`, `address.json`) and missing required fields
+    let valid_parcel = std::fs::read_to_string(support::fixtures().join("transform/v2/input/parcel.json")).unwrap();
+    let valid_address = std::fs::read_to_string(support::fixtures().join("transform/v2/input/address.json")).unwrap();
+    let valid_captures = std::fs::read_to_string(support::fixtures().join("transform/v2/input/captures.json")).unwrap();
+
+    run_zip_case("missing captures.json", &|path| {
+        zip_of(&[("parcel.json", &valid_parcel), ("address.json", &valid_address)], path);
+    });
+    run_zip_case("missing parcel.json", &|path| {
+        zip_of(&[("captures.json", &valid_captures), ("address.json", &valid_address)], path);
+    });
+    run_zip_case("missing address.json", &|path| {
+        zip_of(&[("captures.json", &valid_captures), ("parcel.json", &valid_parcel)], path);
+    });
+    run_zip_case("parcel missing request_identifier", &|path| {
+        zip_of(
+            &[
+                ("captures.json", &valid_captures),
+                ("address.json", &valid_address),
+                (
+                    "parcel.json",
+                    r#"{"source_http_request":{"url":"https://county.example.com","method":"GET"},"parcel_identifier":"12345"}"#,
+                ),
+            ],
+            path,
+        );
+    });
+
+    // 8. Symlink inside --input-dir
+    #[cfg(unix)]
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        scratch.copy("transform/v2/input", "dir-with-symlink");
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", scratch.path("dir-with-symlink/captures/evil.html")).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-dir",
+            "dir-with-symlink",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
+        assert!(!scratch.path("out").exists());
+    }
+}
+
+#[test]
+fn preserves_seed_immutability_and_stamps_request_metadata_in_rust() {
+    // 1. Writing reserved Seed names is rejected so handlers cannot forge property_cid.
+    for reserved in ["address", "parcel", "address_has_parcel"] {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            &format!(
+                "export async function handler({{ writeJson }}) {{ await writeJson('{reserved}', {{ parcel_identifier: 'forged' }}); }}\n"
+            ),
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "{reserved}: stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["error_kind"], json!("script"), "{reserved}: {doc}");
+        assert!(doc["message"].as_str().unwrap().contains("Reserved output name"), "{reserved}: {doc}");
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 2. Spoofed request_identifier is overwritten by parcel.json in Rust, and missing
+    // source_http_request is stamped from parcel.json in Rust.
+    let scratch = Scratch::new();
+    let ran = run_package(
+        &scratch,
+        r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+    request_identifier: 'SPOOFED_BY_HANDLER',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+        &[],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    let doc = ran.json();
+    let property_cid = doc["property_cid"].as_str().unwrap();
+    let county_cid = doc["groups"][1]["data_cid"].as_str().unwrap();
+    let files = entries(&scratch.path("out/hashed.zip"));
+    let packed: Value = serde_json::from_slice(&files[&format!("{property_cid}/{county_cid}.json")]).unwrap();
+    let prop_entity = packed["entities"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|v| v.get("property_type").is_some())
+        .expect("property entity in packed block");
+    assert_eq!(prop_entity["request_identifier"], json!("12345"));
+    assert_eq!(prop_entity["source_http_request"]["url"], json!("https://county.example.com/detail"));
+}
+
+#[test]
+fn reports_empty_group_not_packed_validation_findings_and_exit_2_errors() {
+    // 1. empty_group: handler emits 0 relationships
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1));
+        assert_eq!(doc["ok"], json!(false));
+        assert_eq!(doc["error_kind"], json!("empty_group"));
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 2. not_packed: valid lexicon entity > 1 MiB forces non-Seed group to stay linked -> hard-fail not_packed
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'A'.repeat(1200000),
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1));
+        assert_eq!(doc["ok"], json!(false));
+        assert_eq!(doc["error_kind"], json!("not_packed"), "stdout={}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 3. validation: invalid lexicon field -> findings with sanitized paths and real property_cid
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'NotAValidType',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1));
+        assert_eq!(doc["ok"], json!(false));
+        assert_eq!(doc["error_kind"], json!("validation"), "stdout={}", ran.stdout);
+        let findings = doc["findings"].as_array().unwrap();
+        assert!(!findings.is_empty(), "{doc}");
+        assert_eq!(doc["total_findings"].as_u64().unwrap() as usize, findings.len());
+        let first = &findings[0];
+        assert!(first["property_cid"].as_str().unwrap().starts_with("baguqeera"), "{first}");
+        assert_eq!(first["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+        assert!(!first["file_path"].as_str().unwrap().contains('/'), "file_path leaked path: {first}");
+        assert!(!doc["message"].as_str().unwrap().contains("/tmp/"), "{doc}");
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 4. validation findings capped at 50 with accurate total_findings (>50)
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+  for (let i = 0; i < 65; i++) {
+    await writeJson(`orphan_${i}`, { parcel_identifier: '12345' });
+  }
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["error_kind"], json!("validation"), "stdout={}", ran.stdout);
+        let findings = doc["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 50, "findings must be capped at 50");
+        assert!(doc["total_findings"].as_u64().unwrap() >= 65, "{doc}");
+        for finding in findings {
+            assert!(!finding["file_path"].as_str().unwrap().contains('/'), "{finding}");
+            assert!(!finding["error_message"].as_str().unwrap().contains("/tmp/"), "{finding}");
+        }
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 5. Exit 2: missing offline schema cache -> {"error": "..."}
+    {
+        let scratch = Scratch::new();
+        // Deliberately do NOT call scratch.lexicon() so schema cache is missing while ELEPHANT_OFFLINE=1.
+        pack("transform/v2/input", &scratch.path("prepared.zip"));
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "prepared.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert!(doc["error"].as_str().is_some_and(|msg| !msg.is_empty()), "{doc}");
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 6. Exit 2: missing handler file -> {"error": "..."}
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        pack("transform/v2/input", &scratch.path("prepared.zip"));
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "prepared.zip",
+            "--handler",
+            "does-not-exist.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert!(ran.json()["error"].as_str().is_some());
+    }
+
+    // 7. Reserved --data-group Seed -> invalid_input (exit 1)
+    {
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        pack("transform/v2/input", &scratch.path("prepared.zip"));
+        std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+        let ran = scratch.run(&[
+            "package",
+            "--input-zip",
+            "prepared.zip",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "Seed",
+            "--output-dir",
+            "out",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
+    }
+
+    // 8. hash error: valid `file` entity with `ipfs_url: "./missing.png"` passes validate
+    // and fails in hash::property with sanitized error_kind: "hash" and findings.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(
+            &scratch,
+            r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeJson('photo_file', {
+    ipfs_url: './missing.png',
+    file_format: 'png',
+    name: 'missing.png',
+  });
+  await writeRelationship({ type: 'property_has_file', name: 'rel_prop_file', from: 'property', to: 'photo_file' });
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert_eq!(doc["schema_version"], json!(1));
+        assert_eq!(doc["ok"], json!(false));
+        assert_eq!(doc["error_kind"], json!("hash"), "stdout={}", ran.stdout);
+        let findings = doc["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(doc["total_findings"], json!(1));
+        assert!(!findings[0]["error_message"].as_str().unwrap().contains("/tmp/"), "{doc}");
+        assert!(!findings[0]["error_message"].as_str().unwrap().contains("elephant-package-"), "{doc}");
+        assert!(!scratch.path("out").exists());
+    }
+}

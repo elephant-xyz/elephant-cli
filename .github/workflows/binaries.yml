@@ -55,13 +55,29 @@ jobs:
           mkdir "$RUNNER_TEMP/lambda"
           (cd tests/fixtures/transform/scripts-mode/input && python3 -m zipfile -c "$RUNNER_TEMP/lambda/prepared.zip" ./*)
           (cd tests/fixtures/transform/scripts-mode/scripts && python3 -m zipfile -c "$RUNNER_TEMP/lambda/scripts.zip" ./*)
+          (cd tests/fixtures/transform/v2/input && python3 -m zipfile -c "$RUNNER_TEMP/lambda/v2-prepared.zip" ./*)
+          cat > "$RUNNER_TEMP/lambda/handler.js" <<'EOF'
+          import * as cheerio from 'cheerio';
+          export async function handler({ input, readCapture, writeJson, writeRelationship }) {
+            const $ = cheerio.load(await readCapture('property-detail'));
+            await writeJson('property', {
+              parcel_identifier: input.parcel.parcel_identifier,
+              property_legal_description_text: $('#legal').text().trim(),
+              property_type: 'SingleFamily',
+            });
+            await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+          }
+          EOF
           docker run --rm --read-only --tmpfs /tmp --network none --user 993:990 --workdir /tmp \
             -v "$PWD/target/${{ matrix.target }}/release:/opt/bin:ro" -v "$RUNNER_TEMP/lambda:/in:ro" \
             -v "$PWD/tests/fixtures/lexicon:/lexicon:ro" -e ELEPHANT_OFFLINE=1 -e ELEPHANT_SCHEMA_CACHE_DIR=/lexicon \
             --entrypoint /bin/sh public.ecr.aws/lambda/provided:al2023 -ec '
               elephant-cli transform --input-zip /in/prepared.zip --scripts-zip /in/scripts.zip --output-zip transformed.zip
               elephant-cli validate transformed.zip --output-csv errors.csv
-              elephant-cli hash transformed.zip --output-zip hashed.zip --output-csv hash.csv'
+              elephant-cli hash transformed.zip --output-zip hashed.zip --output-csv hash.csv
+              out=$(elephant-cli package --input-zip /in/v2-prepared.zip --handler /in/handler.js --data-group County --output-dir /tmp/pkg-out --json)
+              case "$out" in *'\''"ok":true'\''*) ;; *) echo "unexpected package output: $out" >&2; exit 1 ;; esac
+              test -f /tmp/pkg-out/property.car && test -f /tmp/pkg-out/hashed.zip && test -f /tmp/pkg-out/hash-results.csv'
       - name: Pack
         run: tar -czf "elephant-cli-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" elephant-cli
       - uses: actions/upload-artifact@v4

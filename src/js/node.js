@@ -7,6 +7,9 @@
 // string collation give Node's en-US answers.
 (function (host) {
   'use strict';
+  const toJson = JSON.stringify;
+  const fromJson = JSON.parse;
+  const strict = Boolean(host.strict);
 
   // ---- path (POSIX) ----
   const normalize = (parts, absolute) => {
@@ -468,28 +471,31 @@
   };
 
   // ---- CommonJS ----
-  const builtins = {
-    fs,
-    'fs/promises': fs.promises,
-    path,
-    vm,
-    http: web,
-    https: web,
-    crypto: {
-      createHash(name) {
-        if (String(name).toLowerCase() !== 'sha256') throw new Error(`Digest method not supported: ${name}`);
-        const parts = [];
-        const hash = {
-          update: (data) => (parts.push(typeof data === 'string' ? Buffer.from(data) : data), hash),
-          digest: (encoding) => {
-            const bytes = Buffer.from(host.sha256(Buffer.concat(parts)));
-            return encoding ? bytes.toString(encoding) : bytes;
-          },
-        };
-        return hash;
-      },
+  const crypto = {
+    createHash(name) {
+      if (String(name).toLowerCase() !== 'sha256') throw new Error(`Digest method not supported: ${name}`);
+      const parts = [];
+      const hash = {
+        update: (data) => (parts.push(typeof data === 'string' ? Buffer.from(data) : data), hash),
+        digest: (encoding) => {
+          const bytes = Buffer.from(host.sha256(Buffer.concat(parts)));
+          return encoding ? bytes.toString(encoding) : bytes;
+        },
+      };
+      return hash;
     },
   };
+  const builtins = strict
+    ? { path, crypto }
+    : {
+        fs,
+        'fs/promises': fs.promises,
+        path,
+        vm,
+        http: web,
+        https: web,
+        crypto,
+      };
   const packages = {};
   const loaded = new Map();
   const missing = (name) => Object.assign(new Error(`Cannot find module '${name}'`), { code: 'MODULE_NOT_FOUND' });
@@ -515,13 +521,11 @@
   };
   // The module the host started: scripts end with `if (require.main === module) main();`.
   let main;
-  const run = (file) => {
-    if (loaded.has(file)) return loaded.get(file).exports;
+  const runSource = (file, source) => {
     const module = { exports: {}, filename: file, id: file, path: path.dirname(file), paths: [], children: [], loaded: false };
     main = main || module;
     loaded.set(file, module);
-    const source = call(host.readText, file);
-    if (file.endsWith('.json')) module.exports = JSON.parse(source);
+    if (file.endsWith('.json')) module.exports = fromJson(source);
     else {
       const body = `(function (exports, require, module, __filename, __dirname) {${source.replace(/^#!.*/, '')}\n})`;
       host.compile(body, file)(module.exports, requirer(path.dirname(file)), module, file, path.dirname(file));
@@ -529,14 +533,22 @@
     module.loaded = true;
     return module.exports;
   };
+  const run = (file) => {
+    if (loaded.has(file)) return loaded.get(file).exports;
+    return runSource(file, call(host.readText, file));
+  };
   const requirer = (from) => {
     const require = (name) => {
       const known = builtin(String(name));
       if (known !== undefined) return known;
-      if (!/^\.{0,2}\//.test(name)) throw missing(name);
+      if (strict || !/^\.{0,2}\//.test(name)) throw missing(name);
       return run(locate(name, from));
     };
-    require.resolve = (name) => (builtin(String(name)) !== undefined ? name : locate(name, from));
+    require.resolve = (name) => {
+      if (builtin(String(name)) !== undefined) return name;
+      if (strict) throw missing(name);
+      return locate(name, from);
+    };
     require.cache = {};
     require.main = main;
     return require;
@@ -546,12 +558,19 @@
 
   host.builtin = builtin;
   host.main = (file) => run(file);
+  host.evalCjs = (file, source) => runSource(file, source);
   // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
   // the host supplies as source text, together with `call(name, ...args)`.
   host.invoke = async (file, entry, esm) => {
     const loaded = esm ? await import(file) : run(file);
-    const call = (name, ...args) => JSON.parse(host.call(name, JSON.stringify(args)));
+    const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
     return (0, eval)(entry)(loaded, call);
+  };
+  // Strict mode: module was already loaded by Rust; expose `call` and `clampLimit` only to `entry`.
+  host.invokeLoaded = async (loaded, entry) => {
+    const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
+    const clampLimit = (ms) => host.limit(ms);
+    return (0, eval)(entry)(loaded, call, clampLimit);
   };
   // an error as Node prints it: name and message, the stack, and what caused it
   host.describe = (error) => {

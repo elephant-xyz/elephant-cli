@@ -7,14 +7,17 @@
 //! only through HTTP requests the sandbox allows, and is stopped at its
 //! deadline.
 
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
-use rquickjs::module::Declared;
+use rquickjs::module::{Declarations, Declared, Exports, ModuleDef};
 use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Promise, Runtime, TypedArray, Value};
 use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const NODE: &str = include_str!("node.js");
@@ -85,11 +88,20 @@ pub struct Ran {
     pub stderr: String,
 }
 
+/// Strict sandbox configuration for `package`: no filesystem, no network,
+/// hard memory ceiling, hard timeout, and bounded console buffers.
+pub struct StrictSandbox {
+    pub timeout: Duration,
+    pub memory_limit: usize,
+    pub output_cap: usize,
+}
+
 #[derive(Debug)]
 pub struct Failed {
-    /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline.
+    /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline or OOM.
     pub code: i32,
     pub timed_out: bool,
+    pub out_of_memory: bool,
     pub stdout: String,
     pub stderr: String,
 }
@@ -273,7 +285,13 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
             out.stderr.push_str(&text);
             out.stderr.push('\n');
         }
-        Failed { code, timed_out, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
+        Failed {
+            code,
+            timed_out,
+            out_of_memory: false,
+            stdout: std::mem::take(&mut out.stdout),
+            stderr: std::mem::take(&mut out.stderr),
+        }
     };
     let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
     let runtime = Runtime::new().map_err(broken)?;
@@ -626,4 +644,535 @@ fn build<'js>(
     let install: Function = ctx.eval(NODE)?;
     install.call::<_, ()>((host.clone(),))?;
     Ok(host)
+}
+
+const ALLOC_ALIGN: usize = std::mem::align_of::<u64>();
+const HEADER_SIZE: usize = if std::mem::size_of::<usize>() > ALLOC_ALIGN { std::mem::size_of::<usize>() } else { ALLOC_ALIGN };
+
+fn round_size(size: usize) -> Option<usize> {
+    size.checked_add(ALLOC_ALIGN - 1).map(|n| (n / ALLOC_ALIGN) * ALLOC_ALIGN)
+}
+
+fn accounted(usable: usize) -> usize {
+    usable.saturating_add(HEADER_SIZE)
+}
+
+/// Rust global allocator wrapper that enforces a hard byte ceiling for QuickJS
+/// (since `JS_SetMemoryLimit` is a no-op under `rquickjs`'s `rust-alloc` feature)
+/// and records OOM in a Rust flag that JavaScript `try/catch` cannot hide.
+struct CappedAllocator {
+    limit: usize,
+    used: usize,
+    oom: Arc<AtomicBool>,
+}
+
+// SAFETY: Every allocation delegates to `RustAllocator` (which guarantees
+// `ALLOC_ALIGN` alignment and `usable_size` tracking) and returns null on
+// limit breach without corrupting previously allocated blocks.
+unsafe impl Allocator for CappedAllocator {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        let Some(needed) = round_size(size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        };
+        if self.used.checked_add(needed).is_none_or(|total| total > self.limit) {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        }
+        let ptr = RustAllocator.alloc(size);
+        if ptr.is_null() {
+            if size > 0 {
+                self.oom.store(true, Ordering::Relaxed);
+            }
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `ptr` was just returned by `RustAllocator::alloc`.
+        self.used += accounted(unsafe { RustAllocator::usable_size(ptr) });
+        ptr
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        if count == 0 || size == 0 {
+            return std::ptr::null_mut();
+        }
+        let Some(needed) = count.checked_mul(size).and_then(round_size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        };
+        if self.used.checked_add(needed).is_none_or(|total| total > self.limit) {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        }
+        let ptr = RustAllocator.calloc(count, size);
+        if ptr.is_null() {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `ptr` was just returned by `RustAllocator::calloc`.
+        self.used += accounted(unsafe { RustAllocator::usable_size(ptr) });
+        ptr
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        // SAFETY: caller guarantees `ptr` came from this allocator (`RustAllocator`).
+        let old = accounted(RustAllocator::usable_size(ptr));
+        self.used = self.used.saturating_sub(old);
+        RustAllocator.dealloc(ptr);
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        // SAFETY: caller guarantees `ptr` came from this allocator (`RustAllocator`).
+        let old = accounted(RustAllocator::usable_size(ptr));
+        let Some(needed) = round_size(new_size).and_then(|n| n.checked_add(HEADER_SIZE)) else {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        };
+        if self.used.saturating_sub(old).checked_add(needed).is_none_or(|total| total > self.limit) {
+            self.oom.store(true, Ordering::Relaxed);
+            return std::ptr::null_mut();
+        }
+        let res = RustAllocator.realloc(ptr, new_size);
+        if res.is_null() {
+            if new_size > 0 {
+                self.oom.store(true, Ordering::Relaxed);
+            }
+            return std::ptr::null_mut();
+        }
+        self.used = self.used.saturating_sub(old) + accounted(RustAllocator::usable_size(res));
+        res
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        RustAllocator::usable_size(ptr)
+    }
+}
+
+/// Allowlist-only ES module resolver for `package`: only bundled built-ins may be imported.
+struct StrictResolver;
+
+impl Resolver for StrictResolver {
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        _base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let plain = name.strip_prefix("node:").unwrap_or(name);
+        match plain {
+            "cheerio" | "crypto" | "path" => Ok(plain.to_string()),
+            _ => Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}'"))),
+        }
+    }
+}
+
+fn export_builtin<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>, name: &str, keys: &[&str]) -> rquickjs::Result<()> {
+    let builtin: Function<'js> = {
+        let guard = ctx
+            .userdata::<Function<'js>>()
+            .ok_or_else(|| Exception::throw_message(ctx, &format!("Cannot find module '{name}'")))?;
+        guard.clone()
+    };
+    let module: Object<'js> = builtin.call((name,))?;
+    for key in keys {
+        let value: Value<'js> = module.get(*key)?;
+        exports.export(*key, value)?;
+    }
+    exports.export("default", module)?;
+    Ok(())
+}
+
+struct CheerioModule;
+impl ModuleDef for CheerioModule {
+    fn declare<'js>(decl: &Declarations<'js>) -> rquickjs::Result<()> {
+        for key in ["default", "load", "contains", "merge"] {
+            decl.declare(key)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+        export_builtin(ctx, exports, "cheerio", &["load", "contains", "merge"])
+    }
+}
+
+struct CryptoModule;
+impl ModuleDef for CryptoModule {
+    fn declare<'js>(decl: &Declarations<'js>) -> rquickjs::Result<()> {
+        for key in ["default", "createHash"] {
+            decl.declare(key)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+        export_builtin(ctx, exports, "crypto", &["createHash"])
+    }
+}
+
+struct PathModule;
+impl ModuleDef for PathModule {
+    fn declare<'js>(decl: &Declarations<'js>) -> rquickjs::Result<()> {
+        for key in ["default", "sep", "isAbsolute", "normalize", "join", "resolve", "dirname", "basename", "relative"] {
+            decl.declare(key)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+        export_builtin(
+            ctx,
+            exports,
+            "path",
+            &["sep", "isAbsolute", "normalize", "join", "resolve", "dirname", "basename", "relative"],
+        )
+    }
+}
+
+struct StrictLoader;
+
+impl Loader for StrictLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        match name {
+            "cheerio" => Module::declare_def::<CheerioModule, _>(ctx.clone(), "cheerio"),
+            "crypto" => Module::declare_def::<CryptoModule, _>(ctx.clone(), "crypto"),
+            "path" => Module::declare_def::<PathModule, _>(ctx.clone(), "path"),
+            _ => Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}'"))),
+        }
+    }
+}
+
+fn push_capped(target: &mut String, text: &str, cap: usize) {
+    let remaining = cap.saturating_sub(target.len());
+    if remaining == 0 {
+        return;
+    }
+    let mut take = text.len().min(remaining);
+    while take > 0 && !text.is_char_boundary(take) {
+        take -= 1;
+    }
+    target.push_str(&text[..take]);
+}
+
+/// Install ONLY the safe host functions for `package` strict mode.
+/// No `fs`, no `http`/`request`, and `globalThis.__host` is never set.
+fn build_strict<'js>(
+    ctx: &Ctx<'js>,
+    sandbox: &StrictSandbox,
+    started: Instant,
+    out: &Rc<RefCell<Ran>>,
+    exit: &Rc<Cell<Option<i32>>>,
+    limit: &Rc<Cell<Instant>>,
+    bridge: &Rc<RefCell<Option<Bridge<'static>>>>,
+) -> rquickjs::Result<Object<'js>> {
+    let host = Object::new(ctx.clone())?;
+    host.set("strict", true)?;
+    host.set("cwd", "/sandbox")?;
+    host.set("entry", "handler.js")?;
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
+    host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
+    host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
+    let streams = out.clone();
+    let cap = sandbox.output_cap;
+    host.set(
+        "print",
+        Function::new(ctx.clone(), move |stream: i32, text: String| {
+            let mut out = streams.borrow_mut();
+            match stream {
+                1 => push_capped(&mut out.stdout, &text, cap),
+                _ => push_capped(&mut out.stderr, &text, cap),
+            }
+        })?,
+    )?;
+    let code = exit.clone();
+    host.set("exit", Function::new(ctx.clone(), move |status: i32| code.set(Some(status)))?)?;
+    let stop = limit.clone();
+    host.set(
+        "limit",
+        Function::new(ctx.clone(), move |milliseconds: f64| {
+            if milliseconds.is_finite() && milliseconds >= 0.0 {
+                stop.set(stop.get().min(started + Duration::from_secs_f64(milliseconds / 1000.0)));
+            }
+        })?,
+    )?;
+    host.set(
+        "sha256",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
+            TypedArray::<u8>::new(ctx, <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes)).to_vec())
+        })?,
+    )?;
+    host.set(
+        "compile",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, body: String, file: String| -> rquickjs::Result<Function<'js>> {
+            let mut options = EvalOptions::default();
+            options.strict = false;
+            options.filename = Some(file);
+            ctx.eval_with_options(body, options)
+        })?,
+    )?;
+    host.set(
+        "utf8Encode",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new(ctx, text.into_bytes()))?,
+    )?;
+    host.set(
+        "utf8Decode",
+        Function::new(ctx.clone(), |bytes: TypedArray<'js, u8>| String::from_utf8_lossy(bytes_of(&bytes)).into_owned())?,
+    )?;
+    host.set(
+        "url",
+        Function::new(ctx.clone(), |text: String, base: Option<String>| -> Option<String> {
+            let base = match base {
+                Some(base) => Some(url::Url::parse(&base).ok()?),
+                None => None,
+            };
+            let url = url::Url::options().base_url(base.as_ref()).parse(&text).ok()?;
+            let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+            let text = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(&query).finish();
+            let parts = serde_json::json!({
+                "href": url::quirks::href(&url),
+                "origin": url::quirks::origin(&url),
+                "protocol": url::quirks::protocol(&url),
+                "username": url::quirks::username(&url),
+                "password": url::quirks::password(&url),
+                "host": url::quirks::host(&url),
+                "hostname": url::quirks::hostname(&url),
+                "port": url::quirks::port(&url),
+                "pathname": url::quirks::pathname(&url),
+                "search": url::quirks::search(&url),
+                "hash": url::quirks::hash(&url),
+                "query": query,
+                "queryText": text,
+            });
+            Some(parts.to_string())
+        })?,
+    )?;
+    let offered = bridge.clone();
+    host.set(
+        "call",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, arguments: String| -> rquickjs::Result<String> {
+            let arguments = serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
+            let mut offered = offered.borrow_mut();
+            let Some(bridge) = offered.as_mut() else {
+                return Err(Exception::throw_message(&ctx, &format!("{name} is not available here")));
+            };
+            bridge(&name, arguments).map(|answer| answer.to_string()).map_err(|reason| Exception::throw_message(&ctx, &reason))
+        })?,
+    )?;
+    // NOTE: `globalThis.__host` is deliberately NOT set in strict mode.
+    let install: Function = ctx.eval(NODE)?;
+    install.call::<_, ()>((host.clone(),))?;
+    let builtin: Function<'js> = host.get("builtin")?;
+    let _ = ctx.store_userdata(builtin);
+    Ok(host)
+}
+
+/// Run a handler module in the strict `package` sandbox: no filesystem, no network,
+/// no `globalThis.__host`, hard memory cap with Rust OOM tracking, hard timeout
+/// applied before module load, and bounded console buffers.
+pub fn run_strict(source: &str, entry: &str, sandbox: &StrictSandbox, bridge: Bridge<'_>) -> Result<Ran, Failed> {
+    let out = Rc::new(RefCell::new(Ran::default()));
+    let exit: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let unhandled: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let started = Instant::now();
+    let limit = Rc::new(Cell::new(started + sandbox.timeout));
+    let oom = Arc::new(AtomicBool::new(false));
+    let failed = |code: i32, timed_out: bool, out_of_memory: bool, text: String| {
+        let mut out = out.borrow_mut();
+        if !text.is_empty() {
+            push_capped(&mut out.stderr, &text, sandbox.output_cap);
+            push_capped(&mut out.stderr, "\n", sandbox.output_cap);
+        }
+        Failed {
+            code,
+            timed_out,
+            out_of_memory,
+            stdout: std::mem::take(&mut out.stdout),
+            stderr: std::mem::take(&mut out.stderr),
+        }
+    };
+    let oom_failed = || failed(-1, false, true, format!("JavaScript memory limit exceeded ({} bytes)", sandbox.memory_limit));
+    let broken = |error: rquickjs::Error| {
+        if oom.load(Ordering::Relaxed) {
+            return oom_failed();
+        }
+        failed(1, false, false, format!("JavaScript engine error: {error}"))
+    };
+    let allocator = CappedAllocator { limit: sandbox.memory_limit, used: 0, oom: oom.clone() };
+    let runtime = Runtime::new_with_alloc(allocator).map_err(broken)?;
+    runtime.set_memory_limit(sandbox.memory_limit);
+    runtime.set_gc_threshold((sandbox.memory_limit / 4).clamp(64 * 1024, 16 * 1024 * 1024));
+    runtime.set_max_stack_size(8 << 20);
+    let stop = limit.clone();
+    let oom_flag = oom.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || oom_flag.load(Ordering::Relaxed) || Instant::now() >= stop.get())));
+    runtime.set_loader(StrictResolver, StrictLoader);
+    let rejections = unhandled.clone();
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
+        let mut waiting = rejections.borrow_mut();
+        if handled {
+            waiting.pop();
+            return;
+        }
+        let cause = reason
+            .as_object()
+            .and_then(|error| error.get::<_, Value>("cause").ok())
+            .and_then(|cause| cause.as_exception().and_then(|cause| cause.message()))
+            .map(|message| format!("  [cause]: {message}\n"))
+            .unwrap_or_default();
+        let described = reason
+            .as_exception()
+            .map(|error| format!("{}\n{}{cause}", error.message().unwrap_or_default(), error.stack().unwrap_or_default()))
+            .unwrap_or_else(|| format!("{reason:?}"));
+        waiting.push(described);
+    })));
+    let context = Context::full(&runtime).map_err(broken)?;
+    // SAFETY: The bridge lives on this stack frame; JavaScript reaches it only while `run_strict` is on it,
+    // and both `context` and `runtime` are dropped before `run_strict` returns.
+    let bridge: Rc<RefCell<Option<Bridge<'_>>>> = Rc::new(RefCell::new(Some(bridge)));
+    let bridge: Rc<RefCell<Option<Bridge<'static>>>> = unsafe { std::mem::transmute(bridge) };
+
+    let outcome = context.with(|ctx| -> Result<(), Failed> {
+        let fail = |described: String| -> Failed {
+            if oom.load(Ordering::Relaxed) {
+                return oom_failed();
+            }
+            if Instant::now() >= limit.get() {
+                return failed(
+                    -1,
+                    true,
+                    false,
+                    format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
+                );
+            }
+            match exit.get() {
+                Some(code) => failed(code, false, false, String::new()),
+                None => failed(1, false, false, described),
+            }
+        };
+        let result = (|| -> Result<(), Failed> {
+            let host = build_strict(&ctx, sandbox, started, &out, &exit, &limit, &bridge)
+                .map_err(|error| fail(thrown(&ctx, None, &error)))?;
+            let timers: Function = host.get("timers").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+            let drive = |promise: &Promise<'_>, stop_on_settled: bool| -> Result<(), Failed> {
+                loop {
+                    while ctx.execute_pending_job() {}
+                    if oom.load(Ordering::Relaxed) {
+                        return Err(oom_failed());
+                    }
+                    if let Some(code) = exit.get() {
+                        return if code == 0 { Ok(()) } else { Err(failed(code, false, false, String::new())) };
+                    }
+                    if stop_on_settled && !matches!(promise.state(), PromiseState::Pending) {
+                        return Ok(());
+                    }
+                    let wait: f64 = timers.call(()).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+                    if ctx.execute_pending_job() {
+                        continue;
+                    }
+                    if oom.load(Ordering::Relaxed) {
+                        return Err(oom_failed());
+                    }
+                    if Instant::now() >= limit.get() {
+                        return Err(failed(
+                            -1,
+                            true,
+                            false,
+                            format!("JavaScript execution timed out after {}ms", sandbox.timeout.as_millis()),
+                        ));
+                    }
+                    if stop_on_settled && !matches!(promise.state(), PromiseState::Pending) {
+                        return Ok(());
+                    }
+                    if wait < 0.0 {
+                        return Ok(());
+                    }
+                    std::thread::sleep(
+                        Duration::from_secs_f64(wait / 1000.0).min(limit.get().saturating_duration_since(Instant::now())),
+                    );
+                }
+            };
+
+            let loaded: Value = if module(source) {
+                let declared = Module::declare(ctx.clone(), "handler.js", source)
+                    .map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+                let (evaluated, eval_promise) = declared.eval().map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+                drive(&eval_promise, true)?;
+                if exit.get() == Some(0) {
+                    return Ok(());
+                }
+                match eval_promise.state() {
+                    PromiseState::Resolved => {}
+                    PromiseState::Pending => {
+                        return Err(failed(
+                            1,
+                            false,
+                            false,
+                            "The handler module stopped without finishing: a top-level promise never settles.".to_string(),
+                        ));
+                    }
+                    PromiseState::Rejected => {
+                        let error = eval_promise.result::<Value>().and_then(Result::err).unwrap_or(rquickjs::Error::Unknown);
+                        return Err(fail(thrown(&ctx, Some(&host), &error)));
+                    }
+                }
+                evaluated.namespace().map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?.into_value()
+            } else {
+                let eval_cjs: Function = host.get("evalCjs").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+                match eval_cjs.call::<_, Value>(("handler.js", source)) {
+                    Ok(value) => value,
+                    Err(_) if exit.get() == Some(0) => return Ok(()),
+                    Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),
+                }
+            };
+
+            let invoke: Function = host.get("invokeLoaded").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+            let promise: Promise = match invoke.call::<_, Promise>((loaded, entry)) {
+                Ok(promise) => promise,
+                Err(_) if exit.get() == Some(0) => return Ok(()),
+                Err(error) => return Err(fail(thrown(&ctx, Some(&host), &error))),
+            };
+            drive(&promise, false)?;
+            if exit.get() == Some(0) {
+                return Ok(());
+            }
+            match promise.state() {
+                PromiseState::Resolved => {}
+                PromiseState::Pending => {
+                    return Err(failed(
+                        1,
+                        false,
+                        false,
+                        "The handler stopped without finishing: a promise it awaits never settles.".to_string(),
+                    ));
+                }
+                PromiseState::Rejected => {
+                    let error = promise.result::<Value>().and_then(Result::err).unwrap_or(rquickjs::Error::Unknown);
+                    return Err(fail(thrown(&ctx, Some(&host), &error)));
+                }
+            }
+            if let Some(reason) = unhandled.borrow().first() {
+                return Err(failed(1, false, false, format!("Unhandled promise rejection: {reason}")));
+            }
+            Ok(())
+        })();
+        let _ = ctx.remove_userdata::<Function<'_>>();
+        result
+    });
+    drop(context);
+    drop(runtime);
+    // Catch OOM even if JS swallowed the exception in try/catch and returned normally.
+    if oom.load(Ordering::Relaxed) {
+        return Err(oom_failed());
+    }
+    outcome?;
+    let ran = std::mem::take(&mut *out.borrow_mut());
+    Ok(ran)
 }
