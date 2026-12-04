@@ -179,6 +179,9 @@ struct Package {
     /// Hard JavaScript execution time ceiling in milliseconds (1..=600000)
     #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=600_000))]
     timeout_ms: u64,
+    /// Most files the handler may write (1..=4096); the 16 MiB output size cap still applies
+    #[arg(long, value_name = "N", env = "ELEPHANT_MAX_OUTPUT_FILES", default_value_t = package::DEFAULT_MAX_OUTPUT_FILES as u64, value_parser = clap::value_parser!(u64).range(1..=package::MAX_OUTPUT_FILES_CEILING as u64))]
+    max_output_files: u64,
 }
 
 #[derive(Args)]
@@ -714,6 +717,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         data_group: &args.data_group,
         output_dir: &args.output_dir,
         timeout_ms: args.timeout_ms,
+        max_output_files: args.max_output_files as usize,
         json_output: cli.json,
     };
     package::run(&options, &mut schemas)

@@ -369,6 +369,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 - No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`).
 - Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
+- Bounded handler output: at most `--max-output-files` files (default 512) and 16 MiB in total.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
 - Packed-only enforcement: fails with `not_packed` if any non-Seed data group stays linked, and `empty_group` if 0 relationships are emitted.
 
@@ -388,6 +389,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--data-group <LABEL>` | Data-group label to build. Required. | None |
 | `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
+| `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=4096`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies, and a data group whose packed block would pass 1,048,576 bytes still fails with `not_packed`. | `512` |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 
 **Example**
@@ -644,6 +646,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `validate`, `hash`, `transform` | The lexicon manifest; a URL or a local file path. Default `https://lexicon.elephant.xyz/api/manifest`. |
+| `ELEPHANT_MAX_OUTPUT_FILES` | `package` | Most files a handler may write (`--max-output-files`). |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
