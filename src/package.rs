@@ -27,7 +27,11 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
-const MAX_OUTPUT_FILES: usize = 512;
+/// Default ceiling on the files a handler may write (`--max-output-files`).
+pub const DEFAULT_MAX_OUTPUT_FILES: usize = 512;
+/// Highest value `--max-output-files` accepts. The 16 MiB byte cap still bounds memory; this bounds
+/// the per-file work (validation, hashing, CAR blocks) a single handler can ask for.
+pub const MAX_OUTPUT_FILES_CEILING: usize = 4_096;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT_NAME_LEN: usize = 128;
 const MAX_FINDINGS: usize = 50;
@@ -50,6 +54,7 @@ pub struct Options<'a> {
     pub data_group: &'a str,
     pub output_dir: &'a Path,
     pub timeout_ms: u64,
+    pub max_output_files: usize,
     pub json_output: bool,
 }
 
@@ -533,6 +538,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
+    let max_files = options.max_output_files;
     let mut effective_timeout_ms = flag_timeout_ms;
     let mut host_io_error: Option<String> = None;
 
@@ -585,8 +591,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 Ok(json!(String::from_utf8_lossy(bytes)))
             }
             "writeJson" => {
-                if written.len() >= MAX_OUTPUT_FILES {
-                    return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
+                if written.len() >= max_files {
+                    return Err(format!("Output file count limit exceeded ({max_files})"));
                 }
                 let output_name = arguments.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
                 validate_name(&output_name, &written)?;
@@ -609,8 +615,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 let Some(obj) = arguments[0].as_object() else {
                     return Err("writeRelationship requires an object argument".to_string());
                 };
-                if written.len() >= MAX_OUTPUT_FILES {
-                    return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
+                if written.len() >= max_files {
+                    return Err(format!("Output file count limit exceeded ({max_files})"));
                 }
                 let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
                 let output_name = field("name");

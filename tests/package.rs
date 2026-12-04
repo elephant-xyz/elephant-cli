@@ -399,6 +399,106 @@ export async function handler({ writeJson }) {
     }
 }
 
+/// A handler that writes `files` valid output files: the property, its address relationship, and
+/// one layout plus one `property_has_layout` relationship for each remaining pair.
+fn layouts_handler(files: usize) -> String {
+    let layouts = (files - 2) / 2;
+    format!(
+        r#"
+export async function handler({{ input, writeJson, writeRelationship }}) {{
+  await writeJson('property', {{ parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1', property_type: 'SingleFamily' }});
+  await writeRelationship({{ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' }});
+  for (let i = 1; i <= {layouts}; i++) {{
+    await writeJson(`layout_${{i}}`, {{
+      space_type: 'Bedroom', space_type_index: `1.${{i}}`, flooring_material_type: null, size_square_feet: 120, has_windows: true,
+      window_design_type: null, window_material_type: null, window_treatment_type: null, is_finished: true, furnished: null,
+      paint_condition: null, flooring_wear: null, clutter_level: null, visible_damage: null, countertop_material: null,
+      cabinet_style: null, fixture_finish_quality: null, design_style: null, natural_light_quality: null, decor_elements: null,
+      pool_type: null, pool_equipment: null, spa_type: null, safety_features: null, view_type: null, lighting_features: null,
+      condition_issues: null, is_exterior: false, pool_condition: null, pool_surface_type: null, pool_water_quality: null,
+    }});
+    await writeRelationship({{ type: 'property_has_layout', name: `rel_layout_${{i}}`, from: 'property', to: `layout_${{i}}` }});
+  }}
+}}
+"#
+    )
+}
+
+#[test]
+fn caps_output_files_at_512_by_default_and_at_max_output_files_when_given() {
+    let handler = layouts_handler(600);
+
+    // 1. Default: the 513th file fails the run as a script error and nothing is written.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &[], &[]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("script"), "stdout={}", ran.stdout);
+        assert_eq!(ran.json()["message"], json!("Output file count limit exceeded (512)"), "stdout={}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 2. --max-output-files raises the cap and the property packages.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &["--max-output-files", "600"], &[]);
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+        assert_eq!(ran.json()["counts"]["packed"], json!(1), "stdout={}", ran.stdout);
+        assert!(scratch.path("out/property.car").exists());
+    }
+
+    // 3. ELEPHANT_MAX_OUTPUT_FILES does the same.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &[], &[("ELEPHANT_MAX_OUTPUT_FILES", "600")]);
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+    }
+
+    // 4. The flag wins over the variable, and the message names the cap in force.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &["--max-output-files", "599"], &[("ELEPHANT_MAX_OUTPUT_FILES", "600")]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["message"], json!("Output file count limit exceeded (599)"), "stdout={}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+
+    // 5. The cap can be lowered below the default.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--max-output-files", "1"], &[]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["message"], json!("Output file count limit exceeded (1)"), "stdout={}", ran.stdout);
+    }
+}
+
+#[test]
+fn accepts_max_output_files_up_to_4096_and_refuses_values_outside_the_range() {
+    // 1. The ceiling itself is accepted.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--max-output-files", "4096"], &[]);
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["ok"], json!(true));
+    }
+
+    // 2. Above the ceiling, zero, or not a number, from the flag or the variable: exit 2 before the handler runs.
+    for (args, env) in [
+        (vec!["--max-output-files", "4097"], vec![]),
+        (vec!["--max-output-files", "0"], vec![]),
+        (vec!["--max-output-files", "many"], vec![]),
+        (vec![], vec![("ELEPHANT_MAX_OUTPUT_FILES", "100000")]),
+    ] {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &args, &env);
+        assert_eq!(ran.code, 2, "args={args:?} env={env:?} stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert!(ran.json()["error"].as_str().unwrap().contains("--max-output-files"), "stdout={}", ran.stdout);
+        assert!(!scratch.path("out").exists());
+    }
+}
+
 #[test]
 fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
     let run_zip_case = |label: &str, build_zip: &dyn Fn(&std::path::Path)| {
