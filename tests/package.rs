@@ -1613,3 +1613,137 @@ return;
         assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0, "lock left files inside --output-dir");
     }
 }
+
+/// The Seed without an address (lexicon #217) in the fixture lexicon: the published Seed schema that
+/// allows `property_has_parcel`, named by `manifest.json` in place of the address-only one.
+const SEED_WITH_PROPERTY_HAS_PARCEL: &str = "bafkreigquj5dtculoggaejynrbqfoz7hwt4gzf3fkpxzdpipeutgqtxcju";
+
+/// A layout linked from the Seed's property: the County group of a property without an address.
+const LAYOUT_FROM_SEED_PROPERTY: &str = r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  if (input.address !== null || input.property.parcel_identifier !== input.parcel.parcel_identifier) throw new Error('input');
+  await writeJson('layout_1', {
+    space_type: 'Bedroom', space_type_index: '1.1', flooring_material_type: null, size_square_feet: 120, has_windows: true,
+    window_design_type: null, window_material_type: null, window_treatment_type: null, is_finished: true, furnished: null,
+    paint_condition: null, flooring_wear: null, clutter_level: null, visible_damage: null, countertop_material: null,
+    cabinet_style: null, fixture_finish_quality: null, design_style: null, natural_light_quality: null, decor_elements: null,
+    pool_type: null, pool_equipment: null, spa_type: null, safety_features: null, view_type: null, lighting_features: null,
+    condition_issues: null, is_exterior: false, pool_condition: null, pool_surface_type: null, pool_water_quality: null,
+  });
+  await writeRelationship({ type: 'property_has_layout', name: 'rel_layout_1', from: 'property', to: 'layout_1' });
+}
+"#;
+
+const PROPERTY_AND_ADDRESS: &str = r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1', property_type: 'SingleFamily' });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+}
+"#;
+
+/// The fixture input without address.json and with a property.json: a parcel with no address.
+fn input_without_address(scratch: &Scratch) {
+    scratch.copy("transform/v2/input", "no-address");
+    std::fs::remove_file(scratch.path("no-address/address.json")).unwrap();
+    std::fs::write(
+        scratch.path("no-address/property.json"),
+        r#"{"parcel_identifier":"12345","property_legal_description_text":"LOT 1","property_type":"VacantLand","request_identifier":"12345","source_http_request":{"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":["12345"]}}}"#,
+    )
+    .unwrap();
+}
+
+fn package_dir(scratch: &Scratch, input: &str, handler: &str, out: &str, extra: &[&str]) -> support::Ran {
+    std::fs::write(scratch.path("handler.js"), handler).unwrap();
+    let mut args =
+        vec!["package", "--input-dir", input, "--handler", "handler.js", "--data-group", "County", "--output-dir", out, "--json"];
+    args.extend(extra);
+    scratch.run(&args)
+}
+
+#[test]
+fn property_seed_is_off_by_default_and_leaves_inputs_with_an_address_as_they_were() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("transform/v2/input", "with-address");
+    // the property CID elephant-cli 7b80b9b (before --property-seed) gives this input and handler
+    const BEFORE: &str = "baguqeeraaldgdykk6hje3toqp7kbo3bd75rqj4pelvr5cogne4vg7xc43ymq";
+    let off = package_dir(&scratch, "with-address", PROPERTY_AND_ADDRESS, "off", &[]);
+    assert_eq!(off.code, 0, "{}", off.stdout);
+    assert_eq!(off.json()["property_cid"], json!(BEFORE));
+    let on = package_dir(&scratch, "with-address", PROPERTY_AND_ADDRESS, "on", &["--property-seed"]);
+    assert_eq!(on.code, 0, "{}", on.stdout);
+    assert_eq!(on.json()["property_cid"], json!(BEFORE));
+    assert_eq!(std::fs::read(scratch.path("on/property.car")).unwrap(), std::fs::read(scratch.path("off/property.car")).unwrap());
+
+    // An address with no situs (null fields, the --no-situs null-address inputs) stays an address Seed.
+    scratch.copy("transform/v2/input", "null-address");
+    std::fs::write(
+        scratch.path("null-address/address.json"),
+        r#"{"source_http_request":{"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":["12345"]}},"request_identifier":"12345","unnormalized_address":null,"longitude":null,"latitude":null}"#,
+    )
+    .unwrap();
+    const NULL_ADDRESS_BEFORE: &str = "baguqeerab5gu6vhk33aeucuznztged7tc5zbrk37tguo76bw45tfyoz5m3cq";
+    for (out, extra) in [("null-off", &[][..]), ("null-on", &["--property-seed"][..])] {
+        let ran = package_dir(&scratch, "null-address", PROPERTY_AND_ADDRESS, out, extra);
+        assert_eq!(ran.code, 0, "{out}: {}", ran.stdout);
+        assert_eq!(ran.json()["property_cid"], json!(NULL_ADDRESS_BEFORE), "{out}");
+    }
+
+    // Without the flag, an input with no address.json is refused as before, even with a property.json.
+    input_without_address(&scratch);
+    let refused = package_dir(&scratch, "no-address", LAYOUT_FROM_SEED_PROPERTY, "refused", &[]);
+    assert_eq!(refused.code, 1, "{}", refused.stdout);
+    assert_eq!(refused.json()["error_kind"], json!("invalid_input"));
+    assert!(refused.json()["message"].as_str().unwrap().contains("Missing required input file: address.json"));
+    assert!(!scratch.path("refused").exists());
+}
+
+#[test]
+fn property_seed_builds_the_seed_without_an_address_from_property_json() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    let manifest_path = scratch.path("schemas/manifest.json");
+    let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["Seed"]["ipfsCid"] = json!(SEED_WITH_PROPERTY_HAS_PARCEL);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    input_without_address(&scratch);
+
+    // The expected property CID, by `hash` over the Seed files alone.
+    let seed = scratch.path("seed-only");
+    std::fs::create_dir_all(&seed).unwrap();
+    for name in ["property.json", "parcel.json"] {
+        std::fs::copy(scratch.path(&format!("no-address/{name}")), seed.join(name)).unwrap();
+    }
+    std::fs::write(seed.join("property_has_parcel.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./parcel.json"}}"#)
+        .unwrap();
+    std::fs::write(
+        seed.join(format!("{SEED_WITH_PROPERTY_HAS_PARCEL}.json")),
+        r#"{"label":"Seed","relationships":{"property_has_parcel":{"/":"./property_has_parcel.json"}}}"#,
+    )
+    .unwrap();
+    let hashed = scratch.run(&["--json", "hash", "seed-only", "--output-zip", "seed.zip", "--output-csv", "seed.csv"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let expected = hashed.json()["property_cid"].as_str().unwrap().to_string();
+
+    let ran = package_dir(&scratch, "no-address", LAYOUT_FROM_SEED_PROPERTY, "out", &["--property-seed"]);
+    assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    let doc = ran.json();
+    assert_eq!(doc["property_cid"], json!(expected));
+    assert_eq!(doc["groups"][0]["data_group_cid"], json!(SEED_WITH_PROPERTY_HAS_PARCEL));
+    assert_eq!(doc["groups"][0]["data_cid"], json!(expected));
+    let validated = scratch.run(&["--json", "validate", "out/property.car", "--output-csv", "car-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("car-errors.csv"));
+
+    // The Seed's property and its relationship are the Seed's: a handler cannot write them.
+    for reserved in ["property", "property_has_parcel"] {
+        let ran = package_dir(
+            &scratch,
+            "no-address",
+            &format!("export async function handler({{ writeJson }}) {{ await writeJson('{reserved}', {{ parcel_identifier: 'forged' }}); }}\n"),
+            &format!("forged-{reserved}"),
+            &["--property-seed"],
+        );
+        assert_eq!(ran.code, 1, "{reserved}: {}", ran.stdout);
+        assert!(ran.json()["message"].as_str().unwrap().contains("Reserved output name"), "{reserved}");
+    }
+}

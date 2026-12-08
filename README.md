@@ -371,6 +371,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
 - Bounded handler output: at most `--max-output-files` files (default 50,000) and 16 MiB in total.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
+- Seed without an address (`--property-seed`, off by default): an input with no `address.json` gets the lexicon's Seed `property_has_parcel` from its `property.json` and `parcel.json` (the Seed Atlas published for parcels with no situs). `property` and `property_has_parcel` are then reserved too, and the handler reads the property as `input.property` (`input.address` is `null`). Inputs with an `address.json` are unaffected.
 - Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
 - No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take: fails with `block_too_large` instead, naming each block. A linked root lists every relationship and passes 2 MiB at about 30,000 relationships; one entity can pass it too.
 
@@ -391,6 +392,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
 | `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. At the default, `hashed.zip` stays under 32 MiB. | `50000` |
+| `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 
 **Example**

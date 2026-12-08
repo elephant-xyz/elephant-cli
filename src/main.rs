@@ -182,6 +182,11 @@ struct Package {
     /// Most files the handler may write (1..=1000000); the 16 MiB output size cap still applies
     #[arg(long, value_name = "N", env = "ELEPHANT_MAX_OUTPUT_FILES", default_value_t = package::DEFAULT_MAX_OUTPUT_FILES as u64, value_parser = clap::value_parser!(u64).range(1..=package::MAX_OUTPUT_FILES_CEILING as u64))]
     max_output_files: u64,
+    /// When the input has no address.json, build the Seed from its property.json and parcel.json
+    /// (property_has_parcel, the lexicon's Seed without an address) instead of failing. Inputs with an
+    /// address.json are unaffected
+    #[arg(long)]
+    property_seed: bool,
 }
 
 #[derive(Args)]
@@ -720,6 +725,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         max_output_files: args.max_output_files as usize,
         max_block_bytes: package::MAX_BLOCK_BYTES,
         json_output: cli.json,
+        property_seed: args.property_seed,
     };
     package::run(&options, &mut schemas)
 }
