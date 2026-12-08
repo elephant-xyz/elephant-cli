@@ -21,6 +21,7 @@ Elephant CLI is now a single native binary written in Rust. See "Migrating from 
 * `hash` produces the same bytes and CIDs as 1.x.
 * `hash` writes a data group as one packed block (root, relationships and entities) instead of one block per file; `--linked` writes the layout and the CIDs of earlier versions. `validate` and `export-tables` read both layouts without an option.
 * `cheerio` is built into `transform` for scripts and handlers.
+* `package` writes a data group too big for one packed block linked, as `hash` does, instead of failing with `not_packed`; the handler's output file cap is 50,000 by default and can be set with `--max-output-files <N>` (also `ELEPHANT_MAX_OUTPUT_FILES`), so properties with many buildings or long sales and deed histories package. A block over 2 MiB, which IPFS would not take, fails the run with `block_too_large`.
 * Static Linux binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) that run on AWS Lambda, Amazon Linux and Alpine; the README says how to ship one with a function.
 
 ## [1.58.1](https://github.com/elephant-xyz/elephant-cli/compare/v1.58.0...v1.58.1) (2025-12-26)

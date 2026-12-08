@@ -1,4 +1,5 @@
 //! `package`: single-process strict-sandbox transform -> validate -> packed hash -> CAR self-check.
+//! A data group too big for one packed block stays linked, one block per file, as `hash` writes it.
 //!
 //! Produces exactly three deterministic artifacts inside `--output-dir` ONLY when
 //! every stage succeeds: `property.car`, `hashed.zip`, and `hash-results.csv`.
@@ -27,8 +28,17 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
-const MAX_OUTPUT_FILES: usize = 512;
+/// Default ceiling on the files a handler may write (`--max-output-files`). It bounds per-file work
+/// and keeps the outputs within what callers read back: at this count `hashed.zip`, at about 280
+/// bytes of ZIP overhead per file on top of the 16 MiB output cap, stays under 32 MiB.
+pub const DEFAULT_MAX_OUTPUT_FILES: usize = 50_000;
+/// Highest value `--max-output-files` accepts; the 16 MiB output size cap binds before it.
+pub const MAX_OUTPUT_FILES_CEILING: usize = 1_000_000;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// The largest block `package` emits. Kubo's `dag/import`, which `upload` calls, refuses a block over
+/// 2 MiB, and bitswap peers need not accept one. A linked data-group root lists every relationship and
+/// passes it at about 30,000 relationships; one entity can pass it too.
+pub const MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_NAME_LEN: usize = 128;
 const MAX_FINDINGS: usize = 50;
 const MAX_HANDLER_BYTES: u64 = 16 * 1024 * 1024;
@@ -50,6 +60,9 @@ pub struct Options<'a> {
     pub data_group: &'a str,
     pub output_dir: &'a Path,
     pub timeout_ms: u64,
+    pub max_output_files: usize,
+    /// Largest block allowed in the outputs; `MAX_BLOCK_BYTES` outside tests.
+    pub max_block_bytes: usize,
     pub json_output: bool,
 }
 
@@ -60,8 +73,8 @@ pub enum ErrorKind {
     Script,
     Validation,
     Hash,
-    NotPacked,
     EmptyGroup,
+    BlockTooLarge,
 }
 
 impl ErrorKind {
@@ -72,8 +85,8 @@ impl ErrorKind {
             ErrorKind::Script => "script",
             ErrorKind::Validation => "validation",
             ErrorKind::Hash => "hash",
-            ErrorKind::NotPacked => "not_packed",
             ErrorKind::EmptyGroup => "empty_group",
+            ErrorKind::BlockTooLarge => "block_too_large",
         }
     }
 }
@@ -164,6 +177,14 @@ fn fail_done(
     doc.insert("total_findings".to_string(), json!(total_findings));
     let text = format!("Package failed ({}): {message}\n", kind.as_str());
     Done { json: Value::Object(doc), text, passed: false }
+}
+
+/// The blocks over `limit` bytes, largest first: CID and size.
+fn oversize_blocks(blocks: &BTreeMap<String, Vec<u8>>, limit: usize) -> Vec<(String, usize)> {
+    let mut over: Vec<(String, usize)> =
+        blocks.iter().filter(|(_, bytes)| bytes.len() > limit).map(|(cid, bytes)| (cid.clone(), bytes.len())).collect();
+    over.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    over
 }
 
 fn read_handler_source(path: &Path) -> Result<String, Fail> {
@@ -533,6 +554,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
+    let max_files = options.max_output_files;
     let mut effective_timeout_ms = flag_timeout_ms;
     let mut host_io_error: Option<String> = None;
 
@@ -585,8 +607,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 Ok(json!(String::from_utf8_lossy(bytes)))
             }
             "writeJson" => {
-                if written.len() >= MAX_OUTPUT_FILES {
-                    return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
+                if written.len() >= max_files {
+                    return Err(format!("Output file count limit exceeded ({max_files})"));
                 }
                 let output_name = arguments.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
                 validate_name(&output_name, &written)?;
@@ -609,8 +631,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 let Some(obj) = arguments[0].as_object() else {
                     return Err("writeRelationship requires an object argument".to_string());
                 };
-                if written.len() >= MAX_OUTPUT_FILES {
-                    return Err(format!("Output file count limit exceeded ({MAX_OUTPUT_FILES})"));
+                if written.len() >= max_files {
+                    return Err(format!("Output file count limit exceeded ({max_files})"));
                 }
                 let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
                 let output_name = field("name");
@@ -819,7 +841,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         ));
     }
 
-    // 10. Hash property with packed=true and enforce packed-only layout for non-Seed groups.
+    // 10. Hash property with packed=true. A data group `packed::pack` refuses (most often because its
+    // packed block would pass 1 MiB) stays linked, one block per file, exactly as `hash` writes it.
     let hashed = match hash::property(&opened, &shared, true) {
         Ok(hashed) => hashed,
         Err(reason) => return Ok(fail_done(ErrorKind::Hash, reason, Vec::new(), None, Some(&work_dir))),
@@ -845,11 +868,37 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             Some(&work_dir),
         ));
     }
-    if !hashed.left.is_empty() {
+
+    // 10b. Refuse a block IPFS would not take: most often the linked root of a data group with tens of
+    // thousands of relationships, which lists them all.
+    let oversize = oversize_blocks(&hashed.blocks, options.max_block_bytes);
+    if let Some((largest, size)) = oversize.first() {
+        let limit = options.max_block_bytes;
+        let root = |cid: &str| hashed.groups.iter().find(|(_, root, _)| root == cid);
+        let what = |cid: &str| match root(cid) {
+            Some((group, _, _)) if *group == group_cid => format!("the root of the {} data group", options.data_group),
+            Some(_) => "a data-group root".to_string(),
+            None => "an entity or relationship".to_string(),
+        };
+        let findings: Vec<Row> = oversize
+            .iter()
+            .map(|(cid, size)| Row {
+                property: hashed.cid.clone(),
+                group: root(cid).map(|(group, _, _)| group.clone()).unwrap_or_default(),
+                file: format!("{cid}.json"),
+                path: "block".to_string(),
+                message: format!("Block is {size} bytes, over the {limit}-byte limit ({})", what(cid)),
+                value: String::new(),
+            })
+            .collect();
         return Ok(fail_done(
-            ErrorKind::NotPacked,
-            format!("Data group(s) could not be packed and stayed linked: {}", hashed.left.join(", ")),
-            Vec::new(),
+            ErrorKind::BlockTooLarge,
+            format!(
+                "{} block(s) over the {limit}-byte IPFS block limit; the largest, {}, is {size} bytes",
+                oversize.len(),
+                what(largest)
+            ),
+            findings,
             None,
             Some(&work_dir),
         ));
@@ -936,4 +985,161 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         options.output_dir.display()
     );
     Ok(Done { json: doc, text, passed: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A temporary directory of its own: tests run in parallel, and `Work` names alone can collide.
+    fn new_scratch() -> Work {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Work::new(&format!("package-unit-{}", NEXT.fetch_add(1, Ordering::Relaxed))).unwrap()
+    }
+
+    const PROPERTY: &str = "await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, \
+        property_legal_description_text: LEGAL, property_type: 'SingleFamily' });\n  \
+        await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });";
+
+    /// Run `package` in-process on the v2 fixture input with `handler` and the fixture lexicon.
+    /// `LEGAL` in `handler` is bound to `legal`.
+    fn package(scratch: &Path, legal: &str, body: &str, max_block_bytes: usize) -> Done {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let handler = scratch.join("handler.js");
+        std::fs::write(
+            &handler,
+            format!(
+                "const LEGAL = {legal};\nexport async function handler({{ input, writeJson, writeRelationship }}) {{\n  {PROPERTY}\n  {body}\n}}\n"
+            ),
+        )
+        .unwrap();
+        let options = Options {
+            input: Input::Dir(&root.join("transform/v2/input")),
+            handler: &handler,
+            data_group: "County",
+            output_dir: &scratch.join("out"),
+            timeout_ms: 60_000,
+            max_output_files: DEFAULT_MAX_OUTPUT_FILES,
+            max_block_bytes,
+            json_output: true,
+        };
+        run(&options, &mut Schemas::new(Some(root.join("lexicon")), true)).unwrap_or_else(|fail| panic!("{fail}"))
+    }
+
+    /// `property_has_layout` relationships to `count` layouts.
+    fn layouts(count: usize) -> String {
+        format!(
+            "for (let i = 1; i <= {count}; i++) {{\n    await writeJson(`layout_${{i}}`, {{ space_type: 'Bedroom', space_type_index: `1.${{i}}`, \
+             flooring_material_type: null, size_square_feet: 120, has_windows: true, window_design_type: null, \
+             window_material_type: null, window_treatment_type: null, is_finished: true, furnished: null, paint_condition: null, \
+             flooring_wear: null, clutter_level: null, visible_damage: null, countertop_material: null, cabinet_style: null, \
+             fixture_finish_quality: null, design_style: null, natural_light_quality: null, decor_elements: null, pool_type: null, \
+             pool_equipment: null, spa_type: null, safety_features: null, view_type: null, lighting_features: null, \
+             condition_issues: null, is_exterior: false, pool_condition: null, pool_surface_type: null, pool_water_quality: null }});\n    \
+             await writeRelationship({{ type: 'property_has_layout', name: `rel_layout_${{i}}`, from: 'property', to: `layout_${{i}}` }});\n  }}"
+        )
+    }
+
+    fn counts(done: &Done) -> (u64, u64, u64) {
+        let counts = &done.json["counts"];
+        (counts["packed"].as_u64().unwrap(), counts["linked"].as_u64().unwrap(), counts["blocks"].as_u64().unwrap())
+    }
+
+    fn artifacts(scratch: &Path) -> Vec<bool> {
+        ARTIFACTS.iter().map(|name| scratch.join("out").join(name).exists()).collect()
+    }
+
+    #[test]
+    fn oversize_blocks_are_those_over_the_limit_largest_first() {
+        let blocks: BTreeMap<String, Vec<u8>> = [("a", 10), ("b", 11), ("c", 12), ("d", 9)]
+            .into_iter()
+            .map(|(cid, size)| (cid.to_string(), vec![b'x'; size]))
+            .collect();
+        assert_eq!(oversize_blocks(&blocks, 10), vec![("c".to_string(), 12), ("b".to_string(), 11)]);
+        assert!(oversize_blocks(&blocks, 12).is_empty(), "a block of exactly the limit is allowed");
+        assert_eq!(MAX_BLOCK_BYTES, 2_097_152);
+    }
+
+    #[test]
+    fn packs_a_data_group_that_fits_in_one_block() {
+        let scratch = new_scratch();
+        let done = package(&scratch.0, "'LOT 1'", &layouts(50), MAX_BLOCK_BYTES);
+        assert!(done.passed, "{}", done.json);
+        // The Seed is always linked (4 blocks); County is one packed block; then the shard and index.
+        assert_eq!(counts(&done), (1, 1, 7), "{}", done.json);
+        assert_eq!(done.json["layout"], json!("packed"));
+        assert_eq!(artifacts(&scratch.0), vec![true; 3]);
+    }
+
+    #[test]
+    fn keeps_a_data_group_linked_when_its_packed_block_would_pass_1_mib() {
+        let scratch = new_scratch();
+        // One entity of 1.2 MB: the packed block would pass 1 MiB, every linked block stays under 2 MiB.
+        let done = package(&scratch.0, "'A'.repeat(1200000)", &layouts(50), MAX_BLOCK_BYTES);
+        assert!(done.passed, "{}", done.json);
+        // County linked: its root, the property, 50 layouts and 51 relationships (address is the Seed's).
+        assert_eq!(counts(&done), (0, 2, 4 + 1 + 1 + 50 + 51 + 2), "{}", done.json);
+        assert_eq!(done.json["layout"], json!("packed"), "the layout Transform accepts is kept");
+        let county = &done.json["groups"][1];
+        assert_eq!(county["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+        assert!(county["data_cid"].as_str().unwrap().starts_with("baguqeera"), "a linked dag-json root");
+        assert_eq!(artifacts(&scratch.0), vec![true; 3]);
+    }
+
+    #[test]
+    fn writes_every_linked_block_to_the_zip_under_the_property() {
+        let scratch = new_scratch();
+        let done = package(&scratch.0, "'A'.repeat(1200000)", &layouts(3), MAX_BLOCK_BYTES);
+        assert!(done.passed, "{}", done.json);
+        let zip = scratch.0.join("out/hashed.zip");
+        let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len()).map(|at| archive.by_index(at).unwrap().name().unwrap().to_string()).collect();
+        let property = done.json["property_cid"].as_str().unwrap();
+        // Every block but the CAR's shard and index is in the ZIP, by CID, the County root among them.
+        assert_eq!(names.len() as u64, counts(&done).2 - 2, "{names:?}");
+        let root = done.json["groups"][1]["data_cid"].as_str().unwrap();
+        assert!(names.contains(&format!("{property}/{root}.json")), "{names:?}");
+        assert!(names.iter().all(|name| name.starts_with(&format!("{property}/baguqeera"))), "{names:?}");
+    }
+
+    #[test]
+    fn fails_block_too_large_for_an_entity_over_2_mib_and_writes_nothing() {
+        let scratch = new_scratch();
+        let done = package(&scratch.0, "'A'.repeat(2200000)", "", MAX_BLOCK_BYTES);
+        assert!(!done.passed, "{}", done.json);
+        assert_eq!(done.json["error_kind"], json!("block_too_large"), "{}", done.json);
+        let message = done.json["message"].as_str().unwrap();
+        assert!(message.starts_with("1 block(s) over the 2097152-byte IPFS block limit"), "{message}");
+        assert!(message.contains("an entity or relationship"), "{message}");
+        assert_eq!(done.json["total_findings"], json!(1));
+        assert_eq!(done.json["findings"][0]["error_path"], json!("block"));
+        assert_eq!(artifacts(&scratch.0), vec![false; 3]);
+    }
+
+    #[test]
+    fn fails_block_too_large_for_a_data_group_root_over_the_limit() {
+        // A lower limit stands in for the ~30,000 relationships that take a real linked root past 2 MiB
+        // (tests/package.rs runs that one).
+        // Small entities: the group packs into one block of about 60 KB, over 8 KiB.
+        let scratch = new_scratch();
+        let done = package(&scratch.0, "'LOT 1'", &layouts(100), 8_192);
+        assert_eq!(done.json["error_kind"], json!("block_too_large"), "{}", done.json);
+        assert!(done.json["message"].as_str().unwrap().contains("the root of the County data group"), "{}", done.json);
+        assert_eq!(artifacts(&scratch.0), vec![false; 3]);
+
+        // A 1.2 MB entity keeps the group linked: the entity and the linked root (101 links) are both over.
+        let scratch = new_scratch();
+        let done = package(&scratch.0, "'A'.repeat(1200000)", &layouts(100), 4_096);
+        assert_eq!(done.json["error_kind"], json!("block_too_large"), "{}", done.json);
+        let message = done.json["message"].as_str().unwrap();
+        assert!(message.starts_with("2 block(s) over the 4096-byte IPFS block limit; the largest, an entity"), "{message}");
+        let findings = done.json["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 2, "{}", done.json);
+        let at_root = findings.iter().find(|finding| !finding["data_group_cid"].as_str().unwrap().is_empty()).unwrap();
+        assert_eq!(at_root["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+        assert!(at_root["error_message"].as_str().unwrap().contains("the root of the County data group"), "{at_root}");
+        assert_eq!(artifacts(&scratch.0), vec![false; 3]);
+    }
 }
