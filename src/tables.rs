@@ -9,7 +9,7 @@
 //! part bytes (and with them part CIDs and the tables root) are not the same
 //! as a 1.x export of the same archive.
 
-use crate::canonical::stringify;
+use crate::canonical::{self, stringify};
 use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const MANIFEST: &str = "https://lexicon.elephant.xyz/api/manifest";
 /// Columns every class table ends with, unless its schema already defines them.
@@ -275,9 +275,83 @@ pub struct Exported {
     pub group: Option<String>,
 }
 
-struct Export<'a> {
+/// Blocks between two shard boundaries, by CID.
+type Segment = HashMap<Cid, Place>;
+
+/// Read-only view of a CAR around one shard: the segments immediately before
+/// and after the shard block, with a lazy whole-file index only if a link
+/// escapes those two segments (same fast path as `validate`).
+struct ShardView<'a> {
     car: &'a Car,
-    index: HashMap<Cid, Place>,
+    previous: &'a Segment,
+    current: &'a Segment,
+    fallback: &'a OnceLock<Segment>,
+}
+
+impl<'a> ShardView<'a> {
+    fn place(&self, cid: &Cid) -> Option<Place> {
+        if let Some(&place) = self.current.get(cid).or_else(|| self.previous.get(cid)) {
+            return Some(place);
+        }
+        let index = self.fallback.get_or_init(|| build_index(self.car));
+        index.get(cid).copied()
+    }
+
+    fn contains(&self, cid: &Cid) -> bool {
+        self.place(cid).is_some()
+    }
+
+    fn bytes(&self, cid: &Cid) -> Option<&'a [u8]> {
+        self.place(cid).map(|place| self.car.bytes(place))
+    }
+}
+
+fn build_index(car: &Car) -> Segment {
+    let mut index = Segment::new();
+    for (cid, place) in car.blocks().flatten() {
+        index.entry(cid).or_insert(place);
+    }
+    index
+}
+
+/// Compact Bloom filter for Pass-1 CID census: ~1 bit per 2 bytes of CAR,
+/// capped at 128 MiB (1 Gbit), so 60M+ CIDs produce <0.05% false positives and
+/// `repeated` stays tiny instead of holding 60M `Cid` values in RAM.
+struct Bloom {
+    bits: Vec<u8>,
+    size: u64,
+}
+
+impl Bloom {
+    fn new(bytes: u64) -> Self {
+        let size = (bytes / 2).clamp(1 << 20, 1 << 30);
+        Self { bits: vec![0; (size as usize).div_ceil(8)], size }
+    }
+
+    fn spots(&self, cid: &Cid) -> [u64; 8] {
+        let digest = cid.hash().digest();
+        std::array::from_fn(|cut| {
+            (0..4).fold(0u64, |sum, step| {
+                let at = (cut * 4 + step) % digest.len().max(1);
+                sum * 256 + u64::from(digest.get(at).copied().unwrap_or(0))
+            }) % self.size
+        })
+    }
+
+    fn has(&self, cid: &Cid) -> bool {
+        self.spots(cid).iter().all(|spot| self.bits[(spot / 8) as usize] & (1 << (spot % 8)) != 0)
+    }
+
+    fn add(&mut self, cid: &Cid) -> bool {
+        let had = self.has(cid);
+        for spot in self.spots(cid) {
+            self.bits[(spot / 8) as usize] |= 1 << (spot % 8);
+        }
+        had
+    }
+}
+
+struct Export<'a> {
     schemas: &'a mut Schemas,
     classes: HashMap<String, Table>,
     chains: HashMap<String, HashMap<String, (Table, Table)>>,
@@ -285,20 +359,39 @@ struct Export<'a> {
     output: &'a Path,
     cap: u64,
     meta: Vec<(String, String)>,
-    seen: HashSet<Cid>,
+    /// CIDs seen in the current property (cleared per property).
+    local_seen: HashSet<Cid>,
+    /// CIDs that may appear across multiple properties (exact superset from Pass 1):
+    /// `false` before first emission, `true` once emitted.
+    repeated: HashMap<Cid, bool>,
     /// The relationship blocks and entities of the packed data group being exported.
     inline: HashMap<Cid, Value>,
 }
 
 impl Export<'_> {
+    /// Returns true on the first occurrence of `cid` across the entire archive,
+    /// matching an unbounded `HashSet<Cid>` with zero false positives.
+    fn claim(&mut self, cid: Cid) -> bool {
+        if !self.local_seen.insert(cid) {
+            return false;
+        }
+        if let Some(emitted) = self.repeated.get_mut(&cid) {
+            if *emitted {
+                return false;
+            }
+            *emitted = true;
+        }
+        true
+    }
+
     /// A block as a JSON object; anything else cannot be exported. A packed
     /// data group holds its blocks itself.
-    fn block(&mut self, cid: &Cid) -> Result<Map<String, Value>, Fail> {
-        // each is asked for once: `seen` keeps a relationship or an entity from being exported twice
+    fn block(&mut self, view: &ShardView<'_>, cid: &Cid) -> Result<Map<String, Value>, Fail> {
+        // each is asked for once: `claim` keeps a relationship or an entity from being exported twice
         if let Some(Value::Object(fields)) = self.inline.remove(cid) {
             return Ok(fields);
         }
-        let bytes = self.index.get(cid).filter(|_| cid.codec() == DAG_JSON).map(|place| self.car.bytes(*place));
+        let bytes = (cid.codec() == DAG_JSON).then(|| view.bytes(cid)).flatten();
         match bytes.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()) {
             Some(Value::Object(fields)) => Ok(fields),
             _ => Err(format!("block {cid} is not a dag-json object in the car").into()),
@@ -390,11 +483,11 @@ impl Export<'_> {
     }
 
     /// Write an entity block as a row of its class table, once.
-    fn entity(&mut self, table: &Table, cid: &Cid, property: &str, group: &str) -> Result<(), Fail> {
-        if !self.seen.insert(*cid) {
+    fn entity(&mut self, view: &ShardView<'_>, table: &Table, cid: &Cid, property: &str, group: &str) -> Result<(), Fail> {
+        if !self.claim(*cid) {
             return Ok(());
         }
-        let block = self.block(cid)?;
+        let block = self.block(view, cid)?;
         let name = cid.to_string();
         let mut values = Vec::with_capacity(table.columns.len());
         for (column, kind) in &table.columns {
@@ -422,8 +515,14 @@ struct Entry {
     groups: Vec<(String, Cid)>,
 }
 
-/// Read the county index: every entry of every shard, in the order listed. The first problem stops the export.
-fn entries(car: &Car, index: &HashMap<Cid, Place>) -> Result<(Cid, Vec<Entry>), Fail> {
+struct Head {
+    root: Cid,
+    shards: Vec<Cid>,
+    declared: Value,
+}
+
+/// Find and validate the CountyIndex root block without indexing the whole CAR.
+fn read_head(car: &Car) -> Result<Head, Fail> {
     let [root] = car.roots[..] else {
         let listed: Vec<String> = car.roots.iter().map(Cid::to_string).collect();
         return Err(format!("root: expected exactly one root, found {} ({})", car.roots.len(), listed.join(" ")).into());
@@ -431,11 +530,18 @@ fn entries(car: &Car, index: &HashMap<Cid, Place>) -> Result<(Cid, Vec<Entry>), 
     if root.codec() != DAG_JSON {
         return Err(format!("root: root must be a dag-json block ({root})").into());
     }
-    let Some(place) = index.get(&root) else {
+    let mut root_place = None;
+    for block in car.blocks() {
+        let (cid, place) = block?;
+        if cid == root {
+            root_place.get_or_insert(place);
+        }
+    }
+    let Some(place) = root_place else {
         return Err(format!("root: root block is not in the car ({root})").into());
     };
     let head: Value =
-        serde_json::from_slice(car.bytes(*place)).map_err(|_| format!("root: root block is not dag-json ({root})"))?;
+        serde_json::from_slice(car.bytes(place)).map_err(|_| format!("root: root block is not dag-json ({root})"))?;
     let shards: Option<Vec<Cid>> = head["shards"].as_array().and_then(|shards| shards.iter().map(link).collect());
     let shape = [
         (head["label"] == "CountyIndex", "label must be \"CountyIndex\""),
@@ -446,39 +552,201 @@ fn entries(car: &Car, index: &HashMap<Cid, Place>) -> Result<(Cid, Vec<Entry>), 
     if let Some((_, message)) = shape.iter().find(|(ok, _)| !ok) {
         return Err(format!("root: {message} ({root})").into());
     }
-    let present = |to: &Cid, from: &Cid| match index.contains_key(to) {
-        true => Ok(()),
-        false => Err(format!("link {to} from {from} is not in the car")),
+    Ok(Head { root, shards: shards.unwrap_or_default(), declared: head["properties"].clone() })
+}
+
+/// Parse one shard block and verify its property & data-group links exist in `view`.
+fn parse_shard(shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<Entry>, Fail> {
+    let present = |to: &Cid, from: &Cid| -> Result<(), Fail> {
+        match view.contains(to) {
+            true => Ok(()),
+            false => Err(format!("link {to} from {from} is not in the car").into()),
+        }
     };
-    let mut found = Vec::new();
-    for shard in shards.unwrap_or_default() {
-        present(&shard, &root)?;
-        let body: Value = serde_json::from_slice(car.bytes(index[&shard])).unwrap_or(Value::Null);
-        let Some(listed) = body["properties"].as_array() else {
-            return Err(format!("index: shard must decode to {{\"properties\": [...]}} ({shard})").into());
+    let body: Value = serde_json::from_slice(view.car.bytes(place)).unwrap_or(Value::Null);
+    let Some(listed) = body["properties"].as_array() else {
+        return Err(format!("index: shard must decode to {{\"properties\": [...]}} ({shard})").into());
+    };
+    let mut entries = Vec::with_capacity(listed.len());
+    for item in listed {
+        let (Some(property), Some(pointers)) = (link(&item["property_cid"]), item["data_groups"].as_object()) else {
+            return Err(format!("index: shard entry must hold a property_cid link and a data_groups object ({shard})").into());
         };
-        for item in listed {
-            let (Some(property), Some(pointers)) = (link(&item["property_cid"]), item["data_groups"].as_object()) else {
-                return Err(format!("index: shard entry must hold a property_cid link and a data_groups object ({shard})").into());
+        present(&property, shard)?;
+        let mut groups = Vec::with_capacity(pointers.len());
+        for (schema, pointer) in pointers {
+            let Some(data) = link(pointer) else {
+                return Err(format!("index: data_groups.{schema} must be a link ({shard})").into());
             };
-            present(&property, &shard)?;
-            let mut groups = Vec::new();
-            for (schema, pointer) in pointers {
-                let Some(data) = link(pointer) else {
-                    return Err(format!("index: data_groups.{schema} must be a link ({shard})").into());
-                };
-                present(&data, &shard)?;
-                groups.push((schema.clone(), data));
-            }
-            found.push(Entry { property: property.to_string(), groups });
+            present(&data, shard)?;
+            groups.push((schema.clone(), data));
+        }
+        entries.push(Entry { property: property.to_string(), groups });
+    }
+    Ok(entries)
+}
+
+/// Walk `head.shards` in exact listed order, holding only the two segments
+/// adjacent to each shard in memory (falling back to a lazy whole-file index
+/// only if shards are duplicated, out of file order, or missing).
+fn walk_shards<F>(car: &Car, head: &Head, fallback: &OnceLock<Segment>, mut visit: F) -> Result<(), Fail>
+where
+    F: FnMut(&Cid, Place, &ShardView<'_>) -> Result<(), Fail>,
+{
+    let mut shard_pos: HashMap<Cid, usize> = HashMap::with_capacity(head.shards.len());
+    let mut unique_shards = true;
+    for (idx, shard) in head.shards.iter().enumerate() {
+        if shard_pos.insert(*shard, idx).is_some() {
+            unique_shards = false;
+            break;
         }
     }
-    if head["properties"].as_f64() != Some(found.len() as f64) {
-        return Err(
-            format!("index: index declares {} properties but shards hold {} ({root})", head["properties"], found.len()).into()
-        );
+
+    let mut visit_from = 0usize;
+    if unique_shards && !head.shards.is_empty() {
+        let mut next_idx = 0usize;
+        let mut pending: Option<(Cid, Place)> = None;
+        let mut previous = Segment::new();
+        let mut current = Segment::new();
+        let mut in_order = true;
+        for block in car.blocks() {
+            let (cid, place) = block?;
+            current.entry(cid).or_insert(place);
+            if let Some(&pos) = shard_pos.get(&cid) {
+                if pos != next_idx {
+                    in_order = false;
+                    break;
+                }
+                if let Some((prev_shard, prev_place)) = pending {
+                    let view = ShardView { car, previous: &previous, current: &current, fallback };
+                    visit(&prev_shard, prev_place, &view)?;
+                    visit_from = next_idx;
+                }
+                previous = std::mem::take(&mut current);
+                pending = Some((cid, place));
+                next_idx += 1;
+            }
+        }
+        if in_order && next_idx == head.shards.len() {
+            if let Some((last_shard, last_place)) = pending {
+                let view = ShardView { car, previous: &previous, current: &current, fallback };
+                visit(&last_shard, last_place, &view)?;
+                visit_from = head.shards.len();
+            }
+        }
     }
-    Ok((root, found))
+
+    if visit_from < head.shards.len() {
+        let index = fallback.get_or_init(|| build_index(car));
+        let empty = Segment::new();
+        let view = ShardView { car, previous: &empty, current: &empty, fallback };
+        for shard in &head.shards[visit_from..] {
+            let Some(&place) = index.get(shard) else {
+                return Err(format!("link {shard} from {} is not in the car", head.root).into());
+            };
+            visit(shard, place, &view)?;
+        }
+    }
+    Ok(())
+}
+
+/// Record one CID during Pass 1 census: intra-property duplicates are absorbed
+/// by `local_seen`; any CID hitting the Bloom filter across two distinct
+/// properties is recorded in `repeated` for exact Pass-2 deduplication.
+fn census_cid(cid: Cid, local_seen: &mut HashSet<Cid>, bloom: &mut Bloom, repeated: &mut HashMap<Cid, bool>) {
+    if local_seen.insert(cid) && bloom.add(&cid) {
+        repeated.insert(cid, false);
+    }
+}
+
+/// Record all relationship and entity CIDs of one data group during Pass 1.
+fn census_group(
+    view: &ShardView<'_>,
+    data: &Cid,
+    local_seen: &mut HashSet<Cid>,
+    bloom: &mut Bloom,
+    repeated: &mut HashMap<Cid, bool>,
+) {
+    if data.codec() != DAG_JSON {
+        return;
+    }
+    let Some(bytes) = view.bytes(data) else {
+        return;
+    };
+    let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(bytes) else {
+        return;
+    };
+    let is_packed = root.contains_key("entities");
+    let Some(relationships) = root.shift_remove("relationships") else {
+        return;
+    };
+    if is_packed {
+        // Packed data group: compute exact linked relationship CID + from/to entity CIDs
+        // without parsing the `entities` map.
+        if let Value::Object(listed) = relationships {
+            for (_, value) in listed {
+                let items = match value {
+                    Value::Null => continue,
+                    Value::Array(items) => items,
+                    item => vec![item],
+                };
+                for mut block in items {
+                    if block.is_null() {
+                        continue;
+                    }
+                    let mut from_cid = None;
+                    let mut to_cid = None;
+                    for (end, slot) in [("from", &mut from_cid), ("to", &mut to_cid)] {
+                        if let Some(Value::String(entity)) = block.get(end) {
+                            *slot = Cid::try_from(entity.as_str()).ok().filter(|_| cids::parses(entity));
+                            let entity = entity.clone();
+                            block[end] = json!({ "/": entity });
+                        }
+                    }
+                    let rel_cid = canonical::cid(&block);
+                    census_cid(rel_cid, local_seen, bloom, repeated);
+                    if let Some(c) = from_cid {
+                        census_cid(c, local_seen, bloom, repeated);
+                    }
+                    if let Some(c) = to_cid {
+                        census_cid(c, local_seen, bloom, repeated);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Linked data group: follow relationship links in `view`.
+    let values: Vec<Value> = match relationships {
+        Value::Object(fields) => fields.into_values().collect(),
+        Value::Array(items) => items,
+        _ => return,
+    };
+    for value in values {
+        let items = value.as_array().map_or(std::slice::from_ref(&value), Vec::as_slice);
+        for item in items {
+            let Some(pointer) = link(item) else {
+                continue;
+            };
+            census_cid(pointer, local_seen, bloom, repeated);
+            if pointer.codec() != DAG_JSON {
+                continue;
+            }
+            let Some(rel_bytes) = view.bytes(&pointer) else {
+                continue;
+            };
+            let Ok(Value::Object(rel)) = serde_json::from_slice::<Value>(rel_bytes) else {
+                continue;
+            };
+            if let Some(from) = rel.get("from").and_then(link) {
+                census_cid(from, local_seen, bloom, repeated);
+            }
+            if let Some(to) = rel.get("to").and_then(link) {
+                census_cid(to, local_seen, bloom, repeated);
+            }
+        }
+    }
 }
 
 /// The page's county, state and FIPS code, checked against what is already there.
@@ -506,20 +774,63 @@ fn identity(atlas: &Atlas, page: Option<&Value>) -> Result<[String; 3], Fail> {
 }
 
 pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schemas: &mut Schemas) -> Result<Exported, Fail> {
-    std::fs::create_dir_all(output)?;
     let car = Car::open(file)?;
-    // ponytail: every block is indexed in memory, as 1.x did; walk shard by
-    // shard as `validate` does if an archive is too large for that
-    let mut index = HashMap::new();
-    for block in car.blocks() {
-        let (cid, place) = block?;
-        index.entry(cid).or_insert(place);
+    let head = read_head(&car)?;
+    let root = head.root;
+    let fallback: OnceLock<Segment> = OnceLock::new();
+
+    // Pass 1: validate index shards, collect ordered data-group schema columns,
+    // and identify CIDs that may recur across properties using a bounded Bloom
+    // filter (<= 128 MiB) instead of indexing every block or CID in RAM.
+    let mut groups: Vec<String> = Vec::new();
+    let mut total_properties = 0u64;
+    let mut repeated: HashMap<Cid, bool> = HashMap::new();
+    {
+        let mut bloom = Bloom::new(car.size());
+        let mut local_seen: HashSet<Cid> = HashSet::new();
+        walk_shards(&car, &head, &fallback, |shard, place, view| {
+            let shard_entries = parse_shard(shard, place, view)?;
+            total_properties += shard_entries.len() as u64;
+            for entry in &shard_entries {
+                local_seen.clear();
+                for (schema, data) in &entry.groups {
+                    if !groups.contains(schema) {
+                        groups.push(schema.clone());
+                    }
+                    census_group(view, data, &mut local_seen, &mut bloom, &mut repeated);
+                }
+            }
+            Ok(())
+        })?;
     }
-    let (root, listed) = entries(&car, &index)?;
+    if head.declared.as_f64() != Some(total_properties as f64) {
+        return Err(
+            format!("index: index declares {} properties but shards hold {total_properties} ({root})", head.declared).into()
+        );
+    }
+
+    // The Atlas page is checked before anything is written.
+    let page = atlas.and_then(|atlas| std::fs::read(&atlas.page).ok());
+    let page: Option<Value> = page.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+    let mut registered = None;
+    if let Some(atlas) = atlas {
+        let named = identity(atlas, page.as_ref())?;
+        let mut labelled = Vec::new();
+        for group in &groups {
+            let label = snake(schemas.get(group)?.get("title"));
+            if label != "seed" {
+                labelled.push((label, group.clone()));
+            }
+        }
+        let [(label, group)] = &labelled[..] else {
+            return Err(format!("archive carries {} data groups; Atlas registers one group per archive", labelled.len()).into());
+        };
+        registered = Some((named, label.clone(), group.clone()));
+    }
+
+    std::fs::create_dir_all(output)?;
     let manifest = std::env::var("ELEPHANT_SCHEMA_MANIFEST_URL").ok().filter(|url| !url.is_empty());
     let mut export = Export {
-        car: &car,
-        index,
         schemas,
         classes: HashMap::new(),
         chains: HashMap::new(),
@@ -531,35 +842,10 @@ pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schem
             ("elephant.manifest_url".to_string(), manifest.unwrap_or_else(|| MANIFEST.to_string())),
             ("elephant.part_size_bytes".to_string(), cap.to_string()),
         ],
-        seen: HashSet::new(),
+        local_seen: HashSet::new(),
+        repeated,
         inline: HashMap::new(),
     };
-    // The `properties` table: one column per data group, in order of first appearance.
-    let mut groups: Vec<String> = Vec::new();
-    for (schema, _) in listed.iter().flat_map(|entry| &entry.groups) {
-        if !groups.contains(schema) {
-            groups.push(schema.clone());
-        }
-    }
-
-    // The Atlas page is checked before anything is written.
-    let page = atlas.and_then(|atlas| std::fs::read(&atlas.page).ok());
-    let page: Option<Value> = page.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
-    let mut registered = None;
-    if let Some(atlas) = atlas {
-        let named = identity(atlas, page.as_ref())?;
-        let mut labelled = Vec::new();
-        for group in &groups {
-            let label = snake(export.schemas.get(group)?.get("title"));
-            if label != "seed" {
-                labelled.push((label, group.clone()));
-            }
-        }
-        let [(label, group)] = &labelled[..] else {
-            return Err(format!("archive carries {} data groups; Atlas registers one group per archive", labelled.len()).into());
-        };
-        registered = Some((named, label.clone(), group.clone()));
-    }
 
     let properties = Table {
         name: "properties".to_string(),
@@ -570,64 +856,73 @@ pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schem
         source: "the county index".to_string(),
     };
     export.writer(&properties)?;
-    for entry in &listed {
-        let mut row = vec![Cell::Text(entry.property.clone())];
-        for group in &groups {
-            let data = entry.groups.iter().find(|(schema, _)| schema == group);
-            row.push(data.map_or(Cell::Null, |(_, data)| Cell::Text(data.to_string())));
-        }
-        export.writer(&properties)?.push(row)?;
-        for (group, data) in &entry.groups {
-            export.inline.clear();
-            // A packed root is exported as the linked root it stands for.
-            let root = match packed::unpack(Value::Object(export.block(data)?)) {
-                Err(root) => root,
-                Ok(unpacked) => {
-                    let held = unpacked.blocks.into_iter();
-                    export.inline.extend(held.filter_map(|(cid, block)| Some((Cid::try_from(cid).ok()?, block))));
-                    unpacked.root
-                }
-            };
-            let ends = export.chain(group)?;
-            let empty = Map::new();
-            // a list of relationships has no keys the schema could name
-            let listed: Map<String, Value> = match &root.get("relationships") {
-                Some(Value::Array(items)) => items.iter().enumerate().map(|(at, item)| (at.to_string(), item.clone())).collect(),
-                _ => Map::new(),
-            };
-            let relationships = match root.get("relationships") {
-                Some(Value::Object(fields)) => fields,
-                Some(Value::Array(_)) => &listed,
-                _ => &empty,
-            };
-            for (key, value) in relationships {
-                let Some((from_class, to_class)) = ends.get(key) else {
-                    return Err(format!("relationship {key} in {data} is not in data group schema {group}").into());
+
+    // Pass 2: stream shard by shard, exporting every table with exact deduplication.
+    walk_shards(&car, &head, &fallback, |shard, place, view| {
+        let shard_entries = parse_shard(shard, place, view)?;
+        for entry in &shard_entries {
+            export.local_seen.clear();
+            let mut row = vec![Cell::Text(entry.property.clone())];
+            for group in &groups {
+                let data = entry.groups.iter().find(|(schema, _)| schema == group);
+                row.push(data.map_or(Cell::Null, |(_, data)| Cell::Text(data.to_string())));
+            }
+            export.writer(&properties)?.push(row)?;
+            for (group, data) in &entry.groups {
+                export.inline.clear();
+                // A packed root is exported as the linked root it stands for.
+                let root = match packed::unpack(Value::Object(export.block(view, data)?)) {
+                    Err(root) => root,
+                    Ok(unpacked) => {
+                        let held = unpacked.blocks.into_iter();
+                        export.inline.extend(held.filter_map(|(cid, block)| Some((Cid::try_from(cid).ok()?, block))));
+                        unpacked.root
+                    }
                 };
-                let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
-                for item in items {
-                    let Some(pointer) = link(item).filter(|pointer| export.seen.insert(*pointer)) else {
-                        continue;
+                let ends = export.chain(group)?;
+                let empty = Map::new();
+                // a list of relationships has no keys the schema could name
+                let listed: Map<String, Value> = match &root.get("relationships") {
+                    Some(Value::Array(items)) => {
+                        items.iter().enumerate().map(|(at, item)| (at.to_string(), item.clone())).collect()
+                    }
+                    _ => Map::new(),
+                };
+                let relationships = match root.get("relationships") {
+                    Some(Value::Object(fields)) => fields,
+                    Some(Value::Array(_)) => &listed,
+                    _ => &empty,
+                };
+                for (key, value) in relationships {
+                    let Some((from_class, to_class)) = ends.get(key) else {
+                        return Err(format!("relationship {key} in {data} is not in data group schema {group}").into());
                     };
-                    let block = export.block(&pointer)?;
-                    let ends = (block.get("from").and_then(link), block.get("to").and_then(link));
-                    let (Some(from), Some(to)) = ends else {
-                        return Err(format!("relationship {pointer} does not link from and to").into());
-                    };
-                    let table = Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
-                    let row = [pointer.to_string(), from.to_string(), to.to_string(), entry.property.clone(), group.clone()];
-                    export.writer(&table)?.push(row.map(Cell::Text).into())?;
-                    export.entity(from_class, &from, &entry.property, group)?;
-                    export.entity(to_class, &to, &entry.property, group)?;
+                    let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+                    for item in items {
+                        let Some(pointer) = link(item).filter(|pointer| export.claim(*pointer)) else {
+                            continue;
+                        };
+                        let block = export.block(view, &pointer)?;
+                        let ends = (block.get("from").and_then(link), block.get("to").and_then(link));
+                        let (Some(from), Some(to)) = ends else {
+                            return Err(format!("relationship {pointer} does not link from and to").into());
+                        };
+                        let table = Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
+                        let row = [pointer.to_string(), from.to_string(), to.to_string(), entry.property.clone(), group.clone()];
+                        export.writer(&table)?.push(row.map(Cell::Text).into())?;
+                        export.entity(view, from_class, &from, &entry.property, group)?;
+                        export.entity(view, to_class, &to, &entry.property, group)?;
+                    }
+                }
+            }
+            if export.writers.iter().map(|writer| writer.pending).sum::<u64>() >= DRAIN {
+                for writer in &mut export.writers {
+                    writer.flush()?;
                 }
             }
         }
-        if export.writers.iter().map(|writer| writer.pending).sum::<u64>() >= DRAIN {
-            for writer in &mut export.writers {
-                writer.flush()?;
-            }
-        }
-    }
+        Ok(())
+    })?;
     for writer in &mut export.writers {
         writer.seal()?;
     }
@@ -687,4 +982,135 @@ pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schem
         tables: export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect(),
         group,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cid(label: &str) -> Cid {
+        cids::of(DAG_JSON, label.as_bytes())
+    }
+
+    #[test]
+    fn census_and_claim_dedup_exact_even_with_bloom_false_positives() {
+        let shared = test_cid("shared-company");
+        let intra = test_cid("prop-1-entity");
+        let unique1 = test_cid("unique-1");
+        let unique2 = test_cid("unique-2");
+
+        // Tiny Bloom with every bit already set forces 100% false positives on Pass 1,
+        // proving Pass 2 never falsely drops any unique CID and still dedups shared CIDs.
+        let mut bloom = Bloom { bits: vec![0xff; 16], size: 128 };
+        let mut repeated = HashMap::new();
+        let mut local_seen = HashSet::new();
+
+        // Property 1: intra appears twice, shared appears once, unique1 once.
+        for c in [intra, intra, shared, unique1] {
+            census_cid(c, &mut local_seen, &mut bloom, &mut repeated);
+        }
+        // Property 2: shared appears again, unique2 appears once.
+        local_seen.clear();
+        for c in [shared, unique2] {
+            census_cid(c, &mut local_seen, &mut bloom, &mut repeated);
+        }
+        assert!(repeated.contains_key(&shared));
+
+        // Simulate Pass 2 claim order:
+        let mut emitted = Vec::new();
+        let mut local2 = HashSet::new();
+        let claim = |cid: Cid, local: &mut HashSet<Cid>, rep: &mut HashMap<Cid, bool>| -> bool {
+            if !local.insert(cid) {
+                return false;
+            }
+            if let Some(done) = rep.get_mut(&cid) {
+                if *done {
+                    return false;
+                }
+                *done = true;
+            }
+            true
+        };
+        for c in [intra, intra, shared, unique1] {
+            if claim(c, &mut local2, &mut repeated) {
+                emitted.push(c);
+            }
+        }
+        local2.clear();
+        for c in [shared, unique2] {
+            if claim(c, &mut local2, &mut repeated) {
+                emitted.push(c);
+            }
+        }
+        assert_eq!(emitted, vec![intra, shared, unique1, unique2]);
+    }
+
+    #[test]
+    fn walk_shards_streams_in_order_without_full_index_and_falls_back_out_of_order() {
+        let dir = std::env::temp_dir().join(format!("elephant-tables-walk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p0 = b"{\"k\":\"p0\"}";
+        let p0_cid = cids::of(DAG_JSON, p0);
+        let s0 = format!("{{\"properties\":[{{\"property_cid\":{{\"/\":\"{p0_cid}\"}},\"data_groups\":{{}}}}]}}");
+        let s0_cid = cids::of(DAG_JSON, s0.as_bytes());
+
+        let p1 = b"{\"k\":\"p1\"}";
+        let p1_cid = cids::of(DAG_JSON, p1);
+        let s1 = format!("{{\"properties\":[{{\"property_cid\":{{\"/\":\"{p1_cid}\"}},\"data_groups\":{{}}}}]}}");
+        let s1_cid = cids::of(DAG_JSON, s1.as_bytes());
+
+        let root_doc = format!(
+            "{{\"label\":\"CountyIndex\",\"properties\":2,\"shards\":[{{\"/\":\"{s0_cid}\"}},{{\"/\":\"{s1_cid}\"}}],\"version\":1}}"
+        );
+        let root_cid = cids::of(DAG_JSON, root_doc.as_bytes());
+
+        // 1. In-order CAR (hash --output-car layout: blocks before each shard): fallback stays unused.
+        let ordered_path = dir.join("ordered.car");
+        let mut bytes = car::header(&[root_cid]);
+        car::put(&mut bytes, &p0_cid, p0).unwrap();
+        car::put(&mut bytes, &s0_cid, s0.as_bytes()).unwrap();
+        car::put(&mut bytes, &p1_cid, p1).unwrap();
+        car::put(&mut bytes, &s1_cid, s1.as_bytes()).unwrap();
+        car::put(&mut bytes, &root_cid, root_doc.as_bytes()).unwrap();
+        std::fs::write(&ordered_path, &bytes).unwrap();
+
+        let car = Car::open(&ordered_path).unwrap();
+        let head = read_head(&car).unwrap();
+        let fallback = OnceLock::new();
+        let mut visited = Vec::new();
+        walk_shards(&car, &head, &fallback, |shard, place, view| {
+            let entries = parse_shard(shard, place, view)?;
+            visited.push((*shard, entries.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, vec![(s0_cid, 1), (s1_cid, 1)]);
+        assert!(fallback.get().is_none(), "in-order walk must not allocate full index");
+
+        // 2. Out-of-order CAR (s1 written before s0): falls back and still visits [s0, s1].
+        let reversed_path = dir.join("reversed.car");
+        let mut rev = car::header(&[root_cid]);
+        car::put(&mut rev, &p1_cid, p1).unwrap();
+        car::put(&mut rev, &s1_cid, s1.as_bytes()).unwrap();
+        car::put(&mut rev, &p0_cid, p0).unwrap();
+        car::put(&mut rev, &s0_cid, s0.as_bytes()).unwrap();
+        car::put(&mut rev, &root_cid, root_doc.as_bytes()).unwrap();
+        std::fs::write(&reversed_path, &rev).unwrap();
+
+        let car2 = Car::open(&reversed_path).unwrap();
+        let head2 = read_head(&car2).unwrap();
+        let fallback2 = OnceLock::new();
+        let mut visited2 = Vec::new();
+        walk_shards(&car2, &head2, &fallback2, |shard, place, view| {
+            let entries = parse_shard(shard, place, view)?;
+            visited2.push((*shard, entries.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited2, vec![(s0_cid, 1), (s1_cid, 1)]);
+        assert!(fallback2.get().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
