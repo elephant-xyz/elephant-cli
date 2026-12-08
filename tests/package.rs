@@ -94,6 +94,8 @@ fn packages_input_zip_and_input_dir_deterministically_with_cheerio() {
     assert_eq!(groups[0]["data_group_cid"], json!("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu"));
     assert_eq!(groups[0]["data_cid"], json!(expected_property_cid));
     assert_eq!(groups[1]["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+    // The packed County block has the CID earlier versions gave it: a group that fits is still packed the same way.
+    assert_eq!(groups[1]["data_cid"], json!("baguqeerahyornikywqlc52tyakhzguffideusysgo3bamapmyuqzl3h2y4xa"));
 
     // Exactly three files written in --output-dir
     let mut out_files: Vec<String> = std::fs::read_dir(scratch.path("out-zip"))
@@ -367,7 +369,7 @@ export async function handler({ writeJson }) {
   }
 }
 "#,
-            &[],
+            &["--max-output-files", "512"],
             &[],
         );
         assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
@@ -424,48 +426,76 @@ export async function handler({{ input, writeJson, writeRelationship }}) {{
     )
 }
 
+/// A handler that writes `files` valid output files the way a county with a long sales history does:
+/// the property and its address relationship, then a sale, a deed and their two relationships for
+/// each four files, and one layout pair when two are left over.
+fn sales_handler(files: usize) -> String {
+    let sales = (files - 2) / 4;
+    let layouts = (files - 2) % 4 / 2;
+    assert_eq!(2 + sales * 4 + layouts * 2, files, "an even number of files");
+    format!(
+        r#"
+const req = {{ url: 'https://qpublic.schneidercorp.com/Application.aspx', method: 'GET',
+  multiValueQueryString: {{ AppID: ['1076'], PageTypeID: ['4'], KeyValue: ['14 007800070969'] }} }};
+export async function handler({{ input, writeJson, writeRelationship }}) {{
+  await writeJson('property', {{ parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1', property_type: 'SingleFamily' }});
+  await writeRelationship({{ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' }});
+  for (let i = 1; i <= {sales}; i++) {{
+    const day = new Date(Date.UTC(1900, 0, 1) + i * 86400000).toISOString().slice(0, 10);
+    await writeJson(`sale_${{i}}`, {{ source_http_request: req, ownership_transfer_date: day, purchase_price_amount: 1000 + i }});
+    await writeRelationship({{ type: 'property_has_sales_history', name: `rel_sale_${{i}}`, from: 'property', to: `sale_${{i}}` }});
+    await writeJson(`deed_${{i}}`, {{ source_http_request: req, deed_type: 'Warranty Deed', book: String(i), page: '1' }});
+    await writeRelationship({{ type: 'sales_history_has_deed', name: `rel_deed_${{i}}`, from: `sale_${{i}}`, to: `deed_${{i}}` }});
+  }}
+  for (let i = 1; i <= {layouts}; i++) {{
+    await writeJson(`layout_${{i}}`, {{
+      space_type: 'Bedroom', space_type_index: '1.1', flooring_material_type: null, size_square_feet: 120, has_windows: true,
+      window_design_type: null, window_material_type: null, window_treatment_type: null, is_finished: true, furnished: null,
+      paint_condition: null, flooring_wear: null, clutter_level: null, visible_damage: null, countertop_material: null,
+      cabinet_style: null, fixture_finish_quality: null, design_style: null, natural_light_quality: null, decor_elements: null,
+      pool_type: null, pool_equipment: null, spa_type: null, safety_features: null, view_type: null, lighting_features: null,
+      condition_issues: null, is_exterior: false, pool_condition: null, pool_surface_type: null, pool_water_quality: null,
+    }});
+    await writeRelationship({{ type: 'property_has_layout', name: `rel_layout_${{i}}`, from: 'property', to: `layout_${{i}}` }});
+  }}
+}}
+"#
+    )
+}
+
 #[test]
-fn caps_output_files_at_512_by_default_and_at_max_output_files_when_given() {
+fn caps_output_files_at_50000_by_default_and_at_max_output_files_when_given() {
     let handler = layouts_handler(600);
 
-    // 1. Default: the 513th file fails the run as a script error and nothing is written.
+    // 1. Default: 600 files are well under the cap and the property packages, packed.
     {
         let scratch = Scratch::new();
         let ran = run_package(&scratch, &handler, &[], &[]);
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["counts"]["packed"], json!(1), "stdout={}", ran.stdout);
+    }
+
+    // 2. --max-output-files lowers the cap: the next file fails the run as a script error, nothing is written.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &["--max-output-files", "599"], &[]);
         assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
         assert_eq!(ran.json()["error_kind"], json!("script"), "stdout={}", ran.stdout);
-        assert_eq!(ran.json()["message"], json!("Output file count limit exceeded (512)"), "stdout={}", ran.stdout);
-        assert!(!scratch.path("out").exists());
-    }
-
-    // 2. --max-output-files raises the cap and the property packages.
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(&scratch, &handler, &["--max-output-files", "600"], &[]);
-        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["ok"], json!(true));
-        assert_eq!(ran.json()["counts"]["packed"], json!(1), "stdout={}", ran.stdout);
-        assert!(scratch.path("out/property.car").exists());
-    }
-
-    // 3. ELEPHANT_MAX_OUTPUT_FILES does the same.
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(&scratch, &handler, &[], &[("ELEPHANT_MAX_OUTPUT_FILES", "600")]);
-        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["ok"], json!(true));
-    }
-
-    // 4. The flag wins over the variable, and the message names the cap in force.
-    {
-        let scratch = Scratch::new();
-        let ran = run_package(&scratch, &handler, &["--max-output-files", "599"], &[("ELEPHANT_MAX_OUTPUT_FILES", "600")]);
-        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
         assert_eq!(ran.json()["message"], json!("Output file count limit exceeded (599)"), "stdout={}", ran.stdout);
         assert!(!scratch.path("out").exists());
     }
 
-    // 5. The cap can be lowered below the default.
+    // 3. ELEPHANT_MAX_OUTPUT_FILES does the same, and the flag wins over it.
+    {
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &[], &[("ELEPHANT_MAX_OUTPUT_FILES", "599")]);
+        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        let scratch = Scratch::new();
+        let ran = run_package(&scratch, &handler, &["--max-output-files", "600"], &[("ELEPHANT_MAX_OUTPUT_FILES", "599")]);
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    }
+
+    // 4. The cap can be as low as 1.
     {
         let scratch = Scratch::new();
         let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--max-output-files", "1"], &[]);
@@ -475,21 +505,21 @@ fn caps_output_files_at_512_by_default_and_at_max_output_files_when_given() {
 }
 
 #[test]
-fn accepts_max_output_files_up_to_4096_and_refuses_values_outside_the_range() {
+fn accepts_max_output_files_up_to_1000000_and_refuses_values_outside_the_range() {
     // 1. The ceiling itself is accepted.
     {
         let scratch = Scratch::new();
-        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--max-output-files", "4096"], &[]);
+        let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &["--max-output-files", "1000000"], &[]);
         assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
         assert_eq!(ran.json()["ok"], json!(true));
     }
 
     // 2. Above the ceiling, zero, or not a number, from the flag or the variable: exit 2 before the handler runs.
     for (args, env) in [
-        (vec!["--max-output-files", "4097"], vec![]),
+        (vec!["--max-output-files", "1000001"], vec![]),
         (vec!["--max-output-files", "0"], vec![]),
         (vec!["--max-output-files", "many"], vec![]),
-        (vec![], vec![("ELEPHANT_MAX_OUTPUT_FILES", "100000")]),
+        (vec![], vec![("ELEPHANT_MAX_OUTPUT_FILES", "2000000")]),
     ] {
         let scratch = Scratch::new();
         let ran = run_package(&scratch, CHEERIO_COUNTY_HANDLER, &args, &env);
@@ -497,6 +527,40 @@ fn accepts_max_output_files_up_to_4096_and_refuses_values_outside_the_range() {
         assert!(ran.json()["error"].as_str().unwrap().contains("--max-output-files"), "stdout={}", ran.stdout);
         assert!(!scratch.path("out").exists());
     }
+}
+
+/// Package `files` sales-history files with the default limits, check the layout of the County data
+/// group, and that `validate` accepts the CAR.
+fn packages_sales_history(files: usize, packed: bool) {
+    let scratch = Scratch::new();
+    let ran = run_package(&scratch, &sales_handler(files), &["--timeout-ms", "600000"], &[]);
+    assert_eq!(ran.code, 0, "files={files} stdout={} stderr={}", ran.stdout, ran.stderr);
+    let doc = ran.json();
+    assert_eq!(doc["layout"], json!("packed"));
+    let (want_packed, want_linked) = if packed { (1, 1) } else { (0, 2) };
+    assert_eq!((&doc["counts"]["packed"], &doc["counts"]["linked"]), (&json!(want_packed), &json!(want_linked)), "files={files}");
+    // Packed: 7 blocks, the County data group's one among them. Linked: one more for each file
+    // and its own root instead of the packed block.
+    let blocks = if packed { 7 } else { 7 + files };
+    assert_eq!(doc["counts"]["blocks"], json!(blocks), "files={files}");
+    let validated = scratch.run(&["--json", "validate", "out/property.car", "--output-csv", "car-errors.csv"]);
+    assert_eq!(validated.code, 0, "files={files} {}", scratch.text("car-errors.csv"));
+    assert_eq!(validated.json()["blocks"], doc["counts"]["blocks"]);
+}
+
+#[test]
+fn packages_600_files_packed() {
+    packages_sales_history(600, true);
+}
+
+#[test]
+fn packages_3300_files_packed() {
+    packages_sales_history(3_300, true);
+}
+
+#[test]
+fn packages_40000_files_linked_when_the_packed_block_would_pass_1_mib() {
+    packages_sales_history(40_000, false);
 }
 
 #[test]
@@ -698,7 +762,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
 }
 
 #[test]
-fn reports_empty_group_not_packed_validation_findings_and_exit_2_errors() {
+fn reports_empty_group_linked_fallback_validation_findings_and_exit_2_errors() {
     // 1. empty_group: handler emits 0 relationships
     {
         let scratch = Scratch::new();
@@ -724,7 +788,7 @@ export async function handler({ input, writeJson }) {
         assert!(!scratch.path("out").exists());
     }
 
-    // 2. not_packed: valid lexicon entity > 1 MiB forces non-Seed group to stay linked -> hard-fail not_packed
+    // 2. An entity > 1 MiB keeps the data group from packing: it stays linked, as `hash` leaves it, and the run succeeds
     {
         let scratch = Scratch::new();
         let ran = run_package(
@@ -742,12 +806,12 @@ export async function handler({ input, writeJson, writeRelationship }) {
             &[],
             &[],
         );
-        assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+        assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
         let doc = ran.json();
         assert_eq!(doc["schema_version"], json!(1));
-        assert_eq!(doc["ok"], json!(false));
-        assert_eq!(doc["error_kind"], json!("not_packed"), "stdout={}", ran.stdout);
-        assert!(!scratch.path("out").exists());
+        assert_eq!(doc["ok"], json!(true));
+        assert_eq!((&doc["counts"]["packed"], &doc["counts"]["linked"]), (&json!(0), &json!(2)), "stdout={}", ran.stdout);
+        assert!(scratch.path("out/property.car").exists());
     }
 
     // 3. validation: invalid lexicon field -> findings with sanitized paths and real property_cid

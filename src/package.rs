@@ -1,4 +1,5 @@
 //! `package`: single-process strict-sandbox transform -> validate -> packed hash -> CAR self-check.
+//! A data group too big for one packed block stays linked, one block per file, as `hash` writes it.
 //!
 //! Produces exactly three deterministic artifacts inside `--output-dir` ONLY when
 //! every stage succeeds: `property.car`, `hashed.zip`, and `hash-results.csv`.
@@ -27,11 +28,12 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
-/// Default ceiling on the files a handler may write (`--max-output-files`).
-pub const DEFAULT_MAX_OUTPUT_FILES: usize = 512;
-/// Highest value `--max-output-files` accepts. The 16 MiB byte cap still bounds memory; this bounds
-/// the per-file work (validation, hashing, CAR blocks) a single handler can ask for.
-pub const MAX_OUTPUT_FILES_CEILING: usize = 4_096;
+/// Default ceiling on the files a handler may write (`--max-output-files`). It bounds per-file work
+/// and keeps the outputs within what callers read back: at this count `hashed.zip`, at about 280
+/// bytes of ZIP overhead per file on top of the 16 MiB output cap, stays under 32 MiB.
+pub const DEFAULT_MAX_OUTPUT_FILES: usize = 50_000;
+/// Highest value `--max-output-files` accepts; the 16 MiB output size cap binds before it.
+pub const MAX_OUTPUT_FILES_CEILING: usize = 1_000_000;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT_NAME_LEN: usize = 128;
 const MAX_FINDINGS: usize = 50;
@@ -65,7 +67,6 @@ pub enum ErrorKind {
     Script,
     Validation,
     Hash,
-    NotPacked,
     EmptyGroup,
 }
 
@@ -77,7 +78,6 @@ impl ErrorKind {
             ErrorKind::Script => "script",
             ErrorKind::Validation => "validation",
             ErrorKind::Hash => "hash",
-            ErrorKind::NotPacked => "not_packed",
             ErrorKind::EmptyGroup => "empty_group",
         }
     }
@@ -825,7 +825,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         ));
     }
 
-    // 10. Hash property with packed=true and enforce packed-only layout for non-Seed groups.
+    // 10. Hash property with packed=true. A data group `packed::pack` refuses (most often because its
+    // packed block would pass 1 MiB) stays linked, one block per file, exactly as `hash` writes it.
     let hashed = match hash::property(&opened, &shared, true) {
         Ok(hashed) => hashed,
         Err(reason) => return Ok(fail_done(ErrorKind::Hash, reason, Vec::new(), None, Some(&work_dir))),
@@ -847,15 +848,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             ErrorKind::Hash,
             format!("Hashing failed with {} error(s)", hashed.errors.len()),
             findings,
-            None,
-            Some(&work_dir),
-        ));
-    }
-    if !hashed.left.is_empty() {
-        return Ok(fail_done(
-            ErrorKind::NotPacked,
-            format!("Data group(s) could not be packed and stayed linked: {}", hashed.left.join(", ")),
-            Vec::new(),
             None,
             Some(&work_dir),
         ));

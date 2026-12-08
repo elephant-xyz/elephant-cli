@@ -355,7 +355,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 
 ### package
 
-**Purpose:** run a Transform v2 `handler.js` in a strict QuickJS sandbox, validate against the lexicon, hash in packed layout, self-verify the generated CAR, and write the three outputs into `--output-dir` in one process.
+**Purpose:** run a Transform v2 `handler.js` in a strict QuickJS sandbox, validate against the lexicon, hash in packed layout (a data group too big for one block stays linked), self-verify the generated CAR, and write the three outputs into `--output-dir` in one process.
 
 **Required inputs**
 
@@ -369,9 +369,9 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 - No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`).
 - Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
-- Bounded handler output: at most `--max-output-files` files (default 512) and 16 MiB in total.
+- Bounded handler output: at most `--max-output-files` files (default 50,000) and 16 MiB in total.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
-- Packed-only enforcement: fails with `not_packed` if any non-Seed data group stays linked, and `empty_group` if 0 relationships are emitted.
+- Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
 
 **Outputs** (written to `--output-dir` only when all stages succeed)
 
@@ -389,7 +389,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--data-group <LABEL>` | Data-group label to build. Required. | None |
 | `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
-| `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=4096`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies, and a data group whose packed block would pass 1,048,576 bytes still fails with `not_packed`. | `512` |
+| `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. At the default, `hashed.zip` stays under 32 MiB. | `50000` |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 
 **Example**
