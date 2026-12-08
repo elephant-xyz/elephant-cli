@@ -718,6 +718,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         output_dir: &args.output_dir,
         timeout_ms: args.timeout_ms,
         max_output_files: args.max_output_files as usize,
+        max_block_bytes: package::MAX_BLOCK_BYTES,
         json_output: cli.json,
     };
     package::run(&options, &mut schemas)

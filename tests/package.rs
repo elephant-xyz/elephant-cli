@@ -564,6 +564,30 @@ fn packages_40000_files_linked_when_the_packed_block_would_pass_1_mib() {
 }
 
 #[test]
+fn refuses_a_linked_root_over_2_mib_as_block_too_large() {
+    // 100 layouts and 30,500 relationships to them: the linked County root lists every relationship,
+    // about 70 bytes each, and passes 2 MiB, which Kubo's dag/import and bitswap peers refuse.
+    let handler = format!(
+        "{}\n  for (let i = 1; i <= 30400; i++) {{\n    await writeRelationship({{ type: 'property_has_layout', name: `rel_more_${{i}}`, from: 'property', to: `layout_${{i % 100 + 1}}` }});\n  }}\n}}\n",
+        layouts_handler(202).trim_end().trim_end_matches('}')
+    );
+    let scratch = Scratch::new();
+    let ran = run_package(&scratch, &handler, &["--timeout-ms", "600000"], &[]);
+    assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    let doc = ran.json();
+    assert_eq!(doc["error_kind"], json!("block_too_large"), "stdout={}", ran.stdout);
+    let message = doc["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(
+            "1 block(s) over the 2097152-byte IPFS block limit; the largest, the root of the County data group, is "
+        ),
+        "{message}"
+    );
+    assert_eq!(doc["findings"][0]["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+    assert!(!scratch.path("out").exists());
+}
+
+#[test]
 fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
     let run_zip_case = |label: &str, build_zip: &dyn Fn(&std::path::Path)| {
         let scratch = Scratch::new();

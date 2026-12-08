@@ -372,6 +372,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 - Bounded handler output: at most `--max-output-files` files (default 50,000) and 16 MiB in total.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
 - Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
+- No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take: fails with `block_too_large` instead, naming each block. A linked root lists every relationship and passes 2 MiB at about 30,000 relationships; one entity can pass it too.
 
 **Outputs** (written to `--output-dir` only when all stages succeed)
 
