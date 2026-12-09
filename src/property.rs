@@ -134,8 +134,10 @@ pub struct Work(pub PathBuf);
 impl Work {
     /// `purpose` is part of the directory's name, so one left behind says what made it.
     pub fn new(purpose: &str) -> Result<Work, Fail> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("elephant-{purpose}-{}-{stamp:x}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("elephant-{purpose}-{}-{stamp:x}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         Ok(Work(dir.canonicalize()?))
     }
