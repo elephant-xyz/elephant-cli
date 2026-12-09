@@ -11,12 +11,14 @@
 //!   data-group root from the relationships it was given.
 
 use crate::canonical::stringify;
+use crate::capture;
 use crate::js::{self, Sandbox, Start};
 use crate::property::{load, names, unzip, Work};
 use crate::schemas::Schemas;
 use crate::Fail;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,6 +32,7 @@ pub struct Options<'a> {
     pub scripts: Option<&'a Path>,
     pub package: Option<&'a Path>,
     pub group: Option<&'a str>,
+    pub embed_captures: bool,
 }
 
 pub struct Done {
@@ -374,7 +377,7 @@ pub(crate) fn stem(name: &str) -> bool {
 }
 
 /// Handler mode: run the package's handler and build the data-group root from the relationships it wrote.
-fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> {
+fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas) -> Result<(), Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
     let entry = work.join("handler").join("handler.js");
     if !entry.is_file() {
@@ -387,8 +390,21 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
     let source_path = input.join("source_http_request.json");
     let source_http_request = if source_path.is_file() { Some(load(&source_path)?) } else { None };
     std::fs::create_dir_all(&data)?;
-    let mut written: Vec<String> = Vec::new();
-    let mut entities: Vec<String> = Vec::new();
+    let mut reserved: HashSet<String> = HashSet::new();
+    let mut written: HashSet<String> = HashSet::new();
+    let mut entities: HashSet<String> = HashSet::new();
+    let staged_captures = if embed_captures {
+        Some(
+            capture::stage_manifest(&captures, &data, &mut reserved, &mut entities, |path| {
+                let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
+                let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
+                bytes.map(Cow::Owned).ok_or_else(|| format!("Invalid capture path: {path}"))
+            })
+            .map_err(Fail::from)?,
+        )
+    } else {
+        None
+    };
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut timeout = 120_000u64;
     let mut bridge = |name: &str, arguments: Value| -> Result<Value, String> {
@@ -397,10 +413,13 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
             if !stem(&name) {
                 return Err(format!("Invalid output name \"{name}\". Output names must be snake_case stems."));
             }
+            if reserved.contains(&name) {
+                return Err(format!("Reserved output name: {name}"));
+            }
             if written.contains(&name) {
                 return Err(format!("Duplicate output name: {name}"));
             }
-            written.push(name.clone());
+            written.insert(name.clone());
             Ok(name)
         };
         match name {
@@ -423,6 +442,9 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
                 if let Some(source) = &source_http_request {
                     payload["source_http_request"] = source.clone();
                 }
+                if let Some(staged) = &staged_captures {
+                    payload["capture_documents"] = json!(staged.by_name);
+                }
                 Ok(payload)
             }
             "readCapture" => {
@@ -442,7 +464,7 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
                 }
                 let pretty = crate::canonical::pretty(&arguments[1]);
                 std::fs::write(data.join(format!("{name}.json")), pretty).map_err(|error| error.to_string())?;
-                entities.push(name);
+                entities.insert(name);
                 Ok(Value::Null)
             }
             "writeRelationship" => {
@@ -483,11 +505,27 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
             failed.stderr.trim_end().rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
         return Err(format!("{}\n--- stderr (tail) ---\n{}", reason.trim_start_matches("Error: "), tail(&failed.stderr)).into());
     }
-    if relations.is_empty() {
+    if relations.is_empty() && staged_captures.is_none() {
         return Ok(());
     }
     let cid = schemas.group(label)?.ok_or(format!("Schema not found for data group type: {label}"))?;
     let schema = schemas.get(&cid)?;
+    if let Some(staged) = &staged_captures {
+        capture::autolink(
+            staged,
+            &data,
+            label,
+            &schema,
+            &captures,
+            source_http_request.as_ref(),
+            &mut written,
+            &mut entities,
+            &mut relations,
+        )?;
+    }
+    if relations.is_empty() {
+        return Ok(());
+    }
     let mut relationships = Map::new();
     for (kind, files) in relations {
         let declared = &schema["properties"]["relationships"]["properties"][&kind];
@@ -519,7 +557,7 @@ pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
     let mode = match (options.scripts, options.package) {
         (_, Some(package)) => {
             unzip(package, &work.0.join("handler"))?;
-            handled(&work.0, options.group.unwrap_or("County"), schemas)?;
+            handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, schemas)?;
             "handler"
         }
         (Some(bundle), None) => {

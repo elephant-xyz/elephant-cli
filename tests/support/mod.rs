@@ -88,6 +88,11 @@ impl Scratch {
     pub fn lexicon_v2(&self) {
         self.copy("lexicon-source-class", "schemas");
     }
+
+    /// Fill the schema cache with the source_document + work + source_http_request lexicon snapshot.
+    pub fn lexicon_source_document(&self) {
+        self.copy("lexicon-source-document", "schemas");
+    }
 }
 
 /// Entry names and contents of a ZIP file.

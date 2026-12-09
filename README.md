@@ -337,6 +337,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
+| `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise), expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for any capture not already linked by the handler. Refused without `--transform-zip`. | Off |
 
 **Examples**
 
@@ -393,6 +394,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
 | `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. At the default, `hashed.zip` stays under 32 MiB. | `50000` |
 | `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
+| `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for any capture not already linked by the handler. | Off |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 
 **Example**

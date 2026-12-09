@@ -5,6 +5,7 @@
 //! every stage succeeds: `property.car`, `hashed.zip`, and `hash-results.csv`.
 
 use crate::canonical::{canonical, stringify};
+use crate::capture;
 use crate::cids;
 use crate::county;
 use crate::hash;
@@ -67,6 +68,10 @@ pub struct Options<'a> {
     /// `--property-seed`: an input with no address.json gets the Seed without an address (property_has_parcel
     /// from its property.json). Off by default: then address.json is required, as before.
     pub property_seed: bool,
+    /// `--embed-captures`: host-stage every capture from captures.json as a `source_document` entity
+    /// (identity when `<= 4 KiB`, deterministic gzip+base64 otherwise) and auto-link unlinked captures
+    /// via `source_http_request_has_source_document`.
+    pub embed_captures: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -572,6 +577,22 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
     let mut written: HashSet<String> = HashSet::new();
     let mut entities: HashSet<String> = [seed_entity, "parcel"].into_iter().map(str::to_string).collect();
+    let staged_captures = if options.embed_captures {
+        let staged = capture::stage_manifest(&captures, &data, &mut reserved, &mut entities, |raw_path| {
+            let normalized =
+                property::validate_entry_path(raw_path.as_bytes()).map_err(|_| format!("Invalid capture path: {raw_path}"))?;
+            input_files
+                .get(&normalized)
+                .map(|bytes| std::borrow::Cow::Borrowed(bytes.as_slice()))
+                .ok_or_else(|| format!("Invalid capture path: {raw_path}"))
+        });
+        match staged {
+            Ok(staged) => Some(staged),
+            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, Some(&work_dir))),
+        }
+    } else {
+        None
+    };
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
@@ -620,6 +641,9 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 }
                 if let Some(property) = &seed_property {
                     input["property"] = property.clone();
+                }
+                if let Some(staged) = &staged_captures {
+                    input["capture_documents"] = json!(staged.by_name);
                 }
                 Ok(input)
             }
@@ -789,7 +813,22 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         ));
     }
 
-    // 7. Enforce non-empty data group and build data-group root.
+    // 7. Auto-link embedded captures, enforce non-empty data group, and build data-group root.
+    if let Some(staged) = &staged_captures {
+        if let Err(reason) = capture::autolink(
+            staged,
+            &data,
+            options.data_group,
+            &group_schema,
+            &captures,
+            source_http_request.as_ref(),
+            &mut written,
+            &mut entities,
+            &mut relations,
+        ) {
+            return Ok(fail_done(ErrorKind::Validation, reason, Vec::new(), None, Some(&work_dir)));
+        }
+    }
     if relations.is_empty() {
         return Ok(fail_done(
             ErrorKind::EmptyGroup,
@@ -1055,6 +1094,7 @@ mod tests {
             max_block_bytes,
             json_output: true,
             property_seed: false,
+            embed_captures: false,
         };
         run(&options, &mut Schemas::new(Some(root.join("lexicon-source-class")), true)).unwrap_or_else(|fail| panic!("{fail}"))
     }

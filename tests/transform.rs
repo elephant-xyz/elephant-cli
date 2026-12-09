@@ -242,6 +242,7 @@ fn refuses_option_combinations_that_make_no_sense() {
             "--data-group applies to --transform-zip only",
         ),
         (vec!["--input-zip", "seed.zip", "--data-group", "County"], "--data-group applies to --transform-zip only"),
+        (vec!["--input-zip", "seed.zip", "--embed-captures"], "--embed-captures applies to --transform-zip only"),
     ] {
         let mut all = vec!["transform"];
         all.extend(args);
@@ -249,4 +250,43 @@ fn refuses_option_combinations_that_make_no_sense() {
         assert_eq!(ran.code, 2, "{all:?}");
         assert!(ran.stderr.contains(reason), "{all:?}: {}", ran.stderr);
     }
+}
+
+#[test]
+fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    pack("transform/v2/input", &scratch.path("input.zip"));
+    pack("transform/v2/handler", &scratch.path("handler.zip"));
+
+    let ran = scratch.run(&[
+        "--json",
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--data-group",
+        "County",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ]);
+    assert_eq!(ran.code, 0, "stderr: {}\nstdout: {}", ran.stderr, ran.stdout);
+
+    let files = entries(&scratch.path("out.zip"));
+    assert!(
+        files.contains_key("data/source_document_property_detail.json"),
+        "missing embedded source_document: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&files["data/source_document_property_detail.json"]).unwrap();
+    assert_eq!(doc["name"], "property-detail");
+    assert_eq!(doc["scope"], "individual");
+    assert_eq!(doc["content_type"], "text/html");
+    assert_eq!(doc["content_encoding"], "identity");
+
+    // Validate the transformed ZIP against the updated lexicon schema cache
+    let validated = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
 }

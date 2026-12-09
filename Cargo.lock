@@ -482,6 +482,7 @@ dependencies = [
  "cid",
  "clap",
  "csv",
+ "flate2",
  "jsonschema",
  "memmap2",
  "mimalloc",
