@@ -70,7 +70,7 @@ jobs:
           EOF
           docker run --rm --read-only --tmpfs /tmp --network none --user 993:990 --workdir /tmp \
             -v "$PWD/target/${{ matrix.target }}/release:/opt/bin:ro" -v "$RUNNER_TEMP/lambda:/in:ro" \
-            -v "$PWD/tests/fixtures/lexicon:/lexicon:ro" -e ELEPHANT_OFFLINE=1 -e ELEPHANT_SCHEMA_CACHE_DIR=/lexicon \
+            -v "$PWD/tests/fixtures/lexicon-source-class:/lexicon:ro" -e ELEPHANT_OFFLINE=1 -e ELEPHANT_SCHEMA_CACHE_DIR=/lexicon \
             --entrypoint /bin/sh public.ecr.aws/lambda/provided:al2023 -ec '
               elephant-cli transform --input-zip /in/prepared.zip --scripts-zip /in/scripts.zip --output-zip transformed.zip
               elephant-cli validate transformed.zip --output-csv errors.csv
