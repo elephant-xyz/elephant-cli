@@ -64,6 +64,9 @@ pub struct Options<'a> {
     /// Largest block allowed in the outputs; `MAX_BLOCK_BYTES` outside tests.
     pub max_block_bytes: usize,
     pub json_output: bool,
+    /// `--property-seed`: an input with no address.json gets the Seed without an address (property_has_parcel
+    /// from its property.json). Off by default: then address.json is required, as before.
+    pub property_seed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +92,13 @@ impl ErrorKind {
             ErrorKind::BlockTooLarge => "block_too_large",
         }
     }
+}
+
+/// The property CID of a Seed: its root links `relation` ({from: `entity`, to: `parcel`}), where the entity
+/// is the address (`address_has_parcel`) or, for a property with no address, the property (`property_has_parcel`).
+fn seed_property_cid(entity: &Value, parcel: &Value, relation: &str) -> String {
+    let relation_cid = cid_of_value(&json!({ "from": { "/": cid_of_value(entity) }, "to": { "/": cid_of_value(parcel) } }));
+    cid_of_value(&json!({ "label": "Seed", "relationships": { relation: { "/": relation_cid } } }))
 }
 
 fn link(name: &str) -> Value {
@@ -470,9 +480,22 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             None,
         ));
     }
-    let address = match parse_required_object(&input_files, "address.json") {
-        Ok(value) => value,
-        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
+    // The Seed is the address and the parcel. With --property-seed, an input with no address.json gets the Seed
+    // the lexicon allows without an address (property_has_parcel): its property.json and the parcel.
+    let seed_property = if options.property_seed && !input_files.contains_key("address.json") {
+        match parse_required_object(&input_files, "property.json") {
+            Ok(value) => Some(value),
+            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
+        }
+    } else {
+        None
+    };
+    let address = match &seed_property {
+        Some(_) => Value::Null,
+        None => match parse_required_object(&input_files, "address.json") {
+            Ok(value) => value,
+            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
+        },
     };
     let parcel = match parse_required_object(&input_files, "parcel.json") {
         Ok(value) => value,
@@ -531,26 +554,34 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     *active_work = Some(work_dir.clone());
     let data = work_dir.join("data");
     std::fs::create_dir_all(&data)?;
-    save_compact(&data.join("address.json"), &address)?;
+    // The Seed's first entity and its relationship to the parcel: the address (address_has_parcel), or the
+    // property when the input has no address (property_has_parcel).
+    let (seed_entity, seed_value, seed_relation) = match &seed_property {
+        None => ("address", &address, "address_has_parcel"),
+        Some(property) => ("property", property, "property_has_parcel"),
+    };
+    save_compact(&data.join(format!("{seed_entity}.json")), seed_value)?;
     save_compact(&data.join("parcel.json"), &parcel)?;
-    save_compact(&data.join("address_has_parcel.json"), &json!({ "from": link("address.json"), "to": link("parcel.json") }))?;
+    save_compact(
+        &data.join(format!("{seed_relation}.json")),
+        &json!({ "from": link(&format!("{seed_entity}.json")), "to": link("parcel.json") }),
+    )?;
     save_compact(
         &data.join(format!("{seed_cid}.json")),
-        &json!({ "label": "Seed", "relationships": { "address_has_parcel": link("address_has_parcel.json") } }),
+        &json!({ "label": "Seed", "relationships": { seed_relation: link(&format!("{seed_relation}.json")) } }),
     )?;
 
     // Pre-compute the immutable Seed property_cid so validation findings carry the true property_cid.
-    let addr_cid = cid_of_value(&address);
-    let parcel_cid = cid_of_value(&parcel);
-    let seed_rel_cid = cid_of_value(&json!({ "from": { "/": addr_cid }, "to": { "/": parcel_cid } }));
-    let seed_property_cid =
-        cid_of_value(&json!({ "label": "Seed", "relationships": { "address_has_parcel": { "/": seed_rel_cid } } }));
+    let seed_property_cid = seed_property_cid(seed_value, &parcel, seed_relation);
 
     // 6. Execute handler inside strict rquickjs sandbox with a hard-timeout watchdog thread.
-    let reserved: HashSet<String> =
+    let mut reserved: HashSet<String> =
         RESERVED_OUTPUTS.iter().map(|name| (*name).to_string()).chain([seed_cid.clone(), group_cid.clone()]).collect();
+    if seed_property.is_some() {
+        reserved.extend(["property".to_string(), "property_has_parcel".to_string()]);
+    }
     let mut written: HashSet<String> = HashSet::new();
-    let mut entities: HashSet<String> = ["address", "parcel"].into_iter().map(str::to_string).collect();
+    let mut entities: HashSet<String> = [seed_entity, "parcel"].into_iter().map(str::to_string).collect();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
@@ -588,13 +619,19 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 }
                 Ok(json!(effective_timeout_ms))
             }
-            "input" => Ok(json!({
-                "request_identifier": parcel["request_identifier"],
-                "source_http_request": parcel["source_http_request"],
-                "address": address,
-                "parcel": parcel,
-                "captures": captures,
-            })),
+            "input" => {
+                let mut input = json!({
+                    "request_identifier": parcel["request_identifier"],
+                    "source_http_request": parcel["source_http_request"],
+                    "address": address,
+                    "parcel": parcel,
+                    "captures": captures,
+                });
+                if let Some(property) = &seed_property {
+                    input["property"] = property.clone();
+                }
+                Ok(input)
+            }
             "readCapture" => {
                 let wanted = text(0);
                 let listed = captures["captures"].as_array().into_iter().flatten();
@@ -1024,6 +1061,7 @@ mod tests {
             max_output_files: DEFAULT_MAX_OUTPUT_FILES,
             max_block_bytes,
             json_output: true,
+            property_seed: false,
         };
         run(&options, &mut Schemas::new(Some(root.join("lexicon")), true)).unwrap_or_else(|fail| panic!("{fail}"))
     }
@@ -1141,5 +1179,47 @@ mod tests {
         assert_eq!(at_root["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
         assert!(at_root["error_message"].as_str().unwrap().contains("the root of the County data group"), "{at_root}");
         assert_eq!(artifacts(&scratch.0), vec![false; 3]);
+    }
+
+    /// The DCAD request both Denton Seeds below carry.
+    fn dcad() -> Value {
+        json!({ "method": "GET", "url": "https://dentoncad.net/data/_uploaded/files/datafiles/2026/CertifiedDataJSON/2026%20CERTIFIED%20DATA%20-%20JSON.zip" })
+    }
+
+    /// The address Seed keeps the property CID it always had: Denton pID 10 as published on Atlas
+    /// (counties/TX/denton.json, County group), whose Seed is address_has_parcel.
+    #[test]
+    fn address_seed_keeps_published_property_cid() {
+        let address = json!({ "latitude": 33.0447131185, "longitude": -97.0306620056, "request_identifier": "10",
+            "source_http_request": dcad(), "unnormalized_address": "1462 APPLEGATE DR, LEWISVILLE, TX 75067" });
+        let parcel = json!({ "parcel_identifier": "10", "request_identifier": "10", "source_http_request": dcad() });
+        assert_eq!(
+            seed_property_cid(&address, &parcel, "address_has_parcel"),
+            "baguqeeraemdri6l4gm4vtloltfetxg5g2scmhvyehjjhdagcswmyyannxj7q"
+        );
+        // the formula package used before the property Seed existed
+        let relation = cid_of_value(&json!({ "from": { "/": cid_of_value(&address) }, "to": { "/": cid_of_value(&parcel) } }));
+        assert_eq!(
+            seed_property_cid(&address, &parcel, "address_has_parcel"),
+            cid_of_value(&json!({ "label": "Seed", "relationships": { "address_has_parcel": { "/": relation } } }))
+        );
+    }
+
+    /// The Seed without an address reproduces Atlas: Denton pID 1002229 (no situs) was published with a
+    /// property_has_parcel Seed (lexicon #217); its property and parcel are the published entities.
+    #[test]
+    fn property_seed_reproduces_published_property_cid() {
+        let property = json!({ "build_status": "VacantLand", "livable_floor_area": null, "number_of_units": null,
+            "ownership_estate_type": null, "parcel_identifier": "1002229", "property_effective_built_year": null,
+            "property_legal_description_text": "A1384A WHITE, TR 8(ROW), 0.1459 ACRES", "property_structure_built_year": null,
+            "property_type": "VacantLand", "property_usage_type": "Unknown", "request_identifier": "1002229",
+            "source_http_request": dcad(), "structure_form": null, "total_area": null, "zoning": null });
+        let parcel = json!({ "parcel_identifier": "1002229", "request_identifier": "1002229", "source_http_request": dcad() });
+        assert_eq!(cid_of_value(&property), "baguqeera5st7o7amebdo5joz2dsdss35ole7vigrom3yofjmrc7455cuzzma");
+        assert_eq!(cid_of_value(&parcel), "baguqeeraxo2pft252stsiuwquvaqhyeiy3vogs7msihxm3mgnxkdrdzm7l6q");
+        assert_eq!(
+            seed_property_cid(&property, &parcel, "property_has_parcel"),
+            "baguqeerafvw35bfp4knafx667da6vi6sjnxdza5ono3mrhwzhi5xb2lxpewa"
+        );
     }
 }
