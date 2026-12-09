@@ -155,8 +155,8 @@ struct Transform {
     /// Label of the data group a handler package builds
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
-    /// Embed each capture from captures.json as a source_document entity (gzip+base64 when > 4 KiB)
-    /// and auto-link source_http_request_has_source_document
+    /// Embed each source capture as a source_document entity (gzip+base64 when > 4 KiB)
+    /// and auto-link source_http_request_has_source_document (--transform-zip or --scripts-zip)
     #[arg(long)]
     embed_captures: bool,
 }
@@ -682,8 +682,8 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
             "--data-group applies to --transform-zip only: scripts and a seed build the County and Seed data groups".into()
         );
     }
-    if args.embed_captures && args.transform_zip.is_none() {
-        return Err("--embed-captures applies to --transform-zip only".into());
+    if args.embed_captures && args.transform_zip.is_none() && args.scripts_zip.is_none() {
+        return Err("--embed-captures applies to --transform-zip or --scripts-zip only".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = transform::Options {
