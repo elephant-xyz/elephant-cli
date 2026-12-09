@@ -193,7 +193,9 @@ fn runs_a_browser_flow_package_whose_captures_a_transform_handler_reads() {
         scratch.run(&["transform", "--input-zip", "out.zip", "--transform-zip", "transform.zip", "--output-zip", "data.zip"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let person: Value = serde_json::from_slice(&entries(&scratch.path("data.zip"))["data/person.json"]).unwrap();
-    assert_eq!((&person["name"], &person["request_identifier"]), (&json!("JANE DOE"), &json!("12345")));
+    assert_eq!(person["name"], json!("JANE DOE"));
+    assert!(person.get("request_identifier").is_none());
+    assert!(person.get("source_http_request").is_none());
 }
 
 #[test]
