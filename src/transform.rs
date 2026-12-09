@@ -230,7 +230,7 @@ fn county(files: &[String]) -> Value {
         "property_has_structure",
         "property_has_utility",
     ];
-    const ORDER: [&str; 24] = [
+    const ORDER: [&str; 26] = [
         "person_has_mailing_address",
         "company_has_mailing_address",
         "property_has_address",
@@ -255,12 +255,16 @@ fn county(files: &[String]) -> Value {
         "layout_has_structure",
         "tax_has_tax_jurisdiction",
         "tax_jurisdiction_has_tax_exemption",
+        "property_has_source_http_request",
+        "source_http_request_has_source_document",
     ];
     let mut filed: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for file in files {
         let name = file.to_lowercase();
         let has = |part: &str| name.contains(part);
         let key = match () {
+            _ if has("source_http_request") && has("source_document") => "source_http_request_has_source_document",
+            _ if has("property") && has("source_http_request") => "property_has_source_http_request",
             _ if has("property_address") => "property_has_address",
             _ if has("property_lot") => "property_has_lot",
             _ if has("exemption") => "tax_jurisdiction_has_tax_exemption",
@@ -301,8 +305,106 @@ fn county(files: &[String]) -> Value {
     json!({ "label": "County", "relationships": relationships })
 }
 
+/// File extensions embedded as `source_document` entities when `--embed-captures`
+/// is passed in scripts mode without a `captures.json` manifest.
+const SCRIPT_CAPTURE_EXTENSIONS: [&str; 8] = ["html", "htm", "json", "ndjson", "csv", "tsv", "xml", "txt"];
+
+fn is_script_capture_file(name: &str) -> bool {
+    if SEEDS.contains(&name) || matches!(name, "source_http_request.json" | "seed.csv" | "captures.json") {
+        return false;
+    }
+    name.rsplit_once('.').is_some_and(|(_, ext)| SCRIPT_CAPTURE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Stage captures from a scripts-mode input directory into `data/` and append
+/// `property_has_source_http_request` + `source_http_request_has_source_document`
+/// relationships so legacy 5-script counties embed `source_document` cleanly.
+fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &mut Vec<String>) -> Result<(), Fail> {
+    if !schema["properties"]["relationships"]["properties"]["source_http_request_has_source_document"].is_object() {
+        return Err(
+            "Data group \"County\" schema does not declare \"source_http_request_has_source_document\"; update the lexicon schema cache to use --embed-captures"
+                .into(),
+        );
+    }
+
+    let mut used: HashSet<String> =
+        names(data).into_iter().filter_map(|name| name.strip_suffix(".json").map(str::to_string)).collect();
+    let mut reserved = used.clone();
+    let mut entities = used.clone();
+
+    let captures_manifest = if input.join("captures.json").is_file() { Some(load(&input.join("captures.json"))?) } else { None };
+
+    let doc_stems: Vec<String> = if let Some(captures) = &captures_manifest {
+        capture::stage_manifest(captures, data, &mut reserved, &mut entities, |path| {
+            let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
+            let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
+            bytes.map(Cow::Owned).ok_or_else(|| format!("Invalid capture path: {path}"))
+        })
+        .map_err(Fail::from)?
+        .stems
+    } else {
+        let capture_files: Vec<String> = names(input).into_iter().filter(|name| is_script_capture_file(name)).collect();
+        if capture_files.is_empty() {
+            return Err("--embed-captures found no capture files in the input ZIP".into());
+        }
+        let mut stems = Vec::with_capacity(capture_files.len());
+        for file in capture_files {
+            let bytes = std::fs::read(input.join(&file))?;
+            let doc = capture::encode_individual(&file, None, &file, &bytes).map_err(Fail::from)?;
+            let stem = capture::entity_stem(&file, &mut used);
+            save(&data.join(format!("{stem}.json")), &doc)?;
+            stems.push(stem);
+        }
+        stems
+    };
+
+    // Ensure data/source_http_request.json exists.
+    if !data.join("source_http_request.json").is_file() {
+        let request = if input.join("source_http_request.json").is_file() {
+            Some(load(&input.join("source_http_request.json"))?)
+        } else if input.join("property_seed.json").is_file() {
+            let seed = load(&input.join("property_seed.json"))?;
+            seed.get("source_http_request").filter(|value| value.is_object()).cloned()
+        } else {
+            None
+        };
+        let request = match request {
+            Some(doc) => doc,
+            None => {
+                let raw_url = captures_manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest["sourceUrl"].as_str())
+                    .ok_or(
+                        "Cannot embed captures in scripts mode: no source_http_request found in data/source_http_request.json, source_http_request.json, property_seed.json, or captures.json",
+                    )?;
+                capture::source_request_from_url(raw_url).map_err(Fail::from)?
+            }
+        };
+        save(&data.join("source_http_request.json"), &request)?;
+    }
+
+    if data.join("property.json").is_file()
+        && schema["properties"]["relationships"]["properties"]["property_has_source_http_request"].is_object()
+        && !relations.iter().any(|name| {
+            let lower = name.to_lowercase();
+            lower.contains("property") && lower.contains("source_http_request")
+        })
+    {
+        let rel = "relationship_property_has_source_http_request.json".to_string();
+        save(&data.join(&rel), &json!({ "from": link("property.json"), "to": link("source_http_request.json") }))?;
+        relations.push(rel);
+    }
+
+    for stem in doc_stems {
+        let rel = format!("relationship_source_http_request_has_{stem}.json");
+        save(&data.join(&rel), &json!({ "from": link("source_http_request.json"), "to": link(&format!("{stem}.json")) }))?;
+        relations.push(rel);
+    }
+    Ok(())
+}
+
 /// Scripts mode, after the scripts ran: link entities and build the County root.
-fn finish(work: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
+fn finish(work: &Path, embed_captures: bool, schemas: &mut Schemas) -> Result<(), Fail> {
     let data = work.join("data");
     if !data.is_dir() {
         return Err("The scripts wrote no data/ directory".into());
@@ -347,6 +449,10 @@ fn finish(work: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
         }
     }
     let cid = schemas.group("County")?.ok_or("Schema not found for data group type: County")?;
+    if embed_captures {
+        let schema = schemas.get(&cid)?;
+        embed_script_captures(&work.join("input"), &data, &schema, &mut relations)?;
+    }
     save(&data.join(format!("{cid}.json")), &county(&relations))?;
     self::seed(&data, schemas)
 }
@@ -577,7 +683,7 @@ pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
             }
             scripts(&work.0, &MAPPERS, !schemas.offline())?;
             scripts(&work.0, &["data_extractor.js"], !schemas.offline())?;
-            finish(&work.0, schemas)?;
+            finish(&work.0, options.embed_captures, schemas)?;
             "scripts"
         }
         (None, None) => {

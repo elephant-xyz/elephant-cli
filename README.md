@@ -337,7 +337,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
-| `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise), expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for any capture not already linked by the handler. Refused without `--transform-zip`. | Off |
+| `--embed-captures` | Stage each source capture (`captures.json` entries in `--transform-zip` mode, or raw HTML/JSON/CSV/TSV/XML/text files in `--scripts-zip` mode) as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise), expose stems via `input.capture_documents` in handler mode, and auto-link `source_http_request_has_source_document` (plus `property_has_source_http_request` in scripts mode). Refused in seed mode. | Off |
 
 **Examples**
 

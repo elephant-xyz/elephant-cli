@@ -242,7 +242,10 @@ fn refuses_option_combinations_that_make_no_sense() {
             "--data-group applies to --transform-zip only",
         ),
         (vec!["--input-zip", "seed.zip", "--data-group", "County"], "--data-group applies to --transform-zip only"),
-        (vec!["--input-zip", "seed.zip", "--embed-captures"], "--embed-captures applies to --transform-zip only"),
+        (
+            vec!["--input-zip", "seed.zip", "--embed-captures"],
+            "--embed-captures applies to --transform-zip or --scripts-zip only",
+        ),
     ] {
         let mut all = vec!["transform"];
         all.extend(args);
@@ -289,4 +292,109 @@ fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
     // Validate the transformed ZIP against the updated lexicon schema cache
     let validated = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
     assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
+}
+
+#[test]
+fn transform_scripts_mode_embed_captures_stages_and_validates_source_document() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+
+    // Build a scripts-mode input ZIP with a small HTML capture, a >4 KiB HTML capture (named with a
+    // keyword like `tax` to prove county() doesn't misclassify it), and property_seed.json holding
+    // source_http_request (matching real Cobb/Pima prepare captures).
+    let input_dir = scratch.path("scripts-input");
+    std::fs::create_dir_all(&input_dir).unwrap();
+    for file in ["12345.html", "address.json", "parcel.json", "unnormalized_address.json"] {
+        std::fs::copy(support::fixtures().join(format!("transform/scripts-mode/input/{file}")), input_dir.join(file)).unwrap();
+    }
+    let big_html = format!("<html><body>{}</body></html>", "<p>Property tax detail row</p>".repeat(250));
+    std::fs::write(input_dir.join("tax_detail.html"), &big_html).unwrap();
+    std::fs::write(
+        input_dir.join("property_seed.json"),
+        serde_json::json!({
+            "parcel_id": "12345",
+            "source_http_request": {
+                "method": "GET",
+                "url": "https://assessor.example.gov/parcel",
+                "multiValueQueryString": { "parcel": ["12345"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Zip input_dir -> input.zip
+    {
+        let file = std::fs::File::create(scratch.path("input.zip")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for entry in std::fs::read_dir(&input_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            zip.start_file(&name, opts).unwrap();
+            std::io::Write::write_all(&mut zip, &std::fs::read(entry.path()).unwrap()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    pack("transform/scripts-mode/scripts", &scratch.path("scripts.zip"));
+
+    let ran = scratch.run(&[
+        "--json",
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--scripts-zip",
+        "scripts.zip",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ]);
+    assert_eq!(ran.code, 0, "stderr: {}\nstdout: {}", ran.stderr, ran.stdout);
+
+    let files = entries(&scratch.path("out.zip"));
+    assert!(files.contains_key("data/source_http_request.json"), "missing source_http_request.json");
+    assert!(
+        files.contains_key("data/source_document_12345_html.json"),
+        "missing small html source_document: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        files.contains_key("data/source_document_tax_detail_html.json"),
+        "missing large html source_document: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+
+    let small: serde_json::Value = serde_json::from_slice(&files["data/source_document_12345_html.json"]).unwrap();
+    assert_eq!(small["name"], "12345.html");
+    assert_eq!(small["scope"], "individual");
+    assert_eq!(small["content_type"], "text/html");
+    assert_eq!(small["content_encoding"], "identity");
+
+    let large: serde_json::Value = serde_json::from_slice(&files["data/source_document_tax_detail_html.json"]).unwrap();
+    assert_eq!(large["name"], "tax_detail.html");
+    assert_eq!(large["scope"], "individual");
+    assert_eq!(large["content_type"], "text/html");
+    assert_eq!(large["content_encoding"], "gzip");
+
+    // Validate transformed ZIP AND packed CAR against the updated lexicon schema cache.
+    let validated = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
+
+    let hashed = scratch.run(&[
+        "--json",
+        "hash",
+        "out.zip",
+        "--output-zip",
+        "hashed.zip",
+        "--output-csv",
+        "hash.csv",
+        "--output-car",
+        "county.car",
+    ]);
+    assert_eq!(hashed.code, 0, "stderr: {}\nstdout: {}", hashed.stderr, hashed.stdout);
+    let hash_json: serde_json::Value = serde_json::from_str(&hashed.stdout).unwrap();
+    assert_eq!(hash_json["packed"], 1, "County group should pack into 1 block: {hash_json}");
+
+    let car_valid = scratch.run(&["--json", "validate", "county.car", "--output-csv", "car_errors.csv"]);
+    assert_eq!(car_valid.code, 0, "{}", scratch.text("car_errors.csv"));
 }
