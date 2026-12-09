@@ -245,9 +245,74 @@ fn refuses_inputs_and_options_it_cannot_use() {
         (vec!["upload", "in"], "is neither a .car file nor a tables directory written by export-tables"),
         (vec!["upload", "in/county.car", "--timeout", "5m"], "--timeout must be a number of seconds greater than zero, got 5m"),
         (vec!["upload", "in/county.car", "--api", "localhost:5001/"], "--api must be a URL with a scheme, got localhost:5001"),
+        (vec!["upload", "in/county.car", "--chunk-bytes", "0"], "--chunk-bytes must be a positive byte count"),
     ] {
         let ran = scratch.run(&args);
         assert_eq!(ran.code, 2, "{args:?}");
         assert!(ran.stderr.contains(reason), "{args:?}: {}", ran.stderr);
     }
+}
+
+#[test]
+fn uploads_a_car_in_chunks_retries_transient_502_and_pins_only_the_root() {
+    let scratch = Scratch::new();
+    county(&scratch);
+
+    let stored: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let imports: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let imports_seen = imports.clone();
+    let failed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = serve(move |request| -> Reply {
+        let mut stored = stored.lock().unwrap();
+        let path = request.path.split('?').next().unwrap();
+        if request.method == "POST" && path == "/api/v0/dag/import" {
+            // Simulate a transient 502 on the very first chunk upload to verify retry recovery.
+            if !failed_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return status(502);
+            }
+            let (root, found) = blocks(&file(request));
+            for (cid, bytes) in &found {
+                stored.insert(cid.to_string(), bytes.clone());
+            }
+            imports_seen.lock().unwrap().push((request.path.clone(), found.len()));
+            return ok(format!(
+                "{}\n{}\n",
+                json!({ "Root": { "Cid": { "/": root.to_string() }, "PinErrorMsg": "" } }),
+                json!({ "Stats": { "BlockCount": found.len(), "BlockBytesCount": 1 } })
+            ));
+        }
+        let cid = path.trim_start_matches("/ipfs/");
+        match stored.get(cid) {
+            Some(block) => ok(block.clone()),
+            None => status(404),
+        }
+    });
+
+    // Small chunk cap (2k) forces county.car into multiple chunks.
+    let ran = scratch.run(&[
+        "--json",
+        "upload",
+        "in/county.car",
+        "--api",
+        &server.url,
+        "--gateway",
+        &server.url,
+        "--chunk-bytes",
+        "2k",
+    ]);
+    assert_eq!(ran.code, 0, "stderr={} stdout={}", ran.stderr, ran.stdout);
+    let summary = ran.json();
+    assert_eq!(summary["root"], COUNTY);
+    let chunks = summary["chunks"].as_u64().unwrap() as usize;
+    assert!(chunks >= 2, "expected multiple chunks, got {summary}");
+
+    let calls = imports.lock().unwrap().clone();
+    assert_eq!(calls.len(), chunks);
+    // Every chunk before the last must pass pin-roots=false; only the final root CAR pins.
+    for (call, _) in &calls[..calls.len() - 1] {
+        assert!(call.contains("pin-roots=false"), "non-final chunk should not pin: {call}");
+    }
+    assert!(calls.last().unwrap().0.contains("pin-roots=true"), "final chunk must pin root");
+    let imported_blocks: u64 = calls.iter().map(|(_, n)| *n as u64).sum();
+    assert_eq!(summary["blocks"], json!(imported_blocks));
 }

@@ -325,3 +325,74 @@ fn refuses_lengths_no_file_could_hold_without_failing_itself() {
     let (code, said) = damaged(|_| [&[0xff; 9][..], &[0x01, 0xa1]].concat());
     assert_eq!(code, 2, "{said}");
 }
+
+#[test]
+fn enforces_max_archive_uris_guardrail_on_county_car() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
+    let seed_schema = manifest["Seed"]["ipfsCid"].as_str().unwrap();
+    let county_schema = manifest["County"]["ipfsCid"].as_str().unwrap();
+
+    // Build two properties referencing two distinct archive_ipfs_url values (one each).
+    let archive_a = "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    let archive_b = "ipfs://bafybeibml5uieyxa5tufngvg7fgwbkwvlsuntwbxgtskoqynbt7wlchmfm";
+    let address_json = std::fs::read_to_string(support::fixtures().join("transform/v2/input/address.json")).unwrap();
+    for (dir, parcel_id, archive_uri) in [("batch/p1", "1001", archive_a), ("batch/p2", "1002", archive_b)] {
+        let base = scratch.path(dir);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("address.json"), &address_json).unwrap();
+        std::fs::write(base.join("parcel.json"), format!(r#"{{"parcel_identifier":"{parcel_id}"}}"#)).unwrap();
+        std::fs::write(base.join("address_has_parcel.json"), r#"{"from":{"/":"./address.json"},"to":{"/":"./parcel.json"}}"#)
+            .unwrap();
+        std::fs::write(
+            base.join(format!("{seed_schema}.json")),
+            r#"{"label":"Seed","relationships":{"address_has_parcel":{"/":"./address_has_parcel.json"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("property.json"),
+            format!(r#"{{"parcel_identifier":"{parcel_id}","property_legal_description_text":"LOT 1","property_type":"SingleFamily"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("source_req.json"),
+            format!(r#"{{"method":"GET","url":"https://county.example.com/p/{parcel_id}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("source_doc.json"),
+            format!(r#"{{"name":"roll.txt","scope":"archive","content_type":"text/plain","archive_ipfs_url":"{archive_uri}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(base.join("rel_pa.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./address.json"}}"#).unwrap();
+        std::fs::write(base.join("rel_ps.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./source_req.json"}}"#).unwrap();
+        std::fs::write(base.join("rel_sd.json"), r#"{"from":{"/":"./source_req.json"},"to":{"/":"./source_doc.json"}}"#).unwrap();
+        std::fs::write(
+            base.join(format!("{county_schema}.json")),
+            r#"{"label":"County","relationships":{"property_has_address":{"/":"./rel_pa.json"},"property_has_source_http_request":[{"/":"./rel_ps.json"}],"source_http_request_has_source_document":[{"/":"./rel_sd.json"}]}}"#,
+        )
+        .unwrap();
+    }
+
+    let hashed =
+        scratch.run(&["hash", "batch", "--output-zip", "hashed", "--output-csv", "hash.csv", "--output-car", "county.car"]);
+    assert_eq!(hashed.code, 0, "stderr={} stdout={}", hashed.stderr, hashed.stdout);
+
+    // Limit 2 passes (2 distinct archive URIs <= 2).
+    let ok = scratch.run(&["--json", "validate", "county.car", "--max-archive-uris", "2", "--output-csv", "ok.csv"]);
+    assert_eq!(ok.code, 0, "{}", scratch.text("ok.csv"));
+
+    // Limit 1 fails under lexicon with clear archive_ipfs_url finding.
+    let fail = scratch.run(&["--json", "validate", "county.car", "--max-archive-uris", "1", "--output-csv", "fail.csv"]);
+    assert_eq!(fail.code, 1, "{}", fail.stdout);
+    assert_eq!(fail.json()["errors"]["lexicon"], json!(1));
+    let rows = scratch.rows("fail.csv");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][3], "archive_ipfs_url");
+    assert!(rows[0][4].contains("2 distinct archive_ipfs_url values"), "{}", rows[0][4]);
+
+    // 0 disables the check.
+    let disabled = scratch.run(&["--json", "validate", "county.car", "--max-archive-uris", "0", "--output-csv", "off.csv"]);
+    assert_eq!(disabled.code, 0, "{}", scratch.text("off.csv"));
+}

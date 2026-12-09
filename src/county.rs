@@ -29,6 +29,10 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 pub const CHECKS: [&str; 6] = ["integrity", "root", "index", "graph", "lexicon", "orphans"];
+/// Default ceiling on distinct `archive_ipfs_url` values across a county CAR (`0` disables).
+/// Bulk counties share a handful of county-wide archives; exceeding this catches accidental
+/// 1-IPFS-object-per-property misuse of `scope: "archive"`.
+pub const DEFAULT_MAX_ARCHIVE_URIS: u64 = 1000;
 const INTEGRITY: usize = 0;
 const ROOT: usize = 1;
 const INDEX: usize = 2;
@@ -174,6 +178,30 @@ struct Checked {
     flagged: Vec<(Cid, String)>,
     rows: Vec<Row>,
     validated: u64,
+    /// Distinct `archive_ipfs_url` values seen in `scope: "archive"` `source_document` entities.
+    archives: Vec<String>,
+}
+
+/// Record any `archive_ipfs_url` carried by a `source_document` with `scope: "archive"`,
+/// whether stored as a standalone linked block or inside a packed data group's `entities`.
+fn collect_archive_uris(value: &Value, into: &mut HashSet<String>) {
+    let Some(fields) = value.as_object() else {
+        return;
+    };
+    if fields.get("scope").and_then(Value::as_str) == Some("archive") {
+        if let Some(uri) = fields.get("archive_ipfs_url").and_then(Value::as_str).filter(|uri| !uri.is_empty()) {
+            into.insert(uri.to_string());
+        }
+    }
+    if let Some(entities) = fields.get("entities").and_then(Value::as_object) {
+        for entity in entities.values() {
+            if entity.get("scope").and_then(Value::as_str) == Some("archive") {
+                if let Some(uri) = entity.get("archive_ipfs_url").and_then(Value::as_str).filter(|uri| !uri.is_empty()) {
+                    into.insert(uri.to_string());
+                }
+            }
+        }
+    }
 }
 
 /// Check one shard entry on its own: follow every link below it, then
@@ -280,6 +308,11 @@ fn property(
         }
         found.rows.extend(lexicon::filter(rows));
     }
+    let mut local_archives = HashSet::new();
+    for value in values.values() {
+        collect_archive_uris(value, &mut local_archives);
+    }
+    found.archives.extend(local_archives);
     found
 }
 
@@ -302,6 +335,8 @@ struct Check<'a> {
     candidates: Vec<Cid>,
     properties: u64,
     groups: u64,
+    /// Distinct `archive_ipfs_url` values across all `scope: "archive"` `source_document` entities.
+    archives: HashSet<String>,
 }
 
 impl Check<'_> {
@@ -480,6 +515,7 @@ impl Check<'_> {
                 self.reach(block, &mut seen);
             }
             self.groups += found.validated;
+            self.archives.extend(found.archives);
             for row in found.rows {
                 self.write(LEXICON, row)?;
             }
@@ -566,7 +602,13 @@ fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
     crate::spread(blocks, threads, |block| (!intact(block)).then_some(block.0)).into_iter().flatten().collect()
 }
 
-pub fn validate(file: &Path, schemas: &mut Schemas, report: &mut Report, threads: usize) -> Result<Summary, Fail> {
+pub fn validate(
+    file: &Path,
+    schemas: &mut Schemas,
+    report: &mut Report,
+    threads: usize,
+    max_archive_uris: u64,
+) -> Result<Summary, Fail> {
     let car = Car::open(file)?;
     let roots = car.roots.clone();
     let mut bloom = Bloom::new(car.size());
@@ -611,6 +653,7 @@ pub fn validate(file: &Path, schemas: &mut Schemas, report: &mut Report, threads
         candidates: Vec::new(),
         properties: 0,
         groups: 0,
+        archives: HashSet::new(),
     };
     for cid in altered {
         check.note(INTEGRITY, &cid.to_string(), "block bytes do not hash to their cid".to_string())?;
@@ -682,6 +725,20 @@ pub fn validate(file: &Path, schemas: &mut Schemas, report: &mut Report, threads
         if check.loose.contains(&cid) {
             check.note(ORPHANS, &cid.to_string(), "block is not reachable from the root".to_string())?;
         }
+    }
+    if max_archive_uris > 0 && check.archives.len() as u64 > max_archive_uris {
+        check.write(
+            LEXICON,
+            Row {
+                file: head.root.to_string(),
+                path: "archive_ipfs_url".to_string(),
+                message: format!(
+                    "archive references {} distinct archive_ipfs_url values, over --max-archive-uris {max_archive_uris}; use scope \"individual\" for per-parcel captures instead of separate IPFS objects",
+                    check.archives.len()
+                ),
+                ..Row::default()
+            },
+        )?;
     }
     summary.properties = check.properties;
     summary.groups = check.groups;

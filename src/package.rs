@@ -998,7 +998,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     let mut car_report = Report::collect();
     let car_summary = {
         let mut guard = shared.lock().expect("shared state");
-        county::validate(&staged_car, &mut guard.schemas, &mut car_report, 1)
+        county::validate(&staged_car, &mut guard.schemas, &mut car_report, 1, county::DEFAULT_MAX_ARCHIVE_URIS)
             .map_err(|error| format!("CAR self-validation error: {error}"))?
     };
     let car_errors: u64 = car_summary.errors.iter().sum();

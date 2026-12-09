@@ -16,7 +16,9 @@ use crate::packed;
 use crate::schemas::Schemas;
 use crate::unixfs;
 use crate::Fail;
+use cid::multibase::Base;
 use cid::Cid;
+use flate2::read::GzDecoder;
 use parquet::basic::{Compression, ConvertedType, Repetition, Type as Physical, ZstdLevel};
 use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
 use parquet::file::metadata::KeyValue;
@@ -26,15 +28,20 @@ use parquet::schema::types::Type;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 const MANIFEST: &str = "https://lexicon.elephant.xyz/api/manifest";
 /// Columns every class table ends with, unless its schema already defines them.
 const EXTRAS: [&str; 3] = ["cid", "property_cid", "data_group_cid"];
-/// Rows held across all tables before every table writes a row group.
+/// Rows held by one writer before it flushes its own row group (keeps small tables from
+/// getting fragmented whenever a large table like `source_document` fills up).
+const WRITER_DRAIN: u64 = 16 << 20;
+/// Total rows held across all writers before the largest writer flushes a row group.
 const DRAIN: u64 = 64 << 20;
+/// Maximum uncompressed UTF-8 size accepted when decoding gzipped `source_document` payloads.
+const MAX_DECODED_SOURCE_BYTES: u64 = 32 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -371,6 +378,56 @@ struct Export<'a> {
     repeated: HashMap<Cid, bool>,
     /// The relationship blocks and entities of the packed data group being exported.
     inline: HashMap<Cid, Value>,
+    /// Decode gzip+base64 individual `source_document` rows to UTF-8 (`identity`) in Parquet.
+    decode_source_documents: bool,
+}
+
+/// Decode a gzip+base64 individual `source_document` entity in place into raw UTF-8 (`identity`)
+/// so Parquet ZSTD compresses repeated site boilerplate across rows and DuckDB can query it directly.
+fn decode_source_document(cid: &Cid, block: &mut Map<String, Value>) -> Result<(), Fail> {
+    if block.get("scope").and_then(Value::as_str) != Some("individual") {
+        return Ok(());
+    }
+    if block.get("content_encoding").and_then(Value::as_str) != Some("gzip") {
+        return Ok(());
+    }
+    let Some(encoded) = block.get("content").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let gz =
+        Base::Base64Pad.decode(encoded).map_err(|error| format!("source_document {cid}: invalid base64 content: {error}"))?;
+    let mut raw = Vec::new();
+    GzDecoder::new(gz.as_slice())
+        .take(MAX_DECODED_SOURCE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("source_document {cid}: invalid gzip content: {error}"))?;
+    if raw.len() as u64 > MAX_DECODED_SOURCE_BYTES {
+        return Err(format!("source_document {cid}: decoded content exceeds {MAX_DECODED_SOURCE_BYTES}-byte safety cap").into());
+    }
+    let text = String::from_utf8(raw).map_err(|error| format!("source_document {cid}: decoded content is not UTF-8: {error}"))?;
+    block.insert("content".to_string(), Value::String(text));
+    block.insert("content_encoding".to_string(), Value::String("identity".to_string()));
+    Ok(())
+}
+
+/// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
+/// stays below `DRAIN`, so large tables never fragment small tables into tiny row groups.
+fn drain_writers(writers: &mut [Writer]) -> Result<(), Fail> {
+    for writer in writers.iter_mut() {
+        if writer.pending >= WRITER_DRAIN {
+            writer.flush()?;
+        }
+    }
+    while writers.iter().map(|writer| writer.pending).sum::<u64>() >= DRAIN {
+        let Some(largest) = writers.iter_mut().max_by_key(|writer| writer.pending) else {
+            break;
+        };
+        if largest.pending == 0 {
+            break;
+        }
+        largest.flush()?;
+    }
+    Ok(())
 }
 
 impl Export<'_> {
@@ -492,7 +549,10 @@ impl Export<'_> {
         if !self.claim(*cid) {
             return Ok(());
         }
-        let block = self.block(view, cid)?;
+        let mut block = self.block(view, cid)?;
+        if self.decode_source_documents && table.name == "source_document" {
+            decode_source_document(cid, &mut block)?;
+        }
         let name = cid.to_string();
         let mut values = Vec::with_capacity(table.columns.len());
         for (column, kind) in &table.columns {
@@ -778,7 +838,14 @@ fn identity(atlas: &Atlas, page: Option<&Value>) -> Result<[String; 3], Fail> {
     Ok([county, state, fips])
 }
 
-pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schemas: &mut Schemas) -> Result<Exported, Fail> {
+pub fn export(
+    file: &Path,
+    output: &Path,
+    cap: u64,
+    atlas: Option<&Atlas>,
+    decode_source_documents: bool,
+    schemas: &mut Schemas,
+) -> Result<Exported, Fail> {
     let car = Car::open(file)?;
     let head = read_head(&car)?;
     let root = head.root;
@@ -835,6 +902,14 @@ pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schem
 
     std::fs::create_dir_all(output)?;
     let manifest = std::env::var("ELEPHANT_SCHEMA_MANIFEST_URL").ok().filter(|url| !url.is_empty());
+    let mut meta = vec![
+        ("elephant.county_root".to_string(), root.to_string()),
+        ("elephant.manifest_url".to_string(), manifest.unwrap_or_else(|| MANIFEST.to_string())),
+        ("elephant.part_size_bytes".to_string(), cap.to_string()),
+    ];
+    if decode_source_documents {
+        meta.push(("elephant.decode_source_documents".to_string(), "true".to_string()));
+    }
     let mut export = Export {
         schemas,
         classes: HashMap::new(),
@@ -842,14 +917,11 @@ pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schem
         writers: Vec::new(),
         output,
         cap,
-        meta: vec![
-            ("elephant.county_root".to_string(), root.to_string()),
-            ("elephant.manifest_url".to_string(), manifest.unwrap_or_else(|| MANIFEST.to_string())),
-            ("elephant.part_size_bytes".to_string(), cap.to_string()),
-        ],
+        meta,
         local_seen: HashSet::new(),
         repeated,
         inline: HashMap::new(),
+        decode_source_documents,
     };
 
     let properties = Table {
@@ -920,11 +992,7 @@ pub fn export(file: &Path, output: &Path, cap: u64, atlas: Option<&Atlas>, schem
                     }
                 }
             }
-            if export.writers.iter().map(|writer| writer.pending).sum::<u64>() >= DRAIN {
-                for writer in &mut export.writers {
-                    writer.flush()?;
-                }
-            }
+            drain_writers(&mut export.writers)?;
         }
         Ok(())
     })?;
@@ -1122,6 +1190,41 @@ mod tests {
         .unwrap();
         assert_eq!(visited2, vec![(s0_cid, 1), (s1_cid, 1)]);
         assert!(fallback2.get().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_writers_flushes_only_heavy_writer_without_fragmenting_small_tables() {
+        let dir = std::env::temp_dir().join(format!("elephant-tables-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make = |name: &str| Writer {
+            table: Table { name: name.to_string(), columns: vec![("v".to_string(), Kind::Text)], source: "test".to_string() },
+            dir: dir.clone(),
+            cap: 1 << 30,
+            meta: Vec::new(),
+            rows: Vec::new(),
+            pending: 0,
+            open: None,
+            parts: Vec::new(),
+            total: 0,
+        };
+        let mut writers = vec![make("property"), make("source_document")];
+        writers[0].push(vec![Cell::Text("small".to_string())]).unwrap();
+        // Exceed WRITER_DRAIN (16 MiB) on source_document only.
+        let payload = "x".repeat(4 << 20);
+        for _ in 0..5 {
+            writers[1].push(vec![Cell::Text(payload.clone())]).unwrap();
+        }
+        assert!(writers[1].pending >= WRITER_DRAIN);
+        assert!(writers[0].pending < WRITER_DRAIN);
+
+        drain_writers(&mut writers).unwrap();
+        assert_eq!(writers[1].pending, 0, "heavy writer must flush");
+        assert!(writers[1].open.is_some(), "heavy writer wrote a row group");
+        assert!(writers[0].pending > 0 && writers[0].open.is_none(), "small writer must stay buffered");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
