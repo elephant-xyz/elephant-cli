@@ -315,17 +315,22 @@ fn build_index(car: &Car) -> Segment {
 }
 
 /// Compact Bloom filter for Pass-1 CID census: ~1 bit per 2 bytes of CAR,
-/// capped at 128 MiB (1 Gbit), so 60M+ CIDs produce <0.05% false positives and
-/// `repeated` stays tiny instead of holding 60M `Cid` values in RAM.
+/// capped at 512 MiB (4 Gbit — the max uniformly addressed by 4-byte `spots()`
+/// chunks), so 240M+ CIDs (e.g. large county CARs with `work` lineage) keep
+/// <0.05% false positives and `repeated` stays tiny in RAM.
 struct Bloom {
     bits: Vec<u8>,
     size: u64,
 }
 
 impl Bloom {
+    fn bits_for(bytes: u64) -> u64 {
+        (bytes / 2).clamp(1 << 20, 1 << 32)
+    }
+
     fn new(bytes: u64) -> Self {
-        let size = (bytes / 2).clamp(1 << 20, 1 << 30);
-        Self { bits: vec![0; (size as usize).div_ceil(8)], size }
+        let size = Self::bits_for(bytes);
+        Self { bits: vec![0; size.div_ceil(8) as usize], size }
     }
 
     fn spots(&self, cid: &Cid) -> [u64; 8] {
@@ -990,6 +995,13 @@ mod tests {
 
     fn test_cid(label: &str) -> Cid {
         cids::of(DAG_JSON, label.as_bytes())
+    }
+
+    #[test]
+    fn bloom_bits_scale_to_4gbit_cap() {
+        assert_eq!(Bloom::bits_for(0), 1 << 20);
+        assert_eq!(Bloom::bits_for(4 << 30), 1 << 31);
+        assert_eq!(Bloom::bits_for(16 << 30), 1 << 32);
     }
 
     #[test]
