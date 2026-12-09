@@ -28,7 +28,7 @@ fn text(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<&str, String> {
 #[test]
 fn runs_the_five_county_scripts_and_builds_the_county_and_seed_groups() {
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
     pack("transform/scripts-mode/scripts", &scratch.path("scripts.zip"));
     let ran = scratch.run(&[
@@ -52,7 +52,7 @@ fn runs_the_five_county_scripts_and_builds_the_county_and_seed_groups() {
 #[test]
 fn reports_the_script_that_failed_with_what_it_threw() {
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
     pack("transform/failing-scripts/scripts", &scratch.path("scripts.zip"));
     let ran =
@@ -72,7 +72,7 @@ fn reports_the_script_that_failed_with_what_it_threw() {
 #[test]
 fn turns_a_seed_row_into_the_seed_records() {
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/seed/input", &scratch.path("seed.zip"));
     let ran = scratch.run(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "out.zip"]);
     assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
@@ -82,7 +82,7 @@ fn turns_a_seed_row_into_the_seed_records() {
 #[test]
 fn runs_a_handler_package_and_builds_the_root_from_its_relationships() {
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     pack("transform/v2/handler", &scratch.path("handler.zip"));
     // `--transform-version 2` is what 1.x required; the package alone is enough now
@@ -106,7 +106,7 @@ fn runs_a_handler_package_and_builds_the_root_from_its_relationships() {
 
 /// Run a handler given as source text against the v2 fixture input; returns the CLI run.
 fn handle(scratch: &Scratch, source: &str) -> support::Ran {
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
     scratch.run(&[
@@ -136,7 +136,8 @@ fn gives_handlers_cheerio() {
     let files = entries(&scratch.path("out.zip"));
     let property: serde_json::Value = serde_json::from_slice(&files["data/property.json"]).unwrap();
     assert_eq!(property["property_legal_description_text"], "LOT 1 BLOCK 2 EXAMPLE SUBDIVISION");
-    assert_eq!(property["request_identifier"], "12345");
+    assert!(property.get("request_identifier").is_none());
+    assert!(property.get("source_http_request").is_none());
     // no relationship was written, so there is no data-group root
     assert_eq!(files.len(), 1);
 }
@@ -154,7 +155,7 @@ fn preserves_ecmascript_number_formatting_in_handler_write_json() {
     let raw = String::from_utf8(entries(&scratch.path("out.zip"))["data/property.json"].clone()).unwrap();
     assert!(raw.contains("\"whole\": 1,"), "{raw}");
     assert!(raw.contains("\"big\": 1e+21,"), "{raw}");
-    assert!(raw.contains("\"small\": 1e-7,"), "{raw}");
+    assert!(raw.contains("\"small\": 1e-7"), "{raw}");
 }
 
 #[test]
@@ -214,7 +215,7 @@ fn fails_a_script_that_exits_non_zero_or_leaves_a_rejection_unhandled() {
         ("main().catch((error) => { console.error(error.message); process.exit(1); }); async function main() { throw new Error('inside main'); }", "inside main"),
     ] {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
         let scripts = [("ownerMapping.js", quiet), ("structureMapping.js", quiet), ("layoutMapping.js", quiet), ("utilityMapping.js", quiet), ("data_extractor.js", extractor)];
         zip_of(&scripts, &scratch.path("scripts.zip"));

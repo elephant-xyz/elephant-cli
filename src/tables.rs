@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 const MANIFEST: &str = "https://lexicon.elephant.xyz/api/manifest";
 /// Columns every class table ends with, unless its schema already defines them.
-const EXTRAS: [&str; 4] = ["cid", "property_cid", "data_group_cid", "request_identifier"];
+const EXTRAS: [&str; 3] = ["cid", "property_cid", "data_group_cid"];
 /// Rows held across all tables before every table writes a row group.
 const DRAIN: u64 = 64 << 20;
 

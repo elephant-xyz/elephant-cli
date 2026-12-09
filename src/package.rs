@@ -13,7 +13,7 @@ use crate::lexicon::Group;
 use crate::property::{self, Property, Work};
 use crate::report::{Report, Row};
 use crate::schemas::Schemas;
-use crate::transform::{self, stamp_entity, stem};
+use crate::transform::{self, stem};
 use crate::validate::{self, Shared};
 use crate::{Done, Fail};
 use regex::Regex;
@@ -501,24 +501,14 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         Ok(value) => value,
         Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
     };
-    if !parcel.get("source_http_request").is_some_and(Value::is_object) {
-        return Ok(fail_done(
-            ErrorKind::InvalidInput,
-            "parcel.json missing required object field: source_http_request".to_string(),
-            Vec::new(),
-            None,
-            None,
-        ));
-    }
-    if parcel.get("request_identifier").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return Ok(fail_done(
-            ErrorKind::InvalidInput,
-            "parcel.json missing required string field: request_identifier".to_string(),
-            Vec::new(),
-            None,
-            None,
-        ));
-    }
+    let source_http_request = if input_files.contains_key("source_http_request.json") {
+        match parse_required_object(&input_files, "source_http_request.json") {
+            Ok(value) => Some(value),
+            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
+        }
+    } else {
+        None
+    };
 
     // 4. Resolve Seed and target data-group schemas (missing manifest/cache -> exit 2).
     let seed_cid = schemas
@@ -621,12 +611,13 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             }
             "input" => {
                 let mut input = json!({
-                    "request_identifier": parcel["request_identifier"],
-                    "source_http_request": parcel["source_http_request"],
                     "address": address,
                     "parcel": parcel,
                     "captures": captures,
                 });
+                if let Some(source) = &source_http_request {
+                    input["source_http_request"] = source.clone();
+                }
                 if let Some(property) = &seed_property {
                     input["property"] = property.clone();
                 }
@@ -650,8 +641,10 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 let output_name = arguments.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
                 validate_name(&output_name, &written)?;
                 let payload = arguments.as_array_mut().and_then(|items| items.get_mut(1)).map(Value::take).unwrap_or(Value::Null);
-                let stamped = stamp_entity(payload, &parcel)?;
-                let serialized = stringify(&stamped);
+                if !payload.is_object() {
+                    return Err("writeJson value must be a JSON object".to_string());
+                }
+                let serialized = stringify(&payload);
                 if output_total_bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
                     return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
                 }
@@ -1063,7 +1056,7 @@ mod tests {
             json_output: true,
             property_seed: false,
         };
-        run(&options, &mut Schemas::new(Some(root.join("lexicon")), true)).unwrap_or_else(|fail| panic!("{fail}"))
+        run(&options, &mut Schemas::new(Some(root.join("lexicon-source-class")), true)).unwrap_or_else(|fail| panic!("{fail}"))
     }
 
     /// `property_has_layout` relationships to `count` layouts.
@@ -1121,7 +1114,7 @@ mod tests {
         assert_eq!(counts(&done), (0, 2, 4 + 1 + 1 + 50 + 51 + 2), "{}", done.json);
         assert_eq!(done.json["layout"], json!("packed"), "the layout Transform accepts is kept");
         let county = &done.json["groups"][1];
-        assert_eq!(county["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+        assert_eq!(county["data_group_cid"], json!("bafkreigmlappl7ccyadumjaij2yfy72ryxa66mo6ffjszb5yxk7hyytgzm"));
         assert!(county["data_cid"].as_str().unwrap().starts_with("baguqeera"), "a linked dag-json root");
         assert_eq!(artifacts(&scratch.0), vec![true; 3]);
     }
@@ -1176,7 +1169,7 @@ mod tests {
         let findings = done.json["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 2, "{}", done.json);
         let at_root = findings.iter().find(|finding| !finding["data_group_cid"].as_str().unwrap().is_empty()).unwrap();
-        assert_eq!(at_root["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+        assert_eq!(at_root["data_group_cid"], json!("bafkreigmlappl7ccyadumjaij2yfy72ryxa66mo6ffjszb5yxk7hyytgzm"));
         assert!(at_root["error_message"].as_str().unwrap().contains("the root of the County data group"), "{at_root}");
         assert_eq!(artifacts(&scratch.0), vec![false; 3]);
     }
