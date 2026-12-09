@@ -1930,3 +1930,315 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert!(src_cols.contains(&"url".to_string()) && src_cols.contains(&"method".to_string()), "{src_cols:?}");
     }
 }
+
+#[test]
+fn package_embed_captures_packs_gzipped_and_identity_html_with_zero_extra_blocks() {
+    use cid::multibase::Base;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    scratch.copy("transform/v2/input", "prepared-dir");
+
+    // Make property-detail.html > 4 KiB so host compression triggers deterministic gzip+base64,
+    // and add a second small capture (<= 4 KiB) to exercise multi-capture + identity encoding.
+    let big_html = format!(
+        "<!doctype html><html><body><div id=\"legal\">LOT 1 BLOCK 2</div><div id=\"use\">Single Family</div>{}</body></html>",
+        "<section class=\"row\"><span>Tax Record</span><span>2026</span></section>".repeat(120)
+    );
+    assert!(big_html.len() > 4096);
+    let small_tax_html = "<!doctype html><html><body><span id=\"year\">2026</span></body></html>";
+    std::fs::write(scratch.path("prepared-dir/captures/property-detail.html"), &big_html).unwrap();
+    std::fs::write(scratch.path("prepared-dir/captures/tax-2024.html"), small_tax_html).unwrap();
+    std::fs::write(
+        scratch.path("prepared-dir/captures.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "sourceUrl": "https://county.example.com/detail?parcel=12345",
+            "captures": [
+                { "name": "property-detail", "path": "captures/property-detail.html", "type": "html" },
+                { "name": "tax-2024", "path": "captures/tax-2024.html", "type": "html" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    support::zip_dir(&scratch.path("prepared-dir"), &scratch.path("prepared.zip"));
+
+    // Existing handler that emits property + work + work_has_source_document (using input.capture_documents)
+    // WITHOUT manually creating source_document entities or source_http_request_has_source_document.
+    let handler = r#"
+import * as cheerio from 'cheerio';
+
+export async function handler({ input, readCapture, writeJson, writeRelationship }) {
+  const html = await readCapture('property-detail');
+  const $ = cheerio.load(html);
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: $('#legal').text().trim(),
+    property_type: 'SingleFamily',
+  });
+  await writeJson('source_req', input.source_http_request);
+  await writeJson('work_legal', {
+    from: '//div[@id="legal"]',
+    to: 'property_legal_description_text',
+  });
+  await writeRelationship({
+    type: 'property_has_address',
+    name: 'rel_property_address',
+    from: 'property',
+    to: 'address',
+  });
+  await writeRelationship({
+    type: 'property_has_source_http_request',
+    name: 'rel_property_source_req',
+    from: 'property',
+    to: 'source_req',
+  });
+  await writeRelationship({
+    type: 'property_has_work',
+    name: 'rel_property_work_legal',
+    from: 'property',
+    to: 'work_legal',
+  });
+  await writeRelationship({
+    type: 'work_has_source_document',
+    name: 'rel_work_legal_doc',
+    from: 'work_legal',
+    to: input.capture_documents['property-detail'],
+  });
+}
+"#;
+    std::fs::write(scratch.path("handler.js"), handler).unwrap();
+
+    let run_zip = scratch.run(&[
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-zip",
+        "--embed-captures",
+        "--json",
+    ]);
+    assert_eq!(run_zip.code, 0, "stderr: {}\nstdout: {}", run_zip.stderr, run_zip.stdout);
+    let doc = run_zip.json();
+    assert_eq!(doc["ok"], json!(true));
+    assert_eq!(doc["layout"], json!("packed"));
+    assert_eq!(doc["counts"]["packed"], json!(1));
+    assert_eq!(doc["counts"]["linked"], json!(1)); // Seed only
+
+    // Byte-identical determinism between --input-zip and --input-dir
+    let run_dir = scratch.run(&[
+        "package",
+        "--input-dir",
+        "prepared-dir",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-dir",
+        "--embed-captures",
+        "--json",
+    ]);
+    assert_eq!(run_dir.code, 0, "stderr: {}\nstdout: {}", run_dir.stderr, run_dir.stdout);
+    assert_eq!(run_dir.json(), doc);
+    assert_eq!(
+        std::fs::read(scratch.path("out-zip/property.car")).unwrap(),
+        std::fs::read(scratch.path("out-dir/property.car")).unwrap()
+    );
+
+    // Inspect the single packed County block inside hashed.zip and verify both source_documents
+    let prop_cid = doc["property_cid"].as_str().unwrap();
+    let county_cid = doc["groups"][1]["data_cid"].as_str().unwrap();
+    let files = entries(&scratch.path("out-zip/hashed.zip"));
+    let packed: Value = serde_json::from_slice(&files[&format!("{prop_cid}/{county_cid}.json")]).unwrap();
+    let entities = packed["entities"].as_object().unwrap();
+
+    let docs: Vec<&Value> = entities.values().filter(|entity| entity.get("scope").is_some()).collect();
+    assert_eq!(docs.len(), 2, "expected 2 source_document entities inside the 1 packed block");
+
+    let detail = docs.iter().find(|d| d["name"] == "property-detail").expect("property-detail source_document");
+    assert_eq!(detail["scope"], "individual");
+    assert_eq!(detail["content_type"], "text/html");
+    assert_eq!(detail["content_encoding"], "gzip");
+    let gz = Base::Base64Pad.decode(detail["content"].as_str().unwrap()).unwrap();
+    let mut restored = String::new();
+    GzDecoder::new(gz.as_slice()).read_to_string(&mut restored).unwrap();
+    assert_eq!(restored, big_html);
+
+    let tax = docs.iter().find(|d| d["name"] == "tax-2024").expect("tax-2024 source_document");
+    assert_eq!(tax["scope"], "individual");
+    assert_eq!(tax["content_type"], "text/html");
+    assert_eq!(tax["content_encoding"], "identity");
+    assert_eq!(tax["content"], small_tax_html);
+
+    // work_has_source_document linked property-detail; autolink added source_http_request_has_source_document for tax-2024
+    assert!(packed["relationships"]["work_has_source_document"].is_array());
+    assert!(packed["relationships"]["source_http_request_has_source_document"].is_array());
+
+    // Validate CAR and export Parquet tables
+    let validated = scratch.run(&["--json", "validate", "out-zip/property.car", "--output-csv", "car-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("car-errors.csv"));
+    let exported = scratch.run(&["--json", "export-tables", "out-zip/property.car", "--output", "tables"]);
+    assert_eq!(exported.code, 0, "stdout={} stderr={}", exported.stdout, exported.stderr);
+    assert!(scratch.path("tables/source_document").is_dir());
+    assert!(scratch.path("tables/source_http_request_has_source_document").is_dir());
+    assert!(scratch.path("tables/work_has_source_document").is_dir());
+}
+
+#[test]
+fn package_source_document_archive_scope_and_mutual_exclusivity_errors() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+
+    let make_handler = |doc_json: &str| {
+        format!(
+            r#"
+export async function handler({{ input, writeJson, writeRelationship }}) {{
+  await writeJson('property', {{
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  }});
+  await writeJson('source_req', input.source_http_request);
+  await writeJson('source_doc', {doc_json});
+  await writeRelationship({{ type: 'property_has_address', name: 'rel_pa', from: 'property', to: 'address' }});
+  await writeRelationship({{ type: 'property_has_source_http_request', name: 'rel_ps', from: 'property', to: 'source_req' }});
+  await writeRelationship({{ type: 'source_http_request_has_source_document', name: 'rel_sd', from: 'source_req', to: 'source_doc' }});
+}}
+"#
+        )
+    };
+
+    // 1. Valid archive source_document (bulk county dump: 1 shared IPFS URI, no inline content)
+    std::fs::write(
+        scratch.path("archive_ok.js"),
+        make_handler(
+            r#"{
+    name: 'real_acct.txt.gz',
+    scope: 'archive',
+    content_type: 'text/plain',
+    archive_ipfs_url: 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
+  }"#,
+        ),
+    )
+    .unwrap();
+    let ok = scratch.run(&[
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "archive_ok.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-ok",
+        "--json",
+    ]);
+    assert_eq!(ok.code, 0, "stderr: {}\nstdout: {}", ok.stderr, ok.stdout);
+    assert_eq!(ok.json()["counts"]["packed"], json!(1));
+
+    // 2. Invalid: individual scope with archive_ipfs_url populated -> clean "must be null" error
+    std::fs::write(
+        scratch.path("bad_individual.js"),
+        make_handler(
+            r#"{
+    name: 'property-detail',
+    scope: 'individual',
+    content_type: 'text/html',
+    content_encoding: 'identity',
+    content: '<html></html>',
+    archive_ipfs_url: 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
+  }"#,
+        ),
+    )
+    .unwrap();
+    let bad_ind = scratch.run(&[
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "bad_individual.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-bad-ind",
+        "--json",
+    ]);
+    assert_eq!(bad_ind.code, 1, "expected validation failure: {}", bad_ind.stdout);
+    let ind_findings = bad_ind.json()["findings"].as_array().unwrap().clone();
+    assert!(
+        ind_findings.iter().any(|f| {
+            f["error_path"].as_str().unwrap_or("").ends_with("/archive_ipfs_url")
+                && f["error_message"] == "must be omitted or null"
+        }),
+        "expected clean 'must be omitted or null' on archive_ipfs_url, got: {ind_findings:?}"
+    );
+
+    // 3. Invalid: archive scope with content populated -> clean "must be omitted or null" error
+    std::fs::write(
+        scratch.path("bad_archive.js"),
+        make_handler(
+            r#"{
+    name: 'real_acct.txt.gz',
+    scope: 'archive',
+    content_type: 'text/plain',
+    archive_ipfs_url: 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
+    content: 'row1|row2',
+  }"#,
+        ),
+    )
+    .unwrap();
+    let bad_arch = scratch.run(&[
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "bad_archive.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-bad-arch",
+        "--json",
+    ]);
+    assert_eq!(bad_arch.code, 1, "expected validation failure: {}", bad_arch.stdout);
+    let arch_findings = bad_arch.json()["findings"].as_array().unwrap().clone();
+    assert!(
+        arch_findings.iter().any(|f| {
+            f["error_path"].as_str().unwrap_or("").ends_with("/content") && f["error_message"] == "must be omitted or null"
+        }),
+        "expected clean 'must be omitted or null' on content, got: {arch_findings:?}"
+    );
+}
+
+#[test]
+fn package_embed_captures_fails_cleanly_on_old_schema_without_source_document() {
+    let scratch = Scratch::new();
+    scratch.lexicon_v2(); // older schema cache without source_document
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+    std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
+
+    let ran = scratch.run(&[
+        "package",
+        "--input-zip",
+        "prepared.zip",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-old",
+        "--embed-captures",
+        "--json",
+    ]);
+    assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    assert_eq!(ran.json()["error_kind"], json!("validation"));
+    assert!(ran.json()["message"].as_str().unwrap().contains("source_http_request_has_source_document"));
+}

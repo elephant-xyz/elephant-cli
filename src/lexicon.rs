@@ -242,8 +242,12 @@ fn collect(error: &ValidationError<'_>, schema: &Value, data: &Value, seen: &mut
         _ => None,
     };
     let listed = listed.map(|kinds| vec![format!("must be {}", kinds.iter().map(text).collect::<Vec<_>>().join(","))]);
+    let schema_path = error.schema_path().as_str();
+    let conditional_null = (schema_path.contains("/then/") || schema_path.contains("/else/")) && !schema_path.contains("/anyOf/");
     for message in listed.unwrap_or_else(|| messages(error.kind())) {
-        // A pointer left in place where the schema wants a string.
+        // A pointer left in place where the schema wants a string, or a conditional
+        // `then`/`else` rule forbidding a field (`type: "null"`), which `filter` would
+        // otherwise drop as nullable-`anyOf` noise.
         let message = match pointer {
             Some(target) if message.contains("must be string") => {
                 let target = text(target);
@@ -253,6 +257,7 @@ fn collect(error: &ValidationError<'_>, schema: &Value, data: &Value, seen: &mut
                     format!("Value {target} is not a valid CID or file path.")
                 }
             }
+            _ if conditional_null && message == "must be null" => "must be omitted or null".to_string(),
             _ => message,
         };
         into.push(Finding {

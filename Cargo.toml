@@ -15,6 +15,7 @@ path = "src/main.rs"
 cid = "0.11"
 csv = "1"
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 jsonschema = { version = "0.61", default-features = false }
 memmap2 = "0.9"
 # the allocator of every binary, QuickJS included (ALLOCATOR in src/main.rs): musl's own is slow

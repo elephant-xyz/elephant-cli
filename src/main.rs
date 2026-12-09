@@ -11,6 +11,7 @@
 
 mod browser;
 mod canonical;
+mod capture;
 mod car;
 mod cids;
 mod county;
@@ -154,6 +155,10 @@ struct Transform {
     /// Label of the data group a handler package builds
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
+    /// Embed each capture from captures.json as a source_document entity (gzip+base64 when > 4 KiB)
+    /// and auto-link source_http_request_has_source_document
+    #[arg(long)]
+    embed_captures: bool,
 }
 
 #[derive(Args)]
@@ -187,6 +192,10 @@ struct Package {
     /// address.json are unaffected
     #[arg(long)]
     property_seed: bool,
+    /// Embed each capture from captures.json as a source_document entity (gzip+base64 when > 4 KiB)
+    /// and auto-link source_http_request_has_source_document
+    #[arg(long)]
+    embed_captures: bool,
 }
 
 #[derive(Args)]
@@ -649,6 +658,9 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
             "--data-group applies to --transform-zip only: scripts and a seed build the County and Seed data groups".into()
         );
     }
+    if args.embed_captures && args.transform_zip.is_none() {
+        return Err("--embed-captures applies to --transform-zip only".into());
+    }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = transform::Options {
         input: &args.input_zip,
@@ -656,6 +668,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         scripts: args.scripts_zip.as_deref(),
         package: args.transform_zip.as_deref(),
         group: args.data_group.as_deref(),
+        embed_captures: args.embed_captures,
     };
     let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;
     let text = format!(
@@ -726,6 +739,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         max_block_bytes: package::MAX_BLOCK_BYTES,
         json_output: cli.json,
         property_seed: args.property_seed,
+        embed_captures: args.embed_captures,
     };
     package::run(&options, &mut schemas)
 }
