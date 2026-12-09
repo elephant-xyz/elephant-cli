@@ -130,7 +130,6 @@ fn seeded(input: &Path, data: &Path) -> Result<(), Fail> {
         (None, None) => {}
     }
     let request = Value::Object(request);
-    let identifier = field("source_identifier");
     let street: Vec<String> =
         ["street_pre_directional", "street_number", "street_name", "street_suffix", "street_post_directional", "unit_identifier"]
             .iter()
@@ -153,24 +152,19 @@ fn seeded(input: &Path, data: &Path) -> Result<(), Fail> {
     save(
         &data.join("address.json"),
         &json!({
-            "source_http_request": request, "request_identifier": identifier, "county_name": county,
+            "county_name": county,
             "unnormalized_address": address, "longitude": coordinate(0), "latitude": coordinate(1),
         }),
     )?;
-    save(
-        &data.join("parcel.json"),
-        &json!({ "source_http_request": request, "request_identifier": identifier, "parcel_identifier": field("parcel_id") }),
-    )?;
-    let mut unnormalized = json!({ "source_http_request": request, "request_identifier": identifier, "full_address": address, "county_jurisdiction": county });
+    save(&data.join("parcel.json"), &json!({ "parcel_identifier": field("parcel_id") }))?;
+    let mut unnormalized = json!({ "full_address": address, "county_jurisdiction": county });
     if place.is_some() {
         unnormalized["longitude"] = coordinate(0);
         unnormalized["latitude"] = coordinate(1);
     }
     save(&data.join("unnormalized_address.json"), &unnormalized)?;
-    save(
-        &data.join("property_seed.json"),
-        &json!({ "source_http_request": request, "request_identifier": identifier, "parcel_id": field("parcel_id") }),
-    )?;
+    save(&data.join("property_seed.json"), &json!({ "parcel_id": field("parcel_id") }))?;
+    save(&data.join("source_http_request.json"), &request)?;
     Ok(())
 }
 
@@ -304,15 +298,13 @@ fn county(files: &[String]) -> Value {
     json!({ "label": "County", "relationships": relationships })
 }
 
-/// Scripts mode, after the scripts ran: stamp, link, and build the County root.
+/// Scripts mode, after the scripts ran: link entities and build the County root.
 fn finish(work: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
     let data = work.join("data");
     if !data.is_dir() {
         return Err("The scripts wrote no data/ directory".into());
     }
     let written = names(&data);
-    let seed = [work.join("address.json"), work.join("unnormalized_address.json")].into_iter().find(|file| file.is_file());
-    let seed = seed.map(|file| load(&file)).transpose()?.unwrap_or(Value::Null);
     // Seed records travel with the output; only a script's own address.json is kept.
     for name in SEEDS {
         let kept = name == "address.json" && data.join(name).exists();
@@ -322,26 +314,18 @@ fn finish(work: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
     }
     let mut relations = Vec::new();
     for name in &written {
-        if !name.ends_with(".json") || name.starts_with("relationship") || name.ends_with("data.json") {
+        if !name.ends_with(".json")
+            || name.starts_with("relationship")
+            || name.ends_with("data.json")
+            || name == "source_http_request.json"
+        {
             continue;
         }
         let file = data.join(name);
-        let mut entity = load(&file)?;
-        let Some(fields) = entity.as_object_mut() else {
+        let entity = load(&file)?;
+        if !entity.is_object() {
             continue;
-        };
-        let given = fields.get("source_http_request");
-        let empty = given.is_none_or(|given| match given {
-            Value::Null | Value::Bool(false) => true,
-            Value::Object(inner) => inner.is_empty(),
-            Value::String(text) => text.is_empty(),
-            Value::Number(number) => number.as_f64() == Some(0.0),
-            _ => false,
-        });
-        if empty {
-            fields.insert("source_http_request".to_string(), seed["source_http_request"].clone());
         }
-        fields.insert("request_identifier".to_string(), seed["request_identifier"].clone());
         save(&file, &entity)?;
         // These are linked by relationships the scripts write themselves.
         let own = name.ends_with("property.json")
@@ -389,19 +373,6 @@ pub(crate) fn stem(name: &str) -> bool {
     name.starts_with(|first: char| first.is_ascii_lowercase()) && name.split('_').all(part)
 }
 
-/// Stamp `source_http_request` (when missing/null) and force `request_identifier`
-/// from the pre-loaded `parcel.json` in Rust rather than JS glue.
-pub(crate) fn stamp_entity(value: Value, parcel: &Value) -> Result<Value, String> {
-    let Value::Object(mut fields) = value else {
-        return Err("writeJson value must be a JSON object".to_string());
-    };
-    if fields.get("source_http_request").is_none_or(Value::is_null) {
-        fields.insert("source_http_request".to_string(), parcel["source_http_request"].clone());
-    }
-    fields.insert("request_identifier".to_string(), parcel["request_identifier"].clone());
-    Ok(Value::Object(fields))
-}
-
 /// Handler mode: run the package's handler and build the data-group root from the relationships it wrote.
 fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
@@ -413,11 +384,8 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
     let captures: Value = serde_json::from_slice(&captures).map_err(|_| "captures.json is invalid JSON")?;
     let address = load(&input.join("address.json"))?;
     let parcel = load(&input.join("parcel.json"))?;
-    for key in ["source_http_request", "request_identifier"] {
-        if parcel.get(key).is_none_or(Value::is_null) {
-            return Err(format!("parcel.json missing {key}").into());
-        }
-    }
+    let source_path = input.join("source_http_request.json");
+    let source_http_request = if source_path.is_file() { Some(load(&source_path)?) } else { None };
     std::fs::create_dir_all(&data)?;
     let mut written: Vec<String> = Vec::new();
     let mut entities: Vec<String> = Vec::new();
@@ -446,13 +414,17 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
                 timeout = asked.map_or(timeout, |asked| asked as u64);
                 Ok(json!(timeout))
             }
-            "input" => Ok(json!({
-                "request_identifier": parcel["request_identifier"],
-                "source_http_request": parcel["source_http_request"],
-                "address": address,
-                "parcel": parcel,
-                "captures": captures,
-            })),
+            "input" => {
+                let mut payload = json!({
+                    "address": address,
+                    "parcel": parcel,
+                    "captures": captures,
+                });
+                if let Some(source) = &source_http_request {
+                    payload["source_http_request"] = source.clone();
+                }
+                Ok(payload)
+            }
             "readCapture" => {
                 let wanted = text(0);
                 let listed = captures["captures"].as_array().into_iter().flatten();
@@ -465,8 +437,10 @@ fn handled(work: &Path, label: &str, schemas: &mut Schemas) -> Result<(), Fail> 
             }
             "writeJson" => {
                 let name = claim(text(0))?;
-                let stamped = stamp_entity(arguments[1].clone(), &parcel)?;
-                let pretty = crate::canonical::pretty(&stamped);
+                if !arguments[1].is_object() {
+                    return Err("writeJson value must be a JSON object".to_string());
+                }
+                let pretty = crate::canonical::pretty(&arguments[1]);
                 std::fs::write(data.join(format!("{name}.json")), pretty).map_err(|error| error.to_string())?;
                 entities.push(name);
                 Ok(Value::Null)

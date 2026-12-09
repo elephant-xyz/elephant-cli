@@ -1,16 +1,21 @@
 {
-  "source_http_request": {
-    "url": "https://county.example.com/detail",
-    "method": "GET",
-    "multiValueQueryString": {
-      "parcel": [
-        "12345"
-      ]
-    }
-  },
-  "request_identifier": "12345",
+  "block": null,
+  "city_name": "FORT MYERS",
+  "country_code": "US",
   "county_name": "Lee",
-  "unnormalized_address": "1 Main St, Fort Myers, FL 33901",
+  "latitude": null,
   "longitude": null,
-  "latitude": null
+  "plus_four_postal_code": null,
+  "postal_code": "33901",
+  "range": null,
+  "route_number": null,
+  "section": null,
+  "state_code": "FL",
+  "street_name": "Main",
+  "street_number": "1",
+  "street_post_directional_text": null,
+  "street_pre_directional_text": null,
+  "street_suffix_type": "St",
+  "township": null,
+  "unit_identifier": null
 }

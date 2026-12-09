@@ -36,10 +36,14 @@ export async function handler({ input, readCapture, writeJson, writeRelationship
 }
 "#;
 
+const SEED_GROUP_CID: &str = "bafkreibvbfvy4kp3isu76fy7n63rlrqqb3xskyf2iv5lxzvy7ntlexbw3m";
+const COUNTY_GROUP_CID: &str = "bafkreigmlappl7ccyadumjaij2yfy72ryxa66mo6ffjszb5yxk7hyytgzm";
+const PROPERTY_IMPROVEMENT_GROUP_CID: &str = "bafkreibwswmjhlr7sqdeyeshur2bp5hknktnlu4fjw5e2ims6aqmmeompe";
+
 #[test]
 fn packages_input_zip_and_input_dir_deterministically_with_cheerio() {
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     scratch.copy("transform/v2/input", "prepared-dir");
     std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
@@ -52,7 +56,7 @@ fn packages_input_zip_and_input_dir_deterministically_with_cheerio() {
     std::fs::write(seed_dir.join("address_has_parcel.json"), r#"{"from":{"/":"./address.json"},"to":{"/":"./parcel.json"}}"#)
         .unwrap();
     std::fs::write(
-        seed_dir.join("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu.json"),
+        seed_dir.join(format!("{SEED_GROUP_CID}.json")),
         r#"{"label":"Seed","relationships":{"address_has_parcel":{"/":"./address_has_parcel.json"}}}"#,
     )
     .unwrap();
@@ -91,11 +95,10 @@ fn packages_input_zip_and_input_dir_deterministically_with_cheerio() {
     assert_eq!(doc["files"], json!({ "car": "property.car", "hashed_zip": "hashed.zip", "hash_csv": "hash-results.csv" }));
     let groups = doc["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0]["data_group_cid"], json!("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu"));
+    assert_eq!(groups[0]["data_group_cid"], json!(SEED_GROUP_CID));
     assert_eq!(groups[0]["data_cid"], json!(expected_property_cid));
-    assert_eq!(groups[1]["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
-    // The packed County block has the CID earlier versions gave it: a group that fits is still packed the same way.
-    assert_eq!(groups[1]["data_cid"], json!("baguqeerahyornikywqlc52tyakhzguffideusysgo3bamapmyuqzl3h2y4xa"));
+    assert_eq!(groups[1]["data_group_cid"], json!(COUNTY_GROUP_CID));
+    assert!(groups[1]["data_cid"].as_str().unwrap().starts_with("baguqeera"));
 
     // Exactly three files written in --output-dir
     let mut out_files: Vec<String> = std::fs::read_dir(scratch.path("out-zip"))
@@ -153,7 +156,7 @@ fn packages_input_zip_and_input_dir_deterministically_with_cheerio() {
 
 /// Helper to run `package` against the standard v2 input ZIP with custom handler source and extra flags.
 fn run_package(scratch: &Scratch, handler_source: &str, extra_args: &[&str], env: &[(&str, &str)]) -> support::Ran {
-    scratch.lexicon();
+    scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     std::fs::write(scratch.path("handler.js"), handler_source).unwrap();
     let mut args = vec![
@@ -238,7 +241,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
     // 3. Network stays unconditionally blocked EVEN when schemas are online (ELEPHANT_OFFLINE=0).
     let server = http::serve(|_| Reply { status: 200, headers: vec![], body: b"secret".to_vec() });
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     let manifest = scratch.path("schemas/manifest.json");
     let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", manifest.to_str().unwrap())];
     let ran = run_package(
@@ -435,16 +438,14 @@ fn sales_handler(files: usize) -> String {
     assert_eq!(2 + sales * 4 + layouts * 2, files, "an even number of files");
     format!(
         r#"
-const req = {{ url: 'https://qpublic.schneidercorp.com/Application.aspx', method: 'GET',
-  multiValueQueryString: {{ AppID: ['1076'], PageTypeID: ['4'], KeyValue: ['14 007800070969'] }} }};
 export async function handler({{ input, writeJson, writeRelationship }}) {{
   await writeJson('property', {{ parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1', property_type: 'SingleFamily' }});
   await writeRelationship({{ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' }});
   for (let i = 1; i <= {sales}; i++) {{
     const day = new Date(Date.UTC(1900, 0, 1) + i * 86400000).toISOString().slice(0, 10);
-    await writeJson(`sale_${{i}}`, {{ source_http_request: req, ownership_transfer_date: day, purchase_price_amount: 1000 + i }});
+    await writeJson(`sale_${{i}}`, {{ ownership_transfer_date: day, purchase_price_amount: 1000 + i }});
     await writeRelationship({{ type: 'property_has_sales_history', name: `rel_sale_${{i}}`, from: 'property', to: `sale_${{i}}` }});
-    await writeJson(`deed_${{i}}`, {{ source_http_request: req, deed_type: 'Warranty Deed', book: String(i), page: '1' }});
+    await writeJson(`deed_${{i}}`, {{ deed_type: 'Warranty Deed', book: String(i), page: '1' }});
     await writeRelationship({{ type: 'sales_history_has_deed', name: `rel_deed_${{i}}`, from: `sale_${{i}}`, to: `deed_${{i}}` }});
   }}
   for (let i = 1; i <= {layouts}; i++) {{
@@ -583,7 +584,7 @@ fn refuses_a_linked_root_over_2_mib_as_block_too_large() {
         ),
         "{message}"
     );
-    assert_eq!(doc["findings"][0]["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+    assert_eq!(doc["findings"][0]["data_group_cid"], json!(COUNTY_GROUP_CID));
     assert!(!scratch.path("out").exists());
 }
 
@@ -591,7 +592,7 @@ fn refuses_a_linked_root_over_2_mib_as_block_too_large() {
 fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
     let run_zip_case = |label: &str, build_zip: &dyn Fn(&std::path::Path)| {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
         build_zip(&scratch.path("bad.zip"));
         let ran = scratch.run(&[
@@ -690,15 +691,16 @@ fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
     run_zip_case("missing address.json", &|path| {
         zip_of(&[("captures.json", &valid_captures), ("parcel.json", &valid_parcel)], path);
     });
-    run_zip_case("parcel missing request_identifier", &|path| {
+    run_zip_case("parcel not an object", &|path| {
+        zip_of(&[("captures.json", &valid_captures), ("address.json", &valid_address), ("parcel.json", r#"["12345"]"#)], path);
+    });
+    run_zip_case("source_http_request not an object", &|path| {
         zip_of(
             &[
                 ("captures.json", &valid_captures),
                 ("address.json", &valid_address),
-                (
-                    "parcel.json",
-                    r#"{"source_http_request":{"url":"https://county.example.com","method":"GET"},"parcel_identifier":"12345"}"#,
-                ),
+                ("parcel.json", &valid_parcel),
+                ("source_http_request.json", r#""https://county.example.com""#),
             ],
             path,
         );
@@ -708,7 +710,7 @@ fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
     #[cfg(unix)]
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         scratch.copy("transform/v2/input", "dir-with-symlink");
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", scratch.path("dir-with-symlink/captures/evil.html")).unwrap();
@@ -731,7 +733,7 @@ fn rejects_unsafe_and_malformed_inputs_as_invalid_input() {
 }
 
 #[test]
-fn preserves_seed_immutability_and_stamps_request_metadata_in_rust() {
+fn preserves_seed_immutability_and_keeps_entities_free_of_request_metadata() {
     // 1. Writing reserved Seed names is rejected so handlers cannot forge property_cid.
     for reserved in ["address", "parcel", "address_has_parcel"] {
         let scratch = Scratch::new();
@@ -750,20 +752,25 @@ fn preserves_seed_immutability_and_stamps_request_metadata_in_rust() {
         assert!(!scratch.path("out").exists());
     }
 
-    // 2. Spoofed request_identifier is overwritten by parcel.json in Rust, and missing
-    // source_http_request is stamped from parcel.json in Rust.
+    // 2. writeJson does NOT stamp source_http_request or request_identifier onto entities,
+    // and input.source_http_request exposes the optional source_http_request.json file.
     let scratch = Scratch::new();
     let ran = run_package(
         &scratch,
         r#"
 export async function handler({ input, writeJson, writeRelationship }) {
+  if (!input.source_http_request || input.source_http_request.url !== 'https://county.example.com/detail') {
+    throw new Error('missing input.source_http_request');
+  }
   await writeJson('property', {
     parcel_identifier: input.parcel.parcel_identifier,
     property_legal_description_text: 'LOT 1',
     property_type: 'SingleFamily',
-    request_identifier: 'SPOOFED_BY_HANDLER',
   });
+  await writeJson('source_request', input.source_http_request);
   await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+  await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_prop_src', from: 'property', to: 'source_request' });
+  await writeRelationship({ type: 'parcel_has_source_http_request', name: 'rel_parcel_src', from: 'parcel', to: 'source_request' });
 }
 "#,
         &[],
@@ -781,8 +788,16 @@ export async function handler({ input, writeJson, writeRelationship }) {
         .values()
         .find(|v| v.get("property_type").is_some())
         .expect("property entity in packed block");
-    assert_eq!(prop_entity["request_identifier"], json!("12345"));
-    assert_eq!(prop_entity["source_http_request"]["url"], json!("https://county.example.com/detail"));
+    assert!(prop_entity.get("request_identifier").is_none());
+    assert!(prop_entity.get("source_http_request").is_none());
+    let src_entity = packed["entities"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|v| v.get("url").is_some())
+        .expect("source_http_request entity in packed block");
+    assert_eq!(src_entity["url"], json!("https://county.example.com/detail"));
+    assert_eq!(src_entity["method"], json!("GET"));
 }
 
 #[test]
@@ -866,7 +881,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
         assert_eq!(doc["total_findings"].as_u64().unwrap() as usize, findings.len());
         let first = &findings[0];
         assert!(first["property_cid"].as_str().unwrap().starts_with("baguqeera"), "{first}");
-        assert_eq!(first["data_group_cid"], json!("bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq"));
+        assert_eq!(first["data_group_cid"], json!(COUNTY_GROUP_CID));
         assert!(!first["file_path"].as_str().unwrap().contains('/'), "file_path leaked path: {first}");
         assert!(!doc["message"].as_str().unwrap().contains("/tmp/"), "{doc}");
         assert!(!scratch.path("out").exists());
@@ -933,7 +948,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
     // 6. Exit 2: missing handler file -> {"error": "..."}
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         pack("transform/v2/input", &scratch.path("prepared.zip"));
         let ran = scratch.run(&[
             "package",
@@ -954,7 +969,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
     // 7. Reserved --data-group Seed -> invalid_input (exit 1)
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         pack("transform/v2/input", &scratch.path("prepared.zip"));
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
         let ran = scratch.run(&[
@@ -1150,7 +1165,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
     // 5. Duplicate raw entry names inside a ZIP archive are rejected as invalid_input.
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
         // Craft a raw ZIP containing two identical `"parcel.json"` entries (bypassing ZipWriter's own duplicate guard).
         let zip_path = scratch.path("dup.zip");
@@ -1255,7 +1270,7 @@ export async function handler() {
     #[cfg(unix)]
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         scratch.copy("transform/v2/input", "real-dir");
         std::os::unix::fs::symlink(scratch.path("real-dir"), scratch.path("link-dir")).unwrap();
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
@@ -1282,7 +1297,7 @@ export async function handler() {
         assert_eq!(missing_flag.code, 2, "stdout={} stderr={}", missing_flag.stdout, missing_flag.stderr);
         assert!(missing_flag.json()["error"].as_str().is_some_and(|m| !m.is_empty()), "{}", missing_flag.stdout);
 
-        scratch.lexicon();
+        scratch.lexicon_v2();
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
         let missing_tmp = scratch.run(&[
             "package",
@@ -1379,7 +1394,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
     // 4. Input ZIP colliding with an output artifact in `--output-dir` exits 2 WITHOUT deleting the input.
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         std::fs::create_dir_all(scratch.path("out")).unwrap();
         let colliding_zip = scratch.path("out/hashed.zip");
         pack("transform/v2/input", &colliding_zip);
@@ -1406,7 +1421,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
     #[cfg(unix)]
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         scratch.copy("transform/v2/input", "real-dir");
         std::os::unix::fs::symlink(scratch.path("real-dir"), scratch.path("link-dir")).unwrap();
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
@@ -1515,7 +1530,7 @@ return;
     // 8. Overlapping --input-dir and --output-dir (equal, nested, or via missing/../prepared/out) exits 2 WITHOUT deleting captures.
     {
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         scratch.copy("transform/v2/input", "prepared");
         std::fs::create_dir_all(scratch.path("prepared/captures")).unwrap();
         let sentinel = scratch.path("prepared/captures/hashed.zip");
@@ -1584,7 +1599,7 @@ return;
             fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
         }
         let scratch = Scratch::new();
-        scratch.lexicon();
+        scratch.lexicon_v2();
         pack("transform/v2/input", &scratch.path("prepared.zip"));
         std::fs::write(scratch.path("handler.js"), CHEERIO_COUNTY_HANDLER).unwrap();
         let out_dir = scratch.path("out");
@@ -1614,10 +1629,6 @@ return;
     }
 }
 
-/// The Seed without an address (lexicon #217) in the fixture lexicon: the published Seed schema that
-/// allows `property_has_parcel`, named by `manifest.json` in place of the address-only one.
-const SEED_WITH_PROPERTY_HAS_PARCEL: &str = "bafkreigquj5dtculoggaejynrbqfoz7hwt4gzf3fkpxzdpipeutgqtxcju";
-
 /// A layout linked from the Seed's property: the County group of a property without an address.
 const LAYOUT_FROM_SEED_PROPERTY: &str = r#"
 export async function handler({ input, writeJson, writeRelationship }) {
@@ -1641,13 +1652,28 @@ export async function handler({ input, writeJson, writeRelationship }) {
 }
 "#;
 
+const PROPERTY_AND_LAYOUT: &str = r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1', property_type: 'SingleFamily' });
+  await writeJson('layout_1', {
+    space_type: 'Bedroom', space_type_index: '1.1', flooring_material_type: null, size_square_feet: 120, has_windows: true,
+    window_design_type: null, window_material_type: null, window_treatment_type: null, is_finished: true, furnished: null,
+    paint_condition: null, flooring_wear: null, clutter_level: null, visible_damage: null, countertop_material: null,
+    cabinet_style: null, fixture_finish_quality: null, design_style: null, natural_light_quality: null, decor_elements: null,
+    pool_type: null, pool_equipment: null, spa_type: null, safety_features: null, view_type: null, lighting_features: null,
+    condition_issues: null, is_exterior: false, pool_condition: null, pool_surface_type: null, pool_water_quality: null,
+  });
+  await writeRelationship({ type: 'property_has_layout', name: 'rel_layout_1', from: 'property', to: 'layout_1' });
+}
+"#;
+
 /// The fixture input without address.json and with a property.json: a parcel with no address.
 fn input_without_address(scratch: &Scratch) {
     scratch.copy("transform/v2/input", "no-address");
     std::fs::remove_file(scratch.path("no-address/address.json")).unwrap();
     std::fs::write(
         scratch.path("no-address/property.json"),
-        r#"{"parcel_identifier":"12345","property_legal_description_text":"LOT 1","property_type":"VacantLand","request_identifier":"12345","source_http_request":{"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":["12345"]}}}"#,
+        r#"{"parcel_identifier":"12345","property_legal_description_text":"LOT 1","property_type":"VacantLand"}"#,
     )
     .unwrap();
 }
@@ -1663,31 +1689,27 @@ fn package_dir(scratch: &Scratch, input: &str, handler: &str, out: &str, extra: 
 #[test]
 fn property_seed_is_off_by_default_and_leaves_inputs_with_an_address_as_they_were() {
     let scratch = Scratch::new();
-    scratch.lexicon();
+    scratch.lexicon_v2();
     scratch.copy("transform/v2/input", "with-address");
-    // the property CID elephant-cli 7b80b9b (before --property-seed) gives this input and handler
-    const BEFORE: &str = "baguqeeraaldgdykk6hje3toqp7kbo3bd75rqj4pelvr5cogne4vg7xc43ymq";
     let off = package_dir(&scratch, "with-address", PROPERTY_AND_ADDRESS, "off", &[]);
     assert_eq!(off.code, 0, "{}", off.stdout);
-    assert_eq!(off.json()["property_cid"], json!(BEFORE));
     let on = package_dir(&scratch, "with-address", PROPERTY_AND_ADDRESS, "on", &["--property-seed"]);
     assert_eq!(on.code, 0, "{}", on.stdout);
-    assert_eq!(on.json()["property_cid"], json!(BEFORE));
+    assert_eq!(on.json()["property_cid"], off.json()["property_cid"]);
     assert_eq!(std::fs::read(scratch.path("on/property.car")).unwrap(), std::fs::read(scratch.path("off/property.car")).unwrap());
 
     // An address with no situs (null fields, the --no-situs null-address inputs) stays an address Seed.
     scratch.copy("transform/v2/input", "null-address");
     std::fs::write(
         scratch.path("null-address/address.json"),
-        r#"{"source_http_request":{"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":["12345"]}},"request_identifier":"12345","unnormalized_address":null,"longitude":null,"latitude":null}"#,
+        r#"{"county_name":"Lee","unnormalized_address":null,"longitude":null,"latitude":null}"#,
     )
     .unwrap();
-    const NULL_ADDRESS_BEFORE: &str = "baguqeerab5gu6vhk33aeucuznztged7tc5zbrk37tguo76bw45tfyoz5m3cq";
-    for (out, extra) in [("null-off", &[][..]), ("null-on", &["--property-seed"][..])] {
-        let ran = package_dir(&scratch, "null-address", PROPERTY_AND_ADDRESS, out, extra);
-        assert_eq!(ran.code, 0, "{out}: {}", ran.stdout);
-        assert_eq!(ran.json()["property_cid"], json!(NULL_ADDRESS_BEFORE), "{out}");
-    }
+    let null_off = package_dir(&scratch, "null-address", PROPERTY_AND_LAYOUT, "null-off", &[]);
+    assert_eq!(null_off.code, 0, "null-off: {}", null_off.stdout);
+    let null_on = package_dir(&scratch, "null-address", PROPERTY_AND_LAYOUT, "null-on", &["--property-seed"]);
+    assert_eq!(null_on.code, 0, "null-on: {}", null_on.stdout);
+    assert_eq!(null_on.json()["property_cid"], null_off.json()["property_cid"]);
 
     // Without the flag, an input with no address.json is refused as before, even with a property.json.
     input_without_address(&scratch);
@@ -1701,11 +1723,7 @@ fn property_seed_is_off_by_default_and_leaves_inputs_with_an_address_as_they_wer
 #[test]
 fn property_seed_builds_the_seed_without_an_address_from_property_json() {
     let scratch = Scratch::new();
-    scratch.lexicon();
-    let manifest_path = scratch.path("schemas/manifest.json");
-    let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    manifest["Seed"]["ipfsCid"] = json!(SEED_WITH_PROPERTY_HAS_PARCEL);
-    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    scratch.lexicon_v2();
     input_without_address(&scratch);
 
     // The expected property CID, by `hash` over the Seed files alone.
@@ -1717,7 +1735,7 @@ fn property_seed_builds_the_seed_without_an_address_from_property_json() {
     std::fs::write(seed.join("property_has_parcel.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./parcel.json"}}"#)
         .unwrap();
     std::fs::write(
-        seed.join(format!("{SEED_WITH_PROPERTY_HAS_PARCEL}.json")),
+        seed.join(format!("{SEED_GROUP_CID}.json")),
         r#"{"label":"Seed","relationships":{"property_has_parcel":{"/":"./property_has_parcel.json"}}}"#,
     )
     .unwrap();
@@ -1729,7 +1747,7 @@ fn property_seed_builds_the_seed_without_an_address_from_property_json() {
     assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
     let doc = ran.json();
     assert_eq!(doc["property_cid"], json!(expected));
-    assert_eq!(doc["groups"][0]["data_group_cid"], json!(SEED_WITH_PROPERTY_HAS_PARCEL));
+    assert_eq!(doc["groups"][0]["data_group_cid"], json!(SEED_GROUP_CID));
     assert_eq!(doc["groups"][0]["data_cid"], json!(expected));
     let validated = scratch.run(&["--json", "validate", "out/property.car", "--output-csv", "car-errors.csv"]);
     assert_eq!(validated.code, 0, "{}", scratch.text("car-errors.csv"));
@@ -1745,5 +1763,170 @@ fn property_seed_builds_the_seed_without_an_address_from_property_json() {
         );
         assert_eq!(ran.code, 1, "{reserved}: {}", ran.stdout);
         assert!(ran.json()["message"].as_str().unwrap().contains("Reserved output name"), "{reserved}");
+    }
+}
+
+#[test]
+fn links_standalone_source_http_request_and_keeps_parcel_cid_identical_across_data_groups() {
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
+
+    // Data group 1: County with source URL A.
+    scratch.copy("transform/v2/input", "county-input");
+    std::fs::write(
+        scratch.path("county-input/source_http_request.json"),
+        r#"{"method":"GET","url":"https://county.example.com/appraisal","multiValueQueryString":{"parcel":["12345"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.path("county-handler.js"),
+        r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+  });
+  await writeJson('src', input.source_http_request);
+  await writeRelationship({ type: 'property_has_address', name: 'rel_prop_addr', from: 'property', to: 'address' });
+  await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_prop_src', from: 'property', to: 'src' });
+  await writeRelationship({ type: 'parcel_has_source_http_request', name: 'rel_parcel_src', from: 'parcel', to: 'src' });
+}
+"#,
+    )
+    .unwrap();
+    let county = scratch.run(&[
+        "package",
+        "--input-dir",
+        "county-input",
+        "--handler",
+        "county-handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out-county",
+        "--json",
+    ]);
+    assert_eq!(county.code, 0, "stdout={} stderr={}", county.stdout, county.stderr);
+    let county_doc = county.json();
+
+    // Data group 2: Property Improvement for the same parcel with a completely different source URL B.
+    scratch.copy("transform/v2/input", "permit-input");
+    std::fs::write(
+        scratch.path("permit-input/source_http_request.json"),
+        r#"{"method":"POST","url":"https://permits.example.com/api/search","headers":{"content-type":"application/json"},"json":{"parcel":"12345"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.path("permit-handler.js"),
+        r#"
+export async function handler({ input, writeJson, writeRelationship }) {
+  await writeJson('improvement_1', {
+    permit_number: 'BLD-2026-001',
+    improvement_type: 'Roofing',
+    improvement_status: 'Completed',
+    completion_date: '2026-01-15',
+    contractor_type: null,
+  });
+  await writeJson('src', input.source_http_request);
+  await writeRelationship({ type: 'parcel_has_property_improvement', name: 'rel_parcel_imp', from: 'parcel', to: 'improvement_1' });
+  await writeRelationship({ type: 'parcel_has_source_http_request', name: 'rel_parcel_src', from: 'parcel', to: 'src' });
+  await writeRelationship({ type: 'property_improvement_has_source_http_request', name: 'rel_imp_src', from: 'improvement_1', to: 'src' });
+}
+"#,
+    )
+    .unwrap();
+    let permit = scratch.run(&[
+        "package",
+        "--input-dir",
+        "permit-input",
+        "--handler",
+        "permit-handler.js",
+        "--data-group",
+        "Property Improvement",
+        "--output-dir",
+        "out-permit",
+        "--json",
+    ]);
+    assert_eq!(permit.code, 0, "stdout={} stderr={}", permit.stdout, permit.stderr);
+    let permit_doc = permit.json();
+
+    // 1. Both CARs validate cleanly against the new lexicon.
+    for out in ["out-county", "out-permit"] {
+        let validated = scratch.run(&["--json", "validate", &format!("{out}/property.car"), "--output-csv", "err.csv"]);
+        assert_eq!(validated.code, 0, "{out}: {}", scratch.text("err.csv"));
+        assert_eq!(validated.json()["valid"], json!(true));
+    }
+
+    // 2. Identical property_cid and identical parcel CID across both data groups despite different HTTP sources.
+    assert_eq!(county_doc["property_cid"], permit_doc["property_cid"]);
+    assert_eq!(permit_doc["groups"][1]["data_group_cid"], json!(PROPERTY_IMPROVEMENT_GROUP_CID));
+    let prop_cid = county_doc["property_cid"].as_str().unwrap();
+    let county_group_cid = county_doc["groups"][1]["data_cid"].as_str().unwrap();
+    let permit_group_cid = permit_doc["groups"][1]["data_cid"].as_str().unwrap();
+
+    let county_files = entries(&scratch.path("out-county/hashed.zip"));
+    let permit_files = entries(&scratch.path("out-permit/hashed.zip"));
+    let county_packed: Value = serde_json::from_slice(&county_files[&format!("{prop_cid}/{county_group_cid}.json")]).unwrap();
+    let permit_packed: Value = serde_json::from_slice(&permit_files[&format!("{prop_cid}/{permit_group_cid}.json")]).unwrap();
+
+    let find_parcel_cid = |packed: &Value| -> String {
+        packed["entities"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, v)| v.get("parcel_identifier").is_some() && v.get("property_type").is_none())
+            .map(|(cid, _)| cid.clone())
+            .expect("parcel entity in packed block")
+    };
+    assert_eq!(find_parcel_cid(&county_packed), find_parcel_cid(&permit_packed));
+
+    // 3. Export both CARs to Parquet tables: source_http_request + relationship tables exist, and
+    // request_identifier is NOT synthesized as an extra column.
+    let read_columns = |dir: std::path::PathBuf| -> Vec<String> {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let mut parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("missing table dir {}: {e}", dir.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        parts.sort();
+        assert!(!parts.is_empty(), "empty table dir {}", dir.display());
+        let reader = SerializedFileReader::new(std::fs::File::open(&parts[0]).unwrap()).unwrap();
+        reader.metadata().file_metadata().schema_descr().columns().iter().map(|c| c.name().to_string()).collect()
+    };
+
+    for (car, out_dir, expected_tables) in [
+        (
+            "out-county/property.car",
+            "tables-county",
+            vec![
+                "source_http_request",
+                "parcel",
+                "property",
+                "parcel_has_source_http_request",
+                "property_has_source_http_request",
+            ],
+        ),
+        (
+            "out-permit/property.car",
+            "tables-permit",
+            vec![
+                "source_http_request",
+                "parcel",
+                "property_improvement",
+                "parcel_has_source_http_request",
+                "property_improvement_has_source_http_request",
+            ],
+        ),
+    ] {
+        let exported = scratch.run(&["--json", "export-tables", car, "--output", out_dir]);
+        assert_eq!(exported.code, 0, "{car}: stdout={} stderr={}", exported.stdout, exported.stderr);
+        let tables_dir = scratch.path(out_dir);
+        for table in expected_tables {
+            let cols = read_columns(tables_dir.join(table));
+            assert!(!cols.contains(&"request_identifier".to_string()), "{car}/{table} had request_identifier: {cols:?}");
+        }
+        let src_cols = read_columns(tables_dir.join("source_http_request"));
+        assert!(src_cols.contains(&"url".to_string()) && src_cols.contains(&"method".to_string()), "{src_cols:?}");
     }
 }

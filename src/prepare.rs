@@ -445,11 +445,21 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     }
     let address = address.unwrap_or(Value::Null);
     let seed = load(&work.0.join(parcel))?;
-    let request = &seed["source_http_request"];
+    let source_file = work.0.join("source_http_request.json");
+    let source_doc = if source_file.is_file() { Some(load(&source_file)?) } else { None };
+    let request = match &source_doc {
+        Some(doc) if doc.is_object() => doc,
+        _ => &seed["source_http_request"],
+    };
     if !request.is_object() {
         return Err(format!("{parcel} missing source_http_request").into());
     }
-    let identifier = seed["request_identifier"].as_str().ok_or(format!("{parcel} missing request_identifier"))?;
+    let identifier = seed["request_identifier"]
+        .as_str()
+        .or_else(|| seed["parcel_identifier"].as_str())
+        .or_else(|| seed["parcel_id"].as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or(format!("{parcel} missing request_identifier"))?;
     let county = |key: &str| address[key] == "Orange";
 
     if let Some(package) = options.package {
@@ -481,20 +491,25 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         (None, None) => ("fetch", plain(request)?),
     };
     std::fs::write(work.0.join(format!("{identifier}.{}", if fetched.html { "html" } else { "json" })), &fetched.content)?;
-    // After a browser flow, the seed points at the page it ended on and keeps where it started.
+    // After a browser flow, record the page it landed on cleanly in source_http_request.json
+    // (or update legacy seed files when no standalone source_http_request.json was provided).
     if let Some(landed) = fetched.landed.as_deref().filter(|_| mechanism == "browser-flow") {
         let request = landing(landed)?;
-        for name in SEEDS.into_iter().filter(|name| exists(name)) {
-            let mut record = load(&work.0.join(name))?;
-            let had = record.get("source_http_request").cloned();
-            if let Some(fields) = record
-                .as_object_mut()
-                .filter(|_| had.is_some() || name == parcel || name == "property_seed.json" || name == "parcel.json")
-            {
-                fields.insert("entry_http_request".to_string(), had.unwrap_or(Value::Null));
-                fields.insert("source_http_request".to_string(), request.clone());
+        if source_doc.is_some() {
+            std::fs::write(&source_file, pretty(&request))?;
+        } else {
+            for name in SEEDS.into_iter().filter(|name| exists(name)) {
+                let mut record = load(&work.0.join(name))?;
+                let had = record.get("source_http_request").cloned();
+                if let Some(fields) = record
+                    .as_object_mut()
+                    .filter(|_| had.is_some() || name == parcel || name == "property_seed.json" || name == "parcel.json")
+                {
+                    fields.insert("entry_http_request".to_string(), had.unwrap_or(Value::Null));
+                    fields.insert("source_http_request".to_string(), request.clone());
+                }
+                std::fs::write(work.0.join(name), pretty(&record))?;
             }
-            std::fs::write(work.0.join(name), pretty(&record))?;
         }
     }
     Ok(Done { mechanism, files: pack(&work.0, options.output)? })
