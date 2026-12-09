@@ -446,6 +446,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 | --- | --- | --- |
 | `<INPUT>` | The property, the directory of properties, or the county CAR. | None |
 | `-o, --output-csv <PATH>` | CSV file for the findings; `-` writes them to stdout. | `submit_errors.csv` |
+| `--max-archive-uris <N>` | Maximum distinct `archive_ipfs_url` values allowed across a county CAR (`0` disables). Guards against accidentally using `scope: "archive"` for 1-object-per-property captures. | `1000` |
 
 **Examples**
 
@@ -568,6 +569,7 @@ With `--linked` the output is byte for byte what elephant-cli wrote before packi
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
+| `--decode-source-documents` | Decode `gzip`+base64 individual `source_document` rows back to plain UTF-8 (`identity`) in Parquet so ZSTD compresses boilerplate across rows and SQL engines can query HTML directly. | Off |
 
 **Example**
 
@@ -606,6 +608,7 @@ elephant-cli export-tables county.car --output ./county-tables \
 | `--gateway <URL>` | Gateway to read back from. Also `ELEPHANT_CAR_GATEWAY`. | The node's, or Filebase's for its API |
 | `--timeout <SECONDS>` | How long to wait for the gateway to serve what was uploaded. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
+| `--chunk-bytes <BYTES>` | Split CAR uploads larger than this byte count (for example, `2g`) into chunk CARs (`pin-roots=false`, retried on transient failures) before pinning the single root CAR (`pin-roots=true`). Applies to `.car` uploads only. | Off |
 
 **Examples**
 

@@ -220,6 +220,10 @@ struct Upload {
     /// Also write the summary (the same document --json prints) to this file
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
+    /// Split CAR uploads larger than this byte count (for example, 2g) into chunk CARs
+    /// (pin-roots=false, retried on transient failures) before pinning the single root CAR
+    #[arg(long, value_name = "BYTES")]
+    chunk_bytes: Option<String>,
 }
 
 #[derive(Args)]
@@ -250,6 +254,10 @@ struct ExportTables {
     /// Five-digit county FIPS code for a new Atlas page
     #[arg(long, value_name = "CODE")]
     fips: Option<String>,
+    /// Decode gzip+base64 individual source_document rows to UTF-8 (identity) in Parquet for
+    /// better cross-row ZSTD compression and direct SQL querying
+    #[arg(long)]
+    decode_source_documents: bool,
 }
 
 #[derive(Args)]
@@ -283,6 +291,9 @@ struct Validate {
     /// CSV file for the findings, one row each; `-` writes them to stdout
     #[arg(short, long, value_name = "PATH", default_value = "submit_errors.csv")]
     output_csv: PathBuf,
+    /// Maximum distinct archive_ipfs_url values allowed across a county CAR (0 disables)
+    #[arg(long, value_name = "N", default_value_t = county::DEFAULT_MAX_ARCHIVE_URIS)]
+    max_archive_uris: u64,
 }
 
 /// What a command produced: the JSON document, the text report, and whether the input passed.
@@ -413,7 +424,7 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let mut report = report::Report::create(&args.output_csv)?;
-    let summary = county::validate(&args.input, &mut schemas, &mut report, threads())?;
+    let summary = county::validate(&args.input, &mut schemas, &mut report, threads(), args.max_archive_uris)?;
     report.finish()?;
     let failed: u64 = summary.errors.iter().sum();
     let errors: serde_json::Map<String, Value> =
@@ -547,7 +558,7 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         state: args.state.clone(),
         fips: args.fips.clone(),
     });
-    let exported = tables::export(&args.input, &args.output, cap, atlas.as_ref(), &mut schemas)
+    let exported = tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &mut schemas)
         .map_err(|error| format!("Failed to export tables: {error}"))?;
     let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let listed: serde_json::Map<String, Value> =
@@ -602,19 +613,32 @@ fn document(command: &str, input: &Path, record: &Value) -> Value {
 
 fn upload(args: &Upload) -> Result<Done, Fail> {
     let target = upload::Target::new(args.api.as_deref(), args.token.as_deref(), args.gateway.as_deref(), &args.timeout)?;
+    let chunk_bytes = match &args.chunk_bytes {
+        Some(text) => {
+            Some(size(text).ok_or_else(|| format!("--chunk-bytes must be a positive byte count such as 2g, got {text}"))?)
+        }
+        None => None,
+    };
     let archive = args.input.to_string_lossy().to_lowercase().ends_with(".car");
     let summary = match (archive, args.input.join("tables.car").is_file()) {
         (true, _) => {
-            let sent = upload::car(&args.input, &target)?;
-            json!({
+            let sent = upload::car(&args.input, &target, chunk_bytes)?;
+            let mut doc = json!({
                 "api": target.api,
                 "root": sent.root.to_string(),
                 "blocks": sent.blocks,
                 "gatewayUrl": sent.gateway_url,
                 "uploadedAt": sent.uploaded_at,
-            })
+            });
+            if sent.chunks > 1 {
+                doc["chunks"] = json!(sent.chunks);
+            }
+            doc
         }
         (false, true) => {
+            if chunk_bytes.is_some() {
+                return Err("--chunk-bytes applies to .car uploads only, not tables directories".into());
+            }
             let sent = upload::tables(&args.input, &target)?;
             json!({
                 "api": target.api,

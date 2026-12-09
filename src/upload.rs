@@ -6,14 +6,15 @@
 //! hash to it. For tables, every part is added first and the node's CID for
 //! it must equal the one `tables.car` records.
 
-use crate::car::Car;
+use crate::car::{self, Car, Place};
+use crate::property::Work;
 use crate::report::now;
 use crate::Fail;
 use cid::Cid;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -135,24 +136,30 @@ fn same(a: &str, b: &Cid) -> bool {
 pub struct Imported {
     pub root: Cid,
     pub blocks: u64,
+    pub chunks: usize,
     pub gateway_url: String,
     pub uploaded_at: String,
 }
 
-/// Import a CAR and read its root block back through the gateway.
-pub fn car(file: &Path, target: &Target) -> Result<Imported, Fail> {
-    let roots = Car::open(file)?.roots;
-    let [root] = roots[..] else {
-        return Err(format!("Expected one root in {}, found {}", file.display(), roots.len()).into());
+fn retryable_error(error: &Fail) -> bool {
+    let text = error.to_string();
+    // Do not retry 4xx client errors from Kubo/Filebase; retry 5xx and transport failures.
+    !(text.contains(" failed: 4"))
+}
+
+fn import_car_file(file: &Path, expected_root: &Cid, pin_roots: bool, target: &Target, attempts: usize) -> Result<u64, Fail> {
+    let call = format!("dag/import?pin-roots={pin_roots}&stats=true");
+    let mut attempt = 0;
+    let text = loop {
+        attempt += 1;
+        match target.post(&call, file) {
+            Ok((_, text)) => break text,
+            Err(error) if attempt < attempts && retryable_error(&error) => {
+                std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
+            }
+            Err(error) => return Err(error),
+        }
     };
-    if root.hash().code() != 0x12 {
-        return Err(format!(
-            "Unsupported root hash: {root} uses multihash code {}, only sha2-256 roots can be verified",
-            root.hash().code()
-        )
-        .into());
-    }
-    let (_, text) = target.post("dag/import?pin-roots=true&stats=true", file)?;
     let answers = lines(&text)?;
     let reported: Vec<&Value> = answers.iter().filter_map(|answer| answer.get("Root")).collect();
     let [node] = reported[..] else {
@@ -162,10 +169,85 @@ pub fn car(file: &Path, target: &Target) -> Result<Imported, Fail> {
     if let Some(problem) = node["PinErrorMsg"].as_str().filter(|problem| !problem.is_empty()) {
         return Err(format!("Pinning {named} failed: {problem}").into());
     }
-    if !same(named, &root) {
-        return Err(format!("dag/import reported root {named} but the CAR root is {root}").into());
+    if !same(named, expected_root) {
+        return Err(format!("dag/import reported root {named} but the CAR root is {expected_root}").into());
     }
-    let blocks = answers.iter().find_map(|answer| answer["Stats"]["BlockCount"].as_u64()).unwrap_or(0);
+    Ok(answers.iter().find_map(|answer| answer["Stats"]["BlockCount"].as_u64()).unwrap_or(0))
+}
+
+fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Place)]) -> Result<(), Fail> {
+    let mut out = BufWriter::new(File::create(path)?);
+    out.write_all(&car::header(&[*header_root]))?;
+    for (cid, place) in blocks {
+        car::put(&mut out, cid, archive.bytes(*place))?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Import a CAR and read its root block back through the gateway.
+/// When `chunk_bytes` is set and the CAR is larger than that limit, non-root blocks are uploaded in
+/// chunk CARs (`pin-roots=false`, retried on transient failures) before importing and pinning the
+/// single root CAR (`pin-roots=true`).
+pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imported, Fail> {
+    let archive = Car::open(file)?;
+    let [root] = archive.roots[..] else {
+        return Err(format!("Expected one root in {}, found {}", file.display(), archive.roots.len()).into());
+    };
+    if root.hash().code() != 0x12 {
+        return Err(format!(
+            "Unsupported root hash: {root} uses multihash code {}, only sha2-256 roots can be verified",
+            root.hash().code()
+        )
+        .into());
+    }
+    let total_size = std::fs::metadata(file)?.len();
+    let (blocks, chunks) = match chunk_bytes.filter(|limit| total_size > *limit) {
+        None => (import_car_file(file, &root, true, target, 1)?, 1),
+        Some(limit) => {
+            let scratch = Work::new("upload-chunk")?;
+            let chunk_path = scratch.0.join("chunk.car");
+            let mut pending: Vec<(Cid, Place)> = Vec::new();
+            let mut pending_bytes = 0u64;
+            let mut root_place: Option<Place> = None;
+            let mut total_blocks = 0u64;
+            let mut chunk_count = 0usize;
+            for entry in archive.blocks() {
+                let (cid, place) = entry?;
+                if cid == root {
+                    root_place.get_or_insert(place);
+                    continue;
+                }
+                let section = (place.1 - place.0) as u64 + 64;
+                if !pending.is_empty() && pending_bytes.saturating_add(section) > limit {
+                    let chunk_root = pending.last().expect("non-empty chunk").0;
+                    write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
+                    total_blocks += import_car_file(&chunk_path, &chunk_root, false, target, 3)?;
+                    chunk_count += 1;
+                    pending.clear();
+                    pending_bytes = 0;
+                }
+                pending.push((cid, place));
+                pending_bytes = pending_bytes.saturating_add(section);
+            }
+            let Some(root_place) = root_place else {
+                return Err(format!("Root block {root} is not in {}", file.display()).into());
+            };
+            let root_section = (root_place.1 - root_place.0) as u64 + 64;
+            if !pending.is_empty() && pending_bytes.saturating_add(root_section) > limit {
+                let chunk_root = pending.last().expect("non-empty chunk").0;
+                write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
+                total_blocks += import_car_file(&chunk_path, &chunk_root, false, target, 3)?;
+                chunk_count += 1;
+                pending.clear();
+            }
+            pending.push((root, root_place));
+            write_chunk(&chunk_path, &archive, &root, &pending)?;
+            total_blocks += import_car_file(&chunk_path, &root, true, target, 3)?;
+            chunk_count += 1;
+            (total_blocks, chunk_count)
+        }
+    };
     let uploaded_at = now();
     let gateway_url = format!("{}/ipfs/{root}", target.gateway);
     let deadline = Instant::now() + target.timeout;
@@ -177,7 +259,7 @@ pub fn car(file: &Path, target: &Target) -> Result<Imported, Fail> {
         let served = crate::cids::of(root.codec(), &bytes);
         return Err(format!("Gateway bytes for {root} hash to {served}, not the root").into());
     }
-    Ok(Imported { root, blocks, gateway_url, uploaded_at })
+    Ok(Imported { root, blocks, chunks, gateway_url, uploaded_at })
 }
 
 pub struct Tables {
@@ -246,7 +328,7 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
             );
         }
     }
-    let imported = car(&index, target)?;
+    let imported = car(&index, target, None)?;
     if let Some((table, at, _, cid, recorded)) = parts.first() {
         let deadline = Instant::now() + target.timeout;
         let what = format!("{table} part {at} to resolve on {}", target.gateway);
