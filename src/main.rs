@@ -27,6 +27,7 @@ mod report;
 mod schemas;
 mod tables;
 mod transform;
+mod units;
 mod unixfs;
 mod upload;
 mod validate;
@@ -82,6 +83,10 @@ enum Command {
     ExportTables(ExportTables),
     /// Send a county CAR or a tables directory to an IPFS node and verify it arrived
     Upload(Upload),
+    /// List the source units of one county page (XPath for HTML, JSONPath for JSON), kept or stripped by a selector set
+    Units(Units),
+    /// Learn a county's selector set: the parts that appear identically on its sample pages
+    LearnSelectors(LearnSelectors),
 }
 
 #[derive(Args)]
@@ -294,6 +299,34 @@ struct Validate {
     /// Maximum distinct archive_ipfs_url values allowed across a county CAR (0 disables)
     #[arg(long, value_name = "N", default_value_t = county::DEFAULT_MAX_ARCHIVE_URIS)]
     max_archive_uris: u64,
+}
+
+#[derive(Args)]
+#[command(
+    after_help = "A source unit is one value a page holds: a non-blank text node or a content attribute (href, src, value,\nalt, title; not a hidden input's value) of HTML, a scalar of JSON other than null and \"\". Its path is absolute\nand indexed: /html[1]/body[1]/table[1]/tbody[1]/tr[2]/td[1]/text()[1], /html[1]/body[1]/a[1]/@href, $.owners[0].name.\nThe same page always gives the same paths. County scripts get the same code as require('units').\n\nExamples:\n  elephant-cli units page.html\n  elephant-cli units page.html --selectors county-selectors.json\n  elephant-cli --json units record.json --selectors county-selectors.json | jq '.paths[] | select(.kept) | .path'"
+)]
+struct Units {
+    /// One captured page: HTML, or JSON (told apart by a leading `{` or `[`)
+    page: PathBuf,
+    /// A selector set written by learn-selectors; its parts are marked stripped
+    #[arg(long, value_name = "PATH")]
+    selectors: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[command(
+    after_help = "A part is a unit path with its value. It is learned when it appears identically on at least the threshold\nshare of the samples: 0.9 for HTML by default, and for JSON always 1 (every sample), because a value most\nrecords share, such as homestead: false, is still data. A page strips a part only when it has that path with\nthat value, so a different value at a learned path is kept.\n\nExamples:\n  elephant-cli learn-selectors ./samples --output-json county-selectors.json\n  elephant-cli learn-selectors a.html b.html c.html --threshold 0.95 --output-json county-selectors.json"
+)]
+struct LearnSelectors {
+    /// Sample pages of one county, all HTML or all JSON: files, or directories whose .html, .htm and .json files are read
+    #[arg(required = true)]
+    samples: Vec<PathBuf>,
+    /// Share of the samples a part must appear on, in (0, 1]; HTML only (default 0.9)
+    #[arg(long, value_name = "SHARE")]
+    threshold: Option<f64>,
+    /// Selector set to write, for `units --selectors`
+    #[arg(long, value_name = "PATH")]
+    output_json: PathBuf,
 }
 
 /// What a command produced: the JSON document, the text report, and whether the input passed.
@@ -777,7 +810,59 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
         Command::Transform(args) => transform(args, cli),
         Command::Package(args) => package_cmd(args, cli),
         Command::Prepare(args) => prepare(args),
+        Command::Units(args) => units_cmd(args),
+        Command::LearnSelectors(args) => learn_selectors(args),
     }
+}
+
+fn units_cmd(args: &Units) -> Result<Done, Fail> {
+    let page = units::page(&args.page, args.selectors.as_deref())?;
+    let kept = page.units.iter().filter(|unit| unit["kept"] == json!(true)).count();
+    let stripped = page.units.len() - kept;
+    let mut text = format!("Units: {} ({}), kept: {kept}, stripped: {stripped}\n", page.units.len(), page.kind);
+    for unit in &page.units {
+        let mark = if unit["kept"] == json!(true) { "kept" } else { "stripped" };
+        text += &format!("{mark}\t{}\n", unit["path"].as_str().unwrap_or_default());
+    }
+    Ok(Done {
+        json: json!({
+            "command": "units",
+            "input": args.page,
+            "kind": page.kind,
+            "selectors": args.selectors,
+            "units": page.units.len(),
+            "kept": kept,
+            "stripped": stripped,
+            "paths": page.units,
+        }),
+        text,
+        passed: true,
+    })
+}
+
+fn learn_selectors(args: &LearnSelectors) -> Result<Done, Fail> {
+    let learned = units::learn(&args.samples, args.threshold, &args.output_json)?;
+    let text = format!(
+        "Selectors learned ({})\n  Samples:       {}\n  Threshold:     {}\n  Parts:         {}\n  Selector set:  {}\n",
+        learned.kind,
+        learned.samples,
+        learned.threshold,
+        learned.parts,
+        args.output_json.display()
+    );
+    Ok(Done {
+        json: json!({
+            "command": "learn-selectors",
+            "input": args.samples,
+            "kind": learned.kind,
+            "samples": learned.samples,
+            "threshold": learned.threshold,
+            "parts": learned.parts,
+            "output_json": args.output_json,
+        }),
+        text,
+        passed: true,
+    })
 }
 
 /// Whether stdout already carries the findings CSV, so the report must not go there too.
@@ -789,7 +874,9 @@ fn piped(cli: &Cli) -> bool {
         | Command::Upload(_)
         | Command::Transform(_)
         | Command::Package(_)
-        | Command::Prepare(_) => false,
+        | Command::Prepare(_)
+        | Command::Units(_)
+        | Command::LearnSelectors(_) => false,
     }
 }
 
@@ -798,9 +885,13 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
     let name = match &cli.command {
         Command::Prepare(_) => "prepare",
         Command::Upload(_) => "upload",
-        Command::Validate(_) | Command::Hash(_) | Command::ExportTables(_) | Command::Transform(_) | Command::Package(_) => {
-            return None
-        }
+        Command::Validate(_)
+        | Command::Hash(_)
+        | Command::ExportTables(_)
+        | Command::Transform(_)
+        | Command::Package(_)
+        | Command::Units(_)
+        | Command::LearnSelectors(_) => return None,
     };
     let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     let given = |id: &str| typed(matches, id) || matches.subcommand().is_some_and(|(_, inner)| typed(inner, id));

@@ -64,6 +64,18 @@ _Avoid_: Export folder, Parquet dump
 The directory holding the lexicon manifest and one `<cid>.json` per schema; with it the CLI runs offline.
 _Avoid_: Schema folder, lexicon directory
 
+**Source Unit**:
+One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON; the lexicon's `work.source_units`.
+_Avoid_: Field, cell, node when the value is meant
+
+**Part**:
+A **Source Unit** path with its value, learned as boilerplate because it appears identically on the sample pages of a county.
+_Avoid_: Static part, template element
+
+**Selector Set**:
+The JSON file `learn-selectors` writes for one county: its **Parts**, the sample count and the threshold.
+_Avoid_: Strip rules, static selectors
+
 ## Relationships
 
 - A **Seed Record** can produce one **Capture Manifest** through Browser Flow v2.
@@ -74,6 +86,7 @@ _Avoid_: Schema folder, lexicon directory
 - A **Packed Data Group** unpacks to the linked **Data-Group Root** of the same data, with the same CID.
 - A **County CAR** has one **County Index**, which links one or more **Shards**; a **Shard** lists properties and their **Data-Group Roots**.
 - A **Tables Directory** is exported from exactly one **County CAR**.
+- A **Capture** holds **Source Units**; a **Selector Set** marks some of them as boilerplate **Parts**.
 
 ## Example dialogue
 

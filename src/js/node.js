@@ -2,7 +2,7 @@
 // host functions: `fs`, `path` (POSIX), `process`, `console`, `Buffer`,
 // `setTimeout`, a read-only `URL`, `http.get` and `https.get`,
 // `vm.runInNewContext`, sha256 through `crypto`, CommonJS `require`, and
-// `cheerio` built in. Every path is resolved against a working directory the
+// `cheerio` and `units` (source-unit paths, `assets/units.js`) built in. Every path is resolved against a working directory the
 // host confines the script to. The engine has no Intl: number formatting and
 // string collation give Node's en-US answers.
 (function (host) {
@@ -517,6 +517,10 @@
         packages.cheerio = module.exports;
       }
       return packages.cheerio;
+    }
+    if (plain === 'units') {
+      if (!packages.units) packages.units = new Function(`return (${host.units()})`)()(builtin('cheerio'));
+      return packages.units;
     }
     return undefined;
   };

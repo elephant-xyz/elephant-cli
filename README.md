@@ -20,6 +20,8 @@
     - [Packed data groups](#packed-data-groups)
   - [export-tables](#export-tables)
   - [upload](#upload)
+  - [units](#units)
+  - [learn-selectors](#learn-selectors)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
 - [Migrating from 1.x](#migrating-from-1x)
@@ -313,7 +315,7 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 
 It offers the part of Node the published county scripts use, and no more. A script that reaches for anything else fails with the name of what is missing.
 
-- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), and `cheerio`. CommonJS `require` and ES module `import` both work.
+- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, and `units` (source-unit paths: `within`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
 - Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
 - Files: only the working directory, which holds the scripts, the seed files and `input.html` or `input.json`.
@@ -367,7 +369,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 
 **Strict sandbox & guarantees**
 
-- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`).
+- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`).
 - Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
 - Bounded handler output: at most `--max-output-files` files (default 50,000) and 16 MiB in total.
@@ -619,6 +621,62 @@ export FILEBASE_ACCESS_KEY=... FILEBASE_SECRET_KEY=... FILEBASE_BUCKET=...
 elephant-cli upload ./county-tables --api https://rpc.filebase.io --output-json tables-upload.json
 ```
 
+### units
+
+**Purpose:** list the source units of one captured county page: every value it holds, named by its canonical path (XPath for HTML, JSONPath for JSON; see [docs/source-units.md](docs/source-units.md)), and with a selector set, which are kept and which are boilerplate. County scripts get the same code as `require('units')`, so the paths a script maps compare with these.
+
+**Required inputs**
+
+- One page: HTML, or JSON (a page whose first character is `{` or `[`).
+
+**Outputs**
+
+- stdout: `Units: <n> (<kind>), kept: <n>, stripped: <n>`, then one line per unit: `kept` or `stripped`, a tab, the path.
+- `--json`: `command`, `input`, `kind`, `selectors`, `units`, `kept`, `stripped` and `paths`, a list of `{ path, value, kept }` in document order.
+
+**Options**
+
+| Option | Description | Default |
+| --- | --- | --- |
+| `<PAGE>` | The page. | None |
+| `--selectors <PATH>` | A selector set written by `learn-selectors`; its parts are marked stripped. | Every unit kept |
+
+**Example**
+
+```bash
+elephant-cli units 00109166.html --selectors mecklenburg-selectors.json
+elephant-cli --json units 11150.json | jq -r '.paths[].path'
+```
+
+### learn-selectors
+
+**Purpose:** learn the boilerplate of one county from sample pages: the parts (a unit path with its value) that appear identically on at least a share of them.
+
+**Required inputs**
+
+- Two or more sample pages of one county, all HTML or all JSON: files, or directories whose `.html`, `.htm` and `.json` files are read in name order. Take them from parcels spread over the county: neighbouring parcels share real values (city, year built, taxing units) that would be learned as boilerplate.
+
+**Outputs**
+
+- `--output-json`: the selector set, `{ kind, samples, threshold, parts: [{ path, value }] }`, for `units --selectors`.
+- stdout: the kind, the number of samples and parts, and the threshold; `--json` gives them with `command` and `input`.
+
+**Options**
+
+| Option | Description | Default |
+| --- | --- | --- |
+| `<SAMPLES>...` | The sample pages or directories. | None |
+| `--threshold <SHARE>` | Share of the samples a part must appear on, in (0, 1]. HTML only: JSON parts must be on every sample, because a value most records share (`homestead: false`) is still data. | `0.9` (HTML), `1` (JSON) |
+| `--output-json <PATH>` | The selector set to write. | None |
+
+A page strips a unit only when it has a learned part's path with that part's value: a different value at a learned path is kept.
+
+**Example**
+
+```bash
+elephant-cli learn-selectors ./mecklenburg-samples --output-json mecklenburg-selectors.json
+```
+
 ## Publish a County
 
 Once every property of a data group has been transformed, run this sequence once per data group:
@@ -702,6 +760,6 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 
 - The tests run the built binary on real files. Expected outputs under `tests/fixtures` were produced by elephant-cli 1.58.1 on the same inputs.
-- `assets/cheerio.js` is cheerio's browser build as one file; `scripts/bundle-cheerio.sh` rebuilds it.
+- `assets/cheerio.js` is cheerio's browser build as one file; `scripts/bundle-cheerio.sh` rebuilds it. `assets/units.js` gives source-unit paths to `units`, `learn-selectors` and scripts.
 - `scripts/parity` holds the checks against elephant-cli 1.x and the fuzzers; its README says what each one needs.
 - `CONTEXT.md` defines the terms used in code and documentation.
