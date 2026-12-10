@@ -87,6 +87,16 @@
     return nodes.flatMap((node) => collect(node, [])).map((unit) => unit.path);
   };
 
+  // The paths of the units at or under `keys` of a parsed JSON page, in the order `page` lists them.
+  const withinJson = (root, keys) => {
+    let node = root;
+    for (const step of keys) {
+      if (node === null || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, step)) return [];
+      node = node[step];
+    }
+    return leaves(node, keys, []).map((unit) => unit.path);
+  };
+
   const key = (unit) => unit.path + '\u0000' + JSON.stringify(unit.value);
 
   // HTML parts must be on 90% of the samples; JSON parts on all of them, because a value most
@@ -121,5 +131,5 @@
     return { kind: found.kind, units: found.units.map((unit) => ({ path: unit.path, value: unit.value, kept: !known.has(key(unit)) })) };
   };
 
-  return { page, path, jsonPath, within, learn, strip };
+  return { page, path, jsonPath, within, withinJson, learn, strip };
 })

@@ -309,13 +309,13 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json` and the Seed data-group root. |
 | Scripts | `--scripts-zip` | `ownerMapping.js`, `structureMapping.js`, `layoutMapping.js`, `utilityMapping.js` and then `data_extractor.js` run with `input.html` (or `input.json`) and the seed files in their working directory, and write `data/*.json`. The CLI then stamps `source_http_request` and `request_identifier` on each entity, links entities to `property.json`, and writes the County and Seed data-group roots. |
-| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. |
+| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture; `transform` does not record work, see [`package --record-work`](#recording-what-a-handler-mapped). |
 
 **Where the JavaScript runs.** County scripts and handlers run on an embedded JavaScript engine (QuickJS), not on Node. What they get:
 
 It offers the part of Node the published county scripts use, and no more. A script that reaches for anything else fails with the name of what is missing.
 
-- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, and `units` (source-unit paths: `within`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
+- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
 - Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
 - Files: only the working directory, which holds the scripts, the seed files and `input.html` or `input.json`.
@@ -397,6 +397,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. At the default, `hashed.zip` stays under 32 MiB. | `50000` |
 | `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
 | `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for any capture not already linked by the handler. | Off |
+| `--record-work` | Write what the handler read with `map` as `work` records (`stage: mapped`), each linked from its entity and to its capture's `source_document`. Needs `--embed-captures`. Without it `map` only returns the value. See [Recording what a handler mapped](#recording-what-a-handler-mapped). | Off |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 
 **Example**
@@ -410,6 +411,39 @@ ELEPHANT_OFFLINE=1 ELEPHANT_SCHEMA_CACHE_DIR=/opt/lexicon \
     --output-dir ./out \
     --json
 ```
+
+#### Recording what a handler mapped
+
+A handler reads a value with `map` and says which field it fills:
+
+```js
+export async function handler({ input, map, writeJson, writeRelationship }) {
+  const legal = map('property-detail', '#legal', { entity: 'property', field: 'property_legal_description_text' });
+  const zoning = map('account', ['propertyCharacteristics', 0, 'zoning'], { entity: 'property', field: 'zoning' });
+  await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: legal, zoning });
+  // ...
+}
+```
+
+- `capture`: a capture name from `captures.json`.
+- `selector`: a CSS selector for an HTML capture (the value is the selection's text, trimmed), or an array of keys
+  from the root of a JSON capture (the value is what is there, `undefined` when a key is missing).
+- `{ entity, field, class }`: the output name of the entity the value goes to, its lexicon field, and its class when the
+  name is not the class with `_<n>` suffixes (`geometry_polygon_1` is a `geometry`: pass `class: 'geometry'`).
+
+`map` returns the value. With `--record-work` it also notes the [source units](docs/source-units.md) the selection
+covers, with the same function `units` lists them with (`units.within` for HTML, `units.withinJson` for JSON), so a
+mapped path is written exactly as the strip writes it. After the handler returns, the CLI writes one `work` record
+`{ stage: 'mapped', from: <unit path>, to: <field> }` per unit and field, `<class>_has_work` from each entity it was
+mapped on, and `work_has_source_document` to the capture's `source_document`.
+
+- A selection that covers several units (a table row, a JSON object) maps each of them.
+- `null`, `""`, a missing key or an empty selection holds no unit and records nothing.
+- Every other entity and relationship is what the run writes without the option: the requests still link every
+  capture (`source_http_request_has_source_document`).
+- `map` on an entity the handler never wrote fails the parcel (`Unknown relationship source`).
+- The names `work_mapped_<n>`, `<class>_has_work_mapped_<n>` and `work_mapped_<n>_has_source_document` are the CLI's.
+- A handler that reads captures itself keeps working; what it reads that way is not recorded.
 
 ### validate
 

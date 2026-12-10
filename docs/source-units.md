@@ -51,6 +51,12 @@ A county script selects with cheerio (CSS selectors) or walks parsed JSON. It tu
 - `units.path(node)` / `units.path(node, 'href')`: the path of one element or text node, or of one of its attributes;
 - `units.jsonPath(['owners', 0, 'name'])`: `$.owners[0].name`.
 
+- `units.withinJson(page, ['owners', 0])`: the paths of every unit at or under those keys of a parsed JSON page.
+
+A Transform v2 handler need not call these itself: `map(capture, selector, { entity, field })` reads the value and,
+under `package --record-work`, writes the `mapped` work records with these paths (README, "Recording what a handler
+mapped").
+
 These are the functions `units` uses, so a mapped path equals the listed path whenever the script parsed the page
 with `cheerio.load(html)` and the default options, as county scripts do. Parsing with `xml: true`, or as a fragment
 (`load(html, null, false)`), gives another tree and other paths.

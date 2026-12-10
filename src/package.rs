@@ -72,6 +72,9 @@ pub struct Options<'a> {
     /// (identity when `<= 4 KiB`, deterministic gzip+base64 otherwise) and auto-link unlinked captures
     /// via `source_http_request_has_source_document`.
     pub embed_captures: bool,
+    /// `--record-work`: the handler's `map` calls are written as `work` records (`stage: mapped`), each linked
+    /// from its entity and to its capture's `source_document`. Needs `embed_captures`. Off: `map` only reads.
+    pub record_work: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -718,6 +721,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 }
                 Ok(Value::Null)
             }
+            "recordWork" => Ok(json!(options.record_work)),
             other => Err(format!("{other} is not part of the transform v2 API")),
         }
     };
@@ -814,6 +818,18 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
 
     // 7. Auto-link embedded captures, enforce non-empty data group, and build data-group root.
+    // The work records `map` wrote link captures too, but they say what was read, not how the page was fetched:
+    // they are left out here so that every capture is linked from its request exactly as without --record-work.
+    let mapped: Vec<String> = relations
+        .iter_mut()
+        .filter(|(kind, _)| kind == "work_has_source_document")
+        .flat_map(|(_, files)| {
+            let (mapped, own) = std::mem::take(files).into_iter().partition(|file: &String| file.starts_with("work_mapped_"));
+            *files = own;
+            mapped
+        })
+        .collect();
+    relations.retain(|(_, files)| !files.is_empty());
     if let Some(staged) = &staged_captures {
         if let Err(reason) = capture::autolink(
             staged,
@@ -827,6 +843,12 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             &mut relations,
         ) {
             return Ok(fail_done(ErrorKind::Validation, reason, Vec::new(), None, Some(&work_dir)));
+        }
+    }
+    if !mapped.is_empty() {
+        match relations.iter_mut().find(|(kind, _)| kind == "work_has_source_document") {
+            Some((_, files)) => files.extend(mapped),
+            None => relations.push(("work_has_source_document".to_string(), mapped)),
         }
     }
     if relations.is_empty() {
@@ -1095,6 +1117,7 @@ mod tests {
             json_output: true,
             property_seed: false,
             embed_captures: false,
+            record_work: false,
         };
         run(&options, &mut Schemas::new(Some(root.join("lexicon-source-class")), true)).unwrap_or_else(|fail| panic!("{fail}"))
     }
