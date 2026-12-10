@@ -2,7 +2,7 @@
 //!
 //! A script runs as it would as a Node program: CommonJS or ES module, with
 //! the built-ins in `node.js` (`fs`, `path`, `process`, `console`, `Buffer`,
-//! timers, `http`, `https`, `fetch`) and `cheerio`. Unlike under Node, it can
+//! timers, `http`, `https`, `fetch`), `cheerio` and `units` (source-unit paths). Unlike under Node, it can
 //! only read and write inside the directory it is given, reaches the network
 //! only through HTTP requests the sandbox allows, and is stopped at its
 //! deadline.
@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const NODE: &str = include_str!("node.js");
 /// cheerio 1.1.2 (MIT), its browser build bundled into one CommonJS file by `scripts/bundle-cheerio.sh`.
 const CHEERIO: &str = include_str!("../../assets/cheerio.js");
+/// Source units and their canonical paths (`docs/source-units.md`): one function expression, called with cheerio.
+const UNITS: &str = include_str!("../../assets/units.js");
 
 /// Where a script may read and write, and for how long it may run.
 pub struct Sandbox {
@@ -253,10 +255,22 @@ fn compute(prelude: &str, function: &str, input: &serde_json::Value) -> Result<s
     })
 }
 
+/// The prelude that defines `cheerio` for `compute`.
+fn with_cheerio() -> String {
+    format!("const module = {{ exports: {{}} }}; (function (module, exports) {{ {CHEERIO}\n }})(module, module.exports); const cheerio = module.exports;")
+}
+
+/// Call one function of the source-unit API (`assets/units.js`) with these arguments.
+/// The same code is what county scripts get as `require('units')`.
+pub fn units(name: &str, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let prelude = format!("{} const units = ({UNITS})(cheerio);", with_cheerio());
+    compute(&prelude, &format!("(args) => units.{name}(...args)"), arguments)
+}
+
 /// Clean captured HTML as 1.x did before formatting it: scripts, styles and
 /// inline styles removed, top-level elements kept, the doctype put back.
 pub fn clean(html: &str) -> Result<String, String> {
-    let prelude = format!("const module = {{ exports: {{}} }}; (function (module, exports) {{ {CHEERIO}\n }})(module, module.exports); const cheerio = module.exports;");
+    let prelude = with_cheerio();
     let function = r#"(html) => {
         const doctype = (/<!DOCTYPE[^>]*>/i.exec(html) || ['<!DOCTYPE html>'])[0];
         const $ = cheerio.load(html, { xmlMode: false });
@@ -423,6 +437,7 @@ fn install_common_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>, started: Instant
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
     host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
+    host.set("units", Function::new(ctx.clone(), || UNITS)?)?;
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
@@ -674,7 +689,7 @@ impl Resolver for StrictResolver {
     ) -> rquickjs::Result<String> {
         let plain = name.strip_prefix("node:").unwrap_or(name);
         match plain {
-            "cheerio" | "crypto" | "path" => Ok(plain.to_string()),
+            "cheerio" | "crypto" | "path" | "units" => Ok(plain.to_string()),
             _ => Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}'"))),
         }
     }
@@ -707,6 +722,20 @@ impl ModuleDef for CheerioModule {
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
         export_builtin(ctx, exports, "cheerio", &["load", "contains", "merge"])
+    }
+}
+
+struct UnitsModule;
+impl ModuleDef for UnitsModule {
+    fn declare<'js>(decl: &Declarations<'js>) -> rquickjs::Result<()> {
+        for key in ["default", "page", "path", "jsonPath", "within", "learn", "strip"] {
+            decl.declare(key)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+        export_builtin(ctx, exports, "units", &["page", "path", "jsonPath", "within", "learn", "strip"])
     }
 }
 
@@ -756,6 +785,7 @@ impl Loader for StrictLoader {
             "cheerio" => Module::declare_def::<CheerioModule, _>(ctx.clone(), "cheerio"),
             "crypto" => Module::declare_def::<CryptoModule, _>(ctx.clone(), "crypto"),
             "path" => Module::declare_def::<PathModule, _>(ctx.clone(), "path"),
+            "units" => Module::declare_def::<UnitsModule, _>(ctx.clone(), "units"),
             _ => Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}'"))),
         }
     }
