@@ -728,14 +728,14 @@ impl ModuleDef for CheerioModule {
 struct UnitsModule;
 impl ModuleDef for UnitsModule {
     fn declare<'js>(decl: &Declarations<'js>) -> rquickjs::Result<()> {
-        for key in ["default", "page", "path", "jsonPath", "within", "learn", "strip"] {
+        for key in ["default", "page", "path", "jsonPath", "within", "withinJson", "learn", "strip"] {
             decl.declare(key)?;
         }
         Ok(())
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
-        export_builtin(ctx, exports, "units", &["page", "path", "jsonPath", "within", "learn", "strip"])
+        export_builtin(ctx, exports, "units", &["page", "path", "jsonPath", "within", "withinJson", "learn", "strip"])
     }
 }
 

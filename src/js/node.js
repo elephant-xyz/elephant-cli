@@ -565,20 +565,20 @@
   host.main = (file) => run(file);
   host.runCjsSource = runSource;
   // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
-  // the host supplies as source text, together with `call(name, ...args)` and `limit(ms)`.
+  // the host supplies as source text, together with `call(name, ...args)`, `limit(ms)` and `builtin(name)`.
   host.invoke = async (file, entry, esm) => {
     const loaded = esm ? await import(file) : run(file);
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
-    return globalEval(entry)(loaded, call, (ms) => host.limit(ms));
+    return globalEval(entry)(loaded, call, (ms) => host.limit(ms), builtin);
   };
   // Compile a trusted entry wrapper before any user module code executes.
   host.prepareEntry = (entry) => globalEval(entry);
   // Strict mode: module was already loaded by Rust and `runner` was pre-compiled
-  // before user code ran; expose `call` and `clampLimit` only to `runner`.
+  // before user code ran; expose `call`, `clampLimit` and `builtin` only to `runner`.
   host.invokeLoaded = async (loaded, runner) => {
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
     const clampLimit = (ms) => host.limit(ms);
-    return runner(loaded, call, clampLimit);
+    return runner(loaded, call, clampLimit, builtin);
   };
   // an error as Node prints it: name and message, the stack, and what caused it
   host.describe = (error) => {

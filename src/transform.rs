@@ -458,12 +458,20 @@ fn finish(work: &Path, embed_captures: bool, schemas: &mut Schemas) -> Result<()
 }
 
 /// What a Transform v2 handler is given, built around `call` into the CLI.
-pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit) => {
+///
+/// `map(capture, selector, { entity, field, class })` reads one value of a capture and, when the run records
+/// work (`package --record-work`), remembers which source units it came from: their paths come from
+/// `units.within` (HTML, a CSS selector) or `units.withinJson` (JSON, an array of keys), the functions
+/// `elephant-cli units` lists a page with. After the handler returns, each remembered unit is written as a
+/// `work` record (`stage: mapped`, `from` the path, `to` the field) linked from the entity by
+/// `<class>_has_work` and to the capture's `source_document` by `work_has_source_document`.
+pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
   if (typeof exported.handler !== 'function') throw new Error('Transform v2 package must export a handler function');
   const limit = ((exported && exported.config) || (module && module.config) || {}).timeoutMs;
   clampLimit(call('limit', limit === undefined ? null : limit));
   const input = call('input');
+  const recording = call('recordWork') === true;
   const readCapture = async (name) => call('readCapture', name);
   const writeJson = async (name, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -472,8 +480,62 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit) => {
     call('writeJson', name, value);
   };
   const writeRelationship = async (relationship) => void call('writeRelationship', relationship);
+  const pages = new Map();
+  const page = (name) => {
+    if (!pages.has(name)) {
+      const text = call('readCapture', name);
+      pages.set(name, /^\s*[[{]/.test(text) ? { json: JSON.parse(text) } : { $: builtin('cheerio').load(text) });
+    }
+    return pages.get(name);
+  };
+  const own = (node, step) => node !== null && typeof node === 'object' && Object.prototype.hasOwnProperty.call(node, step);
+  const mapped = [];
+  const seen = new Set();
+  const map = (capture, selector, target) => {
+    const { entity, field } = target || {};
+    if (typeof capture !== 'string') throw new TypeError('map needs the name of a capture');
+    if (typeof entity !== 'string' || typeof field !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(field)) {
+      throw new TypeError('map needs a target { entity, field } with the output name of the entity and a lexicon field name');
+    }
+    const found = page(capture);
+    let value;
+    let paths = [];
+    if (Array.isArray(selector)) {
+      if (!found.json) throw new TypeError(`map: capture ${capture} is HTML; select in it with a CSS selector`);
+      value = selector.reduce((node, step) => (own(node, step) ? node[step] : undefined), found.json);
+      if (recording) paths = builtin('units').withinJson(found.json, selector);
+    } else if (typeof selector === 'string') {
+      if (!found.$) throw new TypeError(`map: capture ${capture} is JSON; select in it with an array of keys`);
+      const selection = found.$(selector);
+      value = selection.text().trim();
+      if (recording) paths = builtin('units').within(selection);
+    } else {
+      throw new TypeError('map needs a selector: a CSS selector for HTML, an array of keys for JSON');
+    }
+    const kind = target.class || entity.replace(/(_\d+)+$/, '');
+    for (const from of paths) {
+      const key = [capture, from, field, entity].join('\u0000');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      mapped.push({ capture, from, field, entity, kind });
+    }
+    return value;
+  };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
-  await exported.handler({ input: { ...input, readCapture }, readCapture, writeJson, writeRelationship, logger });
+  await exported.handler({ input: { ...input, readCapture }, readCapture, writeJson, writeRelationship, map, logger });
+  // one work record per unit and field, linked from every entity the field was mapped on
+  const documents = input.capture_documents || {};
+  const works = new Map();
+  mapped.forEach((one, at) => {
+    const key = [one.capture, one.from, one.field].join('\u0000');
+    if (!works.has(key)) {
+      const work = `work_mapped_${works.size + 1}`;
+      works.set(key, work);
+      call('writeJson', work, { stage: 'mapped', from: one.from, to: one.field });
+      call('writeRelationship', { type: 'work_has_source_document', name: `${work}_has_source_document`, from: work, to: documents[one.capture] });
+    }
+    call('writeRelationship', { type: `${one.kind}_has_work`, name: `${one.kind}_has_work_mapped_${at + 1}`, from: one.entity, to: works.get(key) });
+  });
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
@@ -592,6 +654,8 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 }
                 Ok(Value::Null)
             }
+            // `transform` does not record work: `map` only reads
+            "recordWork" => Ok(json!(false)),
             other => Err(format!("{other} is not part of the transform v2 API")),
         }
     };

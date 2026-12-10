@@ -201,6 +201,11 @@ struct Package {
     /// and auto-link source_http_request_has_source_document
     #[arg(long)]
     embed_captures: bool,
+    /// Write what the handler read with `map` as work records (stage mapped: from the source-unit path,
+    /// to the field), linked from the entity (<class>_has_work) and to the capture's source_document
+    /// (work_has_source_document). Needs --embed-captures. Without it, `map` only returns the value
+    #[arg(long)]
+    record_work: bool,
 }
 
 #[derive(Args)]
@@ -785,6 +790,9 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         (None, Some(dir)) => package::Input::Dir(dir),
         _ => return Err("exactly one of --input-zip or --input-dir is required".into()),
     };
+    if args.record_work && !args.embed_captures {
+        return Err("--record-work needs --embed-captures: each work record links to its capture's source_document".into());
+    }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = package::Options {
         input,
@@ -797,6 +805,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         json_output: cli.json,
         property_seed: args.property_seed,
         embed_captures: args.embed_captures,
+        record_work: args.record_work,
     };
     package::run(&options, &mut schemas)
 }
