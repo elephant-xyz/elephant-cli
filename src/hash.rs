@@ -164,6 +164,18 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
         if at == first {
             hashed.cid = cid.clone();
         }
+        // A root too big for one IPFS block keeps its longest lists in part blocks (see `split`);
+        // every root that fits keeps its bytes. A Seed root's CID is the property CID: it is never split.
+        let split = (!seeded(group)).then(|| work.blocks.get(&cid).and_then(|bytes| crate::split::split(bytes))).flatten();
+        let cid = match split {
+            Some(done) => {
+                work.blocks.remove(&cid);
+                work.blocks.extend(done.parts);
+                work.blocks.insert(done.cid.clone(), done.bytes);
+                done.cid
+            }
+            None => cid,
+        };
         // A Seed root's CID is the property CID: it is never packed.
         let candidate = packed && !ready && !seeded(group);
         let cid = match candidate.then(|| crate::packed::pack(&cid, &work.blocks)).flatten() {

@@ -158,12 +158,19 @@ fn verify(packed: &Value) -> Option<Unpacked> {
 }
 
 /// Validate a data-group root against its schema, a packed one as the linked
-/// root it stands for, with nothing below it looked up outside the block.
-/// Returns the findings about the packing (JSON path and message) and what
+/// root it stands for, with nothing below it looked up outside the block, and a
+/// split one (see `split`) as the linked root its parts join into.
+/// Returns the findings about the packing or the split (JSON path and message) and what
 /// `Group::validate` says.
 pub fn validate<'a>(group: &Group, root: &Value, source: Source<'_, 'a>) -> (Vec<(String, String)>, Option<Vec<Finding>>) {
     let Some(unpacked) = verify(root) else {
-        return (Vec::new(), group.validate(root, source));
+        // A split root is checked as the linked root it stands for, its parts read through `source`.
+        let (joined, mut findings) = crate::split::join(root, source);
+        // Only the split `hash` writes, so a data group has one CID.
+        if findings.is_empty() && crate::split::is_split(root) {
+            findings.extend(crate::split::canonical_split(root, &joined));
+        }
+        return (findings, group.validate(&joined, source));
     };
     let inline = |pointer: &str| {
         unpacked.blocks.get(pointer).map(Cow::Borrowed).ok_or_else(|| format!("{pointer} is not in the packed data group"))

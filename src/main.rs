@@ -25,6 +25,7 @@ mod prepare;
 mod property;
 mod report;
 mod schemas;
+mod split;
 mod tables;
 mod transform;
 mod units;

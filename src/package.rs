@@ -29,16 +29,16 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 const MAX_CALL_ARG_BYTES: usize = 4 * 1024 * 1024;
-/// Default ceiling on the files a handler may write (`--max-output-files`). It bounds per-file work
-/// and keeps the outputs within what callers read back: at this count `hashed.zip`, at about 280
-/// bytes of ZIP overhead per file on top of the 16 MiB output cap, stays under 32 MiB.
-pub const DEFAULT_MAX_OUTPUT_FILES: usize = 50_000;
+/// Default ceiling on the files a handler may write (`--max-output-files`). It bounds per-file work;
+/// the 16 MiB output cap bounds the bytes. A real parcel of 60,036 files (Fulton 14 007800070969, 8,892
+/// sales and 11,116 deeds) gives a 27.4 MB `hashed.zip`.
+pub const DEFAULT_MAX_OUTPUT_FILES: usize = 100_000;
 /// Highest value `--max-output-files` accepts; the 16 MiB output size cap binds before it.
 pub const MAX_OUTPUT_FILES_CEILING: usize = 1_000_000;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// The largest block `package` emits. Kubo's `dag/import`, which `upload` calls, refuses a block over
-/// 2 MiB, and bitswap peers need not accept one. A linked data-group root lists every relationship and
-/// passes it at about 30,000 relationships; one entity can pass it too.
+/// 2 MiB, and bitswap peers need not accept one. A linked data-group root that would pass it (about
+/// 30,000 relationships) is split by `hash` (see `split`); one entity can still pass it.
 pub const MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_NAME_LEN: usize = 128;
 const MAX_FINDINGS: usize = 50;
@@ -1214,8 +1214,7 @@ mod tests {
 
     #[test]
     fn fails_block_too_large_for_a_data_group_root_over_the_limit() {
-        // A lower limit stands in for the ~30,000 relationships that take a real linked root past 2 MiB
-        // (tests/package.rs runs that one).
+        // A lower limit than 2 MiB: a real root over 2 MiB is split instead (tests/package.rs runs that one).
         // Small entities: the group packs into one block of about 60 KB, over 8 KiB.
         let scratch = new_scratch();
         let done = package(&scratch.0, "'LOT 1'", &layouts(100), 8_192);

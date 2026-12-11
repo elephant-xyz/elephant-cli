@@ -465,7 +465,7 @@ export async function handler({{ input, writeJson, writeRelationship }}) {{
 }
 
 #[test]
-fn caps_output_files_at_50000_by_default_and_at_max_output_files_when_given() {
+fn caps_output_files_at_100000_by_default_and_at_max_output_files_when_given() {
     let handler = layouts_handler(600);
 
     // 1. Default: 600 files are well under the cap and the property packages, packed.
@@ -564,28 +564,99 @@ fn packages_40000_files_linked_when_the_packed_block_would_pass_1_mib() {
     packages_sales_history(40_000, false);
 }
 
+/// A data-group root of a property's files, as a linked root: a split list joined from its parts.
+fn joined_root(files: &std::collections::BTreeMap<String, Value>, root: &str) -> Value {
+    let mut value = files[root].clone();
+    for (_, list) in value["relationships"].as_object_mut().unwrap().iter_mut() {
+        let Some(parts) = list.get("parts").and_then(Value::as_array).cloned() else {
+            continue;
+        };
+        let items: Vec<Value> = parts
+            .iter()
+            .flat_map(|part| {
+                let name = part["/"].as_str().unwrap().trim_start_matches("./").trim_end_matches(".json");
+                files[name].as_array().unwrap().clone()
+            })
+            .collect();
+        *list = Value::Array(items);
+    }
+    value
+}
+
 #[test]
-fn refuses_a_linked_root_over_2_mib_as_block_too_large() {
-    // 100 layouts and 30,500 relationships to them: the linked County root lists every relationship,
-    // about 70 bytes each, and passes 2 MiB, which Kubo's dag/import and bitswap peers refuse.
-    let handler = format!(
-        "{}\n  for (let i = 1; i <= 30400; i++) {{\n    await writeRelationship({{ type: 'property_has_layout', name: `rel_more_${{i}}`, from: 'property', to: `layout_${{i % 100 + 1}}` }});\n  }}\n}}\n",
-        layouts_handler(202).trim_end().trim_end_matches('}')
-    );
+fn splits_a_linked_root_over_2_mib_into_parts_that_hash_validate_and_export() {
+    // 16,000 sales and deeds, 64,002 files with the default limits: more than the old 50,000 cap, and a
+    // linked County root of 32,001 relationships (about 2.2 MB), over the 2 MiB Kubo's dag/import and
+    // bitswap take. Like Fulton 14 007800070969, whose root lists 40,032.
+    let sales = 16_000;
     let scratch = Scratch::new();
-    let ran = run_package(&scratch, &handler, &["--timeout-ms", "600000"], &[]);
-    assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    let ran = run_package(&scratch, &sales_handler(2 + sales * 4), &["--timeout-ms", "600000"], &[]);
+    assert_eq!(ran.code, 0, "stdout={} stderr={}", ran.stdout, ran.stderr);
     let doc = ran.json();
-    assert_eq!(doc["error_kind"], json!("block_too_large"), "stdout={}", ran.stdout);
-    let message = doc["message"].as_str().unwrap();
-    assert!(
-        message.starts_with(
-            "1 block(s) over the 2097152-byte IPFS block limit; the largest, the root of the County data group, is "
-        ),
-        "{message}"
-    );
-    assert_eq!(doc["findings"][0]["data_group_cid"], json!(COUNTY_GROUP_CID));
-    assert!(!scratch.path("out").exists());
+    let property = doc["property_cid"].as_str().unwrap().to_string();
+
+    // 1. Every block fits in 1 MiB; the County root holds its two long lists in parts.
+    let zipped = entries(&scratch.path("out/hashed.zip"));
+    let files: std::collections::BTreeMap<String, Value> = zipped
+        .iter()
+        .map(|(name, bytes)| {
+            assert!(bytes.len() <= 1 << 20, "{name} is {} bytes", bytes.len());
+            let stem = name.rsplit_once('/').unwrap().1.trim_end_matches(".json").to_string();
+            (stem, serde_json::from_slice(bytes).unwrap())
+        })
+        .collect();
+    let csv = scratch.text("out/hash-results.csv");
+    let root = csv.lines().find(|line| line.contains(COUNTY_GROUP_CID)).unwrap().split(',').nth(2).unwrap().to_string();
+    let listed = &files[&root]["relationships"];
+    for key in ["property_has_sales_history", "sales_history_has_deed"] {
+        assert!(listed[key]["parts"].is_array(), "{key}: {}", listed[key]);
+    }
+    assert_eq!(listed["property_has_address"]["/"].as_str().map(|cid| files.contains_key(cid)), Some(true));
+    let linked = joined_root(&files, &root);
+    for key in ["property_has_sales_history", "sales_history_has_deed"] {
+        let items = linked["relationships"][key].as_array().unwrap();
+        assert_eq!(items.len(), sales, "{key}");
+        assert!(items.iter().all(|item| files.contains_key(item["/"].as_str().unwrap())), "{key}");
+    }
+
+    // 2. validate takes the property CAR.
+    let validated = scratch.run(&["--json", "validate", "out/property.car", "--output-csv", "car-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("car-errors.csv"));
+
+    // 3. county-publish's relink (CID links back to file pointers), then hash: the same property and root CIDs.
+    let link = regex::Regex::new(r#"\{"/":"(b[a-z2-7]{20,100})"\}"#).unwrap();
+    let folder = scratch.path(&format!("props/{property}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, bytes) in &zipped {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let relinked = link.replace_all(text, |found: &regex::Captures<'_>| match files.contains_key(&found[1]) {
+            true => format!(r#"{{"/":"./{}.json"}}"#, &found[1]),
+            false => found[0].to_string(),
+        });
+        std::fs::write(folder.join(name.rsplit_once('/').unwrap().1), relinked.as_bytes()).unwrap();
+    }
+    let hashed = scratch.run(&["--json", "hash", "props", "--output-csv", "hash.csv", "--output-car", "county.car"]);
+    assert_eq!(hashed.code, 0, "{} {}", hashed.stdout, hashed.stderr);
+    let again = scratch.text("hash.csv");
+    assert!(again.lines().any(|line| line.starts_with(&format!("{property},")) && line.contains(&root)), "{again}");
+
+    // 4. validate takes the county CAR, and export-tables writes every sale, deed and relationship.
+    let validated = scratch.run(&["--json", "validate", "county.car", "--output-csv", "county-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("county-errors.csv"));
+    let exported = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables"]);
+    assert_eq!(exported.code, 0, "{} {}", exported.stdout, exported.stderr);
+    let tables = exported.json()["tables"].clone();
+    for name in ["sales_history", "deed", "property_has_sales_history", "sales_history_has_deed"] {
+        assert_eq!(tables[name]["rows"], json!(sales), "{name}: {tables}");
+    }
+
+    // 5. A part that is missing is a finding, named by its path in the root.
+    let part = listed["sales_history_has_deed"]["parts"][0]["/"].as_str().unwrap();
+    std::fs::remove_file(folder.join(format!("{part}.json"))).unwrap();
+    let broken = scratch.run(&["--json", "validate", "props", "--output-csv", "broken.csv"]);
+    assert_eq!(broken.code, 1, "{} {}", broken.stdout, broken.stderr);
+    let found = scratch.text("broken.csv");
+    assert!(found.contains("/relationships/sales_history_has_deed/parts/0"), "{found}");
 }
 
 #[test]

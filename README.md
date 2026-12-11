@@ -18,6 +18,7 @@
   - [validate](#validate)
   - [hash](#hash)
     - [Packed data groups](#packed-data-groups)
+    - [Split data-group roots](#split-data-group-roots)
   - [export-tables](#export-tables)
   - [upload](#upload)
   - [units](#units)
@@ -372,11 +373,11 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 - No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`).
 - Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
-- Bounded handler output: at most `--max-output-files` files (default 50,000) and 16 MiB in total.
+- Bounded handler output: at most `--max-output-files` files (default 100,000) and 16 MiB in total.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
 - Seed without an address (`--property-seed`, off by default): an input with no `address.json` gets the lexicon's Seed `property_has_parcel` from its `property.json` and `parcel.json` (the Seed Atlas published for parcels with no situs). `property` and `property_has_parcel` are then reserved too, and the handler reads the property as `input.property` (`input.address` is `null`). Inputs with an `address.json` are unaffected.
 - Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
-- No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take: fails with `block_too_large` instead, naming each block. A linked root lists every relationship and passes 2 MiB at about 30,000 relationships; one entity can pass it too.
+- No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take. A linked root that would pass it (it lists every relationship, about 30,000 of them) is [split](#split-data-group-roots), as `hash` does. Any other block over 2 MiB, such as one huge entity, fails the run with `block_too_large`, naming each block.
 
 **Outputs** (written to `--output-dir` only when all stages succeed)
 
@@ -394,7 +395,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--data-group <LABEL>` | Data-group label to build. Required. | None |
 | `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
-| `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. At the default, `hashed.zip` stays under 32 MiB. | `50000` |
+| `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. A parcel of 60,036 files gives a `hashed.zip` of 27.4 MB. | `100000` |
 | `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
 | `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for any capture not already linked by the handler. | Off |
 | `--record-work` | Write what the handler read with `map` as `work` records (`stage: mapped`), each linked from its entity and to its capture's `source_document`. Needs `--embed-captures`. Without it `map` only returns the value. See [Recording what a handler mapped](#recording-what-a-handler-mapped). | Off |
@@ -506,6 +507,7 @@ elephant-cli --json validate county.car | jq .errors
 - Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. A link to anything else fails the data group.
 - JSON is canonicalised (RFC 8785, with arrays of links sorted) and given a CIDv1: dag-json, sha2-256.
 - A data group is written packed, as one block instead of one per file: see [Packed data groups](#packed-data-groups). `--linked` writes one block per file.
+- A linked root over 2 MiB keeps its longest relationship lists in part blocks: see [Split data-group roots](#split-data-group-roots). Every root up to 2 MiB is written as before.
 - Bytes and CIDs are identical to those of elephant-cli 1.x: with `--linked` to every 1.x release, packed to the 1.x releases that pack.
 
 **Outputs**
@@ -573,6 +575,26 @@ A data group stays linked, exactly as with `--linked`, when any of these holds:
 A data group also stays linked when its packed block would not be dag-json (a key such as `constructor` in an entity), or when one of its blocks does not have the CID of its canonical JSON, which a `__proto__` key can cause. A root that is already packed in the input is written as it is, with or without the option; it has to be final (no file pointer or `ipfs_url` left to resolve), and it cannot be the Seed.
 
 With `--linked` the output is byte for byte what elephant-cli wrote before packing. A packed data group has another CID than the linked one: hash a county data group that is already published with `--linked` to keep its CIDs.
+
+#### Split data-group roots
+
+A linked root lists every relationship of its data group, about 70 bytes each. Past about 30,000 relationships (a parcel with a long sales and deed history) it passes 2 MiB (2,097,152 bytes), the largest block Kubo's `dag/import` and bitswap peers take. Such a root, and only such a root, is split, with or without `--linked`:
+
+```json
+{
+  "label": "County",
+  "relationships": {
+    "property_has_address": { "/": "<relationship CID>" },
+    "property_has_sales_history": { "parts": [{ "/": "<part CID>" }, { "/": "<part CID>" }] }
+  }
+}
+```
+
+- A part is a dag-json block holding a list of links to relationship blocks: `[{"/": "<relationship CID>"}, ...]`.
+- The longest lists move to parts first, until the root is at most 1,048,576 bytes. A list keeps its canonical order: its first part holds its first links, and each part is at most 1,048,576 bytes.
+- Joining the parts in order gives back the linked root byte for byte. [`validate`](#validate) checks a split root as that linked root, against the same schema, and [`export-tables`](#export-tables) exports the same tables. A part that is missing, is not a list of links or is listed twice is a finding, and so is a split other than the one `hash` writes (a root of at most 2 MiB that has parts, or lists moved in another order), so a data group has one CID.
+- A root up to 2 MiB is never split, so its bytes and CID are those of earlier releases. A Seed root is never split. A root that is split already is written as it is, so `hash` gives the same CIDs for the hashed ZIP that `package` wrote.
+- Readers that walk a root themselves have to join the parts; elephant-cli releases before this one report a split root as invalid.
 
 ### export-tables
 
@@ -737,7 +759,7 @@ elephant-cli upload ./$county-$group-tables --output-json $county-$group-tables-
 
 Each command stops the sequence with a non-zero exit code when its step fails, so the block can run under `set -e`.
 
-`hash` publishes each data group as one block per property; see [Packed data groups](#packed-data-groups). Everything that reads the archive has to know the packed layout. Atlas CI validates with a pinned release of elephant-cli 2: point it at a release that has this change before publishing a packed county. `validate` needs no option for either layout.
+`hash` publishes each data group as one block per property; see [Packed data groups](#packed-data-groups). A root over 2 MiB is [split](#split-data-group-roots). Everything that reads the archive has to know both layouts. Atlas CI validates with a pinned release of elephant-cli 2: point it at a release that has this change before publishing a packed county. `validate` needs no option for either layout.
 
 ## Environment Variables
 

@@ -14,6 +14,7 @@ use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
 use crate::schemas::Schemas;
+use crate::split;
 use crate::unixfs;
 use crate::Fail;
 use cid::multibase::Base;
@@ -26,6 +27,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -724,6 +726,21 @@ fn census_cid(cid: Cid, local_seen: &mut HashSet<Cid>, bloom: &mut Bloom, repeat
     }
 }
 
+/// A split root (see `split`) as the linked root it stands for, its parts read
+/// from the car; any other root as it is.
+fn join(view: &ShardView<'_>, root: &Value) -> Result<Value, String> {
+    let fetch = |pointer: &str| -> Result<Cow<'_, Value>, String> {
+        let cid = Cid::try_from(pointer).map_err(|error| error.to_string())?;
+        let bytes = (cid.codec() == DAG_JSON).then(|| view.bytes(&cid)).flatten().ok_or("not a dag-json block in the car")?;
+        serde_json::from_slice(bytes).map(Cow::Owned).map_err(|error| error.to_string())
+    };
+    let (joined, findings) = split::join(root, &fetch);
+    match findings.first() {
+        Some((path, message)) => Err(format!("{path}: {message}")),
+        None => Ok(joined.into_owned()),
+    }
+}
+
 /// Record all relationship and entity CIDs of one data group during Pass 1.
 fn census_group(
     view: &ShardView<'_>,
@@ -742,6 +759,13 @@ fn census_group(
         return;
     };
     let is_packed = root.contains_key("entities");
+    // A split root counts the relationships of its parts (see `split`).
+    if !is_packed && root.get("relationships").is_some_and(split::held) {
+        let Ok(Value::Object(joined)) = join(view, &Value::Object(root)) else {
+            return;
+        };
+        root = joined;
+    }
     let Some(relationships) = root.shift_remove("relationships") else {
         return;
     };
@@ -955,6 +979,11 @@ pub fn export(
                         export.inline.extend(held.filter_map(|(cid, block)| Some((Cid::try_from(cid).ok()?, block))));
                         unpacked.root
                     }
+                };
+                // A split root is exported as the linked root its parts join into.
+                let root = match split::is_split(&root) {
+                    true => join(view, &root).map_err(|reason| format!("data group {data}: {reason}"))?,
+                    false => root,
                 };
                 let ends = export.chain(group)?;
                 let empty = Map::new();
