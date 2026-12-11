@@ -121,6 +121,8 @@ pub fn join<'r, 'f>(
         return (Cow::Borrowed(root), Vec::new());
     }
     let mut findings = Vec::new();
+    // A part read twice would let a small root stand for any number of links.
+    let mut seen = std::collections::HashSet::new();
     let mut value = root.clone();
     if let Some(Value::Object(listed)) = value.get_mut("relationships") {
         for (key, list) in listed.iter_mut() {
@@ -136,6 +138,10 @@ pub fn join<'r, 'f>(
                     findings.push((path, "a part must be a link".to_string()));
                     continue;
                 };
+                if !seen.insert(target.to_string()) {
+                    findings.push((path, format!("part {target} is listed more than once")));
+                    continue;
+                }
                 match fetch(target) {
                     Ok(part) => match part.as_array() {
                         Some(held) => items.extend(held.iter().cloned()),
@@ -148,6 +154,19 @@ pub fn join<'r, 'f>(
         }
     }
     (Cow::Owned(value), findings)
+}
+
+/// Whether `root` is the split `hash` writes for the linked root `joined`: none
+/// when that root is at most `ROOT_LIMIT` bytes, longest lists first otherwise.
+/// Only for roots whose links are CIDs; the finding when it is not.
+pub fn canonical_split(root: &Value, joined: &Value) -> Option<(String, String)> {
+    let again = split(canonical(joined).as_bytes()).map(|done| done.bytes);
+    (again != Some(canonical(root).into_bytes())).then(|| {
+        (
+            "/relationships".to_string(),
+            format!("the parts are not the split hash writes: a root of at most {ROOT_LIMIT} bytes is not split, and a bigger one moves its longest lists first, in parts of at most {PART_LIMIT} bytes"),
+        )
+    })
 }
 
 /// The link targets of a split root's parts, as written.
@@ -259,5 +278,37 @@ mod tests {
         assert_eq!(findings.len(), 2, "{findings:?}");
         assert!(findings[0].1.contains("is not a list of links"));
         assert_eq!(findings[1].0, "/relationships/b/parts/0");
+    }
+
+    #[test]
+    fn join_reads_a_part_once() {
+        let part = "bafkreibvbfvy4kp3isu76fy7n63rlrqqb3xskyf2iv5lxzvy7ntlexbw3m";
+        let value = json!({ "label": "County", "relationships": {
+            "a": { "parts": [ { "/": part }, { "/": part } ] }, "b": { "parts": [ { "/": part } ] } } });
+        let fetch = |_: &str| -> Result<Cow<'_, Value>, String> { Ok(Cow::Owned(json!([{ "/": part }]))) };
+        let (joined, findings) = join(&value, &fetch);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding.1.contains("listed more than once")), "{findings:?}");
+        assert_eq!(joined["relationships"]["a"].as_array().map(Vec::len), Some(1));
+        assert_eq!(joined["relationships"]["b"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn accepts_only_the_split_hash_writes() {
+        let value = root(&[20_000, 20_000]);
+        let done = split(&bytes(&value)).unwrap();
+        let written: Value = serde_json::from_slice(&done.bytes).unwrap();
+        assert_eq!(canonical_split(&written, &value), None);
+        // A small root that was split anyway.
+        let small = root(&[3, 2]);
+        let (cid, _) = block(&small["relationships"]["k0"]);
+        let mut forged = small.clone();
+        forged["relationships"]["k0"] = json!({ "parts": [ { "/": cid } ] });
+        assert!(canonical_split(&forged, &small).is_some());
+        // A big root cut another way: one list moved where hash moves both.
+        let mut other = value.clone();
+        let (cid, _) = block(&value["relationships"]["k1"]);
+        other["relationships"]["k1"] = json!({ "parts": [ { "/": cid } ] });
+        assert!(canonical_split(&other, &value).is_some());
     }
 }

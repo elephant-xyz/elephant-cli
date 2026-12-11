@@ -165,7 +165,11 @@ fn verify(packed: &Value) -> Option<Unpacked> {
 pub fn validate<'a>(group: &Group, root: &Value, source: Source<'_, 'a>) -> (Vec<(String, String)>, Option<Vec<Finding>>) {
     let Some(unpacked) = verify(root) else {
         // A split root is checked as the linked root it stands for, its parts read through `source`.
-        let (joined, findings) = crate::split::join(root, source);
+        let (joined, mut findings) = crate::split::join(root, source);
+        // Only the split `hash` writes, so a data group has one CID.
+        if findings.is_empty() && crate::split::is_split(root) {
+            findings.extend(crate::split::canonical_split(root, &joined));
+        }
         return (findings, group.validate(&joined, source));
     };
     let inline = |pointer: &str| {
