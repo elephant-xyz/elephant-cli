@@ -12,6 +12,7 @@ use crate::packed;
 use crate::property::Property;
 use crate::report::Row;
 use crate::schemas::Schemas;
+use crate::split;
 use cid::Cid;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -84,10 +85,29 @@ pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, String>
 /// Validate one property. `Err` means it could not be checked at all.
 pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, String> {
     let Scan { names, parsed, roots } = scan(property, shared)?;
-    let roots: Vec<(&str, &Value, &String)> = roots.iter().map(|(name, cid)| (name.as_str(), &parsed[name], cid)).collect();
+    // A part of a split root (see `split`) is a file of the property, by pointer or by CID.
+    let part = |pointer: &str| -> Option<(&String, &Value)> {
+        let name = pointer.strip_prefix("./").unwrap_or(pointer);
+        parsed.get_key_value(name).or_else(|| parsed.get_key_value(&format!("{name}.json")))
+    };
+    let fetch = |pointer: &str| -> Result<Cow<'_, Value>, String> {
+        part(pointer).map(|(_, value)| Cow::Borrowed(value)).ok_or_else(|| format!("{pointer} is not a file of the property"))
+    };
+    let mut splitting = Vec::new();
+    let mut used: HashSet<&str> = HashSet::new();
+    let roots: Vec<(&str, Cow<'_, Value>, &String)> = roots
+        .iter()
+        .map(|(name, cid)| {
+            let value = &parsed[name];
+            used.extend(split::targets(value).into_iter().filter_map(|pointer| part(pointer).map(|(name, _)| name.as_str())));
+            let (joined, found) = split::join(value, &fetch);
+            splitting.extend(found.into_iter().map(|(path, message)| (name.as_str(), cid, path, message)));
+            (name.as_str(), joined, cid)
+        })
+        .collect();
 
     // Files reached from a root: its relationship files and the two entities each one links.
-    let mut used: HashSet<&str> = roots.iter().map(|root| root.0).collect();
+    used.extend(roots.iter().map(|root| root.0));
     for (_, value, _) in &roots {
         let links = value["relationships"].as_object().into_iter().flat_map(|links| links.values());
         let listed = links.flat_map(|link| link.as_array().map_or(std::slice::from_ref(link), Vec::as_slice));
@@ -128,7 +148,17 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
             serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
         ))
     };
-    let mut packing = Vec::new();
+    let mut packing: Vec<Row> = splitting
+        .into_iter()
+        .map(|(name, cid, path, message)| Row {
+            property: property.name.clone(),
+            group: cid.clone(),
+            file: property.path(name),
+            path,
+            message,
+            ..Row::default()
+        })
+        .collect();
     for (name, value, cid) in &roots {
         let group = {
             let mut guard = shared.lock().expect("shared state");
