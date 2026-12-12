@@ -91,7 +91,14 @@ struct Open {
     file: PathBuf,
     writer: SerializedFileWriter<File>,
     rows: u64,
+    /// Row groups written so far; each adds metadata to the footer.
+    groups: u64,
 }
+
+/// Footer bytes per column per row group (chunk metadata, min/max statistics truncated to 64
+/// bytes) and per column per page (column and offset index entries), with room to spare.
+const GROUP_FOOTER_PER_COLUMN: u64 = 512;
+const PAGE_INDEX_PER_COLUMN: u64 = 160;
 
 /// Rows of one table, streamed into `part-NNNNN.parquet` files.
 struct Writer {
@@ -108,14 +115,19 @@ struct Writer {
 
 impl Writer {
     fn push(&mut self, values: Vec<Cell>) -> Result<(), Fail> {
-        // An estimate, as 1.x made it: UTF-16 length for text, 8 for everything else.
-        let size = 8 + values.iter().fold(0, |sum, cell| {
+        // An upper bound on the bytes a row adds: UTF-8 bytes plus the 4-byte length prefix for
+        // text, 8 for everything else, plus a definition level. Compression only makes it smaller.
+        let size = 9 + values.iter().fold(0, |sum, cell| {
             sum + match cell {
-                Cell::Text(text) => text.encode_utf16().count() as u64,
+                Cell::Text(text) => text.len() as u64 + 4,
                 _ => 8,
             }
         });
-        let held = self.open.as_ref().map_or(0, |open| open.writer.bytes_written() as u64) + self.pending;
+        // Near the cap, write the pending rows first so the check uses their compressed size.
+        if self.pending > 0 && self.held() + size > self.cap {
+            self.flush()?;
+        }
+        let held = self.held();
         if held > 0 && held + size > self.cap {
             self.seal()?;
         }
@@ -123,6 +135,23 @@ impl Writer {
         self.pending += size;
         self.total += 1;
         Ok(())
+    }
+
+    /// Bytes the open part would have if sealed now: what is written, the pending rows (an upper
+    /// bound, with 1/256 for page headers and incompressible data), and the footer still to come.
+    fn held(&self) -> u64 {
+        let (written, groups, rows) =
+            self.open.as_ref().map_or((0, 0, 0), |open| (open.writer.bytes_written() as u64, open.groups, open.rows));
+        let pending = self.pending + self.pending / 256;
+        if written + pending == 0 {
+            return 0;
+        }
+        let columns = self.table.columns.len() as u64;
+        let all_rows = rows + self.rows.len() as u64;
+        // Pages end at 1 MiB or 20,000 rows, and every row group starts new ones.
+        let pages = (written + pending) / (1 << 20) + all_rows / 20_000 + groups + 1;
+        let footer = 4096 + columns * ((groups + 1) * GROUP_FOOTER_PER_COLUMN + pages * PAGE_INDEX_PER_COLUMN);
+        written + pending + footer
     }
 
     /// Write the pending rows as one row group of the open part.
@@ -156,7 +185,7 @@ impl Writer {
                 .set_key_value_metadata(Some(meta))
                 .build();
             let writer = SerializedFileWriter::new(File::create(&file)?, Arc::new(schema), Arc::new(properties))?;
-            self.open = Some(Open { file, writer, rows: 0 });
+            self.open = Some(Open { file, writer, rows: 0, groups: 0 });
         }
         let open = self.open.as_mut().expect("just opened");
         let mut group = open.writer.next_row_group()?;
@@ -207,6 +236,7 @@ impl Writer {
         }
         group.close()?;
         open.rows += self.rows.len() as u64;
+        open.groups += 1;
         self.rows.clear();
         self.pending = 0;
         Ok(())
@@ -1220,6 +1250,65 @@ mod tests {
         assert_eq!(visited2, vec![(s0_cid, 1), (s1_cid, 1)]);
         assert!(fallback2.get().is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text that is mostly multi-byte and does not compress: counting characters instead of
+    /// UTF-8 bytes put parts 2% over the cap (Bexar's and Denton's source_document parts).
+    #[test]
+    fn parts_stay_within_the_cap_for_multibyte_incompressible_text() {
+        let dir = std::env::temp_dir().join(format!("elephant-tables-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap: u64 = 4 << 20;
+        let columns = ["cid", "name", "content", "url"];
+        let mut writer = Writer {
+            table: Table {
+                name: "source_document".to_string(),
+                columns: columns.iter().map(|name| (name.to_string(), Kind::Text)).collect(),
+                source: "test".to_string(),
+            },
+            dir: dir.clone(),
+            cap,
+            meta: Vec::new(),
+            rows: Vec::new(),
+            pending: 0,
+            open: None,
+            parts: Vec::new(),
+            total: 0,
+        };
+        let mut seed: u64 = 7;
+        let mut text = |chars: usize| -> String {
+            (0..chars)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    char::from_u32(0x400 + ((seed >> 33) % 256) as u32).unwrap()
+                })
+                .collect()
+        };
+        for row in 0..20_000u64 {
+            let content = if row % 3 == 0 { Cell::Null } else { Cell::Text(text(900)) };
+            writer
+                .push(vec![
+                    Cell::Text(format!("bafkrei{}", text(20))),
+                    Cell::Text(format!("page-{row}.html")),
+                    content,
+                    Cell::Text(format!("ipfs://{}/{row}", text(20))),
+                ])
+                .unwrap();
+            if writer.pending >= 512 << 10 {
+                writer.flush().unwrap();
+            }
+        }
+        writer.seal().unwrap();
+        assert!(writer.parts.len() > 2, "the test must fill several parts");
+        assert_eq!(writer.parts.iter().map(|part| part.rows).sum::<u64>(), 20_000);
+        for part in &writer.parts {
+            assert!(part.bytes <= cap, "part of {} bytes is over the {cap}-byte cap", part.bytes);
+        }
+        // Parts other than the last stay close to the cap, not split early.
+        let full = &writer.parts[..writer.parts.len() - 1];
+        assert!(full.iter().all(|part| part.bytes > cap * 9 / 10), "{:?}", full.iter().map(|p| p.bytes).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
