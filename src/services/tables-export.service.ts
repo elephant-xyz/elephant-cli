@@ -229,14 +229,26 @@ async function fileCid(file: string): Promise<CID> {
 }
 
 /**
+ * Footer bytes one column adds per row group: chunk metadata, offset index
+ * and min/max statistics measure about 80 with hyparquet-writer; twice that
+ * leaves room for wider statistics.
+ */
+const COLUMN_FOOTER = 160;
+
+/**
  * Rows of one table, streamed into `part-NNNNN.parquet` files. Pending rows
  * become a row group on `flush()`; a part is sealed when the next row's
  * estimated bytes would push it past the cap, so the split depends only on
- * the rows and the same input always yields the same parts.
+ * the rows and the same input always yields the same parts. The estimate
+ * counts the footer: a table drained in many small row groups adds metadata
+ * for each one, which otherwise lands after the last check and pushes the
+ * part over the cap.
  */
-class TableWriter {
+export class TableWriter {
   private rows: Cell[][] = [];
   private pending = 0;
+  /** Footer bytes of the open part's flushed row groups, plus the one the pending rows will add. */
+  private footer = 0;
   private part?: {
     file: string;
     writer: ReturnType<typeof fileWriter>;
@@ -276,16 +288,26 @@ class TableWriter {
   }
 
   async push(values: Cell[]): Promise<void> {
+    // A string costs its UTF-8 bytes plus a 4-byte length prefix.
     const size = values.reduce<number>(
-      (sum, value) => sum + (typeof value === 'string' ? value.length : 8),
+      (sum, value) =>
+        sum + (typeof value === 'string' ? Buffer.byteLength(value) + 4 : 8),
       8
     );
-    const held = (this.part?.writer.offset ?? 0) + this.pending;
-    if (held > 0 && held + size > this.cap) {
+    const group = this.rows.length === 0 ? this.groupFooter : 0;
+    const held = (this.part?.writer.offset ?? 0) + this.footer + this.pending;
+    if (held > 0 && held + group + size > this.cap) {
       await this.seal();
+    }
+    if (this.rows.length === 0) {
+      this.footer += this.groupFooter;
     }
     this.rows.push(values);
     this.pending += size;
+  }
+
+  private get groupFooter(): number {
+    return 64 + COLUMN_FOOTER * this.table.columns.length;
   }
 
   get held(): number {
@@ -344,6 +366,7 @@ class TableWriter {
       return;
     }
     this.part = undefined;
+    this.footer = 0;
     await part.parquet.finish();
     const cid = await fileCid(part.file);
     const bytes = (await fsPromises.stat(part.file)).size;
