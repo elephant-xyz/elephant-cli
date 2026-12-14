@@ -489,6 +489,54 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
     return pages.get(name);
   };
   const own = (node, step) => node !== null && typeof node === 'object' && Object.prototype.hasOwnProperty.call(node, step);
+  // A selector made only of a leading `#id` (or `html`) and `>` child steps (`name`, `name:nth-of-type(n)`,
+  // `name:nth-child(n)`), as a script builds from an element it already holds, is walked down the tree from
+  // its start instead of searched for: a search tests every element of the page that matches its last step,
+  // which on a page with thousands of table cells costs tens of milliseconds per call. Any other selector
+  // is searched as before. The walk selects exactly the elements the search would, in document order.
+  const STEP = /^(?:#([A-Za-z][A-Za-z0-9_-]*)|([a-z][a-z0-9-]*)(?::nth-(of-type|child)\((\d+)\))?)$/;
+  const isElement = (node) => node && (node.type === 'tag' || node.type === 'script' || node.type === 'style');
+  const ids = (found) => {
+    if (!found.ids) {
+      found.ids = new Map();
+      found.$('[id]').each((_, el) => {
+        const list = found.ids.get(el.attribs.id);
+        if (list) list.push(el);
+        else found.ids.set(el.attribs.id, [el]);
+      });
+    }
+    return found.ids;
+  };
+  const walk = (found, selector) => {
+    const steps = selector.split('>').map((part) => part.trim());
+    if (steps.some((part) => !STEP.test(part))) return null;
+    // A first step other than an id or `html` matches anywhere in the page, not only at its top: search it.
+    if (!steps[0].startsWith('#') && steps[0] !== 'html') return null;
+    let nodes = null;
+    for (const [at, part] of steps.entries()) {
+      const [, id, name, kind, nth] = STEP.exec(part);
+      if (id) {
+        if (at !== 0) return null;
+        nodes = ids(found).get(id) || [];
+        continue;
+      }
+      const roots = nodes === null ? [found.$.root()[0]] : nodes;
+      const next = [];
+      for (const parent of roots) {
+        let index = 0;
+        let typed = 0;
+        for (const child of parent.children || []) {
+          if (!isElement(child)) continue;
+          index += 1;
+          if (child.name !== name) continue;
+          typed += 1;
+          if (!kind || Number(nth) === (kind === 'of-type' ? typed : index)) next.push(child);
+        }
+      }
+      nodes = next;
+    }
+    return found.$(nodes || []);
+  };
   const mapped = [];
   const seen = new Set();
   const map = (capture, selector, target) => {
@@ -506,7 +554,7 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
       if (recording) paths = builtin('units').withinJson(found.json, selector);
     } else if (typeof selector === 'string') {
       if (!found.$) throw new TypeError(`map: capture ${capture} is JSON; select in it with an array of keys`);
-      const selection = found.$(selector);
+      const selection = walk(found, selector) || found.$(selector);
       value = selection.text().trim();
       if (recording) paths = builtin('units').within(selection);
     } else {
