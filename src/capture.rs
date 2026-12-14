@@ -126,6 +126,32 @@ pub fn source_request_from_url(raw_url: &str) -> Result<Value, String> {
     Ok(Value::Object(request))
 }
 
+/// Where staged files go: a directory (`transform`) or an in-memory map of file name to bytes (`package`,
+/// which keeps a data group of tens of thousands of work records off the file system).
+pub trait Store {
+    fn put(&mut self, name: &str, bytes: Vec<u8>) -> std::io::Result<()>;
+    fn get(&self, name: &str) -> Option<Cow<'_, [u8]>>;
+}
+
+impl Store for &Path {
+    fn put(&mut self, name: &str, bytes: Vec<u8>) -> std::io::Result<()> {
+        std::fs::write(self.join(name), bytes)
+    }
+    fn get(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        std::fs::read(self.join(name)).ok().map(Cow::Owned)
+    }
+}
+
+impl Store for BTreeMap<String, Vec<u8>> {
+    fn put(&mut self, name: &str, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.insert(name.to_string(), bytes);
+        Ok(())
+    }
+    fn get(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        self.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice()))
+    }
+}
+
 /// Captures staged as `source_document` JSON entities before running a handler.
 pub struct Staged {
     /// Capture name (`captures[].name`) -> entity stem (without `.json`).
@@ -138,7 +164,7 @@ pub struct Staged {
 /// `read` loads the raw bytes for a capture's relative `path`.
 pub fn stage_manifest<'a>(
     captures: &Value,
-    data: &Path,
+    data: &mut impl Store,
     reserved: &mut HashSet<String>,
     entities: &mut HashSet<String>,
     mut read: impl FnMut(&str) -> Result<Cow<'a, [u8]>, String>,
@@ -157,7 +183,7 @@ pub fn stage_manifest<'a>(
         let bytes = read(path)?;
         let doc = encode_individual(name, declared, path, &bytes)?;
         let stem = entity_stem(name, &mut used);
-        std::fs::write(data.join(format!("{stem}.json")), stringify(&doc))
+        data.put(&format!("{stem}.json"), stringify(&doc).into_bytes())
             .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
         reserved.insert(stem.clone());
         entities.insert(stem.clone());
@@ -167,8 +193,8 @@ pub fn stage_manifest<'a>(
     Ok(Staged { by_name, stems })
 }
 
-fn target_stem(rel_file: &Path, end: &str) -> Option<String> {
-    let bytes = std::fs::read(rel_file).ok()?;
+fn target_stem(data: &impl Store, rel_file: &str, end: &str) -> Option<String> {
+    let bytes = data.get(rel_file)?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let pointer = value[end]["/"].as_str()?;
     pointer.strip_prefix("./").and_then(|name| name.strip_suffix(".json")).map(str::to_string)
@@ -198,7 +224,7 @@ pub fn requires_source(schema: &Value) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn autolink(
     staged: &Staged,
-    data: &Path,
+    data: &mut impl Store,
     data_group_label: &str,
     group_schema: &Value,
     captures: &Value,
@@ -214,14 +240,14 @@ pub fn autolink(
     for (kind, files) in relations.iter() {
         if kind == SOURCE_LINK {
             for file in files {
-                if let Some(stem) = target_stem(&data.join(file), "to") {
+                if let Some(stem) = target_stem(data, file, "to") {
                     linked_docs.insert(stem);
                 }
             }
         }
         if kind.ends_with("_has_source_http_request") {
             for file in files {
-                if let Some(stem) = target_stem(&data.join(file), "to") {
+                if let Some(stem) = target_stem(data, file, "to") {
                     if seen_requests.insert(stem.clone()) {
                         request_stems.push(stem);
                     }
@@ -256,7 +282,7 @@ pub fn autolink(
             }
         };
         let req_stem = unique_rel_stem("source_http_request", &mut used);
-        std::fs::write(data.join(format!("{req_stem}.json")), stringify(&request_doc))
+        data.put(&format!("{req_stem}.json"), stringify(&request_doc).into_bytes())
             .map_err(|error| format!("Failed writing staged {req_stem}.json: {error}"))?;
         written.insert(req_stem.clone());
         entities.insert(req_stem.clone());
@@ -272,7 +298,7 @@ pub fn autolink(
                 "from": { "/": format!("./{req_stem}.json") },
                 "to": { "/": format!("./{doc_stem}.json") },
             });
-            std::fs::write(data.join(&rel_file), stringify(&body))
+            data.put(&rel_file, stringify(&body).into_bytes())
                 .map_err(|error| format!("Failed writing staged relationship {rel_file}: {error}"))?;
             written.insert(rel_stem);
             match relations.iter_mut().find(|(known, _)| known == rel_key) {

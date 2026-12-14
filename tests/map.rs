@@ -180,6 +180,101 @@ fn record_work_is_deterministic() {
     );
 }
 
+/// Points mapped one leaf at a time: a polygon of `POINTS` vertices, as a county's parcel boundary.
+const POINTS: usize = 1500;
+
+/// The entities and relationships both handlers below write themselves.
+const WRITTEN: &str = r#"
+  await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily', zoning: 'R-1' });
+  await writeJson('lot', { ...LOT, lot_area_sqft: 5000 });
+  await writeRelationship({ type: 'property_has_address', name: 'rel_address', from: 'property', to: 'address' });
+  await writeRelationship({ type: 'property_has_lot', name: 'rel_lot', from: 'property', to: 'lot' });
+"#;
+
+/// Thousands of units through `map`: every leaf of the polygon, a unit mapped to a second field, a unit and
+/// field mapped on two entities, and a selection mapped twice.
+fn many_mapped() -> String {
+    format!(
+        r#"{LOT_FIELDS}
+export async function handler({{ input, map, writeJson, writeRelationship }}) {{
+  map('account', ['pts'], {{ entity: 'property', field: 'zoning' }});
+  map('account', ['pts', 0], {{ entity: 'lot', field: 'lot_area_sqft' }});
+  map('account', ['zoning'], {{ entity: 'property', field: 'zoning' }});
+  map('account', ['zoning'], {{ entity: 'lot', class: 'lot', field: 'zoning' }});
+  map('account', ['pts'], {{ entity: 'property', field: 'zoning' }});
+  {WRITTEN}
+}}
+"#
+    )
+}
+
+/// The same records written one `writeJson` and one or two `writeRelationship` calls per record, as
+/// `--record-work` wrote them before it wrote them in one call per chunk.
+fn many_written() -> String {
+    format!(
+        r#"{LOT_FIELDS}
+export async function handler({{ input, writeJson, writeRelationship }}) {{
+  {WRITTEN}
+  const mapped = [];
+  const seen = new Set();
+  const add = (from, field, entity, kind) => {{
+    const key = ['account', from, field, entity].join('\u0000');
+    if (seen.has(key)) return;
+    seen.add(key);
+    mapped.push({{ capture: 'account', from, field, entity, kind }});
+  }};
+  for (let i = 0; i < {POINTS}; i++) for (let j = 0; j < 2; j++) add(`$.pts[${{i}}][${{j}}]`, 'zoning', 'property', 'property');
+  for (let j = 0; j < 2; j++) add(`$.pts[0][${{j}}]`, 'lot_area_sqft', 'lot', 'lot');
+  add('$.zoning', 'zoning', 'property', 'property');
+  add('$.zoning', 'zoning', 'lot', 'lot');
+  const documents = input.capture_documents || {{}};
+  const works = new Map();
+  for (const [at, one] of mapped.entries()) {{
+    const key = [one.capture, one.from, one.field].join('\u0000');
+    if (!works.has(key)) {{
+      const work = `work_mapped_${{works.size + 1}}`;
+      works.set(key, work);
+      await writeJson(work, {{ stage: 'mapped', from: one.from, to: one.field }});
+      await writeRelationship({{ type: 'work_has_source_document', name: `${{work}}_has_source_document`, from: work, to: documents[one.capture] }});
+    }}
+    await writeRelationship({{ type: `${{one.kind}}_has_work`, name: `${{one.kind}}_has_work_mapped_${{at + 1}}`, from: one.entity, to: works.get(key) }});
+  }}
+}}
+"#
+    )
+}
+
+const LOT_FIELDS: &str =
+    "const LOT = Object.fromEntries(['lot_type', 'lot_length_feet', 'lot_width_feet', 'landscaping_features', \
+    'view', 'fencing_type', 'fence_height', 'fence_length', 'driveway_material', 'driveway_condition', \
+    'lot_condition_issues'].map((key) => [key, null]));";
+
+#[test]
+fn record_work_of_thousands_of_units_writes_what_one_call_per_record_wrote() {
+    let scratch = prepared();
+    let points: Vec<Value> = (0..POINTS).map(|at| json!([at as f64 * 1.5, at as f64 * 2.25])).collect();
+    let account = json!({ "zoning": "R-1", "pts": points });
+    std::fs::write(scratch.path("prepared/captures/account.json"), account.to_string()).unwrap();
+    std::fs::write(scratch.path("many-mapped.js"), many_mapped()).unwrap();
+    std::fs::write(scratch.path("many-written.js"), many_written()).unwrap();
+
+    let mapped = package(&scratch, "many-mapped.js", "out-mapped", &["--embed-captures", "--record-work"]);
+    assert_eq!(mapped.code, 0, "stdout: {}\nstderr: {}", mapped.stdout, mapped.stderr);
+    let written = package(&scratch, "many-written.js", "out-written", &["--embed-captures"]);
+    assert_eq!(written.code, 0, "stdout: {}\nstderr: {}", written.stdout, written.stderr);
+
+    assert_eq!(mapped.json(), written.json());
+    for file in ["property.car", "hashed.zip", "hash-results.csv"] {
+        let (one, other) = (scratch.path(&format!("out-mapped/{file}")), scratch.path(&format!("out-written/{file}")));
+        assert!(std::fs::read(one).unwrap() == std::fs::read(other).unwrap(), "{file} differs");
+    }
+    // one work per unit and field: every leaf, the two leaves mapped to a second field, and the zoning
+    let blocks = entries(&scratch.path("out-mapped/hashed.zip"));
+    let works: usize = blocks.values().map(|bytes| String::from_utf8_lossy(bytes).matches(r#""stage":"mapped""#).count()).sum();
+    assert_eq!(works, 2 * POINTS + 3);
+}
+
 #[test]
 fn record_work_needs_embed_captures() {
     let scratch = prepared();

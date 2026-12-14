@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 pub struct Finding {
     pub path: String,
@@ -27,6 +27,55 @@ pub struct Finding {
 struct Linked {
     schema: Value,
     allowed: Vec<String>,
+    /// The links (paths as in `allowed`) with only `ANCESTOR` keywords on every schema node above them.
+    exact: Vec<String>,
+}
+
+/// How `Lexicon::resolve` writes a CID link.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Links {
+    /// As the schema it links to.
+    Plain,
+    /// As `anyOf: [{const: REPEAT}, <the schema it links to>]`: what `Group::validate` checks a data group
+    /// against when it has left out, as `REPEAT`, every pointer it already resolved at the same path.
+    Repeats,
+}
+
+/// What stands in for a pointer resolved a second time at the same path (see `Group::validate`): no file
+/// or block holds it.
+static REPEAT: LazyLock<String> = LazyLock::new(|| {
+    use std::hash::{BuildHasher, Hasher};
+    let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("\u{0}elephant-cli: resolved before ({nonce:016x})")
+});
+
+/// The keywords a schema node above a link may use for the data at the link to be checked once per pointer
+/// (see `Group::validate`): each says where a value sits (`properties`, an `items` object) or checks the
+/// shape of the value it is on, never compares two values or picks a subschema by what another value holds.
+const ANCESTOR: [&str; 14] = [
+    "$schema",
+    "$comment",
+    "title",
+    "description",
+    "deprecated",
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+];
+
+/// Whether a schema node uses only `ANCESTOR` keywords.
+fn ancestor(fields: &Map<String, Value>) -> bool {
+    fields.iter().all(|(key, value)| match key.as_str() {
+        "additionalProperties" => value.is_boolean(),
+        "items" => value.is_object(),
+        key => ANCESTOR.contains(&key),
+    })
 }
 
 /// A data group schema, ready to validate data against.
@@ -40,11 +89,21 @@ pub enum Group {
         schema: Value,
         allowed: HashSet<String>,
         validator: Box<Validator>,
+        /// What checks a pointer once where it repeats, when some link allows it.
+        repeats: Option<Box<Repeats>>,
     },
 }
 
+/// The links whose data `Group::validate` checks once per pointer, and the schema (links written as
+/// `Links::Repeats`) and validator it checks with, built the first time a data group repeats a pointer.
+pub struct Repeats {
+    once: HashSet<String>,
+    schema: Value,
+    validator: OnceLock<Option<Box<Validator>>>,
+}
+
 pub struct Lexicon {
-    linked: HashMap<String, Arc<Linked>>,
+    linked: HashMap<(String, Links), Arc<Linked>>,
     groups: HashMap<String, Arc<Group>>,
 }
 
@@ -292,6 +351,15 @@ fn property<'a>(schema: &'a Value, key: &str) -> Option<&'a Value> {
 /// place, or why it cannot be had.
 pub type Source<'s, 'a> = &'s dyn Fn(&str) -> Result<Cow<'a, Value>, String>;
 
+/// The pointers already resolved, by pointer and path, when they are to be resolved once (see `Group::validate`).
+struct Seen<'r> {
+    /// The links where a pointer is resolved once.
+    once: &'r HashSet<String>,
+    resolved: HashSet<(String, String)>,
+    /// Whether a pointer was left out as `REPEAT`.
+    repeated: bool,
+}
+
 /// Replace the pointers the schema allows by the values they name.
 fn pointers<'a>(
     data: &Value,
@@ -300,6 +368,19 @@ fn pointers<'a>(
     path: &str,
     source: Source<'_, 'a>,
     resolved: bool,
+) -> Result<Value, String> {
+    walk(data, schema, allowed, path, source, resolved, &mut None)
+}
+
+/// `pointers`, leaving out as `REPEAT`, with `seen`, a pointer at a link already resolved at the same path.
+fn walk<'a>(
+    data: &Value,
+    schema: Option<&Value>,
+    allowed: &HashSet<String>,
+    path: &str,
+    source: Source<'_, 'a>,
+    resolved: bool,
+    seen: &mut Option<Seen<'_>>,
 ) -> Result<Value, String> {
     // Check the wire representation before replacing a link with its target.
     // A nullable singleton may be null, but an array element may never be null.
@@ -331,7 +412,13 @@ fn pointers<'a>(
                 if pointer.is_empty() {
                     return Err("Failed to resolve pointer - empty string is not a valid CID or file path".to_string());
                 }
-                let resolved = source(pointer).and_then(|value| pointers(&value, schema, allowed, path, source, true));
+                if let Some(seen) = seen.as_mut().filter(|seen| seen.once.contains(path)) {
+                    if !seen.resolved.insert((pointer.clone(), path.to_string())) {
+                        seen.repeated = true;
+                        return Ok(Value::String(REPEAT.clone()));
+                    }
+                }
+                let resolved = source(pointer).and_then(|value| walk(&value, schema, allowed, path, source, true, seen));
                 if Cid::try_from(pointer.as_str()).is_err() {
                     return resolved;
                 }
@@ -347,7 +434,7 @@ fn pointers<'a>(
                 let named = schema
                     .and_then(|schema| property(schema, key))
                     .or_else(|| options(schema).find_map(|option| property(option, key)));
-                resolved.insert(key.clone(), pointers(value, named, allowed, &next, source, false)?);
+                resolved.insert(key.clone(), walk(value, named, allowed, &next, source, false, seen)?);
             }
             Ok(Value::Object(resolved))
         }
@@ -356,7 +443,7 @@ fn pointers<'a>(
             let next = format!("{path}[]");
             items
                 .iter()
-                .map(|value| pointers(value, item, allowed, &next, source, false))
+                .map(|value| walk(value, item, allowed, &next, source, false, seen))
                 .collect::<Result<_, _>>()
                 .map(Value::Array)
         }
@@ -369,22 +456,40 @@ impl Lexicon {
         Lexicon { linked: HashMap::new(), groups: HashMap::new() }
     }
 
-    /// Replace every schema link below `schema`, noting the paths that hold one.
-    fn resolve(&mut self, schema: &Value, allowed: &mut Vec<String>, path: &str, schemas: &mut Schemas) -> Result<Value, String> {
+    /// Replace every schema link below `schema`, noting the paths that hold one, and in `exact` those with
+    /// only `ANCESTOR` keywords above them (`clean`: so far, on the nodes above `schema`).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &mut self,
+        schema: &Value,
+        allowed: &mut Vec<String>,
+        path: &str,
+        schemas: &mut Schemas,
+        links: Links,
+        clean: bool,
+        exact: &mut Vec<String>,
+    ) -> Result<Value, String> {
         match schema {
             Value::Object(fields) => {
                 if let Some(cid) = cid_link(fields) {
                     allowed.push(path.to_string());
-                    let linked = self.link(cid, schemas).map_err(|error| format!("Failed to resolve schema CID: {error}"))?;
+                    let linked =
+                        self.link(cid, schemas, links).map_err(|error| format!("Failed to resolve schema CID: {error}"))?;
                     allowed.extend(linked.allowed.iter().map(|inner| join(path, inner)));
+                    if clean {
+                        exact.push(path.to_string());
+                        exact.extend(linked.exact.iter().map(|inner| join(path, inner)));
+                    }
                     let nullable =
                         fields["type"].as_array().is_some_and(|kinds| kinds.len() > 1 && kinds.iter().any(|kind| kind == "null"));
-                    return Ok(if nullable {
-                        json!({ "anyOf": [{ "type": "null" }, linked.schema] })
-                    } else {
-                        linked.schema.clone()
+                    let written =
+                        if nullable { json!({ "anyOf": [{ "type": "null" }, linked.schema] }) } else { linked.schema.clone() };
+                    return Ok(match links {
+                        Links::Plain => written,
+                        Links::Repeats => json!({ "anyOf": [{ "const": *REPEAT }, written] }),
                     });
                 }
+                let clean = clean && ancestor(fields);
                 let mut resolved = Map::with_capacity(fields.len());
                 for (key, value) in fields {
                     let next = match (key.as_str(), value) {
@@ -392,12 +497,13 @@ impl Lexicon {
                             let mut properties = Map::with_capacity(named.len());
                             for (name, property) in named {
                                 let inner = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-                                properties.insert(name.clone(), self.resolve(property, allowed, &inner, schemas)?);
+                                properties
+                                    .insert(name.clone(), self.resolve(property, allowed, &inner, schemas, links, clean, exact)?);
                             }
                             Value::Object(properties)
                         }
-                        ("items", _) => self.resolve(value, allowed, &format!("{path}[]"), schemas)?,
-                        _ => self.resolve(value, allowed, path, schemas)?,
+                        ("items", _) => self.resolve(value, allowed, &format!("{path}[]"), schemas, links, clean, exact)?,
+                        _ => self.resolve(value, allowed, path, schemas, links, clean, exact)?,
                     };
                     resolved.insert(key.clone(), next);
                 }
@@ -408,22 +514,26 @@ impl Lexicon {
             }
             Value::Array(items) => {
                 let inner = format!("{path}[]");
-                items.iter().map(|item| self.resolve(item, allowed, &inner, schemas)).collect::<Result<_, _>>().map(Value::Array)
+                items
+                    .iter()
+                    .map(|item| self.resolve(item, allowed, &inner, schemas, links, clean, exact))
+                    .collect::<Result<_, _>>()
+                    .map(Value::Array)
             }
             other => Ok(other.clone()),
         }
     }
 
     /// A linked schema, resolved once per CID.
-    fn link(&mut self, cid: &str, schemas: &mut Schemas) -> Result<Arc<Linked>, String> {
-        if let Some(known) = self.linked.get(cid) {
+    fn link(&mut self, cid: &str, schemas: &mut Schemas, links: Links) -> Result<Arc<Linked>, String> {
+        if let Some(known) = self.linked.get(&(cid.to_string(), links)) {
             return Ok(known.clone());
         }
         let raw = schemas.get(cid).map_err(|error| format!("Failed to load schema from CID {cid}: {error}"))?;
-        let mut allowed = Vec::new();
-        let schema = self.resolve(&raw, &mut allowed, "", schemas)?;
-        let linked = Arc::new(Linked { schema, allowed });
-        self.linked.insert(cid.to_string(), linked.clone());
+        let (mut allowed, mut exact) = (Vec::new(), Vec::new());
+        let schema = self.resolve(&raw, &mut allowed, "", schemas, links, true, &mut exact)?;
+        let linked = Arc::new(Linked { schema, allowed, exact });
+        self.linked.insert((cid.to_string(), links), linked.clone());
         Ok(linked)
     }
 
@@ -443,24 +553,27 @@ impl Lexicon {
                             && properties.get("relationships").as_ref().is_some_and(truthy)
                     });
                 let mut allowed = Vec::new();
-                match self.resolve(&raw, &mut allowed, "", schemas) {
+                match self.resolve(&raw, &mut allowed, "", schemas, Links::Plain, true, &mut Vec::new()) {
                     _ if !shaped => Group::Invalid,
                     Err(error) => Group::Broken(error),
                     Ok(schema) => {
-                        let built = jsonschema::options()
-                            .with_draft(Draft::Draft7)
-                            .should_validate_formats(true)
-                            .with_format("cid", |value: &str| Cid::try_from(value).is_ok())
-                            .with_format("ipfs_uri", ipfs_uri)
-                            .with_format("rate_percent", |value: &str| RATE.is_match(value.as_bytes()))
-                            .with_format("uri", |value: &str| URI.is_match(value.as_bytes()))
-                            .with_keyword("x-currency", currency_keyword)
-                            .build(&schema);
-                        match built {
+                        // The same schema with its links written as `Links::Repeats`, for the links where that is exact.
+                        let mut exact = Vec::new();
+                        let repeats = self
+                            .resolve(&raw, &mut Vec::new(), "", schemas, Links::Repeats, true, &mut exact)
+                            .ok()
+                            .filter(|_| !exact.is_empty())
+                            .map(|schema| {
+                                Box::new(Repeats { once: exact.into_iter().collect(), schema, validator: OnceLock::new() })
+                            });
+                        match compile(&schema) {
                             Err(error) => Group::Broken(error.to_string()),
-                            Ok(validator) => {
-                                Group::Ready { schema, allowed: allowed.into_iter().collect(), validator: Box::new(validator) }
-                            }
+                            Ok(validator) => Group::Ready {
+                                schema,
+                                allowed: allowed.into_iter().collect(),
+                                validator: Box::new(validator),
+                                repeats,
+                            },
                         }
                     }
                 }
@@ -469,6 +582,19 @@ impl Lexicon {
         self.groups.insert(cid.to_string(), group.clone());
         group
     }
+}
+
+/// A data group schema's validator.
+fn compile(schema: &Value) -> Result<Validator, ValidationError<'_>> {
+    jsonschema::options()
+        .with_draft(Draft::Draft7)
+        .should_validate_formats(true)
+        .with_format("cid", |value: &str| Cid::try_from(value).is_ok())
+        .with_format("ipfs_uri", ipfs_uri)
+        .with_format("rate_percent", |value: &str| RATE.is_match(value.as_bytes()))
+        .with_format("uri", |value: &str| URI.is_match(value.as_bytes()))
+        .with_keyword("x-currency", currency_keyword)
+        .build(schema)
 }
 
 impl Group {
@@ -480,8 +606,31 @@ impl Group {
         match self {
             Group::Missing(_) | Group::Invalid => None,
             Group::Broken(error) => Some(vec![thrown(error)]),
-            Group::Ready { schema, allowed, validator } => {
-                let resolved = match pointers(data, Some(schema), allowed, "", source, false) {
+            Group::Ready { schema, allowed, validator, repeats } => {
+                // Many relationships may link the same entity (every work record mapped from one capture links
+                // its source_document, every one mapped on an entity links that entity): resolved at each, the
+                // data would hold it once per relationship. At a link with only `ANCESTOR` keywords above it, a
+                // pointer is resolved the first time and left out as `REPEAT` after, and the data is checked
+                // against the schema that takes `REPEAT` at those links. That data is valid exactly when the
+                // full data is: a left-out value is the one resolved, and checked by the same schema, at the same
+                // path before, and nothing above it compares values or picks a schema by another value. Data
+                // that is not valid is checked again in full, for the findings exactly as before.
+                let mut seen =
+                    repeats.as_ref().map(|repeats| Seen { once: &repeats.once, resolved: HashSet::new(), repeated: false });
+                let once = walk(data, Some(schema), allowed, "", source, false, &mut seen);
+                let repeated = seen.is_some_and(|seen| seen.repeated);
+                let resolved = match (once, repeats) {
+                    (Ok(once), Some(repeats)) if repeated => {
+                        let fast = repeats.validator.get_or_init(|| compile(&repeats.schema).ok().map(Box::new));
+                        if fast.as_ref().is_some_and(|fast| fast.is_valid(&once)) {
+                            return Some(Vec::new());
+                        }
+                        pointers(data, Some(schema), allowed, "", source, false)
+                    }
+                    (Ok(once), _) => Ok(once),
+                    (Err(_), _) => pointers(data, Some(schema), allowed, "", source, false),
+                };
+                let resolved = match resolved {
                     Err(error) => return Some(vec![thrown(&error)]),
                     Ok(resolved) => resolved,
                 };
@@ -549,6 +698,7 @@ pub fn filter(entries: Vec<Row>) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cids;
 
     fn row(path: &str, message: &str) -> Row {
         Row { file: "b".to_string(), path: path.to_string(), message: message.to_string(), ..Row::default() }
@@ -599,5 +749,106 @@ mod tests {
         let gone = |pointer: &str| Err(format!("block {pointer} is not in the car"));
         let missing = pointers(&data, None, &allowed, "", &gone, false).unwrap_err();
         assert_eq!(missing, format!("Failed to resolve CID pointer: block {cid} is not in the car"));
+    }
+
+    /// A data group of relationships `r` (`a` to `b`), with its schemas in a scratch cache; `conditional`
+    /// adds a rule on `to` that depends on `from`, as `property_to_address` has.
+    fn repeated(conditional: bool) -> (Arc<Group>, std::path::PathBuf) {
+        let cid = |n: u8| cids::of_json(&json!({ "n": n }), &n.to_string()).to_string();
+        let (group, relation, from, to) = (cid(1), cid(2), cid(3), cid(4));
+        let dir = std::env::temp_dir().join(format!("elephant-cli-repeats-{}-{conditional}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut link = json!({
+            "type": "object",
+            "properties": { "from": { "cid": from, "type": "string" }, "to": { "cid": to, "type": "string" } },
+            "required": ["from", "to"],
+        });
+        if conditional {
+            link["allOf"] = json!([{
+                "if": { "properties": { "from": { "properties": { "kind": { "const": "x" } }, "required": ["kind"] } } },
+                "then": { "properties": { "to": { "required": ["needed"] } } },
+            }]);
+        }
+        let schemas = [
+            (
+                &group,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "relationships": {
+                            "type": "object",
+                            "properties": { "r": { "type": "array", "items": { "cid": relation, "type": "string" } } },
+                        },
+                    },
+                    "required": ["label", "relationships"],
+                }),
+            ),
+            (&relation, link),
+            (&from, json!({ "type": "object", "properties": { "kind": { "type": "string" } } })),
+            (&to, json!({ "type": "object", "properties": { "needed": { "type": "string" } } })),
+        ];
+        for (cid, schema) in schemas {
+            std::fs::write(dir.join(format!("{cid}.json")), schema.to_string()).unwrap();
+        }
+        let mut cache = Schemas::new(Some(dir.clone()), true);
+        (Lexicon::new().group(&group, &mut cache), dir)
+    }
+
+    /// Findings as path and message.
+    type Found = Vec<(String, String)>;
+
+    /// What `Group::validate` found before it resolved a repeated pointer once: everything resolved and checked.
+    fn in_full(group: &Group, data: &Value, source: Source<'_, '_>) -> Found {
+        let Group::Ready { schema, allowed, validator, .. } = group else { panic!("not ready") };
+        let resolved = pointers(data, Some(schema), allowed, "", source, false).unwrap();
+        let (mut findings, mut seen) = (Vec::new(), HashSet::new());
+        validator.iter_errors(&resolved).for_each(|error| collect(&error, schema, &resolved, &mut seen, &mut findings));
+        findings.into_iter().map(|found| (found.path, found.message)).collect()
+    }
+
+    /// Two relationships, from `a1` and `a2`, to the same `b`.
+    fn checked(group: &Group, a2: Value, b: Value) -> (Found, Found) {
+        let files: HashMap<&str, Value> = [
+            ("./r1.json", json!({ "from": { "/": "./a1.json" }, "to": { "/": "./b.json" } })),
+            ("./r2.json", json!({ "from": { "/": "./a2.json" }, "to": { "/": "./b.json" } })),
+            ("./a1.json", json!({ "kind": "y" })),
+            ("./a2.json", a2),
+            ("./b.json", b),
+        ]
+        .into();
+        let source = |pointer: &str| files.get(pointer).map(Cow::Borrowed).ok_or_else(|| format!("no {pointer}"));
+        let data = json!({ "label": "G", "relationships": { "r": [{ "/": "./r1.json" }, { "/": "./r2.json" }] } });
+        let found = group.validate(&data, &source).unwrap().into_iter().map(|found| (found.path, found.message)).collect();
+        (found, in_full(group, &data, &source))
+    }
+
+    #[test]
+    fn a_pointer_repeated_at_a_link_is_checked_once_with_the_findings_it_had() {
+        let (group, dir) = repeated(false);
+        assert!(matches!(&*group, Group::Ready { repeats: Some(repeats), .. } if repeats.once.contains("relationships.r[].to")));
+        // valid: the second `b` is left out, and nothing is found
+        let (found, full) = checked(&group, json!({ "kind": "x" }), json!({ "needed": "yes" }));
+        assert_eq!((found.as_slice(), full.as_slice()), (&[][..], &[][..]));
+        // invalid where it repeats: found in full, at both relationships, as before
+        let (found, full) = checked(&group, json!({ "kind": "x" }), json!({ "needed": 5 }));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found, full);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_under_a_rule_that_reads_another_value_is_resolved_every_time() {
+        // `b` lacks `needed`, which only the relationship from a `kind: x` needs: left out there, it would pass
+        let (group, dir) = repeated(true);
+        let (found, full) = checked(&group, json!({ "kind": "x" }), json!({}));
+        assert!(!found.is_empty());
+        assert_eq!(found, full);
+        let (found, full) = checked(&group, json!({ "kind": "y" }), json!({}));
+        assert_eq!((found.as_slice(), full.as_slice()), (&[][..], &[][..]));
+        assert!(
+            matches!(&*group, Group::Ready { repeats, .. } if repeats.as_ref().is_none_or(|repeats| !repeats.once.contains("relationships.r[].to")))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

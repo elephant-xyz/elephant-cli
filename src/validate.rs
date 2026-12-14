@@ -137,6 +137,12 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
     }
 
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
+        // A file of the property is already parsed: a target many relationships link to is not read again for each.
+        let parsed_file =
+            Cid::try_from(pointer).is_err().then(|| parsed.get(pointer.strip_prefix("./").unwrap_or(pointer))).flatten();
+        if let Some(value) = parsed_file {
+            return Ok(Cow::Borrowed(value));
+        }
         let bytes = match Cid::try_from(pointer) {
             Ok(_) => shared.lock().expect("shared state").schemas.fetch(pointer)?,
             Err(_) if pointer.starts_with("./") => property
