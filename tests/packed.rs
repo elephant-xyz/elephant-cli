@@ -236,6 +236,10 @@ fn corrupted() -> Vec<(Value, String, String)> {
     dangling["entities"].as_object_mut().unwrap().remove(address);
     cases.push((dangling, "/relationships/property_has_address/to".to_string(), format!("to {tax} is not a key of entities")));
 
+    let mut mixed = packed.clone();
+    mixed["relationships"]["property_has_address"]["to"] = json!({"/":address});
+    cases.push((mixed, "/relationships/property_has_address/to".to_string(), "to must be a string key of entities".to_string()));
+
     let mut spare = packed.clone();
     spare["entities"][tax] =
         json!({ "property_assessed_value_amount": 250000.5, "request_identifier": "10203040", "tax_year": 2023 });

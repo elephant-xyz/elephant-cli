@@ -1,9 +1,8 @@
 //! The lexicon check: a port of elephant-cli's `JsonValidatorService` for the
 //! county CAR path, on top of the `jsonschema` crate.
 //!
-//! A schema node `{"type": "string", "cid": X}` is replaced by the schema X;
-//! where that happens the data may hold a `{"/": cid}` pointer, which is
-//! replaced by the block it names before the data is validated.
+//! A schema reference with `cid` names a target schema. Check relationship
+//! links in the input, then resolve them and validate the linked objects.
 
 use crate::report::Row;
 use crate::schemas::Schemas;
@@ -107,8 +106,9 @@ fn truthy(value: &&Value) -> bool {
 fn cid_link(fields: &Map<String, Value>) -> Option<&str> {
     let cid = fields.get("cid")?.as_str().filter(|cid| !cid.is_empty())?;
     let kind = fields.get("type")?;
-    let string = kind == "string" || kind.as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "string"));
-    string.then_some(cid)
+    // New catalogs describe the IPLD object. Older catalogs used a string placeholder.
+    let reference = |kind: &Value| kind == "string" || kind == "object";
+    (reference(kind) || kind.as_array().is_some_and(|kinds| kinds.iter().any(reference))).then_some(cid)
 }
 
 /// Paths grow as `a.b` for a property and `a[]` for items; re-root one recorded from ''.
@@ -299,7 +299,21 @@ fn pointers<'a>(
     allowed: &HashSet<String>,
     path: &str,
     source: Source<'_, 'a>,
+    resolved: bool,
 ) -> Result<Value, String> {
+    // Check the wire representation before replacing a link with its target.
+    // A nullable singleton may be null, but an array element may never be null.
+    if allowed.contains(path) && path.starts_with("relationships.") {
+        if resolved {
+            if !data.is_object() || crate::canonical::link(data).is_some() {
+                return Err(format!("{path} must resolve to an object"));
+            }
+        } else if data.is_null() && options(schema).any(|option| option["type"] == "null") {
+            return Ok(Value::Null);
+        } else if crate::canonical::link(data).is_none() {
+            return Err(format!("{path} must be an IPLD link"));
+        }
+    }
     match data {
         Value::Object(fields) => {
             if let (1, Some(Value::String(pointer))) = (fields.len(), fields.get("/")) {
@@ -317,7 +331,7 @@ fn pointers<'a>(
                 if pointer.is_empty() {
                     return Err("Failed to resolve pointer - empty string is not a valid CID or file path".to_string());
                 }
-                let resolved = source(pointer).and_then(|value| pointers(&value, schema, allowed, path, source));
+                let resolved = source(pointer).and_then(|value| pointers(&value, schema, allowed, path, source, true));
                 if Cid::try_from(pointer.as_str()).is_err() {
                     return resolved;
                 }
@@ -325,22 +339,26 @@ fn pointers<'a>(
             }
             let mut resolved = Map::with_capacity(fields.len());
             for (key, value) in fields {
-                if !value.is_object() && !value.is_array() {
+                let next = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                if !value.is_object() && !value.is_array() && !allowed.contains(&next) {
                     resolved.insert(key.clone(), value.clone());
                     continue;
                 }
                 let named = schema
                     .and_then(|schema| property(schema, key))
                     .or_else(|| options(schema).find_map(|option| property(option, key)));
-                let next = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
-                resolved.insert(key.clone(), pointers(value, named, allowed, &next, source)?);
+                resolved.insert(key.clone(), pointers(value, named, allowed, &next, source, false)?);
             }
             Ok(Value::Object(resolved))
         }
         Value::Array(items) => {
             let item = schema.and_then(|schema| schema.get("items")).filter(truthy);
             let next = format!("{path}[]");
-            items.iter().map(|value| pointers(value, item, allowed, &next, source)).collect::<Result<_, _>>().map(Value::Array)
+            items
+                .iter()
+                .map(|value| pointers(value, item, allowed, &next, source, false))
+                .collect::<Result<_, _>>()
+                .map(Value::Array)
         }
         other => Ok(other.clone()),
     }
@@ -463,7 +481,7 @@ impl Group {
             Group::Missing(_) | Group::Invalid => None,
             Group::Broken(error) => Some(vec![thrown(error)]),
             Group::Ready { schema, allowed, validator } => {
-                let resolved = match pointers(data, Some(schema), allowed, "", source) {
+                let resolved = match pointers(data, Some(schema), allowed, "", source, false) {
                     Err(error) => return Some(vec![thrown(&error)]),
                     Ok(resolved) => resolved,
                 };
@@ -475,25 +493,33 @@ impl Group {
     }
 }
 
-/// elephant-cli's `filterErrorRows`: drop bare type and anyOf/oneOf rows,
-/// fold address rows of a failed address into one, then dedupe by message and
-/// last path segment.
+/// As in v1, suppress the nullable branch of an anyOf when its other branch gives the actual error,
+/// fold address rows of a failed address into one, then dedupe within each group by
+/// message and last path segment.
 pub fn filter(entries: Vec<Row>) -> Vec<Row> {
     let mismatch = |message: &str| matches!(message, "must match a schema in anyOf" | "must match exactly one schema in oneOf");
     let address = |row: &Row| row.path.contains("property_has_address") && row.path.contains("/to");
     let mut failed = HashSet::new();
     let mut rows = Vec::new();
+    let unions: HashSet<_> =
+        entries.iter().filter(|row| mismatch(&row.message)).map(|row| (row.file.clone(), row.path.clone())).collect();
+    let mut fallback = Vec::new();
     for row in entries {
-        if matches!(row.message.as_str(), "must be null" | "must be object" | "must be array") {
+        if row.message == "must be null" && unions.contains(&(row.file.clone(), row.path.clone())) {
             continue;
         }
         if address(&row) && mismatch(&row.message) {
             failed.insert(row.file.clone());
         }
-        if !mismatch(&row.message) {
+        if mismatch(&row.message) {
+            fallback.push(row);
+        } else {
             rows.push(row);
         }
     }
+    // Keep a generic mismatch if the group has no more specific finding.
+    let mut reported: HashSet<_> = rows.iter().map(|row| row.file.clone()).collect();
+    rows.extend(fallback.into_iter().filter(|row| reported.insert(row.file.clone())));
     let mut folded: Vec<Row> = Vec::new();
     let mut kept = Vec::new();
     for row in rows {
@@ -515,7 +541,7 @@ pub fn filter(entries: Vec<Row>) -> Vec<Row> {
         .chain(folded)
         .filter(|row| {
             let last = row.path.split('/').rfind(|part| !part.is_empty()).unwrap_or("root");
-            seen.insert(format!("{}::{last}", row.message))
+            seen.insert((row.file.clone(), row.message.clone(), last.to_string()))
         })
         .collect()
 }
@@ -529,11 +555,12 @@ mod tests {
     }
 
     #[test]
-    fn folds_a_failed_address_into_one_row_and_drops_bare_type_rows() {
+    fn folds_a_failed_address_into_one_row_and_keeps_unrelated_type_errors() {
         let kept = filter(vec![
             row("/relationships/property_has_address/to", "must match exactly one schema in oneOf"),
             row("/relationships/property_has_address/to", "missing required property 'city'"),
             row("/relationships/property_has_address/to/zip", "must be null"),
+            row("/units", "must be array"),
             row("/label", "must be one of: a, b"),
             row("/other/label", "must be one of: a, b"),
         ]);
@@ -541,6 +568,7 @@ mod tests {
         assert_eq!(
             found,
             [
+                ("/units", "must be array"),
                 ("/label", "must be one of: a, b"),
                 (
                     "/relationships/property_has_address",
@@ -551,15 +579,25 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_finding_for_each_group_with_the_same_invalid_source() {
+        let error = |file: &str| Row {
+            file: file.to_string(),
+            ..row("/relationships", "missing required property 'source_http_request_has_source_document'")
+        };
+        let kept = filter(vec![error("seed.json"), error("county.json"), error("county.json")]);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
     fn replaces_a_pointer_only_where_the_schema_links() {
         let allowed: HashSet<String> = ["a".to_string()].into();
         let source = |_: &str| Ok(Cow::Owned(json!({ "x": 1 })));
         let cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
         let data = json!({ "a": { "/": cid }, "b": { "/": cid } });
-        let resolved = pointers(&data, None, &allowed, "", &source).unwrap();
+        let resolved = pointers(&data, None, &allowed, "", &source, false).unwrap();
         assert_eq!(resolved, json!({ "a": { "x": 1 }, "b": { "/": cid } }));
         let gone = |pointer: &str| Err(format!("block {pointer} is not in the car"));
-        let missing = pointers(&data, None, &allowed, "", &gone).unwrap_err();
+        let missing = pointers(&data, None, &allowed, "", &gone, false).unwrap_err();
         assert_eq!(missing, format!("Failed to resolve CID pointer: block {cid} is not in the car"));
     }
 }

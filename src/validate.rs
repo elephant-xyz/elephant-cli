@@ -139,10 +139,11 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         let bytes = match Cid::try_from(pointer) {
             Ok(_) => shared.lock().expect("shared state").schemas.fetch(pointer)?,
-            Err(_) => property
+            Err(_) if pointer.starts_with("./") => property
                 .read(pointer)
                 .ok_or_else(|| format!("Failed to resolve pointer - not a valid CID or accessible file path: {pointer}"))?
                 .into_owned(),
+            Err(_) => return Err(format!("Invalid IPLD link: {pointer}")),
         };
         Ok(Cow::Owned(
             serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
