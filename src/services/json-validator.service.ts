@@ -311,7 +311,7 @@ export class JsonValidatorService {
 
   /**
    * Resolve CID references in schemas and track which paths allow CID pointers
-   * Replaces { type: 'string', cid: '...' } with the actual schema from IPFS
+   * Replaces a link placeholder with the target schema from IPFS
    */
   private async resolveCIDSchemasAndTrackPaths(
     schema: any,
@@ -403,7 +403,7 @@ export class JsonValidatorService {
 
   /**
    * Resolve CID references in schemas
-   * Replaces { type: 'string', cid: '...' } with the actual schema from IPFS
+   * Replaces a link placeholder with the target schema from IPFS
    */
   private async resolveCIDSchemas(schema: any): Promise<any> {
     if (!schema || typeof schema !== 'object') {
@@ -473,18 +473,43 @@ export class JsonValidatorService {
     schema?: any,
     cidAllowedMap?: Map<string, boolean>,
     currentPath: string = '',
-    blockSource?: (cid: string) => Promise<Uint8Array>
+    blockSource?: (cid: string) => Promise<Uint8Array>,
+    resolvedLink = false
   ): Promise<any> {
-    if (!data || typeof data !== 'object' || data === null) {
+    const pointer =
+      data !== null &&
+      typeof data === 'object' &&
+      Object.hasOwn(data, '/') &&
+      typeof data['/'] === 'string' &&
+      Object.keys(data).length === 1;
+    // A relationship and its endpoints must be links before resolution, then objects.
+    const reference =
+      currentPath.startsWith('relationships.') &&
+      cidAllowedMap?.has(currentPath);
+    if (reference) {
+      if (resolvedLink) {
+        if (
+          !data ||
+          typeof data !== 'object' ||
+          Array.isArray(data) ||
+          pointer
+        ) {
+          throw new Error(`${currentPath} must resolve to an object`);
+        }
+      } else if (
+        data === null &&
+        schema?.anyOf?.some((option: JSONSchema) => option.type === 'null')
+      ) {
+        return null;
+      } else if (!pointer) {
+        throw new Error(`${currentPath} must be an IPLD link`);
+      }
+    }
+    if (!data || typeof data !== 'object') {
       return data;
     }
 
-    // Check if this is a pointer object
-    if (
-      Object.prototype.hasOwnProperty.call(data, '/') &&
-      typeof data['/'] === 'string' &&
-      Object.keys(data).length === 1
-    ) {
+    if (pointer) {
       const pointerValue = data['/'];
 
       // Check if the current path allows CID links
@@ -538,7 +563,8 @@ export class JsonValidatorService {
             schema,
             cidAllowedMap,
             currentPath,
-            blockSource
+            blockSource,
+            true
           );
         } catch (error) {
           throw new Error(
@@ -546,7 +572,15 @@ export class JsonValidatorService {
           );
         }
       } else {
-        // Not a valid CID, try as file path
+        // A CAR or packed group is self-contained. Never fall back to the filesystem.
+        if (
+          blockSource ||
+          (reference &&
+            (!pointerValue.startsWith('./') ||
+              pointerValue.split(/[\\/]/).includes('..')))
+        ) {
+          throw new Error(`Invalid IPLD link: ${pointerValue}`);
+        }
         if (!this.baseDirectory && !pointerValue.startsWith('/')) {
           throw new Error(
             `Failed to resolve pointer - not a valid CID and no base directory provided for relative path: ${pointerValue}`
@@ -587,6 +621,8 @@ export class JsonValidatorService {
         try {
           parsed = JSON.parse(fileContent);
         } catch {
+          if (reference)
+            throw new Error(`${currentPath} must resolve to an object`);
           return fileContent;
         }
         return await this.resolveCIDPointers(
@@ -595,7 +631,8 @@ export class JsonValidatorService {
           schema,
           cidAllowedMap,
           currentPath,
-          blockSource
+          blockSource,
+          true
         );
       }
     }
@@ -626,7 +663,11 @@ export class JsonValidatorService {
     // Recursively resolve CID pointers in objects
     const resolved: any = {};
     for (const key in data) {
-      if (typeof data[key] === 'object' && data[key] !== null) {
+      const propertyPath = currentPath ? `${currentPath}.${key}` : key;
+      if (
+        (typeof data[key] === 'object' && data[key] !== null) ||
+        cidAllowedMap?.has(propertyPath)
+      ) {
         let propertySchema =
           schema && schema.properties && schema.properties[key]
             ? schema.properties[key]
@@ -647,7 +688,6 @@ export class JsonValidatorService {
           }
         }
 
-        const propertyPath = currentPath ? `${currentPath}.${key}` : key;
         resolved[key] = await this.resolveCIDPointers(
           data[key],
           currentFilePath,
@@ -781,7 +821,7 @@ export class JsonValidatorService {
   }
 
   /**
-   * Check if a schema allows CID links (has type: 'string' and cid property)
+   * Check if a schema allows CID links (has an object or legacy string type and a schema CID)
    */
   private isCIDLinkSchema(schema: any): boolean {
     if (
@@ -793,17 +833,9 @@ export class JsonValidatorService {
       return false;
     }
 
-    // Handle both single type and array of types
-    if (schema.type === 'string') {
-      return true;
-    }
-
-    // Handle array of types (e.g., ['string', 'null'])
-    if (Array.isArray(schema.type) && schema.type.includes('string')) {
-      return true;
-    }
-
-    return false;
+    // Older catalogs described link placeholders as strings.
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    return types.includes('object') || types.includes('string');
   }
 
   /**
