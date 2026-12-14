@@ -2149,9 +2149,9 @@ export async function handler({ input, readCapture, writeJson, writeRelationship
     assert_eq!(tax["content_encoding"], "identity");
     assert_eq!(tax["content"], small_tax_html);
 
-    // work_has_source_document linked property-detail; autolink added source_http_request_has_source_document for tax-2024
+    // Both documents need a request link, including the one with a work link.
     assert!(packed["relationships"]["work_has_source_document"].is_array());
-    assert!(packed["relationships"]["source_http_request_has_source_document"].is_array());
+    assert_eq!(packed["relationships"]["source_http_request_has_source_document"].as_array().unwrap().len(), 2);
 
     // Validate CAR and export Parquet tables
     let validated = scratch.run(&["--json", "validate", "out-zip/property.car", "--output-csv", "car-errors.csv"]);
@@ -2312,4 +2312,74 @@ fn package_embed_captures_fails_cleanly_on_old_schema_without_source_document() 
     assert_eq!(ran.code, 1, "stdout={} stderr={}", ran.stdout, ran.stderr);
     assert_eq!(ran.json()["error_kind"], json!("validation"));
     assert!(ran.json()["message"].as_str().unwrap().contains("source_http_request_has_source_document"));
+}
+
+#[test]
+fn required_seed_evidence_survives_new_captures_and_work_links() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    scratch.copy("transform/v2/input", "input");
+    let manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
+    let schema_path = |group: &str| format!("schemas/{}.json", manifest[group]["ipfsCid"].as_str().unwrap());
+    let key = "source_http_request_has_source_document";
+    let county: Value = serde_json::from_str(&scratch.text(&schema_path("County"))).unwrap();
+    for label in ["Seed", "County"] {
+        let path = schema_path(label);
+        let mut schema: Value = serde_json::from_str(&scratch.text(&path)).unwrap();
+        let rel = &mut schema["properties"]["relationships"];
+        rel["properties"][key] = county["properties"]["relationships"]["properties"][key].clone();
+        rel["required"] = json!([key]);
+        std::fs::write(scratch.path(&path), schema.to_string()).unwrap();
+    }
+    std::fs::write(scratch.path("handler.js"),r#"
+export async function handler({input,writeJson,writeRelationship}) {
+    await writeJson('work_legal', {from:'//div',to:'property_legal_description_text'});
+    await writeRelationship({type:'work_has_source_document',name:'work_doc',from:'work_legal',to:input.capture_documents['property-detail']});
+}"#).unwrap();
+    let run = |out: &str| {
+        scratch.run(&[
+            "package",
+            "--input-dir",
+            "input",
+            "--handler",
+            "handler.js",
+            "--data-group",
+            "County",
+            "--output-dir",
+            out,
+            "--seed-evidence",
+            "evidence.json",
+            "--json",
+        ])
+    };
+    let original_manifest = scratch.text("input/captures.json");
+    std::fs::write(scratch.path("input/captures.json"), r#"{"captures":[]}"#).unwrap();
+    let empty = run("empty");
+    assert_eq!(empty.code, 1);
+    assert!(empty.json()["message"].as_str().unwrap().contains("no captures"));
+    assert!(!scratch.path("evidence.json").exists());
+    std::fs::write(scratch.path("input/captures.json"), original_manifest).unwrap();
+    let first = run("first");
+    assert_eq!(first.code, 0, "{} {}", first.stdout, first.stderr);
+    let original = scratch.text("evidence.json");
+    let files = entries(&scratch.path("first/hashed.zip"));
+    let cid = first.json()["property_cid"].as_str().unwrap().to_owned();
+    let block = |id: &str| -> Value { serde_json::from_slice(&files[&format!("{cid}/{id}.json")]).unwrap() };
+    let seed = block(&cid);
+    let edge = block(seed["relationships"][key][0]["/"].as_str().unwrap());
+    assert_eq!(block(edge["from"]["/"].as_str().unwrap())["method"], "GET");
+    assert_eq!(block(edge["to"]["/"].as_str().unwrap())["content"], scratch.text("input/captures/property-detail.html"));
+    let county = block(first.json()["groups"][1]["data_cid"].as_str().unwrap());
+    assert_eq!(county["relationships"][key].as_array().unwrap().len(), 1);
+    std::fs::write(scratch.path("input/captures/property-detail.html"), "changed").unwrap();
+    let next = run("next");
+    assert_eq!(next.code, 0, "{} {}", next.stdout, next.stderr);
+    assert_eq!(next.json()["property_cid"], cid);
+    assert_ne!(first.json()["root_cid"], next.json()["root_cid"]);
+    assert_eq!(scratch.text("evidence.json"), original);
+    std::fs::write(scratch.path("input/parcel.json"), r#"{"parcel_identifier":"other"}"#).unwrap();
+    let other = run("other");
+    assert_eq!(other.code, 1, "{} {}", other.stdout, other.stderr);
+    assert_eq!(other.json()["error_kind"], "invalid_input");
+    assert!(!scratch.path("other/property.car").exists());
 }
