@@ -5,7 +5,7 @@
 //! every stage succeeds: `property.car`, `hashed.zip`, and `hash-results.csv`.
 
 use crate::canonical::{canonical, stringify};
-use crate::capture;
+use crate::capture::{self, SOURCE_LINK};
 use crate::cids;
 use crate::county;
 use crate::hash;
@@ -68,6 +68,7 @@ pub struct Options<'a> {
     /// `--property-seed`: an input with no address.json gets the Seed without an address (property_has_parcel
     /// from its property.json). Off by default: then address.json is required, as before.
     pub property_seed: bool,
+    pub seed_evidence: Option<&'a Path>,
     /// `--embed-captures`: host-stage every capture from captures.json as a `source_document` entity
     /// (identity when `<= 4 KiB`, deterministic gzip+base64 otherwise) and auto-link unlinked captures
     /// via `source_http_request_has_source_document`.
@@ -102,11 +103,52 @@ impl ErrorKind {
     }
 }
 
-/// The property CID of a Seed: its root links `relation` ({from: `entity`, to: `parcel`}), where the entity
+/// The identity portion of a Seed. Its root links `relation` ({from: `entity`, to: `parcel`}), where the entity
 /// is the address (`address_has_parcel`) or, for a property with no address, the property (`property_has_parcel`).
-fn seed_property_cid(entity: &Value, parcel: &Value, relation: &str) -> String {
+fn seed_root(entity: &Value, parcel: &Value, relation: &str) -> Value {
     let relation_cid = cid_of_value(&json!({ "from": { "/": cid_of_value(entity) }, "to": { "/": cid_of_value(parcel) } }));
-    cid_of_value(&json!({ "label": "Seed", "relationships": { relation: { "/": relation_cid } } }))
+    json!({ "label": "Seed", "relationships": { relation: { "/": relation_cid } } })
+}
+
+#[cfg(test)]
+fn seed_property_cid(entity: &Value, parcel: &Value, relation: &str) -> String {
+    cid_of_value(&seed_root(entity, parcel, relation))
+}
+
+/// Only producer inputs can supply the Seed. The handler can change the target group independently.
+fn seed_evidence(
+    path: Option<&Path>,
+    identity: &str,
+    request: Option<&Value>,
+    captures: &Value,
+    first: &Path,
+) -> Result<(Value, bool), String> {
+    if let Some(path) = path {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if !metadata.is_file() || metadata.len() > (2 * MAX_BLOCK_BYTES + 1024) as u64 {
+                    return Err("Invalid Seed evidence file type or size".to_string());
+                }
+                let bytes = std::fs::read(path).map_err(|error| format!("Cannot read Seed evidence: {error}"))?;
+                let saved: Value = serde_json::from_slice(&bytes).map_err(|error| format!("Invalid Seed evidence: {error}"))?;
+                if saved["identity_cid"] != identity || !saved["request"].is_object() || !saved["document"].is_object() {
+                    return Err("Seed evidence must contain a request and document for this property".to_string());
+                }
+                return Ok((saved, false));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot access Seed evidence: {error}")),
+        }
+    }
+    let request = match request {
+        Some(request) => request.clone(),
+        None => capture::source_request_from_url(
+            captures["sourceUrl"].as_str().ok_or("Seed needs source_http_request.json or captures.json sourceUrl")?,
+        )?,
+    };
+    let bytes = std::fs::read(first).map_err(|error| format!("Cannot read first capture: {error}"))?;
+    let document: Value = serde_json::from_slice(&bytes).map_err(|error| format!("Invalid staged capture: {error}"))?;
+    Ok((json!({"identity_cid":identity, "request":request, "document":document}), path.is_some()))
 }
 
 fn link(name: &str) -> Value {
@@ -352,6 +394,9 @@ fn check_output_collisions(options: &Options<'_>) -> Result<(), Fail> {
     }
     for name in ARTIFACTS {
         let target = options.output_dir.join(name);
+        if options.seed_evidence.is_some_and(|path| same_path_or_inode(&target, path)) {
+            return Err(format!("Seed evidence path collides with output artifact {name}").into());
+        }
         if same_path_or_inode(&target, input_path) {
             return Err(format!("input path collides with output artifact {name}").into());
         }
@@ -546,6 +591,18 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
     let group_schema = schemas.get(&group_cid).map_err(|error| format!("Schema error: {error}"))?;
 
+    let seed_schema = schemas.get(&seed_cid).map_err(|error| format!("Schema error: {error}"))?;
+    let sourced_seed = capture::requires_source(&seed_schema);
+    if !sourced_seed && options.seed_evidence.is_some() {
+        return Ok(fail_done(
+            ErrorKind::InvalidInput,
+            "--seed-evidence requires a Seed schema with mandatory sources".to_string(),
+            Vec::new(),
+            None,
+            None,
+        ));
+    }
+
     // 5. Stage immutable Seed files in temp workspace BEFORE running the handler.
     let work = Work::new("package")?;
     let work_dir = work.0.clone();
@@ -564,15 +621,10 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         &data.join(format!("{seed_relation}.json")),
         &json!({ "from": link(&format!("{seed_entity}.json")), "to": link("parcel.json") }),
     )?;
-    save_compact(
-        &data.join(format!("{seed_cid}.json")),
-        &json!({ "label": "Seed", "relationships": { seed_relation: link(&format!("{seed_relation}.json")) } }),
-    )?;
+    let mut seed = json!({ "label": "Seed", "relationships": { seed_relation: link(&format!("{seed_relation}.json")) } });
+    let mut resolved_seed = seed_root(seed_value, &parcel, seed_relation);
+    let mut new_evidence = None;
 
-    // Pre-compute the immutable Seed property_cid so validation findings carry the true property_cid.
-    let seed_property_cid = seed_property_cid(seed_value, &parcel, seed_relation);
-
-    // 6. Execute handler inside strict rquickjs sandbox with a hard-timeout watchdog thread.
     let mut reserved: HashSet<String> =
         RESERVED_OUTPUTS.iter().map(|name| (*name).to_string()).chain([seed_cid.clone(), group_cid.clone()]).collect();
     if seed_property.is_some() {
@@ -580,7 +632,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
     let mut written: HashSet<String> = HashSet::new();
     let mut entities: HashSet<String> = [seed_entity, "parcel"].into_iter().map(str::to_string).collect();
-    let staged_captures = if options.embed_captures {
+    let staged_captures = if options.embed_captures || sourced_seed || capture::requires_source(&group_schema) {
         let staged = capture::stage_manifest(&captures, &data, &mut reserved, &mut entities, |raw_path| {
             let normalized =
                 property::validate_entry_path(raw_path.as_bytes()).map_err(|_| format!("Invalid capture path: {raw_path}"))?;
@@ -596,6 +648,32 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     } else {
         None
     };
+    if sourced_seed {
+        reserved.extend(["seed_request", "seed_document", "seed_source"].map(str::to_string));
+        let first = staged_captures.as_ref().and_then(|staged| staged.stems.first()).ok_or("Seed requires a capture")?;
+        let (evidence, save) = match seed_evidence(
+            options.seed_evidence,
+            &cid_of_value(&resolved_seed),
+            source_http_request.as_ref(),
+            &captures,
+            &data.join(format!("{first}.json")),
+        ) {
+            Ok(result) => result,
+            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, Some(&work_dir))),
+        };
+        save_compact(&data.join("seed_request.json"), &evidence["request"])?;
+        save_compact(&data.join("seed_document.json"), &evidence["document"])?;
+        save_compact(&data.join("seed_source.json"), &json!({"from":link("seed_request.json"),"to":link("seed_document.json")}))?;
+        seed["relationships"][SOURCE_LINK] = json!([link("seed_source.json")]);
+        let edge = json!({"from":{"/":cid_of_value(&evidence["request"])}, "to":{"/":cid_of_value(&evidence["document"])}});
+        resolved_seed["relationships"][SOURCE_LINK] = json!([{"/":cid_of_value(&edge)}]);
+        if save {
+            new_evidence = Some(evidence);
+        }
+    }
+    save_compact(&data.join(format!("{seed_cid}.json")), &seed)?;
+    let seed_property_cid = cid_of_value(&resolved_seed);
+    // 6. Execute the handler with an immutable Seed and a hard timeout.
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut output_total_bytes: usize = 0;
     let flag_timeout_ms = options.timeout_ms;
@@ -818,18 +896,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
 
     // 7. Auto-link embedded captures, enforce non-empty data group, and build data-group root.
-    // The work records `map` wrote link captures too, but they say what was read, not how the page was fetched:
-    // they are left out here so that every capture is linked from its request exactly as without --record-work.
-    let mapped: Vec<String> = relations
-        .iter_mut()
-        .filter(|(kind, _)| kind == "work_has_source_document")
-        .flat_map(|(_, files)| {
-            let (mapped, own) = std::mem::take(files).into_iter().partition(|file: &String| file.starts_with("work_mapped_"));
-            *files = own;
-            mapped
-        })
-        .collect();
-    relations.retain(|(_, files)| !files.is_empty());
     if let Some(staged) = &staged_captures {
         if let Err(reason) = capture::autolink(
             staged,
@@ -843,12 +909,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             &mut relations,
         ) {
             return Ok(fail_done(ErrorKind::Validation, reason, Vec::new(), None, Some(&work_dir)));
-        }
-    }
-    if !mapped.is_empty() {
-        match relations.iter_mut().find(|(kind, _)| kind == "work_has_source_document") {
-            Some((_, files)) => files.extend(mapped),
-            None => relations.push(("work_has_source_document".to_string(), mapped)),
         }
     }
     if relations.is_empty() {
@@ -1034,6 +1094,12 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         ));
     }
 
+    // Never replace a snapshot another producer has already committed.
+    if let (Some(path), Some(evidence)) = (options.seed_evidence, new_evidence) {
+        let mut file = File::create_new(path).map_err(|error| format!("Cannot create Seed evidence: {error}"))?;
+        file.write_all(stringify(&evidence).as_bytes())?;
+    }
+
     // 13. All stages succeeded: publish the exact three artifacts into --output-dir as a consistent set.
     publish_artifacts(&staged_out, options.output_dir, &work_dir)?;
 
@@ -1116,6 +1182,7 @@ mod tests {
             max_block_bytes,
             json_output: true,
             property_seed: false,
+            seed_evidence: None,
             embed_captures: false,
             record_work: false,
         };

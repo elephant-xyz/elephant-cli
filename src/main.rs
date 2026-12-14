@@ -198,8 +198,12 @@ struct Package {
     /// address.json are unaffected
     #[arg(long)]
     property_seed: bool,
+    /// Reuse the original Seed request and first capture, creating FILE after validation if absent.
+    /// Use the same file for every group and refresh of this property. Requires a sourced Seed schema
+    #[arg(long, value_name = "FILE")]
+    seed_evidence: Option<PathBuf>,
     /// Embed each capture from captures.json as a source_document entity (gzip+base64 when > 4 KiB)
-    /// and auto-link source_http_request_has_source_document
+    /// and auto-link source_http_request_has_source_document. Automatic when the schema requires it
     #[arg(long)]
     embed_captures: bool,
     /// Write what the handler read with `map` as work records (stage mapped: from the source-unit path,
@@ -805,6 +809,7 @@ fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
         max_block_bytes: package::MAX_BLOCK_BYTES,
         json_output: cli.json,
         property_seed: args.property_seed,
+        seed_evidence: args.seed_evidence.as_deref(),
         embed_captures: args.embed_captures,
         record_work: args.record_work,
     };

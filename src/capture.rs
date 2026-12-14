@@ -188,9 +188,13 @@ fn unique_rel_stem(base: &str, used: &mut HashSet<String>) -> String {
     unreachable!("u32 suffix space exhausted")
 }
 
-/// Ensure every staged `source_document` is linked into the data group via
-/// `source_http_request_has_source_document` unless the handler already linked it
-/// through `source_http_request_has_source_document` or `work_has_source_document`.
+pub const SOURCE_LINK: &str = "source_http_request_has_source_document";
+
+pub fn requires_source(schema: &Value) -> bool {
+    schema["properties"]["relationships"]["required"].as_array().is_some_and(|keys| keys.iter().any(|key| key == SOURCE_LINK))
+}
+
+/// Work records describe what was read. They cannot stand in for a request link.
 #[allow(clippy::too_many_arguments)]
 pub fn autolink(
     staged: &Staged,
@@ -208,7 +212,7 @@ pub fn autolink(
     let mut request_stems: Vec<String> = Vec::new();
     let mut seen_requests: HashSet<String> = HashSet::new();
     for (kind, files) in relations.iter() {
-        if kind == "source_http_request_has_source_document" || kind == "work_has_source_document" {
+        if kind == SOURCE_LINK {
             for file in files {
                 if let Some(stem) = target_stem(&data.join(file), "to") {
                     linked_docs.insert(stem);
@@ -232,7 +236,7 @@ pub fn autolink(
     }
 
     // 2. Verify the target data-group schema declares source_http_request_has_source_document.
-    let rel_key = "source_http_request_has_source_document";
+    let rel_key = SOURCE_LINK;
     if !group_schema["properties"]["relationships"]["properties"][rel_key].is_object() {
         return Err(format!(
             "Data group \"{data_group_label}\" schema does not declare \"{rel_key}\"; update the lexicon schema cache to use --embed-captures"
