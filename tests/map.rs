@@ -231,3 +231,59 @@ fn transform_handler_mode_offers_map_without_recording() {
     assert_eq!(property["property_legal_description_text"], "LOT 1 BLOCK 2 EXAMPLE SUBDIVISION");
     assert!(!files.keys().any(|name| name.contains("work")), "{:?}", files.keys());
 }
+
+/// A selector a script builds from an element it holds (`#id` and `>` child steps, as Cobb's does) is walked down
+/// the tree instead of searched: it must read the same value and record the same paths as the search, including the
+/// `<tbody>` HTML5 implies, `nth-of-type` and `nth-child`, and a first step that is not an id (searched as before).
+#[test]
+fn a_walked_selector_reads_and_records_what_the_search_would() {
+    let scratch = prepared();
+    let rows: String = (1..=40).map(|n| format!("<tr><td>r{n}a</td><td>r{n}b <b>bold</b></td></tr>")).collect();
+    std::fs::write(
+        scratch.path("prepared/captures/property-detail.html"),
+        format!(
+            "<!DOCTYPE html><html><head><title>P</title></head><body><div id=\"legal\">LOT 1</div><div id=\"use\">Single Family</div>\
+             <table id=\"sales\">{rows}</table><p>x</p><span>s1</span><p>y</p></body></html>"
+        ),
+    )
+    .unwrap();
+    let handler = r#"
+export async function handler({ input, map, writeJson }) {
+  const walked = [
+    '#sales > tbody > tr:nth-of-type(37) > td:nth-of-type(2)',
+    '#sales > tbody > tr:nth-child(3) > td',
+    'html > body > p:nth-of-type(2)',
+    'body > span',
+  ];
+  const searched = [
+    '#sales tbody tr:nth-of-type(37) td:nth-of-type(2)',
+    '#sales tbody tr:nth-child(3) td',
+    'html body p:nth-of-type(2)',
+    'body span',
+  ];
+  const values = walked.map((selector, at) => [map('property-detail', selector, { entity: 'property', field: 'zoning' }),
+    map('property-detail', searched[at], { entity: 'property', field: 'property_legal_description_text' })]);
+  const expected = [['r37b bold', 'r37b bold'], ['r3ar3b bold', 'r3ar3b bold'], ['y', 'y'], ['s1', 's1']];
+  if (JSON.stringify(values) !== JSON.stringify(expected)) throw new Error('walked and searched values differ: ' + JSON.stringify(values));
+  await writeJson('property', {
+    parcel_identifier: input.parcel.parcel_identifier,
+    property_legal_description_text: 'LOT 1',
+    property_type: 'SingleFamily',
+    zoning: 'R-1',
+  });
+}
+"#;
+    std::fs::write(scratch.path("walk.js"), handler).unwrap();
+    let ran = package(&scratch, "walk.js", "out-walk", &["--embed-captures", "--record-work"]);
+    assert_eq!(ran.code, 0, "stdout: {}\nstderr: {}", ran.stdout, ran.stderr);
+    let county = county(&scratch, "out-walk", &ran.json());
+    let entities = county["entities"].as_object().unwrap();
+    // Each walked selector records exactly the units its searched twin records.
+    let mut from: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
+    for work in entities.values().filter(|entity| entity["stage"] == "mapped") {
+        from.entry(work["to"].as_str().unwrap().to_string()).or_default().insert(work["from"].as_str().unwrap().to_string());
+    }
+    assert_eq!(from["zoning"], from["property_legal_description_text"]);
+    assert!(from["zoning"].contains("/html[1]/body[1]/table[1]/tbody[1]/tr[37]/td[2]/text()[1]"));
+    assert!(from["zoning"].contains("/html[1]/body[1]/table[1]/tbody[1]/tr[37]/td[2]/b[1]/text()[1]"));
+}

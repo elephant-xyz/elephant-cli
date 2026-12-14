@@ -13,14 +13,32 @@
 
   const squeeze = (text) => text.replace(/\s+/g, ' ').trim();
 
-  // The XPath step of one node among its siblings: `name[n]` or `text()[n]`, n from 1.
-  const step = (node) => {
+  // The XPath step of one node among its siblings: `name[n]` or `text()[n]`, n from 1. The steps of all of a
+  // node's siblings are worked out together the first time one of them is asked for, and kept: a path walks up
+  // through every ancestor, and counting the siblings before each one again would cost, for a cell in row 1,500
+  // of a table, thousands of steps per path. A parsed page is not changed while its paths are read.
+  const steps = new WeakMap();
+  const sibling = (node) => {
     const text = node.type === 'text';
     let index = 1;
-    for (let sibling = node.prev; sibling; sibling = sibling.prev) {
-      if (text ? sibling.type === 'text' : sibling.type !== 'text' && sibling.name === node.name) index += 1;
+    for (let before = node.prev; before; before = before.prev) {
+      if (text ? before.type === 'text' : before.type !== 'text' && before.name === node.name) index += 1;
     }
     return text ? `text()[${index}]` : `${node.name}[${index}]`;
+  };
+  const step = (node) => {
+    const known = steps.get(node);
+    if (known !== undefined) return known;
+    const parent = node.parent;
+    if (!parent || !parent.children) return sibling(node);
+    const counts = new Map();
+    for (const child of parent.children) {
+      const name = child.type === 'text' ? 'text()' : child.name;
+      const index = (counts.get(name) || 0) + 1;
+      counts.set(name, index);
+      steps.set(child, `${name}[${index}]`);
+    }
+    return steps.has(node) ? steps.get(node) : sibling(node);
   };
 
   // The absolute, indexed XPath of an element or text node, optionally of one of its attributes.
