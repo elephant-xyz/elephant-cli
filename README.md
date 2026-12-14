@@ -276,6 +276,13 @@ This ensures all files conform to the Property Improvement schema and relationsh
   - Orphans: every block is reachable from the root.
 - A data-group root may be [packed](#packed-data-groups) in any of these inputs. It is validated as its linked form, with its relationships and entities read from the root itself, so it gets the same lexicon errors and error paths as the same data in linked form. Four more errors exist only for packed roots: `entities` is not an object, an entity key is not the CID of its value, a `from` or `to` that is not a key of `entities`, and an entity that no relationship references. Their `error_path` is the JSON path in the linked form, like the lexicon errors. In a CAR they are counted under the lexicon check.
 
+In linked data groups, every relationship reference and its `from` and `to` endpoints
+must be IPLD links. Use `{"/":"./file.json"}` for local input and `{"/":"<cid>"}` for
+blocks in a CAR. A bare CID string or an inline object fails validation. Packed groups
+use inline relationships with string keys into their own `entities` map. When the
+schema requires `source_http_request_has_source_document`, supply at least one link
+from an HTTP request to its captured source document.
+
 **Outputs**
 
 - `--output-csv` (default `submit_errors.csv`): validation errors. With a directory of properties, one combined CSV for the whole batch (plus a combined `submit_warnings.csv` beside it), followed by a `Properties processed / succeeded / failed` summary; the exit code is non-zero when any property failed.

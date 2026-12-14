@@ -39,6 +39,14 @@ export const OTHER_PROPERTY = (
 ).cid.toString();
 export const SEED = (await text('seed data group schema')).cid.toString();
 
+const reference = (cid: string) => ({
+  type: 'object',
+  cid,
+  properties: { '/': { type: 'string', format: 'cid' } },
+  required: ['/'],
+  additionalProperties: false,
+});
+
 /** Data group -> relationship -> class schemas, shaped like the lexicon. */
 export const SCHEMAS: Record<string, object> = {
   [GROUP]: {
@@ -51,7 +59,7 @@ export const SCHEMAS: Record<string, object> = {
         properties: {
           property_has_address: {
             type: ['array', 'null'],
-            items: { type: 'string', cid: LINK },
+            items: reference(LINK),
           },
         },
       },
@@ -61,8 +69,8 @@ export const SCHEMAS: Record<string, object> = {
     type: 'object',
     title: 'property_to_address',
     properties: {
-      from: { type: 'string', cid: PROPERTY },
-      to: { type: 'string', cid: ADDRESS },
+      from: reference(PROPERTY),
+      to: reference(ADDRESS),
     },
   },
   [PROPERTY]: {
@@ -127,6 +135,7 @@ export const schemaCacheService = {
 } as unknown as SchemaCacheService;
 
 export interface Tweaks {
+  bare?: 'relationship' | 'from' | 'to';
   /** Property `b` gets a number where its schema wants a string. */
   bad?: boolean;
   /** Property `b`'s address links to a block that is not in the car. */
@@ -173,14 +182,29 @@ export async function buildCountyCar(
       request_identifier: `req-${suffix}`,
       ...(tweaks.dangling && b ? { extra: nowhere } : {}),
     });
-    const link = await json({ from: property.cid, to: address.cid });
+    const bare = b && tweaks.bare;
+    const link = await json({
+      from: bare === 'from' ? property.cid.toString() : property.cid,
+      to: bare === 'to' ? address.cid.toString() : address.cid,
+    });
     const root = await json({
       label: 'County',
       relationships: {
-        property_has_address: [tweaks.lost && b ? nowhere : link.cid],
+        property_has_address: [
+          bare === 'relationship'
+            ? link.cid.toString()
+            : tweaks.lost && b
+              ? nowhere
+              : link.cid,
+        ],
       },
     });
-    blocks.push(root, link, property, address);
+    blocks.push(root);
+    if (bare !== 'relationship') {
+      blocks.push(link);
+      if (bare !== 'from') blocks.push(property);
+      if (bare !== 'to') blocks.push(address);
+    }
     entities.push(property.cid, address.cid);
     const twin = await json({ nickname: `twin-${suffix}` });
     const twinLink = await json({ from: property.cid, to: twin.cid });

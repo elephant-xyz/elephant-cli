@@ -58,8 +58,6 @@ function formatCurrentValue(data: unknown): string {
   return String(data);
 }
 
-const TYPE_ERROR_PATTERN = /^must be (null|object|array)$/;
-
 describe('CSV Post-Processing Helper Functions', () => {
   describe('parseCsvLine', () => {
     it('should parse simple CSV line without quotes', () => {
@@ -186,40 +184,6 @@ describe('CSV Post-Processing Helper Functions', () => {
       expect(formatCurrentValue(nested)).toBe('{"a":{"b":{"c":1}}}');
     });
   });
-
-  describe('TYPE_ERROR_PATTERN', () => {
-    it('should match "must be null"', () => {
-      expect(TYPE_ERROR_PATTERN.test('must be null')).toBe(true);
-    });
-
-    it('should match "must be object"', () => {
-      expect(TYPE_ERROR_PATTERN.test('must be object')).toBe(true);
-    });
-
-    it('should match "must be array"', () => {
-      expect(TYPE_ERROR_PATTERN.test('must be array')).toBe(true);
-    });
-
-    it('should not match "must be string"', () => {
-      expect(TYPE_ERROR_PATTERN.test('must be string')).toBe(false);
-    });
-
-    it('should not match "must be number"', () => {
-      expect(TYPE_ERROR_PATTERN.test('must be number')).toBe(false);
-    });
-
-    it('should not match partial matches', () => {
-      expect(TYPE_ERROR_PATTERN.test('value must be null')).toBe(false);
-      expect(TYPE_ERROR_PATTERN.test('must be null!')).toBe(false);
-    });
-
-    it('should not match other error messages', () => {
-      expect(TYPE_ERROR_PATTERN.test('must match a schema in anyOf')).toBe(
-        false
-      );
-      expect(TYPE_ERROR_PATTERN.test('is required')).toBe(false);
-    });
-  });
 });
 
 describe('CSV Post-Processing Integration', () => {
@@ -248,52 +212,21 @@ describe('CSV Post-Processing Integration', () => {
     expect(count).toBe(0);
   });
 
-  it('should filter out "must be null" type errors', async () => {
-    const csv = `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp
-prop1,dg1,file1.json,/path,must be null,value,2024-01-01
-prop2,dg2,file2.json,/path,is required,,2024-01-01
+  it.each(['null', 'object', 'array'])(
+    'keeps a genuine must be %s error',
+    async (type) => {
+      const csv = `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp
+prop1,dg1,file1.json,/path,must be ${type},value,2024-01-01
 `;
-    await fsPromises.writeFile(csvPath, csv);
+      await fsPromises.writeFile(csvPath, csv);
+      expect(await postProcessErrorCsv(csvPath)).toBe(1);
+      expect(await fsPromises.readFile(csvPath, 'utf-8')).toContain(
+        `must be ${type}`
+      );
+    }
+  );
 
-    const count = await postProcessErrorCsv(csvPath);
-    expect(count).toBe(1);
-
-    const result = await fsPromises.readFile(csvPath, 'utf-8');
-    expect(result).not.toContain('must be null');
-    expect(result).toContain('is required');
-  });
-
-  it('should filter out "must be object" type errors', async () => {
-    const csv = `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp
-prop1,dg1,file1.json,/path,must be object,value,2024-01-01
-prop2,dg2,file2.json,/path,is required,,2024-01-01
-`;
-    await fsPromises.writeFile(csvPath, csv);
-
-    const count = await postProcessErrorCsv(csvPath);
-    expect(count).toBe(1);
-
-    const result = await fsPromises.readFile(csvPath, 'utf-8');
-    expect(result).not.toContain('must be object');
-    expect(result).toContain('is required');
-  });
-
-  it('should filter out "must be array" type errors', async () => {
-    const csv = `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp
-prop1,dg1,file1.json,/path,must be array,value,2024-01-01
-prop2,dg2,file2.json,/path,is required,,2024-01-01
-`;
-    await fsPromises.writeFile(csvPath, csv);
-
-    const count = await postProcessErrorCsv(csvPath);
-    expect(count).toBe(1);
-
-    const result = await fsPromises.readFile(csvPath, 'utf-8');
-    expect(result).not.toContain('must be array');
-    expect(result).toContain('is required');
-  });
-
-  it('should filter out generic anyOf schema errors', async () => {
+  it('keeps a union error when it is the only finding for its group', async () => {
     const csv = `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp
 prop1,dg1,file1.json,/relationships/0,must match a schema in anyOf,value,2024-01-01
 prop2,dg2,file2.json,/label,is required,,2024-01-01
@@ -301,10 +234,10 @@ prop2,dg2,file2.json,/label,is required,,2024-01-01
     await fsPromises.writeFile(csvPath, csv);
 
     const count = await postProcessErrorCsv(csvPath);
-    expect(count).toBe(1);
+    expect(count).toBe(2);
 
     const result = await fsPromises.readFile(csvPath, 'utf-8');
-    expect(result).not.toContain('must match a schema in anyOf');
+    expect(result).toContain('must match a schema in anyOf');
     expect(result).toContain('is required');
   });
 
@@ -375,22 +308,22 @@ prop1,dg1,file1.json,/relationships/property_has_address/to,missing required pro
     expect(result).not.toContain('missing required property');
   });
 
-  it('should deduplicate errors by message and last path segment', async () => {
+  it('deduplicates repeated errors within a group and keeps findings for each group', async () => {
     const csv = `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp
 prop1,dg1,file1.json,/relationships/0/street,is required,,2024-01-01
-prop2,dg2,file2.json,/relationships/1/street,is required,,2024-01-01
-prop3,dg3,file3.json,/data/street,is required,,2024-01-01
+prop1,dg1,file1.json,/relationships/1/street,is required,,2024-01-01
+prop1,dg2,file2.json,/data/street,is required,,2024-01-01
 `;
     await fsPromises.writeFile(csvPath, csv);
 
     const count = await postProcessErrorCsv(csvPath);
-    expect(count).toBe(1);
+    expect(count).toBe(2);
 
     const result = await fsPromises.readFile(csvPath, 'utf-8');
     const dataLines = result
       .split('\n')
       .filter((l) => l && !l.startsWith('property_cid'));
-    expect(dataLines).toHaveLength(1);
+    expect(dataLines).toHaveLength(2);
   });
 
   it('should handle CSV with quoted values correctly', async () => {

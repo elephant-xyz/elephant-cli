@@ -108,16 +108,19 @@ describe('unpack', () => {
     expect(unpacked.findings[0].message).toContain('no relationship');
   });
 
-  it('leaves a from or to that is not a string as it is', async () => {
+  it('requires a string entity key even when the same entity is linked elsewhere', async () => {
     const packed = vector('vector-1');
-    packed.relationships.property_has_address.to = 7;
-    delete packed.entities[ADDRESS];
+    packed.relationships.property_has_address = [
+      packed.relationships.property_has_address,
+      { from: PROPERTY, to: { '/': ADDRESS } },
+    ];
     const unpacked = await unpack(packed);
-    expect(unpacked.findings).toEqual([]);
-    const [link] = Object.values(unpacked.root.relationships as object);
-    expect(
-      JSON.parse(Buffer.from(unpacked.blocks.get(link['/'])!).toString())
-    ).toEqual({ from: { '/': PROPERTY }, to: 7 });
+    expect(unpacked.findings).toEqual([
+      {
+        path: '/relationships/property_has_address/1/to',
+        message: expect.stringContaining('to must be a string key of entities'),
+      },
+    ]);
   });
 
   it('does not let a __proto__ relationship hide an entity', async () => {

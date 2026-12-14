@@ -78,6 +78,20 @@ describe('validate <county.car>', () => {
     ).rejects.toThrow();
   });
 
+  it.each(['relationship', 'from', 'to'] as const)(
+    'rejects a bare CID in %s even with no dangling links or orphans',
+    async (bare) => {
+      await build(car, { bare });
+      const summary = (await run()) as CarSummary;
+      expect(summary.errors).toMatchObject({
+        lexicon: 1,
+        graph: 0,
+        orphans: 0,
+      });
+      expect((await rows())[0][4]).toContain('IPLD link');
+    }
+  );
+
   it('reports a block whose bytes were altered', async () => {
     const { blocks } = await build(car);
     const bytes = await fsPromises.readFile(car);

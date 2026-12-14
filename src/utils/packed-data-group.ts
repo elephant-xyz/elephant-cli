@@ -191,8 +191,13 @@ export async function unpack(packed: Json): Promise<Unpacked> {
     }
     const body = { ...relationship };
     for (const end of ['from', 'to']) {
+      if (!Object.hasOwn(body, end)) continue;
       const target = body[end];
       if (typeof target !== 'string') {
+        missing.push({
+          path: end,
+          message: `packed data group: ${end} must be a string key of entities`,
+        });
         continue;
       }
       used.add(target);
