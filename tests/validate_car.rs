@@ -396,3 +396,36 @@ fn enforces_max_archive_uris_guardrail_on_county_car() {
     let disabled = scratch.run(&["--json", "validate", "county.car", "--max-archive-uris", "0", "--output-csv", "off.csv"]);
     assert_eq!(disabled.code, 0, "{}", scratch.text("off.csv"));
 }
+
+#[test]
+fn requires_real_links_for_relationships_and_both_endpoints() {
+    use support::{link, node, write_car};
+    let scratch = Scratch::new();
+    let ids = schemas(&scratch);
+    let property = node(&json!({"parcel_identifier": "101"}));
+    let address = node(&json!({"city": "Tampa"}));
+    let valid = json!({"from":link(&property.cid), "to":link(&address.cid)});
+    let relation = node(&valid);
+    // Keep each CAR free of orphan blocks. Only the schema check can catch the bare strings.
+    let bad_from = node(&json!({"from":property.cid.to_string(),"to":link(&address.cid)}));
+    let bad_to = node(&json!({"from":link(&property.cid),"to":address.cid.to_string()}));
+    for (value, blocks) in [
+        (json!([link(&bad_from.cid)]), vec![bad_from, address]),
+        (json!([link(&bad_to.cid)]), vec![bad_to, property]),
+        (json!(["x".repeat(59)]), vec![]),
+        (json!([relation.cid.to_string()]), vec![]),
+        (json!([{"from":{"parcel_identifier":"101"}, "to":{"city":"Tampa"}}]), vec![]),
+        (json!([null]), vec![]),
+        (json!("not an array"), vec![]),
+    ] {
+        let root = node(&json!({"label":"County","relationships":{"property_has_address":value}}));
+        let shard = node(&json!({"properties":[{"property_cid":link(&root.cid),"data_groups":{&ids.group:link(&root.cid)}}]}));
+        let head = node(&json!({"label":"CountyIndex","properties":1,"version":1,"shards":[link(&shard.cid)]}));
+        let mut all = vec![root, shard, head.clone()];
+        all.extend(blocks);
+        write_car(&scratch.path("county.car"), &head.cid, &all);
+        let (code, summary) = validate(&scratch);
+        assert_eq!(code, 1, "{value}: {summary}");
+        assert_eq!(summary["errors"], errors(&[("lexicon", 1)]));
+    }
+}

@@ -460,6 +460,13 @@ mapped on, and `work_has_source_document` to the capture's `source_document`.
 - Every JSON file is reached by a data group. A file that is not is reported as unused.
 - A [packed](#packed-data-groups) data-group root (it also holds `entities`) is checked as the linked root it stands for, with the same findings and paths. Four more findings are about the packing itself: `entities` is not an object, an entity key is not the CID of its value, a `from` or `to` names no key of `entities`, and an entity no relationship names.
 
+In linked data groups, every relationship reference and its `from` and `to` endpoints
+must be IPLD links. Use `{"/":"./file.json"}` for local input and `{"/":"<cid>"}` for
+blocks in a CAR. A bare CID string or an inline object fails validation. Packed groups
+use inline relationships with string keys into their own `entities` map. When the
+schema requires `source_http_request_has_source_document`, supply at least one link
+from an HTTP request to its captured source document.
+
 **What is checked for a county CAR**
 
 - **integrity:** every block's bytes hash to its CID.

@@ -107,7 +107,9 @@ pub fn unpack(packed: Value) -> Result<Unpacked, Value> {
     // A REL back as a relationship block, and the link to it.
     let mut link = |mut block: Value, path: String| -> Value {
         for end in ["from", "to"] {
-            let Some(Value::String(entity)) = block.get(end) else {
+            let Some(target) = block.get(end) else { continue };
+            let Value::String(entity) = target else {
+                findings.push((format!("{path}/{end}"), format!("{end} must be a string key of entities")));
                 continue;
             };
             if entities.as_ref().is_some_and(|entities| !entities.contains_key(entity)) {

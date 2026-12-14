@@ -32,6 +32,12 @@ pub fn schemas(scratch: &Scratch) -> Schemas {
     let write = |cid: &str, schema: Value| {
         std::fs::write(dir.join(format!("{cid}.json")), serde_json::to_vec(&schema).unwrap()).unwrap();
     };
+    let reference = |cid: &str| {
+        json!({
+            "type":"object", "cid":cid, "properties":{"/":{"type":"string","format":"cid"}},
+            "required":["/"], "additionalProperties":false
+        })
+    };
     write(
         &ids.group,
         json!({
@@ -44,7 +50,7 @@ pub fn schemas(scratch: &Scratch) -> Schemas {
                     "properties": {
                         "property_has_address": {
                             "type": ["array", "null"],
-                            "items": { "type": "string", "cid": ids.link },
+                            "items": reference(&ids.link),
                         },
                     },
                 },
@@ -57,8 +63,8 @@ pub fn schemas(scratch: &Scratch) -> Schemas {
             "type": "object",
             "title": "property_to_address",
             "properties": {
-                "from": { "type": "string", "cid": ids.property },
-                "to": { "type": "string", "cid": ids.address },
+                "from": reference(&ids.property),
+                "to": reference(&ids.address),
             },
         }),
     );
@@ -188,7 +194,8 @@ pub fn build(file: &Path, ids: &Schemas, tweaks: Tweaks) -> County {
         let target = if tweaks.lost && b { nowhere } else { relation.cid };
         let root = node(&json!({ "label": "County", "relationships": { "property_has_address": [link(&target)] } }));
         blocks.extend([root.clone(), relation.clone(), property.clone()]);
-        if !(b && (tweaks.shared || tweaks.late)) && !(!b && tweaks.trailing) {
+        let deferred = if b { tweaks.shared || tweaks.late } else { tweaks.trailing };
+        if !deferred {
             blocks.push(address.clone());
         }
         if !b && tweaks.late {
