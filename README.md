@@ -69,10 +69,10 @@ sudo mv elephant-cli /usr/local/bin/
 elephant-cli --version
 ```
 
-A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). `releases/latest` is the newest stable one; name a pre-release in the URL:
+A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). `releases/latest` is the newest stable one; name a version or pre-release in the URL to pin it:
 
 ```bash
-version=v2.0.0-alpha.1
+version=v2.0.0
 curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz
 ```
 
@@ -94,7 +94,7 @@ There is no library to import: a function in any language ships the static binar
    - In a layer of your own, as `bin/elephant-cli`; Lambda puts `/opt/bin` on the `PATH`:
 
      ```bash
-     version=v2.0.0-alpha.1              # or build-<commit>
+     version=v2.0.0                      # or build-<commit>
      target=aarch64-unknown-linux-musl   # for x86_64: x86_64-unknown-linux-musl
      mkdir bin
      curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz -C bin

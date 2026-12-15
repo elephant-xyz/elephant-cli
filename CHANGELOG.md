@@ -1,4 +1,4 @@
-# 2.0.0 (unreleased)
+# [2.0.0](https://github.com/elephant-xyz/elephant-cli/compare/v1.58.1...v2.0.0) (2026-12-16)
 
 Elephant CLI is now a single native binary written in Rust. See "Migrating from 1.x" in the README for the full table.
 
@@ -13,6 +13,8 @@ Elephant CLI is now a single native binary written in Rust. See "Migrating from 
 * `upload` sends county CARs and tables directories to a Kubo RPC API only; uploading a hashed ZIP to Pinata is gone.
 * `hash` exits `1` when a data group cannot be hashed; `--property-cid` and `--max-concurrent-tasks` are gone.
 * `export-tables` writes Parquet with the Apache writer: tables, columns and rows are unchanged, part bytes and the tables root differ.
+* `transform` and `package` no longer stamp `source_http_request` and `request_identifier` onto entities: a request is its own `source_http_request.json`, linked through `*_has_source_http_request` relationships, and `export-tables` has no `request_identifier` column.
+* `validate` requires a relationship and both of its endpoints to be IPLD links (`{"/": "<cid>"}`) that resolve; a bare CID string, an inline object or a chain of links fails.
 
 ### Features
 
@@ -26,7 +28,13 @@ Elephant CLI is now a single native binary written in Rust. See "Migrating from 
 * `package --property-seed` builds the lexicon's Seed without an address (`property_has_parcel`: the input's `property.json` and `parcel.json`) for an input with no `address.json`, so parcels Atlas published without a situs keep their property CID. Off by default; inputs with an `address.json` are unchanged.
 * `package` writes a data group too big for one packed block linked, as `hash` does, instead of failing with `not_packed`; the handler's output file cap is 50,000 by default and can be set with `--max-output-files <N>` (also `ELEPHANT_MAX_OUTPUT_FILES`), so properties with many buildings or long sales and deed histories package. A block over 2 MiB, which IPFS would not take, fails the run with `block_too_large`.
 * A linked data-group root over 2 MiB, which IPFS would not take, keeps its longest relationship lists in part blocks of at most 1 MiB (`{"parts": [...]}`; see "Split data-group roots" in the README). `hash` and `package` write it; `validate` and `export-tables` read it as the linked root. Roots up to 2 MiB keep their bytes and CIDs. `package`'s output file cap defaults to 100,000, so parcels such as Fulton 14 007800070969 (60,036 files, 8,892 sales, 11,116 deeds) package without dropping records.
+* `transform` and `package` take `--embed-captures`, which stores each capture as a `source_document` entity in the data group. `package` turns it on when the Seed or target schema requires a source, links the first capture and its request into the Seed, and keeps that pair across refreshes with `--seed-evidence FILE`.
+* `export-tables --decode-source-documents` stores gzip `source_document` content as plain text; `validate --max-archive-uris <N>` caps distinct archive URIs in a county CAR; `upload --chunk-bytes <BYTES>` uploads a large CAR in chunks and pins only its root.
 * Static Linux binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) that run on AWS Lambda, Amazon Linux and Alpine; the README says how to ship one with a function.
+
+### Bug Fixes
+
+* `export-tables` keeps every table file under `--part-size`, also for multi-byte, poorly compressible text, and bounds its memory on large counties.
 
 ## [1.58.1](https://github.com/elephant-xyz/elephant-cli/compare/v1.58.0...v1.58.1) (2025-12-26)
 
