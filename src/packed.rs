@@ -19,6 +19,7 @@ use crate::cids;
 use crate::lexicon::{Finding, Group, Source};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The largest packed block, in canonical bytes; a bigger data group stays linked.
@@ -159,9 +160,53 @@ fn verify(packed: &Value) -> Option<Unpacked> {
     Some(unpacked)
 }
 
+/// A `Source` that gives a split entity (see `split::entity`) as the entity it stands for, its parts read
+/// through the source it wraps, and keeps what is wrong with each split.
+struct Entities<'s, 'a> {
+    source: Source<'s, 'a>,
+    /// Entities joined already, by pointer: many relationships may link one, and the slow path reads again.
+    joined: RefCell<HashMap<String, Value>>,
+    findings: RefCell<Vec<(String, String)>>,
+}
+
+fn entities<'s, 'a>(source: Source<'s, 'a>) -> Entities<'s, 'a> {
+    Entities { source, joined: RefCell::new(HashMap::new()), findings: RefCell::new(Vec::new()) }
+}
+
+impl<'s, 'a> Entities<'s, 'a> {
+    fn source(&self) -> impl Fn(&str) -> Result<Cow<'a, Value>, String> + '_ {
+        move |pointer: &str| {
+            if let Some(whole) = self.joined.borrow().get(pointer) {
+                return Ok(Cow::Owned(whole.clone()));
+            }
+            let value = (self.source)(pointer)?;
+            if !crate::split::is_split_entity(&value) {
+                return Ok(value);
+            }
+            let (whole, mut found) = crate::split::join_entity(&value, self.source);
+            // Only the split `hash` writes, so an entity has one CID. Parts linked by file pointer (a property
+            // before `hash`) have no CIDs to compare yet.
+            let hashed = crate::split::entity_targets(&value).iter().all(|target| crate::cids::parses(target));
+            if found.is_empty() && hashed {
+                found.extend(crate::split::canonical_entity(&value, &whole));
+            }
+            let whole = whole.into_owned();
+            let named = found.into_iter().map(|(path, message)| (format!("{pointer}{path}"), message));
+            self.findings.borrow_mut().extend(named);
+            self.joined.borrow_mut().insert(pointer.to_string(), whole.clone());
+            Ok(Cow::Owned(whole))
+        }
+    }
+
+    fn findings(self) -> Vec<(String, String)> {
+        self.findings.into_inner()
+    }
+}
+
 /// Validate a data-group root against its schema, a packed one as the linked
 /// root it stands for, with nothing below it looked up outside the block, and a
-/// split one (see `split`) as the linked root its parts join into.
+/// split one (see `split`) as the linked root its parts join into. A split
+/// entity it links is checked as the entity its parts join into.
 /// Returns the findings about the packing or the split (JSON path and message) and what
 /// `Group::validate` says.
 pub fn validate<'a>(group: &Group, root: &Value, source: Source<'_, 'a>) -> (Vec<(String, String)>, Option<Vec<Finding>>) {
@@ -172,7 +217,11 @@ pub fn validate<'a>(group: &Group, root: &Value, source: Source<'_, 'a>) -> (Vec
         if findings.is_empty() && crate::split::is_split(root) {
             findings.extend(crate::split::canonical_split(root, &joined));
         }
-        return (findings, group.validate(&joined, source));
+        // A split entity is checked as the entity it stands for (see `split::entity`).
+        let entities = entities(source);
+        let found = group.validate(&joined, &entities.source());
+        findings.extend(entities.findings());
+        return (findings, found);
     };
     let inline = |pointer: &str| {
         unpacked.blocks.get(pointer).map(Cow::Borrowed).ok_or_else(|| format!("{pointer} is not in the packed data group"))

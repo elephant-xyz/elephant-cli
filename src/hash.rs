@@ -91,6 +91,17 @@ impl Work<'_> {
         let resolved = self.resolve(&value, None, &folder)?;
         self.open.pop();
         let cid = self.block(&resolved);
+        // An entity too big for one IPFS block keeps its longest lists in part blocks (see `split::entity`);
+        // every file that fits keeps its bytes.
+        let cid = match self.blocks.get(&cid).and_then(|bytes| crate::split::entity(bytes)) {
+            Some(done) => {
+                self.blocks.remove(&cid);
+                self.blocks.extend(done.parts);
+                self.blocks.insert(done.cid.clone(), done.bytes);
+                done.cid
+            }
+            None => cid,
+        };
         self.done.insert(name, cid.clone());
         Ok(cid)
     }

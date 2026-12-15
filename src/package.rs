@@ -38,7 +38,8 @@ pub const MAX_OUTPUT_FILES_CEILING: usize = 1_000_000;
 const MAX_OUTPUT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// The largest block `package` emits. Kubo's `dag/import`, which `upload` calls, refuses a block over
 /// 2 MiB, and bitswap peers need not accept one. A linked data-group root that would pass it (about
-/// 30,000 relationships) is split by `hash` (see `split`); one entity can still pass it.
+/// 30,000 relationships), or an entity with long lists, is split by `hash` (see `split`); an entity
+/// holding one huge value can still pass it.
 pub const MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_NAME_LEN: usize = 128;
 const MAX_FINDINGS: usize = 50;

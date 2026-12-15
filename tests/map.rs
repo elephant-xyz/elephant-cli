@@ -382,3 +382,129 @@ export async function handler({ input, map, writeJson }) {
     assert!(from["zoning"].contains("/html[1]/body[1]/table[1]/tbody[1]/tr[37]/td[2]/text()[1]"));
     assert!(from["zoning"].contains("/html[1]/body[1]/table[1]/tbody[1]/tr[37]/td[2]/b[1]/text()[1]"));
 }
+
+/// A handler that writes the County group with one `extracted` work record listing `units` source-unit paths
+/// of the page, as Transform's strip story writes one per capture.
+fn extracted(units: usize) -> String {
+    format!(
+        r#"{LOT_FIELDS}
+export async function handler({{ input, writeJson, writeRelationship }}) {{
+  {WRITTEN}
+  const source_units = [];
+  for (let i = 1; i <= {units}; i++) source_units.push(`/html[1]/body[1]/table[2]/tbody[1]/tr[${{Math.ceil(i / 9)}}]/td[${{(i - 1) % 9 + 1}}]/text()[1]`);
+  await writeJson('work_extracted', {{ stage: 'extracted', source_units }});
+  await writeRelationship({{ type: 'work_has_source_document', name: 'work_extracted_has_source_document', from: 'work_extracted',
+    to: input.capture_documents['property-detail'] }});
+}}
+"#
+    )
+}
+
+/// The paths `extracted(units)` lists.
+fn extracted_units(units: usize) -> Vec<String> {
+    (1..=units)
+        .map(|i| format!("/html[1]/body[1]/table[2]/tbody[1]/tr[{}]/td[{}]/text()[1]", i.div_ceil(9), (i - 1) % 9 + 1))
+        .collect()
+}
+
+/// The blocks of a hashed ZIP by CID.
+fn blocks(file: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    entries(file)
+        .into_iter()
+        .map(|(name, bytes)| (name.rsplit_once('/').unwrap().1.trim_end_matches(".json").to_string(), bytes))
+        .collect()
+}
+
+#[test]
+fn a_work_record_that_fits_in_one_block_keeps_its_bytes() {
+    // 30,000 paths, about 1.9 MB: under 2 MiB, so the entity is written as it always was.
+    let scratch = prepared();
+    std::fs::write(scratch.path("extracted.js"), extracted(30_000)).unwrap();
+    let ran = package(&scratch, "extracted.js", "out", &["--embed-captures"]);
+    assert_eq!(ran.code, 0, "stdout: {}\nstderr: {}", ran.stdout, ran.stderr);
+    let expected =
+        format!(r#"{{"source_units":{},"stage":"extracted"}}"#, serde_json::to_string(&extracted_units(30_000)).unwrap());
+    assert!(expected.len() > 1 << 20 && expected.len() <= 2 << 20, "{}", expected.len());
+    let held = blocks(&scratch.path("out/hashed.zip"));
+    assert!(held.values().any(|bytes| *bytes == expected.as_bytes()), "the work record is not its canonical bytes");
+    assert!(held.values().all(|bytes| !String::from_utf8_lossy(bytes).contains(r#""parts""#)));
+}
+
+#[test]
+fn a_work_record_over_2_mib_is_split_into_parts_that_hash_validate_and_export() {
+    // 60,000 paths, about 3.5 MB: one block would be refused as block_too_large, like the work record of
+    // Fulton 14 007800070969 (11,165 sale rows, 3,026,377 bytes).
+    let units = 60_000;
+    let scratch = prepared();
+    std::fs::write(scratch.path("extracted.js"), extracted(units)).unwrap();
+    let ran = package(&scratch, "extracted.js", "out", &["--embed-captures"]);
+    assert_eq!(ran.code, 0, "stdout: {}\nstderr: {}", ran.stdout, ran.stderr);
+    let property = ran.json()["property_cid"].as_str().unwrap().to_string();
+
+    // 1. Every block fits in 1 MiB; the work record holds its paths in parts that join back in order.
+    let held = blocks(&scratch.path("out/hashed.zip"));
+    let files: std::collections::BTreeMap<&String, Value> =
+        held.iter().map(|(cid, bytes)| (cid, serde_json::from_slice(bytes).unwrap())).collect();
+    for (cid, bytes) in &held {
+        assert!(bytes.len() <= 1 << 20, "{cid} is {} bytes", bytes.len());
+    }
+    let work: Vec<&Value> = files.values().filter(|value| value["stage"] == "extracted").collect();
+    assert_eq!(work.len(), 1);
+    let parts = work[0]["source_units"]["parts"].as_array().expect("source_units in parts");
+    assert!(parts.len() >= 3, "{}", parts.len());
+    // Each part says where it goes: canonical JSON sorts the links by CID.
+    let mut held_parts: Vec<&Value> = parts.iter().map(|part| &files[&part["/"].as_str().unwrap().to_string()]).collect();
+    held_parts.sort_by_key(|part| part["index"].as_u64().unwrap());
+    assert!(held_parts.iter().enumerate().all(|(at, part)| part["index"] == json!(at)));
+    let joined: Vec<Value> = held_parts.iter().flat_map(|part| part["items"].as_array().unwrap().clone()).collect();
+    assert_eq!(joined, extracted_units(units).into_iter().map(Value::String).collect::<Vec<_>>());
+
+    // 2. The same CAR every run.
+    let again = package(&scratch, "extracted.js", "out-again", &["--embed-captures"]);
+    assert_eq!(again.code, 0, "{}", again.stdout);
+    assert_eq!(ran.json(), again.json());
+    assert!(
+        std::fs::read(scratch.path("out/property.car")).unwrap()
+            == std::fs::read(scratch.path("out-again/property.car")).unwrap()
+    );
+
+    // 3. validate takes the property CAR.
+    let validated = scratch.run(&["--json", "validate", "out/property.car", "--output-csv", "car-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("car-errors.csv"));
+
+    // 4. county-publish's relink (CID links back to file pointers): validate takes it, and hash gives the same CIDs.
+    let link = regex::Regex::new(r#"\{"/":"(b[a-z2-7]{20,100})"\}"#).unwrap();
+    let folder = scratch.path(&format!("props/{property}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    for (cid, bytes) in &held {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let relinked = link.replace_all(text, |found: &regex::Captures<'_>| match held.contains_key(&found[1]) {
+            true => format!(r#"{{"/":"./{}.json"}}"#, &found[1]),
+            false => found[0].to_string(),
+        });
+        std::fs::write(folder.join(format!("{cid}.json")), relinked.as_bytes()).unwrap();
+    }
+    let validated = scratch.run(&["--json", "validate", "props", "--output-csv", "dir-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("dir-errors.csv"));
+    let hashed = scratch.run(&["--json", "hash", "props", "--output-csv", "hash.csv", "--output-car", "county.car"]);
+    assert_eq!(hashed.code, 0, "{} {}", hashed.stdout, hashed.stderr);
+    let root = ran.json()["groups"][1]["data_cid"].as_str().unwrap().to_string();
+    let listed = scratch.text("hash.csv");
+    assert!(listed.lines().any(|line| line.starts_with(&format!("{property},")) && line.contains(&root)), "{listed}");
+
+    // 5. validate takes the county CAR, and export-tables writes the work record whole.
+    let validated = scratch.run(&["--json", "validate", "county.car", "--output-csv", "county-errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("county-errors.csv"));
+    let exported = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables"]);
+    assert_eq!(exported.code, 0, "{} {}", exported.stdout, exported.stderr);
+    assert_eq!(exported.json()["tables"]["work"]["rows"], json!(1), "{}", exported.stdout);
+
+    // 6. A part that is missing, or a split hash would not write, is a finding.
+    let first = parts[0]["/"].as_str().unwrap();
+    let kept = std::fs::read(folder.join(format!("{first}.json"))).unwrap();
+    std::fs::remove_file(folder.join(format!("{first}.json"))).unwrap();
+    let broken = scratch.run(&["--json", "validate", "props", "--output-csv", "broken.csv"]);
+    assert_eq!(broken.code, 1, "{} {}", broken.stdout, broken.stderr);
+    assert!(scratch.text("broken.csv").contains("/source_units/parts/0"), "{}", scratch.text("broken.csv"));
+    std::fs::write(folder.join(format!("{first}.json")), kept).unwrap();
+}

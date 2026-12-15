@@ -19,6 +19,7 @@
   - [hash](#hash)
     - [Packed data groups](#packed-data-groups)
     - [Split data-group roots](#split-data-group-roots)
+    - [Split entities](#split-entities)
   - [export-tables](#export-tables)
   - [upload](#upload)
   - [units](#units)
@@ -379,7 +380,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 - When the Seed schema requires sources, put the original capture first in `captures.json` and supply the request as `source_http_request.json` or a GET `sourceUrl` in `captures.json`. Both Seed forms link this first request and document. The target group links the current captures.
 - Use the same `--seed-evidence ./parcel-12345.json` for every group and refresh of a property. Preserve this file with the input. It contains the original request and page, bound to the CID of the address (or property) and parcel Seed. Reusing it for another identity fails. Without it, changing the first capture changes the property CID. Moving from a source-free Seed to a sourced one changes the CID once.
 - Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
-- No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take. A linked root that would pass it (it lists every relationship, about 30,000 of them) is [split](#split-data-group-roots), as `hash` does. Any other block over 2 MiB, such as one huge entity, fails the run with `block_too_large`, naming each block.
+- No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take. A linked root that would pass it (it lists every relationship, about 30,000 of them) is [split](#split-data-group-roots), as `hash` does. So is an entity that would pass it, such as a `work` record listing every source unit of a big capture ([split entities](#split-entities)). Any other block over 2 MiB, such as an entity holding one huge string, fails the run with `block_too_large`, naming each block.
 
 **Outputs** (written to `--output-dir` only when all stages succeed)
 
@@ -518,6 +519,7 @@ elephant-cli --json validate county.car | jq .errors
 - JSON is canonicalised (RFC 8785, with arrays of links sorted) and given a CIDv1: dag-json, sha2-256.
 - A data group is written packed, as one block instead of one per file: see [Packed data groups](#packed-data-groups). `--linked` writes one block per file.
 - A linked root over 2 MiB keeps its longest relationship lists in part blocks: see [Split data-group roots](#split-data-group-roots). Every root up to 2 MiB is written as before.
+- An entity over 2 MiB keeps its longest lists in part blocks the same way: see [Split entities](#split-entities). Every entity up to 2 MiB is written as before.
 - Bytes and CIDs are identical to those of elephant-cli 1.x: with `--linked` to every 1.x release, packed to the 1.x releases that pack.
 
 **Outputs**
@@ -605,6 +607,25 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 - Joining the parts in order gives back the linked root byte for byte. [`validate`](#validate) checks a split root as that linked root, against the same schema, and [`export-tables`](#export-tables) exports the same tables. A part that is missing, is not a list of links or is listed twice is a finding, and so is a split other than the one `hash` writes (a root of at most 2 MiB that has parts, or lists moved in another order), so a data group has one CID.
 - A root up to 2 MiB is never split, so its bytes and CID are those of earlier releases. A Seed root is never split. A root that is split already is written as it is, so `hash` gives the same CIDs for the hashed ZIP that `package` wrote.
 - Readers that walk a root themselves have to join the parts; elephant-cli releases before this one report a split root as invalid.
+
+
+#### Split entities
+
+An entity is split the same way when its canonical JSON passes 2 MiB, which happens to a `work` record (`stage: extracted` or `retained`) whose `source_units` lists every unit of a big capture: tens of thousands of CAMA sale rows, or a boundary GeoJSON whose every coordinate is a unit. Such an entity, and only such an entity, keeps its longest lists in parts, with or without `--linked`:
+
+```json
+{
+  "source_units": { "parts": [{ "/": "<part CID>" }, { "/": "<part CID>" }] },
+  "stage": "extracted"
+}
+```
+
+- A part is a dag-json block holding its place among the parts, from 0, and the next items of the list, in order: `{"index": 0, "items": ["<source unit path>", ...]}`. Canonical JSON sorts the links in `parts` by CID, so `index`, not the order of `parts`, puts the items back in order.
+- The longest lists move to parts first, until the entity is at most 1,048,576 bytes; each part is at most 1,048,576 bytes. A list stays in the entity when it has one item, and an entity with no list to move (one huge string) still fails `package` with `block_too_large`.
+- Joining the parts in order gives back the entity byte for byte. [`validate`](#validate) checks a split entity as that entity, against its class schema, and [`export-tables`](#export-tables) writes it whole to its class table. A part that is missing, is not an `index` and a list of `items`, is listed twice, or leaves a gap in the indexes is a finding, and so is a split other than the one `hash` writes, so an entity has one CID.
+- An entity up to 2 MiB is never split, so its bytes and CID are those of earlier releases. An entity that is split already is written as it is.
+- A data group with a split entity stays linked: a packed block holds no links in its entities.
+- Readers that walk entities themselves have to join the parts; elephant-cli releases before this one report a split entity as invalid against its class schema.
 
 ### export-tables
 
@@ -769,7 +790,7 @@ elephant-cli upload ./$county-$group-tables --output-json $county-$group-tables-
 
 Each command stops the sequence with a non-zero exit code when its step fails, so the block can run under `set -e`.
 
-`hash` publishes each data group as one block per property; see [Packed data groups](#packed-data-groups). A root over 2 MiB is [split](#split-data-group-roots). Everything that reads the archive has to know both layouts. Atlas CI validates with a pinned release of elephant-cli 2: point it at a release that has this change before publishing a packed county. `validate` needs no option for either layout.
+`hash` publishes each data group as one block per property; see [Packed data groups](#packed-data-groups). A root over 2 MiB is [split](#split-data-group-roots), and so is an [entity](#split-entities) over 2 MiB. Everything that reads the archive has to know these layouts. Atlas CI validates with a pinned release of elephant-cli 2: point it at a release that has this change before publishing a packed county. `validate` needs no option for either layout.
 
 ## Environment Variables
 

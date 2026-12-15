@@ -116,7 +116,12 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
                 continue;
             };
             used.insert(name.as_str());
-            used.extend([&relation["from"], &relation["to"]].into_iter().filter_map(target));
+            for end in [&relation["from"], &relation["to"]].into_iter().filter_map(target) {
+                used.insert(end);
+                // The parts of a split entity (see `split::entity`) are files of the property too.
+                let held = parsed.get(end).map(split::entity_targets).unwrap_or_default();
+                used.extend(held.into_iter().filter_map(|pointer| part(pointer).map(|(name, _)| name.as_str())));
+            }
         }
     }
     let mut rows = Vec::new();

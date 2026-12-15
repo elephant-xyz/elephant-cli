@@ -582,6 +582,17 @@ impl Export<'_> {
             return Ok(());
         }
         let mut block = self.block(view, cid)?;
+        // A split entity is exported as the entity its parts join into (see `split::entity`).
+        if split::split_fields(&block) {
+            let held = Value::Object(std::mem::take(&mut block));
+            let (joined, findings) = split::join_entity(&held, &fetcher(view));
+            if let Some((path, message)) = findings.first() {
+                return Err(format!("entity {cid}{path}: {message}").into());
+            }
+            if let Value::Object(fields) = joined.into_owned() {
+                block = fields;
+            }
+        }
         if self.decode_source_documents && table.name == "source_document" {
             decode_source_document(cid, &mut block)?;
         }
@@ -756,15 +767,19 @@ fn census_cid(cid: Cid, local_seen: &mut HashSet<Cid>, bloom: &mut Bloom, repeat
     }
 }
 
-/// A split root (see `split`) as the linked root it stands for, its parts read
-/// from the car; any other root as it is.
-fn join(view: &ShardView<'_>, root: &Value) -> Result<Value, String> {
-    let fetch = |pointer: &str| -> Result<Cow<'_, Value>, String> {
+/// A dag-json block of the car, read by CID: a part of a split root or entity.
+fn fetcher<'v>(view: &'v ShardView<'_>) -> impl Fn(&str) -> Result<Cow<'static, Value>, String> + 'v {
+    move |pointer: &str| {
         let cid = Cid::try_from(pointer).map_err(|error| error.to_string())?;
         let bytes = (cid.codec() == DAG_JSON).then(|| view.bytes(&cid)).flatten().ok_or("not a dag-json block in the car")?;
         serde_json::from_slice(bytes).map(Cow::Owned).map_err(|error| error.to_string())
-    };
-    let (joined, findings) = split::join(root, &fetch);
+    }
+}
+
+/// A split root (see `split`) as the linked root it stands for, its parts read
+/// from the car; any other root as it is.
+fn join(view: &ShardView<'_>, root: &Value) -> Result<Value, String> {
+    let (joined, findings) = split::join(root, &fetcher(view));
     match findings.first() {
         Some((path, message)) => Err(format!("{path}: {message}")),
         None => Ok(joined.into_owned()),
