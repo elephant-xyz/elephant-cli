@@ -1,9 +1,9 @@
 name: Release
 
-# A release of version 2 is a tag on the v2 branch:
+# A release of version 2 is a tag on main:
 #   git tag v2.0.0-alpha.1 && git push origin v2.0.0-alpha.1
 # The tag must equal the version in Cargo.toml. Tags of 1.x (`v1.*`) are cut
-# from main by its own workflow and do not start this one.
+# from the v1 branch and do not start this one.
 on:
   push:
     tags: ['v2.*']

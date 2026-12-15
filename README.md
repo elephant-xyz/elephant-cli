@@ -2,7 +2,7 @@
 
 `elephant-cli` prepares, transforms, validates, hashes, exports and uploads Elephant county data. Version 2 is a single native binary written in Rust.
 
-> **Status.** Version 2 lives on the `v2` branch, next to 1.x on `main`, and has its own releases (tags `v2.*`). Whether it replaces 1.x is not decided: `main`, the release GitHub marks "Latest" and `npm i @elephant-xyz/cli` are all still 1.x. Pull requests for version 2 go to `v2`.
+> **Status.** Version 2 lives on `main` and has its own releases (tags `v2.*`). 1.x (TypeScript) lives on the [`v1`](https://github.com/elephant-xyz/elephant-cli/tree/v1) branch; the release GitHub marks "Latest" and `npm i @elephant-xyz/cli` are still 1.x.
 
 ## Table of Contents
 
@@ -59,11 +59,11 @@ Choose one. Node is not needed.
 
 The `gnu` binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). The static ones need nothing from the system: use them on AWS Lambda, Amazon Linux, Alpine and older distributions.
 
-Every commit on the `v2` branch is published as the pre-release `build-<commit>`, a few minutes after it lands. The newest one:
+Every commit on `main` is published as the pre-release `build-<commit>`, a few minutes after it lands. The newest one:
 
 ```bash
 target=aarch64-apple-darwin
-commit=$(git ls-remote https://github.com/elephant-xyz/elephant-cli v2 | cut -f1)
+commit=$(git ls-remote https://github.com/elephant-xyz/elephant-cli main | cut -f1)
 curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/build-$commit/elephant-cli-$target.tar.gz" | tar -xz
 sudo mv elephant-cli /usr/local/bin/
 elephant-cli --version
@@ -79,7 +79,7 @@ curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$vers
 **Build with cargo** (needs Rust 1.85 or newer, from <https://rustup.rs>):
 
 ```bash
-cargo install --git https://github.com/elephant-xyz/elephant-cli --branch v2 --locked
+cargo install --git https://github.com/elephant-xyz/elephant-cli --locked
 ```
 
 The browser mechanisms of `prepare` also need the obscura headless browser. Download it from <https://github.com/h4ckf0r0day/obscura/releases> and put `obscura` on your `PATH`. Nothing else needs it.

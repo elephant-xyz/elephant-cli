@@ -2,8 +2,7 @@ name: CI
 
 on:
   pull_request:
-    # version 2 is developed on `v2`; `main` is here for the pull request that would bring it over
-    branches: ['v2', 'main']
+    branches: ['main']
   workflow_dispatch:
 
 concurrency:

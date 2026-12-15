@@ -2,7 +2,7 @@
 
 ## What this is
 
-- Version 2 of elephant-cli, developed on the `v2` branch with its own releases (tags `v2.*`); `main` is 1.x (TypeScript). Pull requests for this code go to `v2`.
+- Version 2 of elephant-cli, developed on `main` with its own releases (tags `v2.*`); 1.x (TypeScript) lives on the `v1` branch. Pull requests for this code go to `main`.
 - One Rust crate that builds one binary, `elephant-cli`. There is no npm package: the binary is distributed through GitHub releases and `cargo install`.
 - Nine commands: seven in workflow order, `prepare`, `transform`, `package`, `validate`, `hash`, `export-tables`, `upload`, then two that read captured pages for the strip and mapping stories: `units`, `learn-selectors`. `README.md` documents them in that order; keep it that way.
 - `CONTEXT.md` defines the domain terms. Use them in code, tests and docs.
@@ -21,12 +21,12 @@
 - One module per command: `prepare.rs` (with `flow.rs`, `browser.rs`), `transform.rs`, `package.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs`, `upload.rs`; `units.rs` holds `units` and `learn-selectors`.
 - Shared code: `lexicon.rs` and `schemas.rs` (manifest, schema cache, validation), `property.rs` (a property directory or ZIP), `packed.rs` (pack and unpack a packed data group), `split.rs` (split and join a data-group root over 2 MiB), `car.rs`, `cids.rs`, `canonical.rs`, `unixfs.rs`, `report.rs`, `js/` (the QuickJS runtime and its Node shim `js/node.js`).
 - `assets/`: JavaScript embedded in the binary (`cheerio.js`; `units.js`, the source-unit paths of `docs/source-units.md`, also `require('units')` for scripts). `scripts/bundle-cheerio.sh` rebuilds the cheerio bundle.
-- `.github/workflows`: `ci.yml` (pull requests), `build.yml` (binaries of every commit on `v2`, as pre-release `build-<commit>`), `release.yml` (a `v2.*` tag: GitHub release, never marked "Latest"), `binaries.yml` (the build matrix both use).
+- `.github/workflows`: `ci.yml` (pull requests), `build.yml` (binaries of every commit on `main`, as pre-release `build-<commit>`), `release.yml` (a `v2.*` tag: GitHub release, never marked "Latest"), `binaries.yml` (the build matrix both use).
 
 ## Contracts that must not break
 
-- **Installing `v2` needs no Rust.** `build.yml` publishes `elephant-cli-<target>.tar.gz` for every commit on `v2` as the pre-release `build-<commit>`; keep the archive names and the single `elephant-cli` file inside them.
-- **1.x stays untouched.** `main`, its npm releases and the release GitHub marks "Latest" belong to 1.x until the migration is decided; the kit installs from `main`. Atlas CI installs a pinned `v2.*` release (`.github/workflows/validate.yml` in the atlas repository).
+- **Installing `main` needs no Rust.** `build.yml` publishes `elephant-cli-<target>.tar.gz` for every commit on `main` as the pre-release `build-<commit>`; keep the archive names and the single `elephant-cli` file inside them.
+- **1.x stays untouched.** The `v1` branch, the npm package and the release GitHub marks "Latest" belong to 1.x. Atlas CI installs a pinned `v2.*` release (`.github/workflows/validate.yml` in the atlas repository).
 - **Atlas CI** runs `elephant-cli validate <file.car> --output-csv <csv>` and treats exit `0` as a valid archive. It feeds CARs written by `hash --output-car` and CARs exported by a gateway, with linked and with packed data groups, and passes no option for either: an archive that was valid stays valid.
 - **The kit's oracle agent** runs the sequence under "Publish a County" in the README and reads these stdout lines: `CAR written: <file> (<n> blocks, root <cid>)`, `Tables written: <dir> (<n> tables, <n> parts, root <cid>)`, `Atlas page written: <path> group <key>`, `Properties processed: <n>, succeeded: <n>, failed: <n>`.
 - **`hash` output is byte-identical to elephant-cli 1.x**: packed (the default) to the 1.x releases that pack, and with `--linked` to every 1.x release; the fixtures under `tests/fixtures/*/expected` are linked. The one exception: a linked root over 2 MiB, which 1.x wrote as one block IPFS refuses, is split into parts (README "Split data-group roots"); every root up to 2 MiB keeps its bytes. CIDs are published; a change to canonical JSON, link sorting, codec choice or CAR layout changes them.
