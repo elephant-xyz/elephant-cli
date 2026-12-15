@@ -14,7 +14,7 @@ Elephant CLI is now a single native binary written in Rust. See "Migrating from 
 * `hash` exits `1` when a data group cannot be hashed; `--property-cid` and `--max-concurrent-tasks` are gone.
 * `export-tables` writes Parquet with the Apache writer: tables, columns and rows are unchanged, part bytes and the tables root differ.
 * `transform` and `package` no longer stamp `source_http_request` and `request_identifier` onto entities: a request is its own `source_http_request.json`, linked through `*_has_source_http_request` relationships, and `export-tables` has no `request_identifier` column.
-* `validate` requires a relationship and both of its endpoints to be IPLD links (`{"/": "<cid>"}`) that resolve; a bare CID string, an inline object or a chain of links fails.
+* In linked data groups, `validate` requires a relationship and both of its endpoints to be IPLD links (`{"/": "<cid>"}`) that resolve; a bare CID string, an inline object or a chain of links fails. Packed groups keep inline relationships whose `from` and `to` are keys of their own `entities`.
 
 ### Features
 
