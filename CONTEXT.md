@@ -36,13 +36,45 @@ _Avoid_: Relationship schema name when referring to `*_has_*` keys
 The CID-named JSON file with `label` and `relationships` that indexes relationship outputs for one data group.
 _Avoid_: Manifest, bundle root
 
-**Linked Data Group**:
-A data group written as one block per **Data-Group Root**, one per **Relationship Output** and one per **Entity Output**, each referring to the next by a `{"/": "<cid>"}` link.
-_Avoid_: Unpacked data group, legacy layout
-
 **Packed Data Group**:
-A data group written as one block: a **Data-Group Root** that also has `entities`, holding its relationships and entity values inside itself, with `from` and `to` as plain CID strings.
-_Avoid_: Inlined data group, bundle
+A **Data-Group Root** that also holds `entities`: its relationships and the entities they name are inside the one block, referenced by plain CID strings, as `hash` writes it unless `--linked`. The layout with a block per file is the linked one.
+_Avoid_: Bundled group, inlined group, compact root
+
+**County CAR**:
+The single archive `hash --output-car` writes for one data group of one county: every property's blocks, the **Shards** and the **County Index** as its root.
+_Avoid_: Bundle, archive file when the county archive is meant
+
+**County Index**:
+The root block of a **County CAR**: the property count and links to the **Shards**.
+_Avoid_: Manifest, root file
+
+**Shard**:
+A block of a **County CAR** listing up to 5000 properties with their data-group CIDs.
+_Avoid_: Chunk, page
+
+**Finding**:
+One row of a validation CSV: a thing `validate` found wrong, with where and why.
+_Avoid_: Warning, issue
+
+**Tables Directory**:
+What `export-tables` writes for a **County CAR**: Parquet parts per table and `tables.car`, the document recording every part by CID.
+_Avoid_: Export folder, Parquet dump
+
+**Schema Cache**:
+The directory holding the lexicon manifest and one `<cid>.json` per schema; with it the CLI runs offline.
+_Avoid_: Schema folder, lexicon directory
+
+**Source Unit**:
+One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON; the lexicon's `work.source_units`.
+_Avoid_: Field, cell, node when the value is meant
+
+**Part**:
+A **Source Unit** path with its value, learned as boilerplate because it appears identically on the sample pages of a county.
+_Avoid_: Static part, template element
+
+**Selector Set**:
+The JSON file `learn-selectors` writes for one county: its **Parts**, the sample count and the threshold.
+_Avoid_: Strip rules, static selectors
 
 ## Relationships
 
@@ -51,7 +83,10 @@ _Avoid_: Inlined data group, bundle
 - A **Transform v2 Handler Package** reads **Captures** and writes **Entity Outputs** and **Relationship Outputs**.
 - A **Relationship Output** links exactly two **Entity Outputs**.
 - A **Data-Group Root** indexes **Relationship Outputs** by **Relationship Key**.
-- A **Packed Data Group** unpacks to exactly one **Linked Data Group** with the same relationship and entity CIDs.
+- A **Packed Data Group** unpacks to the linked **Data-Group Root** of the same data, with the same CID.
+- A **County CAR** has one **County Index**, which links one or more **Shards**; a **Shard** lists properties and their **Data-Group Roots**.
+- A **Tables Directory** is exported from exactly one **County CAR**.
+- A **Capture** holds **Source Units**; a **Selector Set** marks some of them as boilerplate **Parts**.
 
 ## Example dialogue
 

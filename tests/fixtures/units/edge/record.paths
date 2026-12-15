@@ -1,0 +1,6 @@
+$.id
+$['owner name']
+$.homestead
+$.nested['2']
+$.nested.list[0]
+$.nested.list[1]['a.b']

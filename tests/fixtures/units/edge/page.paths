@@ -1,0 +1,13 @@
+/html[1]/head[1]/title[1]/text()[1]
+/html[1]/body[1]/p[1]/text()[1]
+/html[1]/body[1]/p[2]/text()[1]
+/html[1]/body[1]/p[2]/text()[2]
+/html[1]/body[1]/p[2]/b[1]/text()[1]
+/html[1]/body[1]/p[2]/text()[3]
+/html[1]/body[1]/table[1]/tbody[1]/tr[1]/td[1]/text()[1]
+/html[1]/body[1]/table[1]/tbody[1]/tr[1]/td[3]/text()[1]
+/html[1]/body[1]/table[1]/tbody[1]/tr[2]/td[1]/a[1]/@href
+/html[1]/body[1]/table[1]/tbody[1]/tr[2]/td[1]/a[1]/@title
+/html[1]/body[1]/table[1]/tbody[1]/tr[2]/td[1]/a[1]/text()[1]
+/html[1]/body[1]/form[1]/input[2]/@value
+/html[1]/body[1]/img[1]/@src

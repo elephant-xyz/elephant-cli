@@ -1,3 +1,33 @@
+# 2.0.0 (unreleased)
+
+Elephant CLI is now a single native binary written in Rust. See "Migrating from 1.x" in the README for the full table.
+
+### BREAKING CHANGES
+
+* Removed commands: `validate-and-upload`, `submit-to-contract`, `check-transaction-status`, `check-gas-price`, `create-keystore`, `hex-to-cid`, `cid-to-hex`, `fetch-data`, `generate-transform`. Use `@elephant-xyz/cli@1` from npm if you need one.
+* There is no npm package and no `@elephant-xyz/cli/lib`. Install a binary from the GitHub releases, or build with `cargo install`; scripts that used the library run the binary with `--json`.
+* Exit codes: `1` now means the input failed its checks and `2` that the command could not run.
+* stdout carries only the result (a text report, or one JSON document with `--json`); logs go to stderr. No log file, no update check, no `.env` loading.
+* `transform` runs county scripts and handlers on embedded QuickJS, confined to their working directory, with `http.get` and `https.get` as their only network access. The engine offers the part of Node the published county scripts use (listed in the README), not all of it. Legacy mode and the Property Improvement extractor mode are gone.
+* `prepare` drives the obscura browser instead of a bundled Chromium, and no longer reformats captured HTML with Prettier. Flow files are filled only where they say `{{=it.<name>}}`; `--browser-flow-template`, `--browser-flow-parameters` and `--no-headless` are gone, `--input-csv` takes a multi-request flow only, and a Browser Flow v2 handler gets the `page` methods listed in the README.
+* `upload` sends county CARs and tables directories to a Kubo RPC API only; uploading a hashed ZIP to Pinata is gone.
+* `hash` exits `1` when a data group cannot be hashed; `--property-cid` and `--max-concurrent-tasks` are gone.
+* `export-tables` writes Parquet with the Apache writer: tables, columns and rows are unchanged, part bytes and the tables root differ.
+
+### Features
+
+* `validate` checks a county CAR in two sequential reads on all cores, for the layout `hash` writes and for gateway exports alike.
+* `--json`, `--offline` and `--schema-cache` on every command; `validate --output-csv -` writes the findings to stdout.
+* `hash` produces the same bytes and CIDs as 1.x.
+* `hash` writes a data group as one packed block (root, relationships and entities) instead of one block per file; `--linked` writes the layout and the CIDs of earlier versions. `validate` and `export-tables` read both layouts without an option.
+* `cheerio` is built into `transform` for scripts and handlers.
+* `units` lists the source units of a captured page by canonical path (XPath for HTML, JSONPath for JSON) and marks the ones a selector set strips; `learn-selectors` learns a county's selector set from sample pages. County scripts get the same paths through `require('units')`.
+* Handlers get `map(capture, selector, { entity, field })`, which reads one value of a capture; `package --record-work` (with `--embed-captures`) also writes a `work` record (`stage: mapped`) for every source unit it read, in the paths `units` lists, linked from the entity and to the capture's `source_document`. Off by default; handlers that read captures themselves are unchanged.
+* `package --property-seed` builds the lexicon's Seed without an address (`property_has_parcel`: the input's `property.json` and `parcel.json`) for an input with no `address.json`, so parcels Atlas published without a situs keep their property CID. Off by default; inputs with an `address.json` are unchanged.
+* `package` writes a data group too big for one packed block linked, as `hash` does, instead of failing with `not_packed`; the handler's output file cap is 50,000 by default and can be set with `--max-output-files <N>` (also `ELEPHANT_MAX_OUTPUT_FILES`), so properties with many buildings or long sales and deed histories package. A block over 2 MiB, which IPFS would not take, fails the run with `block_too_large`.
+* A linked data-group root over 2 MiB, which IPFS would not take, keeps its longest relationship lists in part blocks of at most 1 MiB (`{"parts": [...]}`; see "Split data-group roots" in the README). `hash` and `package` write it; `validate` and `export-tables` read it as the linked root. Roots up to 2 MiB keep their bytes and CIDs. `package`'s output file cap defaults to 100,000, so parcels such as Fulton 14 007800070969 (60,036 files, 8,892 sales, 11,116 deeds) package without dropping records.
+* Static Linux binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) that run on AWS Lambda, Amazon Linux and Alpine; the README says how to ship one with a function.
+
 ## [1.58.1](https://github.com/elephant-xyz/elephant-cli/compare/v1.58.0...v1.58.1) (2025-12-26)
 
 

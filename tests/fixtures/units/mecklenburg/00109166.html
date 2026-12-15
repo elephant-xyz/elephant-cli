@@ -1,0 +1,525 @@
+
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0 Transitional//EN" >
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<HEAD id="MPHead"><link href="css/PwaStyleSheet.css" rel="stylesheet" type="text/css" />
+        <script type="text/javascript" src="./js/jquery-3.7.1.js"></script>
+		<script type="text/javascript">
+			$(document).ready(function () {
+                $.ajax({
+                    type: "GET",
+                    url: "pwa/buildnum",
+                    dataType: "json",
+					error: function (xhr) {
+						console.log(xhr.responseText);
+                        $('#buildNum').text('');
+                    },
+                    success: function(version) {
+                        $('#buildNum').text(version);
+                    }
+                });
+            });
+        </script>
+    
+        <meta name="google" content="notranslate" />
+        
+		<title>Bill Detail</title>
+        <script language="javascript" type = "text/javascript">
+            
+            function lookupCriterion_IndexChanged() {
+                var obj = document.getElementById('lookupCriterion');
+                if (obj != null) {
+                    if (obj.value == '')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>Please select criteria</i>';
+                    else if (obj.value == 'Abstract #')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. 1236548</i>';
+                    else if (obj.value == 'Old Account #')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. 2085828</i>';
+                    else if (obj.value == 'New Tax Bill #')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. 4329354</i>';
+                    else if (obj.value == 'Parcel #')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. 12312312</i>';
+                    else if (obj.value == 'Old Tax Bill #')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. 12365485</i>';
+                    else if (obj.value == 'Taxpayer Name')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. Smith John</i>';
+                    else if (obj.value == 'Street Name')
+                        document.getElementById('lblEgMessage').innerHTML = '<i>e.g. Tryon <B> NOT </B> 123 N Tryon Street</i>';
+                }
+            }
+            function ValidateSearchString() {
+                var obj = document.getElementById('txtSearchString');
+                if (obj.value == '') {
+                    alert('Please enter a Search string');
+                    obj.focus();
+                    return false;
+                }
+                return true;
+            }
+            function ValidateLookupCriteria() {
+                var obj = document.getElementById('lookupCriterion');
+                if (obj.value == '') {
+                    alert('Please select a Lookup Criteria');
+                    obj.focus();
+                    return false;
+                }
+                return true;
+            }
+            function Validate() {
+                if (!ValidateLookupCriteria()) return false;
+                if (!ValidateSearchString()) return false;
+                return true;
+            }
+            function ValidateDelinq() {
+                if (!ValidateBalBet()) return false;
+                return true;
+            }
+            function ValidateBalBet() {
+                var obj = document.getElementById('balBetween');
+                if (obj.value == '') {
+                    alert('Please select a Balance Between');
+                    obj.focus();
+                    return false;
+                }
+                return true;
+            }
+            function ConfirmCreditPayment() {
+                if (CreditCardFeeMsg != '') {
+                    return window.confirm(CreditCardFeeMsg);
+                } else {
+                    return true;
+                }
+            }
+        </script>
+	<style type="text/css">
+	.interestCalDate_DrpPnl1_DP_CAL_ID_10{background-color:White;text-align:center;width:14.286%;cursor:pointer;}
+	.interestCalDate_DrpPnl1_DP_CAL_ID_11{}
+	.interestCalDate_DrpPnl1_DP_CAL_ID_12{}
+	.interestCalDate_DrpPnl1_DP_CAL_ID_13{}
+	.interestCalDate_DrpPnl1_DP_CAL_ID_14{background-color:Silver;color:White;}
+	.interestCalDate_DrpPnl1_DP_CAL_ID_17{background-color:White;text-align:center;width:14.286%;cursor:Default;}
+	.interestCalDate_DrpPnl1_DP_CAL_ID_15{background-color:#DCDCDC;cursor:Default;}</style><title>
+
+</title><script>NS_CSM_td=306231746;NS_CSM_pd=275116665;NS_CSM_u="/clm10";NS_CSM_col="AAAAAAW/QwVULLefRZcN77CEWlqVEetM1Z6YuWDPDvREvuBSUUS7YaoVgR8/kGTCzUHJFD9o5ONqpeDCDSAbPRNqI5ge";</script><script type="text/javascript">function sendTimingInfoInit(){setTimeout(sendTimingInfo,0)}function sendTimingInfo(){var wp=window.performance;if(wp){var c1,c2,t;c1=wp.timing;if(c1){var cm={};cm.ns=c1.navigationStart;if((t=c1.unloadEventStart)>0)cm.us=t;if((t=c1.unloadEventEnd)>0)cm.ue=t;if((t=c1.redirectStart)>0)cm.rs=t;if((t=c1.redirectEnd)>0)cm.re=t;cm.fs=c1.fetchStart;cm.dls=c1.domainLookupStart;cm.dle=c1.domainLookupEnd;cm.cs=c1.connectStart;cm.ce=c1.connectEnd;if((t=c1.secureConnectionStart)>0)cm.scs=t;cm.rqs=c1.requestStart;cm.rss=c1.responseStart;cm.rse=c1.responseEnd;cm.dl=c1.domLoading;cm.di=c1.domInteractive;cm.dcls=c1.domContentLoadedEventStart;cm.dcle=c1.domContentLoadedEventEnd;cm.dc=c1.domComplete;if((t=c1.loadEventStart)>0)cm.ls=t;if((t=c1.loadEventEnd)>0)cm.le=t;cm.tid=NS_CSM_td;cm.pid=NS_CSM_pd;cm.ac=NS_CSM_col;var xhttp=new XMLHttpRequest();if(xhttp){var JSON=JSON||{};JSON.stringify=JSON.stringify||function(ob){var t=typeof(ob);if(t!="object"||ob===null){if(t=="string")ob='"'+ob+'"';return String(ob);}else{var n,v,json=[],arr=(ob&&ob.constructor==Array);for(n in ob){v=ob[n];t=typeof(v);if(t=="string")v='"'+v+'"';else if(t=="object"&&v!==null)v=JSON.stringify(v);json.push((arr?"":'"'+n+'":')+String(v));}return(arr?"[":"{")+String(json)+(arr?"]":"}");}};xhttp.open("POST",NS_CSM_u,true);xhttp.send(JSON.stringify(cm));}}}}if(window.addEventListener)window.addEventListener("load",sendTimingInfoInit,false);else if(window.attachEvent)window.attachEvent("onload",sendTimingInfoInit);else window.onload=sendTimingInfoInit;</script></HEAD><body >
+
+	<table cellpadding="0" cellspacing="0" border="0" width="100%">
+	<tr>
+		<td colspan="2"></td>
+	</tr>
+	<tr>
+		<td></td>
+		<td>
+			<table width="100%" cellpadding="0" cellspacing="0">
+				<tr>
+					<td class="cell-right">
+						<label class="bold-text">Version:</label><label class="version" id="buildNum"></label>
+                    </td>
+                </tr>
+			    <tr><td>
+			    <div id="tabsB">
+			    <ul>
+				    <li><a id="billSearchLink" Title="Click here to search bills" href="BillSearchResults.aspx"><span>Bill Search</span></a></li>
+				    <li><a id="SAProjectsSearchLink"  Title="Click here to search special assessment projects" href="SpecialAssessmentSearch.aspx"><span>Special Assessment Search</span></a></li>
+				    <li><a id="billDelinquentSearchLink"  Title="Click here to search delinquent bills" href="BillDelinquentSearch.aspx"><span>Delinquent Bill Search</span></a></li>
+				    <li><a id="propertySearchLink"  Title="Click here to search personal properties" href="PersonalPropertySearch.aspx"><span id="propertySearchTabId">Personal Property Search</span></a></li>				
+			    </ul>
+			    </div>
+			    </td></tr>
+			    
+		<form method="post" action="./BillDetails.aspx?BillPk=15383826" id="form1">
+<div class="aspNetHidden">
+<input type="hidden" name="__EVENTTARGET" id="__EVENTTARGET" value="" />
+<input type="hidden" name="__EVENTARGUMENT" id="__EVENTARGUMENT" value="" />
+<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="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" />
+</div>
+
+<script type="text/javascript">
+<!--
+var theForm = document.forms['form1'];
+if (!theForm) {
+    theForm = document.form1;
+}
+function __doPostBack(eventTarget, eventArgument) {
+    if (!theForm.onsubmit || (theForm.onsubmit() != false)) {
+        theForm.__EVENTTARGET.value = eventTarget;
+        theForm.__EVENTARGUMENT.value = eventArgument;
+        theForm.submit();
+    }
+}
+// -->
+</script>
+
+
+
+<script type="text/javascript">
+<!--
+var CreditCardFeeMsg = "The convenience fee charged by Point and Pay is as follows: If paying by E-check, the fee will be $2.50. If paying with Visa Debit Card, the fee will be $3.95. If paying by non-Visa Debit Card or by Credit Card, the fee will be 2.5% of the amount paid, w";// -->
+</script>
+<script type="text/javascript">
+//<![CDATA[
+var ig_pi_imageUrl='/PublicWebAccess/WebResource.axd?d=8vfIToPJv47a2q0QLHUTS572oANmftPtsp2B0FzPoyM4KG2V7YEVlmM0F4_alnqyJd6j3_KFNASjsgqZPYhJsYe3feGOdT4IU0UfyIcV-dF-0jCRtHdHoAehCyY2OcXHXTUXz5yy68A2I8XEPfGav6X--cmVdCQwyAzh_bAZ-elkZ3AxrA9Bb1F6ilhxqoifOJFzYjamDKYJc8Q3si7yLA2&t=639162589780000000';try{(new Image()).src=ig_pi_imageUrl;}catch(ex){}
+//]]>
+</script>
+<script src="js/ig_shared.js" type="text/javascript"></script>
+<script src="js/ig_webdropdown.js" type="text/javascript"></script>
+<script src="js/ig_calendar.js" type="text/javascript"></script>
+<div class="aspNetHidden">
+
+	<input type="hidden" name="__VIEWSTATEGENERATOR" id="__VIEWSTATEGENERATOR" value="BD1AEAFD" />
+	<input type="hidden" name="__EVENTVALIDATION" id="__EVENTVALIDATION" value="/wEdAArkJQcnsKqsDAcf2lUs4GMmXhUNe8iT2HyfZg1ruR8Q0Ac8/xlklPbKrVQrWIHd0hNaAYkwv5mRsRjnUxrQyiyWnhC9gYJ8EF2ugMr2u0G+ncehNn66QIztLxJa+u+1Mj4F4qEGWhgaO/+Dpp1b199oX8MZI1Lf7AiusfmbQyPZzXs7nD5doR9Ilon20avH5sHTdRFjVovLngY04xV1k1YSwGUdBGwrcbPDrkefr8S1dBMIJ1RxsNKBVxYAJ4SQbZY=" />
+</div>
+			<div id="detailsPanel" class="centeredDiv">
+	
+				<DIV style="TEXT-ALIGN: right"></DIV>
+				<TABLE cellSpacing="0" cellPadding="0" width="100%" border="0" style="margin-top:2px">
+					<TR>
+					    <td></td>
+						<TD noWrap align="right">
+                           
+							<a id="lnkGoToAbstract" class="labelClassForHyperlinkDisplay" href="AbstractDetails.aspx?AbstractPk=18347057">Go To Abstract</a>
+							<a id="Hyperlink1" class="labelClassForHyperlinkDisplay" href="BillSearchResults.aspx?ClickItem=NewSearch">New Search</a>
+							<a id="linkReturn" class="labelClassForHyperlinkDisplay">Return</a></TD>
+					</TR>
+					<TR>
+						<TD align="center" width="100%" colspan="2">
+							<span id="pageTitleLabel" class="labelClassForSubHeadingDisplay">Property Tax Collections</span></TD>
+					</TR>
+					<TR>
+						<TD align="center" width="100%" colspan="2">
+							<span id="pageLabel" class="labelClassForSubHeadingDisplay">Bill Detail</span></TD>
+					</TR>
+				</TABLE>
+             
+				<TABLE style="BORDER-TOP: #000000 1px solid; BORDER-BOTTOM: #000000 1px solid" cellSpacing="0"
+					cellPadding="0" width="100%" border="0">
+					<TR class="contentBackgroundColor">
+						<TD style="BORDER-BOTTOM: #000000 1px solid">
+							<table cellspacing="0" cellpadding="3" width="100%" border="0">
+		<tr>
+			<td nowrap="nowrap">
+										<span id="txtTransferOwner" class="labelClassSummaryForLabelDisplay"></span>
+									</td>
+			<TD nowrap="nowrap">
+										<span id="txtName" class="labelClassSummaryForDataDisplay">BOESEL, RICHARD R<br>BOESEL, YVONNE A<br></span></TD>
+		</tr>
+		<tr>
+			<TD valign="top" nowrap="nowrap">
+										<span id="label1" class="labelClassSummaryForLabelDisplay">Description:</span></TD>
+			<TD>
+										<span id="lblDescr" class="labelClassSummaryForDataDisplay">L11 M21-702</span></TD>
+		</tr>
+		<tr>
+			<TD valign="top" nowrap="nowrap">
+										<span id="Label3" class="labelClassSummaryForLabelDisplay">Location:</span></TD>
+			<TD>
+										<span id="lblPropAddr" class="labelClassSummaryForDataDisplay">18304 MANDRIAN POINT DR CORNELIUS NC 28031</span></TD>
+		</tr>
+		<tr>
+			<TD valign="top" nowrap="nowrap">
+										<span id="Label14" class="labelClassSummaryForLabelDisplay">Mailing Address:</span></TD>
+			<TD>
+										<span id="lblMailingAddr" class="labelClassSummaryForDataDisplay"> 18304 MANDRAIN PT CORNELIUS NC 28031-7560</span></TD>
+		</tr>
+		<tr>
+			<TD nowrap="nowrap">
+										<span id="Label13" class="labelClassSummaryForLabelDisplay">Parcel #:</span></TD>
+			<TD>
+										<span id="lblParcel" class="labelClassSummaryForDataDisplay">00109166</span></TD>
+		</tr>
+		<tr>
+			<TD nowrap="nowrap">
+										<span id="Label2" class="labelClassSummaryForLabelDisplay">Lender:</span></TD>
+			<TD>
+										<span id="lblLender" class="labelClassSummaryForDataDisplay"></span></TD>
+		</tr>
+	</table>
+	
+						</TD>
+						<TD vAlign="top" width="50%" style="BORDER-BOTTOM: #000000 1px solid">
+							<TABLE cellSpacing="0" cellPadding="0" width="100%" border="0">
+								<TR>
+									<TD noWrap>
+										<span id="Label4" class="labelClassForSubHeadingDisplay">Property Tax</span></TD>
+									<TD>
+										<span id="lblPropertyType" class="labelClassForSubHeadingDisplay">Real Property</span></TD>
+								</TR>
+								<TR>
+									<TD>
+									<TD>&nbsp;</TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label15" class="labelClassSummaryForLabelDisplay">Bill Status:</span></TD>
+									<TD>
+										<span id="lblBillStatus" class="labelClassSummaryForDataDisplay">UNPAID</span></TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label17" class="labelClassSummaryForLabelDisplay">Bill Flag:</span></TD>
+									<TD>
+										<span id="lblBillFlag" class="labelClassSummaryForDataDisplay alertRed">Postcard</span></TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label9" class="labelClassSummaryForLabelDisplay">Bill #:</span></TD>
+									<TD>
+										<span id="lblBill" class="labelClassSummaryForDataDisplay">0001404216-2026-2026-0000-00</span></TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label12" class="labelClassSummaryForLabelDisplay">Old Bill #:</span></TD>
+									<TD>
+										<span id="lblLegacyBillNum" class="labelClassSummaryForDataDisplay"></span></TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label19" class="labelClassSummaryForLabelDisplay">Old Account #:</span></TD>
+									<TD>
+										<span id="lblLegacyAccountNum" class="labelClassSummaryForDataDisplay"></span></TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label5" class="labelClassSummaryForLabelDisplay">Due Date:</span></TD>
+									<TD>
+										<span id="lblDueDate" class="labelClassSummaryForDataDisplay">9/1/2026</span>
+										<input name="hdnBillDueDate" type="hidden" id="hdnBillDueDate" value="9/1/2026" /></TD>
+								</TR>
+								<TR>
+									<TD noWrap>
+										<span id="Label6" class="labelClassSummaryForLabelDisplay">Interest Begins:</span></TD>
+									<TD>
+										<span id="lblInterest" class="labelClassSummaryForDataDisplay">1/6/2027</span></TD>
+								</TR>
+							</TABLE>
+						</TD>
+					</TR>
+					<TR>
+						<TD vAlign="top">
+							<TABLE height="100%" cellSpacing="0" cellPadding="0" width="98%" align="left" border="0">
+								<TR bgColor="#ffffff">
+									<TD>
+										<table id="Table20" cellspacing="0" cellpadding="0" width="100%" border="0">
+		<tr>
+			<TD width="50%"></TD>
+			<TD align="right" width="50%">
+													<span id="Label8" class="labelClassSummaryForLabelHeaderDisplay" style="font-weight:bold;">Value</span></TD>
+		</tr>
+		<tr>
+			<TD align="left">
+													<span id="Label7" class="labelClassSummaryForLabelDisplay">Real</span></TD>
+			<TD align="right">
+													<span id="lblRealOriginal" class="labelClassSummaryForLabelDisplay">$2,467,200</span></TD>
+		</tr>
+		<tr>
+			<TD>
+													<span id="Label10" class="labelClassSummaryForLabelDisplay">Deferred</span></TD>
+			<TD align="right">
+													<span id="lblDeferredOriginal" class="labelClassSummaryForLabelDisplay">$0</span></TD>
+		</tr>
+		<tr>
+			<TD>
+													<span id="Label16" class="labelClassSummaryForLabelDisplay">Use</span></TD>
+			<TD align="right">
+													<span id="lblUseOriginal" class="labelClassSummaryForLabelDisplay">$2,467,200</span></TD>
+		</tr>
+		<tr>
+			<TD>
+													<span id="Label18" class="labelClassSummaryForLabelDisplay">Personal</span></TD>
+			<TD align="right">
+													<span id="lblPersonalOriginal" class="labelClassSummaryForLabelDisplay">$0</span></TD>
+		</tr>
+		<tr>
+			<TD>
+													<span id="Label33" class="labelClassSummaryForLabelDisplay">Exempt & Exclusion</span></TD>
+			<TD align="right">
+													<span id="lblExemptOriginal" class="labelClassSummaryForLabelDisplay">$0</span></TD>
+		</tr>
+	</table>
+	
+										<BR>
+										<table id="Table5" cellspacing="0" cellpadding="0" width="100%" border="0">
+		<tr>
+			<TD>
+													<span id="Label35" class="labelClassSummaryForDataDisplay">Total Assessed Value</span></TD>
+			<TD align="right">
+													<span id="lblTotalValue" class="labelClassSummaryForDataDisplay">$2,467,200</span></TD>
+		</tr>
+	</table>
+	
+									</TD>
+								</TR>
+							</TABLE>
+						</TD>
+						<TD vAlign="top" width="60%">
+							<TABLE height="100%" cellSpacing="0" cellPadding="0" width="100%" border="0">
+								<TR>
+									<TD>
+										<table cellspacing="0" cellpadding="0" rules="all" id="dgShowResultRate" style="border-width:0px;width:100%;border-collapse:collapse;">
+		<tr class="headerClassForGrid">
+			<td>
+														<span id="dgShowResultRate_lblRateHeader">Rate</span>
+													</td><td align="left">Tax Districts</td><td align="left">Description</td><td align="right">Amount</td>
+		</tr><tr>
+			<td align="center">
+														<span id="dgShowResultRate_lblRate_0">.4927</span>
+													</td><td align="left">
+														<span id="dgShowResultRate_taxDistricts_0">MECKLENBURG</span>
+													</td><td align="left">
+														<span id="dgShowResultRate_description_0">Tax</span>
+													</td><td align="right">
+														<span id="dgShowResultRate_amtBilled_0">$12,155.89</span>
+													</td>
+		</tr><tr class="labelClassSummaryForAltLabelDisplay">
+			<td align="center">
+														<span id="dgShowResultRate_lblRate_1"> </span>
+													</td><td align="left">
+														<span id="dgShowResultRate_taxDistricts_1">MECKLENBURG</span>
+													</td><td align="left">
+														<span id="dgShowResultRate_description_1">Single Family Solid Waste Fee</span>
+													</td><td align="right">
+														<span id="dgShowResultRate_amtBilled_1">$61.50</span>
+													</td>
+		</tr><tr>
+			<td align="center">
+														<span id="dgShowResultRate_lblRate_2">.1931</span>
+													</td><td align="left">
+														<span id="dgShowResultRate_taxDistricts_2">CORNELIUS</span>
+													</td><td align="left">
+														<span id="dgShowResultRate_description_2">Tax</span>
+													</td><td align="right">
+														<span id="dgShowResultRate_amtBilled_2">$4,764.16</span>
+													</td>
+		</tr>
+	</table>
+										<TABLE style="BORDER-TOP: #000000 1px solid" cellSpacing="0" cellPadding="1" width="100%"
+											border="0">
+											<TR>
+												<TD noWrap="nowrap" align="right">
+													<span id="Label21" class="labelClassSummaryForLabelDisplay">Interest:</span>
+													<span id="lblInterestAmt" class="labelClassSummaryForLabelDisplay">$0.00</span>
+													<input name="hdnInterstPaid" type="hidden" id="hdnInterstPaid" value="0" />
+													<input name="hdnOrigInterest" type="hidden" id="hdnOrigInterest" value="0" /></TD>
+											</TR>
+											<TR>
+												<TD align="right">
+													<span id="lblTotalAmountDueLabel" class="labelClassSummaryForDataDisplay">Total Billed:</span>
+													<span id="lblTotalAmountDue" class="labelClassSummaryForDataDisplay">$16,981.55</span>
+													<input name="hdnTotalAmountDue" type="hidden" id="hdnTotalAmountDue" value="$16,981.55" />
+												</TD>
+											</TR>
+										</TABLE>
+									</TD>
+								</TR>
+							</TABLE>
+						</TD>
+					</TR>
+				</TABLE>
+				<BR>
+    				<CENTER>
+					<span id="lblTxnHistory" class="labelClassSummaryForDataDisplay" style="font-size:Small;">Transaction History</span>
+					</CENTER>
+					
+					<TABLE cellSpacing="0" cellPadding="0" width="100%" border="0">
+					<TR>
+						<TD>
+							<table cellspacing="0" cellpadding="1" rules="all" bordercolor="Black" id="dgShowResultHistory" style="border-color:Black;border-width:1px;border-style:Solid;height:100%;width:100%;border-collapse:collapse;">
+		<tr class="headerClassForGrid">
+			<td>Date</td><td>Type</td><td>Paid By</td><td>Trans #</td><td>Amount</td>
+		</tr>
+	</table>
+						</TD>
+					</TR>
+				</TABLE>
+                <TABLE cellSpacing="0" cellPadding="3" width="100%" border="0">
+					<TR>
+						<TD><span id="lblDefWarning" style="color:#0033FF;"></span></TD>
+						<TD align="right" colSpan="2">
+							<span id="lblCurrentDueText" class="labelClassSummaryForDataDisplay">Current Due:</span>
+							<span id="lblCurrentDue" class="labelClassForGridFooter">$16,981.55</span>
+							<input name="hdnCurrentDue" type="hidden" id="hdnCurrentDue" value="$16,981.55" />
+							<input name="hdnCurrentDiscountedDue" type="hidden" id="hdnCurrentDiscountedDue" value="$16,981.55" />
+							
+						</TD>
+					</TR>
+                    <TR>
+                        <TD align="right" colSpan="2"> 
+                            <span id="lblScanLine" class="labelClassForScanLine">0001698155720262026000000014042166</span>
+                        </TD>
+                    </TR>
+				</TABLE>
+			    <TABLE cellSpacing="0" cellPadding="3" width="100%" border="0">
+			    <TR align="right">
+			    <TD width="99%">Correct if paid by</TD>
+			    <TD>
+			            
+<input type="hidden" name="interestCalDate_DrpPnl1_DP_CAL_ID_1" id="interestCalDate_DrpPnl1_DP_CAL_ID_1"/><input type="hidden" id="interestCalDate_hidden" name="interestCalDate_hidden" /><table id='interestCalDate' cellpadding="0" cellspacing="0" style="background:White;border-style:Inset;border-width:1px;width:120px;height:22px;font-size:1px;">
+<tr valign="middle">
+<td align='left' style='width:100%;'><input type="text" value="11/26/2026" id="interestCalDate_input" name="interestCalDate_input" title="Select a date for recalculating interest" alt="Select a date for recalculating interest" style="border-style:none;border-width:0;padding-left:3px;width:100%;height:100%;" />
+</td>
+<td valign="middle" align="right" >
+<img vspace='0' hspace='0' alt='Drop-down Calendar' id="interestCalDate_img" src='Images/igsch_xpblueup.gif' /></td>
+</tr>
+</table>
+<div id='interestCalDate_container' style="width:120px;z-index:10000;position:absolute;display:none;visibility:hidden;">
+<div id="interestCalDate_DrpPnl1" style="height:100%;width:100%;">
+		<table cellspacing="0" cellpadding="0" id="igcalinterestCalDate_DrpPnl1_DP_CAL_ID_1" style="border-width:1px;border-style:Solid;border-color:Gray;cursor:Default;">
+	<tr><td>
+		<table width="100%" height="100%" cellspacing="0" cellpadding="2" bgcolor="Silver"><tr>
+			<td nowrap="nowrap" align="center" rowspan="2" id="interestCalDate_DrpPnl1_DP_CAL_ID_1_500" style="background-color:Silver;cursor:pointer;">&lt</td>
+			<td nowrap="nowrap" align="center" width="100%" id="interestCalDate_DrpPnl1_DP_CAL_ID_1_510" style="background-color:Silver;cursor:Default;">November 2026</td>
+			<td nowrap="nowrap" align="center" rowspan="2" id="interestCalDate_DrpPnl1_DP_CAL_ID_1_502" style="background-color:Silver;cursor:pointer;">&gt</td></tr>
+			<tr><td nowrap="nowrap" align="center" width="100%" style="background-color:Silver;cursor:Default;">&nbsp;
+				<select id="interestCalDate_DrpPnl1_DP_CAL_ID_1_504" title="Month drop-down" style="background-color:Silver;cursor:pointer;"><option>January</option><option>February</option><option>March</option><option>April</option><option>May</option><option>June</option><option>July</option><option>August</option><option>September</option><option>October</option><option selected>November</option><option>December</option></select>&nbsp;
+				<select id="interestCalDate_DrpPnl1_DP_CAL_ID_1_506" title="Year drop-down" style="background-color:Silver;cursor:pointer;" ><option selected>2026</option><option>2027</option><option>2028</option></select>&nbsp;
+			</td></tr>
+		</table>
+	</td></tr>
+	<tr><td height="100%">
+		<table width="100%" height="100%" cellspacing="0" cellpadding="2" rules="none" border="0" id="interestCalDate_DrpPnl1_DP_CAL_ID_1_512">
+		<tr id="interestCalDate_DrpPnl1_DP_CAL_ID_1_514"><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Sun</td><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Mon</td><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Tue</td><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Wed</td><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Thu</td><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Fri</td><td scope="col" class="interestCalDate_DrpPnl1_DP_CAL_ID_17">Sat</td>		</tr>
+		<tr><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d0" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">1</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d1" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">2</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d2" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">3</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d3" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">4</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d4" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">5</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d5" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">6</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d6" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">7</td></tr>
+		<tr><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d7" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">8</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d8" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">9</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d9" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">10</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d10" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">11</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d11" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">12</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d12" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">13</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d13" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">14</td></tr>
+		<tr><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d14" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">15</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d15" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">16</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d16" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">17</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d17" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">18</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d18" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">19</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d19" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">20</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d20" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">21</td></tr>
+		<tr><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d21" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">22</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d22" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">23</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d23" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">24</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d24" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">25</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d25" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_13">26</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d26" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">27</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d27" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">28</td></tr>
+		<tr><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d28" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11">29</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d29" class="interestCalDate_DrpPnl1_DP_CAL_ID_10">30</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d30" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">1</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d31" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">2</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d32" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">3</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d33" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">4</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d34" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11 interestCalDate_DrpPnl1_DP_CAL_ID_12">5</td></tr>
+		<tr><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d35" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11 interestCalDate_DrpPnl1_DP_CAL_ID_12">6</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d36" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">7</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d37" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">8</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d38" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">9</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d39" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">10</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d40" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_12">11</td><td id="interestCalDate_DrpPnl1_DP_CAL_ID_1_d41" class="interestCalDate_DrpPnl1_DP_CAL_ID_10 interestCalDate_DrpPnl1_DP_CAL_ID_11 interestCalDate_DrpPnl1_DP_CAL_ID_12">12</td></tr>
+		</table>
+	</td></tr>
+	<tr><td nowrap="nowrap" style="background-color:Silver;width:100%;padding:2;cursor:pointer;" align="left" id="interestCalDate_DrpPnl1_DP_CAL_ID_1_508">Today: 11/26/2026
+	</td></tr>
+</table>
+
+	</div></div>
+
+			        </TD>
+			        <TD>
+			            <input type="submit" name="btnRecalInterest" value="Recalculate Interest" id="btnRecalInterest" style="width:160px;" />
+			        </TD>
+			        
+			        <tr align="right">
+		<TD colspan="3">
+			                <input type="submit" name="btnPrint" value="Printable Version" onclick="window.open(&#39;http://taxbill.co.mecklenburg.nc.us/publicwebaccess/BillDetailPrint.aspx?BillPk=15383826&amp;InterestDate=11/26/2026&#39;, &#39;Modal&#39;, &#39;height=500,width=800,status=yes,toolbar=no,menubar=no,location=no,scrollbars=yes,resizable=no,titlebar=no&#39; );return false;" language="javascript" id="btnPrint" style="width:160px;" />
+			            </TD>
+	</tr>
+	
+			    </TABLE>
+			
+</div>
+			<br>
+			
+		<input type="hidden" name="_IG_CSS_LINKS_" id="_IG_CSS_LINKS_" />
+<script type='text/javascript'>
+//<![CDATA[
+try{igcal_init("interestCalDate_DrpPnl1_DP_CAL_ID_1",",,,2026,11,2026,11,26,2028,11,26,0","interestCalDate:DrpPnl1:DP_CAL_ID_1,1,1,,%% #,0,0,0,,,1,0,-1,0,,,,interestCalDate_DrpPnl1_DP_CAL_ID_10,interestCalDate_DrpPnl1_DP_CAL_ID_11,interestCalDate_DrpPnl1_DP_CAL_ID_12,interestCalDate_DrpPnl1_DP_CAL_ID_13,interestCalDate_DrpPnl1_DP_CAL_ID_14,interestCalDate_DrpPnl1_DP_CAL_ID_15","January,February,March,April,May,June,July,August,September,October,November,December,,,,,,,");}catch(i){window.status="Can't init script for WebCalendar";};try{var ointerestCalDate=igdc_initDateChooser('interestCalDate',['interestCalDate',['Images/igsch_xpblueup.gif','','Images/igsch_xpbluedn.gif','',""],["300","-1","NotSet","LightGrey","0","0"],false,"",true,true,false,0,true,false,[2026,11,26],[2026,11,26],[2028,11,26],"Select A Date",0,true,false,-1],[["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"],["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],["January","February","March","April","May","June","July","August","September","October","November","December",""],["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec",""],"M/d/yyyy","dddd, MMMM d, yyyy","/","M/d/yyyy","MMMM d","MMMM yyyy"],["","","","","","","","","","","",""],'interestCalDate_DrpPnl1_DP_CAL_ID_1');}catch(i){window.status="Can't init script for WebDateChooser";}
+//]]>
+</script></form>
+            </table>
+		</td>
+	</tr>
+	<tr>
+		<td colspan="2"></td>
+	</tr>
+	</table>
+	<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6076f21583d41d3',t:'MTc5NTY4MDgwOQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6076f21583d41d3',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+
+	
+</HTML>

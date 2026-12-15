@@ -1,0 +1,3981 @@
+{
+  "detail_2021": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-detail-data",
+      "multiValueQueryString": {
+        "PropertyId": [
+          "150001"
+        ],
+        "Year": [
+          "2021"
+        ]
+      }
+    },
+    "response": {
+      "PropertyId": 150001,
+      "PropertyTypeCode": {
+        "Code": "R",
+        "Description": "Real"
+      },
+      "RefId1": null,
+      "RefId2": null,
+      "GeoId": "03687-024-0400",
+      "PropertyCreatedDate": null,
+      "PropertyComment": "2014 NBHD Aerial Review \\\\  ",
+      "PropertySicCode": null,
+      "DbaName": null,
+      "AltDbaName": null,
+      "ReferenceFlag": null,
+      "ReferenceDescription": null,
+      "ZoningCode": "MF-33",
+      "Location": {
+        "PropertyId": 150001,
+        "SitusId": 1,
+        "StreetNumber": "1515",
+        "StreetPrefix": "",
+        "StreetName": "MERCADO ALY",
+        "StreetSuffix": null,
+        "UnitNumber": null,
+        "City": "SAN ANTONIO",
+        "State": "TX",
+        "Zip": "78207",
+        "FullAddress": "1515 MERCADO ALY \r\nSAN ANTONIO, TX 78207"
+      },
+      "Owner": {
+        "PropertyId": 150001,
+        "OwnerId": 2691533,
+        "FirstName": null,
+        "LastName": null,
+        "FullName": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "PercentOwnership": 100,
+        "AddressLine1": null,
+        "AddressLine2": "1518 SW 19TH ST",
+        "AddressLine3": null,
+        "AddressCity": "SAN ANTONIO",
+        "AddressState": "TX",
+        "CountryCode": "US   ",
+        "AddressZip": "78207-6543",
+        "AddressZip4": null,
+        "ConfidentialFlag": "F",
+        "ConfidentialFullName": null,
+        "ConfidentialFirstName": null,
+        "ConfidentialLastName": null,
+        "WebSuppression": "N",
+        "PhoneDetails": [
+          {
+            "AccountId": 2691533,
+            "PhoneId": 0,
+            "TypeCode": "DT   ",
+            "TypeDesc": "DAYTIME",
+            "PhoneNum": "210.240.1163"
+          }
+        ],
+        "IsUserAuthorized": false
+      },
+      "Values": {
+        "PropertyId": 150001,
+        "Year": 2021,
+        "RcNum": 0,
+        "LegalDescription": "NCB  3687  BLK   24 LOT 40 & 41 ",
+        "LegalDescription2": null,
+        "LegalAcreage": 0,
+        "AbsSubdvCode": {
+          "Code": "S03687",
+          "Description": "conv A/S code"
+        },
+        "NeighborhoodCode": {
+          "Code": "57019",
+          "Description": "CUPPLES/ZARZAMORA"
+        },
+        "Block": "024",
+        "TractOrLot": "40",
+        "MblHmPark": null,
+        "MblHmSpace": null,
+        "RegionCode": {
+          "Code": "0700",
+          "Description": "Region 0700"
+        },
+        "SubsetCode": null,
+        "MapId": null,
+        "Mapsco": "615E7",
+        "SubMarketCode": null,
+        "PropertyUseCode": {
+          "Code": "001",
+          "Description": "Single Family"
+        },
+        "VisibilityAccessCode": null,
+        "ChangeDate": "2004-09-08T22:57:00.107",
+        "NoticeMailDate": null,
+        "RollCode": "RES|Residential",
+        "StateCode": null,
+        "LandHstdValue": 15880,
+        "LandNonHstdValue": 0,
+        "ImprvHstdValue": 33620,
+        "ImprvNonHstdValue": 0,
+        "AppraisedValue": 49500,
+        "AssessedValue": 49500,
+        "Market": 49500,
+        "AgUseValue": 0,
+        "AgMarket": 0,
+        "AgLoss": 0,
+        "AgLateLoss": 0,
+        "Timber78": null,
+        "TimberMarket": 0,
+        "TimberUse": 0,
+        "TimberLoss": 0,
+        "TimberLateLoss": 0,
+        "RenderedValue": null,
+        "RenderedYear": null,
+        "NewValue": null,
+        "NewYear": null,
+        "NewValueHs": 0,
+        "NewValueNhs": 0,
+        "NewValueP": null,
+        "EffectiveSizeAcres": null,
+        "CircuitBreakerValue": 0,
+        "HsCapLoss": 0,
+        "UdiParent": null,
+        "UdiParentPropertyId": null,
+        "UdiStatus": null,
+        "UdiChildLegalDescription": false,
+        "UdiOriginalPropertyId": null,
+        "AppraisalMethod": {
+          "Code": "C",
+          "Description": "Cost"
+        },
+        "HasActiveRollCorrection": false
+      },
+      "UdiOwners": null,
+      "Improvements": [
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8113151,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "BLDCDE:DO",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 32540,
+          "ArbValue": 3780,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182600,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA",
+                "Description": "Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 360,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 17050,
+              "IsMainArea": true
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182604,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "ADD",
+                "Description": "Addition"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "OP",
+                "Description": "Attached Open Porch"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 72,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 510,
+              "IsMainArea": false
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19509430,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA1",
+                "Description": "Additional Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 120,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 5680,
+              "IsMainArea": true
+            }
+          ]
+        },
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8549495,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "Residential",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 1080,
+          "ArbValue": null,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8549495,
+              "ImprvDetailId": 19509432,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "F",
+                "Description": "Fair"
+              },
+              "ImprvDetMethCode": {
+                "Code": "DET",
+                "Description": "Detached Structures"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "RSH",
+                "Description": "Shed"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 144,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 770,
+              "IsMainArea": false
+            }
+          ]
+        }
+      ],
+      "Land": [
+        {
+          "PropertyId": 150001,
+          "LandSegmentId": 2308438,
+          "LandTypeCode": {
+            "Code": "RES",
+            "Description": "R/1 Family not Farm Single"
+          },
+          "LandSegDescription": null,
+          "StateCode": "A1   ",
+          "LandSegHomesite": "T",
+          "HsPercent": null,
+          "SizeAcres": 0.0826,
+          "SizeSquareFeet": 3600,
+          "EffectiveSizeAcres": 0,
+          "EffectiveFront": 50,
+          "EffectiveDepth": 72,
+          "SizeUseableAcres": 0,
+          "SizeUseableSquareFeet": 0,
+          "AgApply": "F",
+          "AgUseCode": null,
+          "AgLandTypeCode": {
+            "Code": "VLR",
+            "Description": "Vacant Regular Lot"
+          },
+          "LandClassCode": null,
+          "LandInfluenceCode": null,
+          "LandSoilCode": null,
+          "LandSegMktValue": 15880,
+          "AgLoss": 0,
+          "AgValue": 0,
+          "ArbValue": 7610,
+          "DistValue": 5000,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null
+        }
+      ],
+      "Exemptions": [],
+      "Appeals": [],
+      "PersonalProperty": [],
+      "TaxingJurisdictions": {
+        "EstimatedTaxes": 1382.95,
+        "EstimatedTaxesWithoutExemptions": 1382.95,
+        "Details": [
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 101,
+            "entity_cd": "CAD  ",
+            "entity_file_as_name": "BEXAR CENTRAL APPRAISAL DISTRICT",
+            "tax_rate": 0,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 0,
+            "EstimatedTaxWithoutExemptions": 0
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 102,
+            "entity_cd": "06   ",
+            "entity_file_as_name": "BEXAR CO RD & FLOOD",
+            "tax_rate": 0.023668,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 11.72,
+            "EstimatedTaxWithoutExemptions": 11.72
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 103,
+            "entity_cd": "08   ",
+            "entity_file_as_name": "SA RIVER AUTH",
+            "tax_rate": 0.01858,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 9.2,
+            "EstimatedTaxWithoutExemptions": 9.2
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 104,
+            "entity_cd": "09   ",
+            "entity_file_as_name": "ALAMO COM COLLEGE",
+            "tax_rate": 0.14915,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 73.83,
+            "EstimatedTaxWithoutExemptions": 73.83
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 105,
+            "entity_cd": "10   ",
+            "entity_file_as_name": "UNIVERSITY HEALTH",
+            "tax_rate": 0.276235,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 136.74,
+            "EstimatedTaxWithoutExemptions": 136.74
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 106,
+            "entity_cd": "11   ",
+            "entity_file_as_name": "BEXAR COUNTY",
+            "tax_rate": 0.276331,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 136.78,
+            "EstimatedTaxWithoutExemptions": 136.78
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 114,
+            "entity_cd": "21   ",
+            "entity_file_as_name": "CITY OF SAN ANTONIO",
+            "tax_rate": 0.55827,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 276.34,
+            "EstimatedTaxWithoutExemptions": 276.34
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2021,
+            "owner_id": 2691533,
+            "entity_id": 146,
+            "entity_cd": "57   ",
+            "entity_file_as_name": "SAN ANTONIO ISD",
+            "tax_rate": 1.4916,
+            "total_market": 49500,
+            "total_appraised_val": 49500,
+            "total_assessed_val": 49500,
+            "appraised_val": 49500,
+            "assessed_val": 49500,
+            "taxable_val": 49500,
+            "freeze_ceiling": null,
+            "homesite_val": 49500,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 49500,
+            "an_appraised_val": 49500,
+            "EstimatedTax": 738.34,
+            "EstimatedTaxWithoutExemptions": 738.34
+          }
+        ]
+      },
+      "RollHistory": [
+        {
+          "Year": 2021,
+          "ImprovementValue": 33620,
+          "LandValue": 15880,
+          "MarketValue": 49500,
+          "AgUseValue": 0,
+          "AppraisedValue": 49500,
+          "AssessedValue": 49500,
+          "TaxableValue": 396000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2022,
+          "ImprovementValue": 40160,
+          "LandValue": 21850,
+          "MarketValue": 62010,
+          "AgUseValue": 0,
+          "AppraisedValue": 62010,
+          "AssessedValue": 62010,
+          "TaxableValue": 496080,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2023,
+          "ImprovementValue": 46250,
+          "LandValue": 28800,
+          "MarketValue": 75050,
+          "AgUseValue": 0,
+          "AppraisedValue": 75050,
+          "AssessedValue": 75050,
+          "TaxableValue": 600400,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2024,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2025,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2026,
+          "ImprovementValue": 35800,
+          "LandValue": 25920,
+          "MarketValue": 61720,
+          "AgUseValue": 0,
+          "AppraisedValue": 61720,
+          "AssessedValue": 61720,
+          "TaxableValue": 493760,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2027,
+          "ImprovementValue": null,
+          "LandValue": null,
+          "MarketValue": null,
+          "AgUseValue": null,
+          "AppraisedValue": null,
+          "AssessedValue": null,
+          "TaxableValue": null,
+          "HomesteadCap": null,
+          "CircuitBreakerCap": null
+        }
+      ],
+      "Agent": null,
+      "GroupCodes": "R"
+    }
+  },
+  "detail_2022": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-detail-data",
+      "multiValueQueryString": {
+        "PropertyId": [
+          "150001"
+        ],
+        "Year": [
+          "2022"
+        ]
+      }
+    },
+    "response": {
+      "PropertyId": 150001,
+      "PropertyTypeCode": {
+        "Code": "R",
+        "Description": "Real"
+      },
+      "RefId1": null,
+      "RefId2": null,
+      "GeoId": "03687-024-0400",
+      "PropertyCreatedDate": null,
+      "PropertyComment": "2014 NBHD Aerial Review \\\\  ",
+      "PropertySicCode": null,
+      "DbaName": null,
+      "AltDbaName": null,
+      "ReferenceFlag": null,
+      "ReferenceDescription": null,
+      "ZoningCode": "MF-33",
+      "Location": {
+        "PropertyId": 150001,
+        "SitusId": 1,
+        "StreetNumber": "1515",
+        "StreetPrefix": "",
+        "StreetName": "MERCADO ALY",
+        "StreetSuffix": null,
+        "UnitNumber": null,
+        "City": "SAN ANTONIO",
+        "State": "TX",
+        "Zip": "78207",
+        "FullAddress": "1515 MERCADO ALY \r\nSAN ANTONIO, TX 78207"
+      },
+      "Owner": {
+        "PropertyId": 150001,
+        "OwnerId": 2691533,
+        "FirstName": null,
+        "LastName": null,
+        "FullName": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "PercentOwnership": 100,
+        "AddressLine1": null,
+        "AddressLine2": "1518 SW 19TH ST",
+        "AddressLine3": null,
+        "AddressCity": "SAN ANTONIO",
+        "AddressState": "TX",
+        "CountryCode": "US   ",
+        "AddressZip": "78207-6543",
+        "AddressZip4": null,
+        "ConfidentialFlag": "F",
+        "ConfidentialFullName": null,
+        "ConfidentialFirstName": null,
+        "ConfidentialLastName": null,
+        "WebSuppression": "N",
+        "PhoneDetails": [
+          {
+            "AccountId": 2691533,
+            "PhoneId": 0,
+            "TypeCode": "DT   ",
+            "TypeDesc": "DAYTIME",
+            "PhoneNum": "210.240.1163"
+          }
+        ],
+        "IsUserAuthorized": false
+      },
+      "Values": {
+        "PropertyId": 150001,
+        "Year": 2022,
+        "RcNum": 0,
+        "LegalDescription": "NCB  3687  BLK   24 LOT 40 & 41 ",
+        "LegalDescription2": null,
+        "LegalAcreage": 0,
+        "AbsSubdvCode": {
+          "Code": "S03687",
+          "Description": "conv A/S code"
+        },
+        "NeighborhoodCode": {
+          "Code": "57019",
+          "Description": "CUPPLES/ZARZAMORA"
+        },
+        "Block": "024",
+        "TractOrLot": "40",
+        "MblHmPark": null,
+        "MblHmSpace": null,
+        "RegionCode": {
+          "Code": "0700",
+          "Description": "Region 0700"
+        },
+        "SubsetCode": null,
+        "MapId": null,
+        "Mapsco": "615E7",
+        "SubMarketCode": null,
+        "PropertyUseCode": {
+          "Code": "001",
+          "Description": "Single Family"
+        },
+        "VisibilityAccessCode": null,
+        "ChangeDate": "2004-09-08T22:57:00.107",
+        "NoticeMailDate": null,
+        "RollCode": "RES|Residential",
+        "StateCode": null,
+        "LandHstdValue": 21850,
+        "LandNonHstdValue": 0,
+        "ImprvHstdValue": 40160,
+        "ImprvNonHstdValue": 0,
+        "AppraisedValue": 62010,
+        "AssessedValue": 62010,
+        "Market": 62010,
+        "AgUseValue": 0,
+        "AgMarket": 0,
+        "AgLoss": 0,
+        "AgLateLoss": 0,
+        "Timber78": null,
+        "TimberMarket": 0,
+        "TimberUse": 0,
+        "TimberLoss": 0,
+        "TimberLateLoss": 0,
+        "RenderedValue": null,
+        "RenderedYear": null,
+        "NewValue": null,
+        "NewYear": null,
+        "NewValueHs": 0,
+        "NewValueNhs": 0,
+        "NewValueP": null,
+        "EffectiveSizeAcres": null,
+        "CircuitBreakerValue": 0,
+        "HsCapLoss": 0,
+        "UdiParent": null,
+        "UdiParentPropertyId": null,
+        "UdiStatus": null,
+        "UdiChildLegalDescription": false,
+        "UdiOriginalPropertyId": null,
+        "AppraisalMethod": {
+          "Code": "C",
+          "Description": "Cost"
+        },
+        "HasActiveRollCorrection": false
+      },
+      "UdiOwners": null,
+      "Improvements": [
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8113151,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "BLDCDE:DO",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 39050,
+          "ArbValue": 3780,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182600,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA",
+                "Description": "Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 360,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 19960,
+              "IsMainArea": true
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182604,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "ADD",
+                "Description": "Addition"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "OP",
+                "Description": "Attached Open Porch"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 72,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 510,
+              "IsMainArea": false
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19509430,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA1",
+                "Description": "Additional Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 120,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 6650,
+              "IsMainArea": true
+            }
+          ]
+        },
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8549495,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "Residential",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 1110,
+          "ArbValue": null,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8549495,
+              "ImprvDetailId": 19509432,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "F",
+                "Description": "Fair"
+              },
+              "ImprvDetMethCode": {
+                "Code": "DET",
+                "Description": "Detached Structures"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "RSH",
+                "Description": "Shed"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 144,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 770,
+              "IsMainArea": false
+            }
+          ]
+        }
+      ],
+      "Land": [
+        {
+          "PropertyId": 150001,
+          "LandSegmentId": 2308438,
+          "LandTypeCode": {
+            "Code": "RES",
+            "Description": "R/1 Family not Farm Single"
+          },
+          "LandSegDescription": null,
+          "StateCode": "A1   ",
+          "LandSegHomesite": "T",
+          "HsPercent": null,
+          "SizeAcres": 0.0826,
+          "SizeSquareFeet": 3600,
+          "EffectiveSizeAcres": 0,
+          "EffectiveFront": 50,
+          "EffectiveDepth": 72,
+          "SizeUseableAcres": 0,
+          "SizeUseableSquareFeet": 0,
+          "AgApply": "F",
+          "AgUseCode": null,
+          "AgLandTypeCode": {
+            "Code": "VLR",
+            "Description": "Vacant Regular Lot"
+          },
+          "LandClassCode": null,
+          "LandInfluenceCode": null,
+          "LandSoilCode": null,
+          "LandSegMktValue": 21850,
+          "AgLoss": 0,
+          "AgValue": 0,
+          "ArbValue": 7610,
+          "DistValue": 5000,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null
+        }
+      ],
+      "Exemptions": [],
+      "Appeals": [],
+      "PersonalProperty": [],
+      "TaxingJurisdictions": {
+        "EstimatedTaxes": 1680.2,
+        "EstimatedTaxesWithoutExemptions": 1680.2,
+        "Details": [
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 101,
+            "entity_cd": "CAD  ",
+            "entity_file_as_name": "BEXAR CENTRAL APPRAISAL DISTRICT",
+            "tax_rate": 0,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 0,
+            "EstimatedTaxWithoutExemptions": 0
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 102,
+            "entity_cd": "06   ",
+            "entity_file_as_name": "BEXAR CO RD & FLOOD",
+            "tax_rate": 0.023668,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 14.68,
+            "EstimatedTaxWithoutExemptions": 14.68
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 103,
+            "entity_cd": "08   ",
+            "entity_file_as_name": "SA RIVER AUTH",
+            "tax_rate": 0.01836,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 11.39,
+            "EstimatedTaxWithoutExemptions": 11.39
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 104,
+            "entity_cd": "09   ",
+            "entity_file_as_name": "ALAMO COM COLLEGE",
+            "tax_rate": 0.14915,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 92.49,
+            "EstimatedTaxWithoutExemptions": 92.49
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 105,
+            "entity_cd": "10   ",
+            "entity_file_as_name": "UNIVERSITY HEALTH",
+            "tax_rate": 0.276235,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 171.29,
+            "EstimatedTaxWithoutExemptions": 171.29
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 106,
+            "entity_cd": "11   ",
+            "entity_file_as_name": "BEXAR COUNTY",
+            "tax_rate": 0.276331,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 171.35,
+            "EstimatedTaxWithoutExemptions": 171.35
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 114,
+            "entity_cd": "21   ",
+            "entity_file_as_name": "CITY OF SAN ANTONIO",
+            "tax_rate": 0.54161,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 335.85,
+            "EstimatedTaxWithoutExemptions": 335.85
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2022,
+            "owner_id": 2691533,
+            "entity_id": 146,
+            "entity_cd": "57   ",
+            "entity_file_as_name": "SAN ANTONIO ISD",
+            "tax_rate": 1.4242,
+            "total_market": 62010,
+            "total_appraised_val": 62010,
+            "total_assessed_val": 62010,
+            "appraised_val": 62010,
+            "assessed_val": 62010,
+            "taxable_val": 62010,
+            "freeze_ceiling": null,
+            "homesite_val": 62010,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 62010,
+            "an_appraised_val": 62010,
+            "EstimatedTax": 883.15,
+            "EstimatedTaxWithoutExemptions": 883.15
+          }
+        ]
+      },
+      "RollHistory": [
+        {
+          "Year": 2021,
+          "ImprovementValue": 33620,
+          "LandValue": 15880,
+          "MarketValue": 49500,
+          "AgUseValue": 0,
+          "AppraisedValue": 49500,
+          "AssessedValue": 49500,
+          "TaxableValue": 396000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2022,
+          "ImprovementValue": 40160,
+          "LandValue": 21850,
+          "MarketValue": 62010,
+          "AgUseValue": 0,
+          "AppraisedValue": 62010,
+          "AssessedValue": 62010,
+          "TaxableValue": 496080,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2023,
+          "ImprovementValue": 46250,
+          "LandValue": 28800,
+          "MarketValue": 75050,
+          "AgUseValue": 0,
+          "AppraisedValue": 75050,
+          "AssessedValue": 75050,
+          "TaxableValue": 600400,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2024,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2025,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2026,
+          "ImprovementValue": 35800,
+          "LandValue": 25920,
+          "MarketValue": 61720,
+          "AgUseValue": 0,
+          "AppraisedValue": 61720,
+          "AssessedValue": 61720,
+          "TaxableValue": 493760,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2027,
+          "ImprovementValue": null,
+          "LandValue": null,
+          "MarketValue": null,
+          "AgUseValue": null,
+          "AppraisedValue": null,
+          "AssessedValue": null,
+          "TaxableValue": null,
+          "HomesteadCap": null,
+          "CircuitBreakerCap": null
+        }
+      ],
+      "Agent": null,
+      "GroupCodes": "R"
+    }
+  },
+  "detail_2023": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-detail-data",
+      "multiValueQueryString": {
+        "PropertyId": [
+          "150001"
+        ],
+        "Year": [
+          "2023"
+        ]
+      }
+    },
+    "response": {
+      "PropertyId": 150001,
+      "PropertyTypeCode": {
+        "Code": "R",
+        "Description": "Real"
+      },
+      "RefId1": null,
+      "RefId2": null,
+      "GeoId": "03687-024-0400",
+      "PropertyCreatedDate": null,
+      "PropertyComment": "2014 NBHD Aerial Review \\\\  ",
+      "PropertySicCode": null,
+      "DbaName": null,
+      "AltDbaName": null,
+      "ReferenceFlag": null,
+      "ReferenceDescription": null,
+      "ZoningCode": "MF-33",
+      "Location": {
+        "PropertyId": 150001,
+        "SitusId": 1,
+        "StreetNumber": "1515",
+        "StreetPrefix": "",
+        "StreetName": "MERCADO ALY",
+        "StreetSuffix": null,
+        "UnitNumber": null,
+        "City": "SAN ANTONIO",
+        "State": "TX",
+        "Zip": "78207",
+        "FullAddress": "1515 MERCADO ALY \r\nSAN ANTONIO, TX 78207"
+      },
+      "Owner": {
+        "PropertyId": 150001,
+        "OwnerId": 2691533,
+        "FirstName": null,
+        "LastName": null,
+        "FullName": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "PercentOwnership": 100,
+        "AddressLine1": null,
+        "AddressLine2": "1518 SW 19TH ST",
+        "AddressLine3": null,
+        "AddressCity": "SAN ANTONIO",
+        "AddressState": "TX",
+        "CountryCode": "US   ",
+        "AddressZip": "78207-6543",
+        "AddressZip4": null,
+        "ConfidentialFlag": "F",
+        "ConfidentialFullName": null,
+        "ConfidentialFirstName": null,
+        "ConfidentialLastName": null,
+        "WebSuppression": "N",
+        "PhoneDetails": [
+          {
+            "AccountId": 2691533,
+            "PhoneId": 0,
+            "TypeCode": "DT   ",
+            "TypeDesc": "DAYTIME",
+            "PhoneNum": "210.240.1163"
+          }
+        ],
+        "IsUserAuthorized": false
+      },
+      "Values": {
+        "PropertyId": 150001,
+        "Year": 2023,
+        "RcNum": 0,
+        "LegalDescription": "NCB  3687  BLK   24 LOT 40 & 41 ",
+        "LegalDescription2": null,
+        "LegalAcreage": 0,
+        "AbsSubdvCode": {
+          "Code": "S03687",
+          "Description": "conv A/S code"
+        },
+        "NeighborhoodCode": {
+          "Code": "57019",
+          "Description": "CUPPLES/ZARZAMORA"
+        },
+        "Block": "024",
+        "TractOrLot": "40",
+        "MblHmPark": null,
+        "MblHmSpace": null,
+        "RegionCode": {
+          "Code": "0700",
+          "Description": "Region 0700"
+        },
+        "SubsetCode": null,
+        "MapId": null,
+        "Mapsco": "615E7",
+        "SubMarketCode": null,
+        "PropertyUseCode": {
+          "Code": "001",
+          "Description": "Single Family"
+        },
+        "VisibilityAccessCode": null,
+        "ChangeDate": "2004-09-08T22:57:00.107",
+        "NoticeMailDate": null,
+        "RollCode": "RES|Residential",
+        "StateCode": null,
+        "LandHstdValue": 28800,
+        "LandNonHstdValue": 0,
+        "ImprvHstdValue": 46250,
+        "ImprvNonHstdValue": 0,
+        "AppraisedValue": 75050,
+        "AssessedValue": 75050,
+        "Market": 75050,
+        "AgUseValue": 0,
+        "AgMarket": 0,
+        "AgLoss": 0,
+        "AgLateLoss": 0,
+        "Timber78": null,
+        "TimberMarket": 0,
+        "TimberUse": 0,
+        "TimberLoss": 0,
+        "TimberLateLoss": 0,
+        "RenderedValue": null,
+        "RenderedYear": null,
+        "NewValue": null,
+        "NewYear": null,
+        "NewValueHs": 0,
+        "NewValueNhs": 0,
+        "NewValueP": null,
+        "EffectiveSizeAcres": null,
+        "CircuitBreakerValue": 0,
+        "HsCapLoss": 0,
+        "UdiParent": null,
+        "UdiParentPropertyId": null,
+        "UdiStatus": null,
+        "UdiChildLegalDescription": false,
+        "UdiOriginalPropertyId": null,
+        "AppraisalMethod": {
+          "Code": "C",
+          "Description": "Cost"
+        },
+        "HasActiveRollCorrection": false
+      },
+      "UdiOwners": null,
+      "Improvements": [
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8113151,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "BLDCDE:DO",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 45060,
+          "ArbValue": 3780,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182600,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA",
+                "Description": "Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 360,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 21420,
+              "IsMainArea": true
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182604,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "ADD",
+                "Description": "Addition"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "OP",
+                "Description": "Attached Open Porch"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 72,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 510,
+              "IsMainArea": false
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19509430,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA1",
+                "Description": "Additional Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 120,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 7140,
+              "IsMainArea": true
+            }
+          ]
+        },
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8549495,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "Residential",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 1190,
+          "ArbValue": null,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8549495,
+              "ImprvDetailId": 19509432,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "F",
+                "Description": "Fair"
+              },
+              "ImprvDetMethCode": {
+                "Code": "DET",
+                "Description": "Detached Structures"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "RSH",
+                "Description": "Shed"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 144,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 770,
+              "IsMainArea": false
+            }
+          ]
+        }
+      ],
+      "Land": [
+        {
+          "PropertyId": 150001,
+          "LandSegmentId": 2308438,
+          "LandTypeCode": {
+            "Code": "RES",
+            "Description": "R/1 Family not Farm Single"
+          },
+          "LandSegDescription": null,
+          "StateCode": "A1   ",
+          "LandSegHomesite": "T",
+          "HsPercent": null,
+          "SizeAcres": 0.0826,
+          "SizeSquareFeet": 3600,
+          "EffectiveSizeAcres": 0,
+          "EffectiveFront": 50,
+          "EffectiveDepth": 72,
+          "SizeUseableAcres": 0,
+          "SizeUseableSquareFeet": 0,
+          "AgApply": "F",
+          "AgUseCode": null,
+          "AgLandTypeCode": {
+            "Code": "VLR",
+            "Description": "Vacant Regular Lot"
+          },
+          "LandClassCode": null,
+          "LandInfluenceCode": null,
+          "LandSoilCode": null,
+          "LandSegMktValue": 28800,
+          "AgLoss": 0,
+          "AgValue": 0,
+          "ArbValue": 7610,
+          "DistValue": 5000,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null
+        }
+      ],
+      "Exemptions": [],
+      "Appeals": [],
+      "PersonalProperty": [],
+      "TaxingJurisdictions": {
+        "EstimatedTaxes": 1870.84,
+        "EstimatedTaxesWithoutExemptions": 1870.84,
+        "Details": [
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 101,
+            "entity_cd": "CAD  ",
+            "entity_file_as_name": "BEXAR CENTRAL APPRAISAL DISTRICT",
+            "tax_rate": 0,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 0,
+            "EstimatedTaxWithoutExemptions": 0
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 102,
+            "entity_cd": "06   ",
+            "entity_file_as_name": "BEXAR CO RD & FLOOD",
+            "tax_rate": 0.023668,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 17.76,
+            "EstimatedTaxWithoutExemptions": 17.76
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 103,
+            "entity_cd": "08   ",
+            "entity_file_as_name": "SA RIVER AUTH",
+            "tax_rate": 0.018,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 13.51,
+            "EstimatedTaxWithoutExemptions": 13.51
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 104,
+            "entity_cd": "09   ",
+            "entity_file_as_name": "ALAMO COM COLLEGE",
+            "tax_rate": 0.14915,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 111.94,
+            "EstimatedTaxWithoutExemptions": 111.94
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 105,
+            "entity_cd": "10   ",
+            "entity_file_as_name": "UNIVERSITY HEALTH",
+            "tax_rate": 0.276235,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 207.31,
+            "EstimatedTaxWithoutExemptions": 207.31
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 106,
+            "entity_cd": "11   ",
+            "entity_file_as_name": "BEXAR COUNTY",
+            "tax_rate": 0.276331,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 207.39,
+            "EstimatedTaxWithoutExemptions": 207.39
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 114,
+            "entity_cd": "21   ",
+            "entity_file_as_name": "CITY OF SAN ANTONIO",
+            "tax_rate": 0.54159,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 406.46,
+            "EstimatedTaxWithoutExemptions": 406.46
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2023,
+            "owner_id": 2691533,
+            "entity_id": 146,
+            "entity_cd": "57   ",
+            "entity_file_as_name": "SAN ANTONIO ISD",
+            "tax_rate": 1.20782,
+            "total_market": 75050,
+            "total_appraised_val": 75050,
+            "total_assessed_val": 75050,
+            "appraised_val": 75050,
+            "assessed_val": 75050,
+            "taxable_val": 75050,
+            "freeze_ceiling": null,
+            "homesite_val": 75050,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 75050,
+            "an_appraised_val": 75050,
+            "EstimatedTax": 906.47,
+            "EstimatedTaxWithoutExemptions": 906.47
+          }
+        ]
+      },
+      "RollHistory": [
+        {
+          "Year": 2021,
+          "ImprovementValue": 33620,
+          "LandValue": 15880,
+          "MarketValue": 49500,
+          "AgUseValue": 0,
+          "AppraisedValue": 49500,
+          "AssessedValue": 49500,
+          "TaxableValue": 396000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2022,
+          "ImprovementValue": 40160,
+          "LandValue": 21850,
+          "MarketValue": 62010,
+          "AgUseValue": 0,
+          "AppraisedValue": 62010,
+          "AssessedValue": 62010,
+          "TaxableValue": 496080,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2023,
+          "ImprovementValue": 46250,
+          "LandValue": 28800,
+          "MarketValue": 75050,
+          "AgUseValue": 0,
+          "AppraisedValue": 75050,
+          "AssessedValue": 75050,
+          "TaxableValue": 600400,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2024,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2025,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2026,
+          "ImprovementValue": 35800,
+          "LandValue": 25920,
+          "MarketValue": 61720,
+          "AgUseValue": 0,
+          "AppraisedValue": 61720,
+          "AssessedValue": 61720,
+          "TaxableValue": 493760,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2027,
+          "ImprovementValue": null,
+          "LandValue": null,
+          "MarketValue": null,
+          "AgUseValue": null,
+          "AppraisedValue": null,
+          "AssessedValue": null,
+          "TaxableValue": null,
+          "HomesteadCap": null,
+          "CircuitBreakerCap": null
+        }
+      ],
+      "Agent": null,
+      "GroupCodes": "R"
+    }
+  },
+  "detail_2024": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-detail-data",
+      "multiValueQueryString": {
+        "PropertyId": [
+          "150001"
+        ],
+        "Year": [
+          "2024"
+        ]
+      }
+    },
+    "response": {
+      "PropertyId": 150001,
+      "PropertyTypeCode": {
+        "Code": "R",
+        "Description": "Real"
+      },
+      "RefId1": null,
+      "RefId2": null,
+      "GeoId": "03687-024-0400",
+      "PropertyCreatedDate": null,
+      "PropertyComment": "2014 NBHD Aerial Review \\\\  ",
+      "PropertySicCode": null,
+      "DbaName": null,
+      "AltDbaName": null,
+      "ReferenceFlag": null,
+      "ReferenceDescription": null,
+      "ZoningCode": "MF-33",
+      "Location": {
+        "PropertyId": 150001,
+        "SitusId": 1,
+        "StreetNumber": "1515",
+        "StreetPrefix": "",
+        "StreetName": "MERCADO ALY",
+        "StreetSuffix": null,
+        "UnitNumber": null,
+        "City": "SAN ANTONIO",
+        "State": "TX",
+        "Zip": "78207",
+        "FullAddress": "1515 MERCADO ALY \r\nSAN ANTONIO, TX 78207"
+      },
+      "Owner": {
+        "PropertyId": 150001,
+        "OwnerId": 2691533,
+        "FirstName": null,
+        "LastName": null,
+        "FullName": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "PercentOwnership": 100,
+        "AddressLine1": null,
+        "AddressLine2": "1518 SW 19TH ST",
+        "AddressLine3": null,
+        "AddressCity": "SAN ANTONIO",
+        "AddressState": "TX",
+        "CountryCode": "US   ",
+        "AddressZip": "78207-6543",
+        "AddressZip4": null,
+        "ConfidentialFlag": "F",
+        "ConfidentialFullName": null,
+        "ConfidentialFirstName": null,
+        "ConfidentialLastName": null,
+        "WebSuppression": "N",
+        "PhoneDetails": [
+          {
+            "AccountId": 2691533,
+            "PhoneId": 0,
+            "TypeCode": "DT   ",
+            "TypeDesc": "DAYTIME",
+            "PhoneNum": "210.240.1163"
+          }
+        ],
+        "IsUserAuthorized": false
+      },
+      "Values": {
+        "PropertyId": 150001,
+        "Year": 2024,
+        "RcNum": 0,
+        "LegalDescription": "NCB  3687  BLK   24 LOT 40 & 41 ",
+        "LegalDescription2": null,
+        "LegalAcreage": 0,
+        "AbsSubdvCode": {
+          "Code": "S03687",
+          "Description": "conv A/S code"
+        },
+        "NeighborhoodCode": {
+          "Code": "57019",
+          "Description": "CUPPLES/ZARZAMORA"
+        },
+        "Block": "024",
+        "TractOrLot": "40",
+        "MblHmPark": null,
+        "MblHmSpace": null,
+        "RegionCode": {
+          "Code": "0700",
+          "Description": "Region 0700"
+        },
+        "SubsetCode": null,
+        "MapId": null,
+        "Mapsco": "615E7",
+        "SubMarketCode": null,
+        "PropertyUseCode": {
+          "Code": "001",
+          "Description": "Single Family"
+        },
+        "VisibilityAccessCode": null,
+        "ChangeDate": "2004-09-08T22:57:00.107",
+        "NoticeMailDate": null,
+        "RollCode": "RES|Residential",
+        "StateCode": null,
+        "LandHstdValue": 28800,
+        "LandNonHstdValue": 0,
+        "ImprvHstdValue": 37200,
+        "ImprvNonHstdValue": 0,
+        "AppraisedValue": 66000,
+        "AssessedValue": 66000,
+        "Market": 66000,
+        "AgUseValue": 0,
+        "AgMarket": 0,
+        "AgLoss": 0,
+        "AgLateLoss": 0,
+        "Timber78": null,
+        "TimberMarket": 0,
+        "TimberUse": 0,
+        "TimberLoss": 0,
+        "TimberLateLoss": 0,
+        "RenderedValue": null,
+        "RenderedYear": null,
+        "NewValue": null,
+        "NewYear": null,
+        "NewValueHs": 0,
+        "NewValueNhs": 0,
+        "NewValueP": null,
+        "EffectiveSizeAcres": null,
+        "CircuitBreakerValue": 0,
+        "HsCapLoss": 0,
+        "UdiParent": null,
+        "UdiParentPropertyId": null,
+        "UdiStatus": null,
+        "UdiChildLegalDescription": false,
+        "UdiOriginalPropertyId": null,
+        "AppraisalMethod": {
+          "Code": "A",
+          "Description": "ARB"
+        },
+        "HasActiveRollCorrection": false
+      },
+      "UdiOwners": null,
+      "Improvements": [
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8113151,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "BLDCDE:DO",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 47380,
+          "ArbValue": 36237,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182600,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA",
+                "Description": "Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 360,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 21420,
+              "IsMainArea": true
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182604,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "ADD",
+                "Description": "Addition"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "OP",
+                "Description": "Attached Open Porch"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 72,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 510,
+              "IsMainArea": false
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19509430,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA1",
+                "Description": "Additional Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 120,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 7140,
+              "IsMainArea": true
+            }
+          ]
+        },
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8549495,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "Residential",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 1260,
+          "ArbValue": 963,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8549495,
+              "ImprvDetailId": 19509432,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "F",
+                "Description": "Fair"
+              },
+              "ImprvDetMethCode": {
+                "Code": "DET",
+                "Description": "Detached Structures"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "RSH",
+                "Description": "Shed"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 144,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 770,
+              "IsMainArea": false
+            }
+          ]
+        }
+      ],
+      "Land": [
+        {
+          "PropertyId": 150001,
+          "LandSegmentId": 2308438,
+          "LandTypeCode": {
+            "Code": "RES",
+            "Description": "R/1 Family not Farm Single"
+          },
+          "LandSegDescription": null,
+          "StateCode": "A1   ",
+          "LandSegHomesite": "T",
+          "HsPercent": null,
+          "SizeAcres": 0.0826,
+          "SizeSquareFeet": 3600,
+          "EffectiveSizeAcres": 0,
+          "EffectiveFront": 50,
+          "EffectiveDepth": 72,
+          "SizeUseableAcres": 0,
+          "SizeUseableSquareFeet": 0,
+          "AgApply": "F",
+          "AgUseCode": null,
+          "AgLandTypeCode": {
+            "Code": "VLR",
+            "Description": "Vacant Regular Lot"
+          },
+          "LandClassCode": null,
+          "LandInfluenceCode": null,
+          "LandSoilCode": null,
+          "LandSegMktValue": 28800,
+          "AgLoss": 0,
+          "AgValue": 0,
+          "ArbValue": 28800,
+          "DistValue": 5000,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null
+        }
+      ],
+      "Exemptions": [],
+      "Appeals": [
+        {
+          "PropertyId": 150001,
+          "CaseId": 61944,
+          "DocketId": null,
+          "ProtestCreateDate": "2024-05-08T09:13:57",
+          "ProtestCompleteDate": "2024-06-03T13:59:00",
+          "ProtestType": {
+            "Code": "25PROT",
+            "Description": "PROTESTED BY TAXPAYER"
+          },
+          "ProtestStatus": {
+            "Code": "VA",
+            "Description": "VALUE AGREEMENT"
+          },
+          "ProtestFormalDate": null,
+          "ProtestInformalDate": null
+        }
+      ],
+      "PersonalProperty": [],
+      "TaxingJurisdictions": {
+        "EstimatedTaxes": 1610.5,
+        "EstimatedTaxesWithoutExemptions": 1610.5,
+        "Details": [
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 101,
+            "entity_cd": "CAD  ",
+            "entity_file_as_name": "BEXAR CENTRAL APPRAISAL DISTRICT",
+            "tax_rate": 0,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 0,
+            "EstimatedTaxWithoutExemptions": 0
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 102,
+            "entity_cd": "06   ",
+            "entity_file_as_name": "BEXAR CO RD & FLOOD",
+            "tax_rate": 0.023668,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 15.62,
+            "EstimatedTaxWithoutExemptions": 15.62
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 103,
+            "entity_cd": "08   ",
+            "entity_file_as_name": "SA RIVER AUTH",
+            "tax_rate": 0.01787,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 11.79,
+            "EstimatedTaxWithoutExemptions": 11.79
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 104,
+            "entity_cd": "09   ",
+            "entity_file_as_name": "ALAMO COM COLLEGE",
+            "tax_rate": 0.14915,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 98.44,
+            "EstimatedTaxWithoutExemptions": 98.44
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 105,
+            "entity_cd": "10   ",
+            "entity_file_as_name": "UNIVERSITY HEALTH",
+            "tax_rate": 0.276235,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 182.32,
+            "EstimatedTaxWithoutExemptions": 182.32
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 106,
+            "entity_cd": "11   ",
+            "entity_file_as_name": "BEXAR COUNTY",
+            "tax_rate": 0.276331,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 182.38,
+            "EstimatedTaxWithoutExemptions": 182.38
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 114,
+            "entity_cd": "21   ",
+            "entity_file_as_name": "CITY OF SAN ANTONIO",
+            "tax_rate": 0.54159,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 357.45,
+            "EstimatedTaxWithoutExemptions": 357.45
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2024,
+            "owner_id": 2691533,
+            "entity_id": 146,
+            "entity_cd": "57   ",
+            "entity_file_as_name": "SAN ANTONIO ISD",
+            "tax_rate": 1.1553,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": 77440,
+            "an_appraised_val": 77440,
+            "EstimatedTax": 762.5,
+            "EstimatedTaxWithoutExemptions": 762.5
+          }
+        ]
+      },
+      "RollHistory": [
+        {
+          "Year": 2021,
+          "ImprovementValue": 33620,
+          "LandValue": 15880,
+          "MarketValue": 49500,
+          "AgUseValue": 0,
+          "AppraisedValue": 49500,
+          "AssessedValue": 49500,
+          "TaxableValue": 396000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2022,
+          "ImprovementValue": 40160,
+          "LandValue": 21850,
+          "MarketValue": 62010,
+          "AgUseValue": 0,
+          "AppraisedValue": 62010,
+          "AssessedValue": 62010,
+          "TaxableValue": 496080,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2023,
+          "ImprovementValue": 46250,
+          "LandValue": 28800,
+          "MarketValue": 75050,
+          "AgUseValue": 0,
+          "AppraisedValue": 75050,
+          "AssessedValue": 75050,
+          "TaxableValue": 600400,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2024,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2025,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2026,
+          "ImprovementValue": 35800,
+          "LandValue": 25920,
+          "MarketValue": 61720,
+          "AgUseValue": 0,
+          "AppraisedValue": 61720,
+          "AssessedValue": 61720,
+          "TaxableValue": 493760,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2027,
+          "ImprovementValue": null,
+          "LandValue": null,
+          "MarketValue": null,
+          "AgUseValue": null,
+          "AppraisedValue": null,
+          "AssessedValue": null,
+          "TaxableValue": null,
+          "HomesteadCap": null,
+          "CircuitBreakerCap": null
+        }
+      ],
+      "Agent": null,
+      "GroupCodes": "R"
+    }
+  },
+  "detail_2025": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-detail-data",
+      "multiValueQueryString": {
+        "PropertyId": [
+          "150001"
+        ],
+        "Year": [
+          "2025"
+        ]
+      }
+    },
+    "response": {
+      "PropertyId": 150001,
+      "PropertyTypeCode": {
+        "Code": "R",
+        "Description": "Real"
+      },
+      "RefId1": null,
+      "RefId2": null,
+      "GeoId": "03687-024-0400",
+      "PropertyCreatedDate": null,
+      "PropertyComment": "2014 NBHD Aerial Review \\\\  ",
+      "PropertySicCode": null,
+      "DbaName": null,
+      "AltDbaName": null,
+      "ReferenceFlag": null,
+      "ReferenceDescription": null,
+      "ZoningCode": "MF-33",
+      "Location": {
+        "PropertyId": 150001,
+        "SitusId": 1,
+        "StreetNumber": "1515",
+        "StreetPrefix": "",
+        "StreetName": "MERCADO ALY",
+        "StreetSuffix": null,
+        "UnitNumber": null,
+        "City": "SAN ANTONIO",
+        "State": "TX",
+        "Zip": "78207",
+        "FullAddress": "1515 MERCADO ALY \r\nSAN ANTONIO, TX 78207"
+      },
+      "Owner": {
+        "PropertyId": 150001,
+        "OwnerId": 2691533,
+        "FirstName": null,
+        "LastName": null,
+        "FullName": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "PercentOwnership": 100,
+        "AddressLine1": null,
+        "AddressLine2": "1518 SW 19TH ST",
+        "AddressLine3": null,
+        "AddressCity": "SAN ANTONIO",
+        "AddressState": "TX",
+        "CountryCode": "US   ",
+        "AddressZip": "78207-6543",
+        "AddressZip4": null,
+        "ConfidentialFlag": "F",
+        "ConfidentialFullName": null,
+        "ConfidentialFirstName": null,
+        "ConfidentialLastName": null,
+        "WebSuppression": "N",
+        "PhoneDetails": [
+          {
+            "AccountId": 2691533,
+            "PhoneId": 0,
+            "TypeCode": "DT   ",
+            "TypeDesc": "DAYTIME",
+            "PhoneNum": "210.240.1163"
+          }
+        ],
+        "IsUserAuthorized": false
+      },
+      "Values": {
+        "PropertyId": 150001,
+        "Year": 2025,
+        "RcNum": 0,
+        "LegalDescription": "NCB  3687  BLK   24 LOT 40 & 41 ",
+        "LegalDescription2": null,
+        "LegalAcreage": 0,
+        "AbsSubdvCode": {
+          "Code": "S03687",
+          "Description": "conv A/S code"
+        },
+        "NeighborhoodCode": {
+          "Code": "57019",
+          "Description": "CUPPLES/ZARZAMORA"
+        },
+        "Block": "024",
+        "TractOrLot": "40",
+        "MblHmPark": null,
+        "MblHmSpace": null,
+        "RegionCode": {
+          "Code": "0700",
+          "Description": "Region 0700"
+        },
+        "SubsetCode": null,
+        "MapId": null,
+        "Mapsco": "615E7",
+        "SubMarketCode": null,
+        "PropertyUseCode": {
+          "Code": "001",
+          "Description": "Single Family"
+        },
+        "VisibilityAccessCode": null,
+        "ChangeDate": "2004-09-08T22:57:00.107",
+        "NoticeMailDate": null,
+        "RollCode": "RES|Residential",
+        "StateCode": null,
+        "LandHstdValue": 28800,
+        "LandNonHstdValue": 0,
+        "ImprvHstdValue": 37200,
+        "ImprvNonHstdValue": 0,
+        "AppraisedValue": 66000,
+        "AssessedValue": 66000,
+        "Market": 66000,
+        "AgUseValue": 0,
+        "AgMarket": 0,
+        "AgLoss": 0,
+        "AgLateLoss": 0,
+        "Timber78": null,
+        "TimberMarket": 0,
+        "TimberUse": 0,
+        "TimberLoss": 0,
+        "TimberLateLoss": 0,
+        "RenderedValue": null,
+        "RenderedYear": null,
+        "NewValue": null,
+        "NewYear": null,
+        "NewValueHs": 0,
+        "NewValueNhs": 0,
+        "NewValueP": null,
+        "EffectiveSizeAcres": null,
+        "CircuitBreakerValue": 0,
+        "HsCapLoss": 0,
+        "UdiParent": null,
+        "UdiParentPropertyId": null,
+        "UdiStatus": null,
+        "UdiChildLegalDescription": false,
+        "UdiOriginalPropertyId": null,
+        "AppraisalMethod": {
+          "Code": "A",
+          "Description": "ARB"
+        },
+        "HasActiveRollCorrection": false
+      },
+      "UdiOwners": null,
+      "Improvements": [
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8113151,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "BLDCDE:DO",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 44480,
+          "ArbValue": 36237,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182600,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA",
+                "Description": "Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 360,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 21420,
+              "IsMainArea": true
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182604,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "ADD",
+                "Description": "Addition"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "OP",
+                "Description": "Attached Open Porch"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 72,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 510,
+              "IsMainArea": false
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19509430,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA1",
+                "Description": "Additional Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 120,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 7140,
+              "IsMainArea": true
+            }
+          ]
+        },
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8549495,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "Residential",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 1180,
+          "ArbValue": 963,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8549495,
+              "ImprvDetailId": 19509432,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "F",
+                "Description": "Fair"
+              },
+              "ImprvDetMethCode": {
+                "Code": "DET",
+                "Description": "Detached Structures"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "RSH",
+                "Description": "Shed"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 144,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 770,
+              "IsMainArea": false
+            }
+          ]
+        }
+      ],
+      "Land": [
+        {
+          "PropertyId": 150001,
+          "LandSegmentId": 2308438,
+          "LandTypeCode": {
+            "Code": "RES",
+            "Description": "R/1 Family not Farm Single"
+          },
+          "LandSegDescription": null,
+          "StateCode": "A1   ",
+          "LandSegHomesite": "T",
+          "HsPercent": null,
+          "SizeAcres": 0.0826,
+          "SizeSquareFeet": 3600,
+          "EffectiveSizeAcres": 0,
+          "EffectiveFront": 50,
+          "EffectiveDepth": 72,
+          "SizeUseableAcres": 0,
+          "SizeUseableSquareFeet": 0,
+          "AgApply": "F",
+          "AgUseCode": null,
+          "AgLandTypeCode": {
+            "Code": "VLR",
+            "Description": "Vacant Regular Lot"
+          },
+          "LandClassCode": null,
+          "LandInfluenceCode": null,
+          "LandSoilCode": null,
+          "LandSegMktValue": 28800,
+          "AgLoss": 0,
+          "AgValue": 0,
+          "ArbValue": 28800,
+          "DistValue": 5000,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null
+        }
+      ],
+      "Exemptions": [],
+      "Appeals": [],
+      "PersonalProperty": [],
+      "TaxingJurisdictions": {
+        "EstimatedTaxes": 1610.72,
+        "EstimatedTaxesWithoutExemptions": 1610.72,
+        "Details": [
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 101,
+            "entity_cd": "CAD  ",
+            "entity_file_as_name": "BEXAR CENTRAL APPRAISAL DISTRICT",
+            "tax_rate": 0,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 0,
+            "EstimatedTaxWithoutExemptions": 0
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 102,
+            "entity_cd": "06   ",
+            "entity_file_as_name": "BEXAR CO RD & FLOOD",
+            "tax_rate": 0.023668,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 15.62,
+            "EstimatedTaxWithoutExemptions": 15.62
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 103,
+            "entity_cd": "08   ",
+            "entity_file_as_name": "SA RIVER AUTH",
+            "tax_rate": 0.0183,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 12.08,
+            "EstimatedTaxWithoutExemptions": 12.08
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 104,
+            "entity_cd": "09   ",
+            "entity_file_as_name": "ALAMO COM COLLEGE",
+            "tax_rate": 0.14915,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 98.44,
+            "EstimatedTaxWithoutExemptions": 98.44
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 105,
+            "entity_cd": "10   ",
+            "entity_file_as_name": "UNIVERSITY HEALTH",
+            "tax_rate": 0.276235,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 182.32,
+            "EstimatedTaxWithoutExemptions": 182.32
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 106,
+            "entity_cd": "11   ",
+            "entity_file_as_name": "BEXAR COUNTY",
+            "tax_rate": 0.276331,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 182.38,
+            "EstimatedTaxWithoutExemptions": 182.38
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 114,
+            "entity_cd": "21   ",
+            "entity_file_as_name": "CITY OF SAN ANTONIO",
+            "tax_rate": 0.54159,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 357.45,
+            "EstimatedTaxWithoutExemptions": 357.45
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2025,
+            "owner_id": 2691533,
+            "entity_id": 146,
+            "entity_cd": "57   ",
+            "entity_file_as_name": "SAN ANTONIO ISD",
+            "tax_rate": 1.1552,
+            "total_market": 66000,
+            "total_appraised_val": 66000,
+            "total_assessed_val": 66000,
+            "appraised_val": 66000,
+            "assessed_val": 66000,
+            "taxable_val": 66000,
+            "freeze_ceiling": null,
+            "homesite_val": 66000,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 762.43,
+            "EstimatedTaxWithoutExemptions": 762.43
+          }
+        ]
+      },
+      "RollHistory": [
+        {
+          "Year": 2021,
+          "ImprovementValue": 33620,
+          "LandValue": 15880,
+          "MarketValue": 49500,
+          "AgUseValue": 0,
+          "AppraisedValue": 49500,
+          "AssessedValue": 49500,
+          "TaxableValue": 396000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2022,
+          "ImprovementValue": 40160,
+          "LandValue": 21850,
+          "MarketValue": 62010,
+          "AgUseValue": 0,
+          "AppraisedValue": 62010,
+          "AssessedValue": 62010,
+          "TaxableValue": 496080,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2023,
+          "ImprovementValue": 46250,
+          "LandValue": 28800,
+          "MarketValue": 75050,
+          "AgUseValue": 0,
+          "AppraisedValue": 75050,
+          "AssessedValue": 75050,
+          "TaxableValue": 600400,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2024,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2025,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2026,
+          "ImprovementValue": 35800,
+          "LandValue": 25920,
+          "MarketValue": 61720,
+          "AgUseValue": 0,
+          "AppraisedValue": 61720,
+          "AssessedValue": 61720,
+          "TaxableValue": 493760,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2027,
+          "ImprovementValue": null,
+          "LandValue": null,
+          "MarketValue": null,
+          "AgUseValue": null,
+          "AppraisedValue": null,
+          "AssessedValue": null,
+          "TaxableValue": null,
+          "HomesteadCap": null,
+          "CircuitBreakerCap": null
+        }
+      ],
+      "Agent": null,
+      "GroupCodes": "R"
+    }
+  },
+  "detail_2026": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-detail-data",
+      "multiValueQueryString": {
+        "PropertyId": [
+          "150001"
+        ],
+        "Year": [
+          "2026"
+        ]
+      }
+    },
+    "response": {
+      "PropertyId": 150001,
+      "PropertyTypeCode": {
+        "Code": "R",
+        "Description": "Real"
+      },
+      "RefId1": null,
+      "RefId2": null,
+      "GeoId": "03687-024-0400",
+      "PropertyCreatedDate": null,
+      "PropertyComment": "2014 NBHD Aerial Review \\\\  ",
+      "PropertySicCode": null,
+      "DbaName": null,
+      "AltDbaName": null,
+      "ReferenceFlag": null,
+      "ReferenceDescription": null,
+      "ZoningCode": "MF-33",
+      "Location": {
+        "PropertyId": 150001,
+        "SitusId": 1,
+        "StreetNumber": "1515",
+        "StreetPrefix": "",
+        "StreetName": "MERCADO ALY",
+        "StreetSuffix": null,
+        "UnitNumber": null,
+        "City": "SAN ANTONIO",
+        "State": "TX",
+        "Zip": "78207",
+        "FullAddress": "1515 MERCADO ALY \r\nSAN ANTONIO, TX 78207"
+      },
+      "Owner": {
+        "PropertyId": 150001,
+        "OwnerId": 2691533,
+        "FirstName": null,
+        "LastName": null,
+        "FullName": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "PercentOwnership": 100,
+        "AddressLine1": null,
+        "AddressLine2": "1518 SW 19TH ST",
+        "AddressLine3": null,
+        "AddressCity": "SAN ANTONIO",
+        "AddressState": "TX",
+        "CountryCode": "US   ",
+        "AddressZip": "78207-6543",
+        "AddressZip4": null,
+        "ConfidentialFlag": "F",
+        "ConfidentialFullName": null,
+        "ConfidentialFirstName": null,
+        "ConfidentialLastName": null,
+        "WebSuppression": "N",
+        "PhoneDetails": [
+          {
+            "AccountId": 2691533,
+            "PhoneId": 0,
+            "TypeCode": "DT   ",
+            "TypeDesc": "DAYTIME",
+            "PhoneNum": "210.240.1163"
+          }
+        ],
+        "IsUserAuthorized": false
+      },
+      "Values": {
+        "PropertyId": 150001,
+        "Year": 2026,
+        "RcNum": 0,
+        "LegalDescription": "NCB  3687  BLK   24 LOT 40 & 41 ",
+        "LegalDescription2": null,
+        "LegalAcreage": 0,
+        "AbsSubdvCode": {
+          "Code": "S03687",
+          "Description": "conv A/S code"
+        },
+        "NeighborhoodCode": {
+          "Code": "57019",
+          "Description": "CUPPLES/ZARZAMORA"
+        },
+        "Block": "024",
+        "TractOrLot": "40",
+        "MblHmPark": null,
+        "MblHmSpace": null,
+        "RegionCode": {
+          "Code": "0700",
+          "Description": "Region 0700"
+        },
+        "SubsetCode": null,
+        "MapId": null,
+        "Mapsco": "615E7",
+        "SubMarketCode": null,
+        "PropertyUseCode": {
+          "Code": "001",
+          "Description": "Single Family"
+        },
+        "VisibilityAccessCode": null,
+        "ChangeDate": "2004-09-08T22:57:00.107",
+        "NoticeMailDate": null,
+        "RollCode": "RES|Residential",
+        "StateCode": null,
+        "LandHstdValue": 25920,
+        "LandNonHstdValue": 0,
+        "ImprvHstdValue": 35800,
+        "ImprvNonHstdValue": 0,
+        "AppraisedValue": 61720,
+        "AssessedValue": 61720,
+        "Market": 61720,
+        "AgUseValue": 0,
+        "AgMarket": 0,
+        "AgLoss": 0,
+        "AgLateLoss": 0,
+        "Timber78": null,
+        "TimberMarket": 0,
+        "TimberUse": 0,
+        "TimberLoss": 0,
+        "TimberLateLoss": 0,
+        "RenderedValue": null,
+        "RenderedYear": null,
+        "NewValue": null,
+        "NewYear": null,
+        "NewValueHs": 0,
+        "NewValueNhs": 0,
+        "NewValueP": null,
+        "EffectiveSizeAcres": null,
+        "CircuitBreakerValue": 0,
+        "HsCapLoss": 0,
+        "UdiParent": null,
+        "UdiParentPropertyId": null,
+        "UdiStatus": null,
+        "UdiChildLegalDescription": false,
+        "UdiOriginalPropertyId": null,
+        "AppraisalMethod": {
+          "Code": "C",
+          "Description": "Cost"
+        },
+        "HasActiveRollCorrection": false
+      },
+      "UdiOwners": null,
+      "Improvements": [
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8113151,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "BLDCDE:DO",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 34880,
+          "ArbValue": 36237,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182600,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA",
+                "Description": "Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 360,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 21420,
+              "IsMainArea": true
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19182604,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "ADD",
+                "Description": "Addition"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "OP",
+                "Description": "Attached Open Porch"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 72,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 510,
+              "IsMainArea": false
+            },
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8113151,
+              "ImprvDetailId": 19509430,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "L",
+                "Description": "Low"
+              },
+              "ImprvDetMethCode": {
+                "Code": "R1",
+                "Description": "1 story res"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "LA1",
+                "Description": "Additional Living Area"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 120,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "WS",
+                "Description": "Wood Siding"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 7140,
+              "IsMainArea": true
+            }
+          ]
+        },
+        {
+          "PropertyId": 150001,
+          "ImprvId": 8549495,
+          "ImprvTypeCode": "R    ",
+          "ImprvDescription": "Residential",
+          "ImprvStateCode": {
+            "Code": "A1",
+            "Description": "SINGLE FAMILY RES"
+          },
+          "ImprvHomesite": "Y",
+          "HsPercent": 100,
+          "PrimaryImprv": null,
+          "Stories": "1",
+          "MiscCode": null,
+          "ImprvValue": 920,
+          "ArbValue": 963,
+          "DistValue": null,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null,
+          "Details": [
+            {
+              "PropertyId": 150001,
+              "ImprvId": 8549495,
+              "ImprvDetailId": 19509432,
+              "SeqNumber": null,
+              "ImprvDetClassCode": {
+                "Code": "F",
+                "Description": "Fair"
+              },
+              "ImprvDetMethCode": {
+                "Code": "DET",
+                "Description": "Detached Structures"
+              },
+              "ImprvDetTypeCode": {
+                "Code": "RSH",
+                "Description": "Shed"
+              },
+              "ImprvDetDescription": null,
+              "ImprvDetArea": 144,
+              "YearBuilt": 1950,
+              "ImprvDetSubClassCode": {
+                "Code": "NO",
+                "Description": "NO"
+              },
+              "NumberUnits": 1,
+              "NumberStories": 1,
+              "ImprvDetValue": 770,
+              "IsMainArea": false
+            }
+          ]
+        }
+      ],
+      "Land": [
+        {
+          "PropertyId": 150001,
+          "LandSegmentId": 2308438,
+          "LandTypeCode": {
+            "Code": "RES",
+            "Description": "R/1 Family not Farm Single"
+          },
+          "LandSegDescription": null,
+          "StateCode": "A1   ",
+          "LandSegHomesite": "T",
+          "HsPercent": null,
+          "SizeAcres": 0.0826,
+          "SizeSquareFeet": 3600,
+          "EffectiveSizeAcres": 0,
+          "EffectiveFront": 50,
+          "EffectiveDepth": 72,
+          "SizeUseableAcres": 0,
+          "SizeUseableSquareFeet": 0,
+          "AgApply": "F",
+          "AgUseCode": null,
+          "AgLandTypeCode": {
+            "Code": "VLR",
+            "Description": "Vacant Regular Lot"
+          },
+          "LandClassCode": null,
+          "LandInfluenceCode": null,
+          "LandSoilCode": null,
+          "LandSegMktValue": 25920,
+          "AgLoss": 0,
+          "AgValue": 0,
+          "ArbValue": 28800,
+          "DistValue": 5000,
+          "DistIncomeValue": null,
+          "DistSpecialValue": null
+        }
+      ],
+      "Exemptions": [],
+      "Appeals": [],
+      "PersonalProperty": [],
+      "TaxingJurisdictions": {
+        "EstimatedTaxes": 1530.82,
+        "EstimatedTaxesWithoutExemptions": 1530.82,
+        "Details": [
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 101,
+            "entity_cd": "CAD  ",
+            "entity_file_as_name": "BEXAR CENTRAL APPRAISAL DISTRICT",
+            "tax_rate": 0,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 0,
+            "EstimatedTaxWithoutExemptions": 0
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 102,
+            "entity_cd": "06   ",
+            "entity_file_as_name": "BEXAR CO RD & FLOOD",
+            "tax_rate": 0.014036,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 8.66,
+            "EstimatedTaxWithoutExemptions": 8.66
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 103,
+            "entity_cd": "08   ",
+            "entity_file_as_name": "SA RIVER AUTH",
+            "tax_rate": 0.0193,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 11.91,
+            "EstimatedTaxWithoutExemptions": 11.91
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 104,
+            "entity_cd": "09   ",
+            "entity_file_as_name": "ALAMO COM COLLEGE",
+            "tax_rate": 0.16665,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 102.86,
+            "EstimatedTaxWithoutExemptions": 102.86
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 105,
+            "entity_cd": "10   ",
+            "entity_file_as_name": "UNIVERSITY HEALTH",
+            "tax_rate": 0.276235,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 170.49,
+            "EstimatedTaxWithoutExemptions": 170.49
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 106,
+            "entity_cd": "11   ",
+            "entity_file_as_name": "BEXAR COUNTY",
+            "tax_rate": 0.285963,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 176.5,
+            "EstimatedTaxWithoutExemptions": 176.5
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 114,
+            "entity_cd": "21   ",
+            "entity_file_as_name": "CITY OF SAN ANTONIO",
+            "tax_rate": 0.56288,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 347.41,
+            "EstimatedTaxWithoutExemptions": 347.41
+          },
+          {
+            "prop_id": 150001,
+            "sup_yr": 2026,
+            "owner_id": 2691533,
+            "entity_id": 146,
+            "entity_cd": "57   ",
+            "entity_file_as_name": "SAN ANTONIO ISD",
+            "tax_rate": 1.1552,
+            "total_market": 61720,
+            "total_appraised_val": 61720,
+            "total_assessed_val": 61720,
+            "appraised_val": 61720,
+            "assessed_val": 61720,
+            "taxable_val": 61720,
+            "freeze_ceiling": null,
+            "homesite_val": 61720,
+            "nonhomesite_val": 0,
+            "weed_taxable_acres": null,
+            "freeze_yr": null,
+            "use_freeze": null,
+            "sup_num": 0,
+            "an_market_val": null,
+            "an_appraised_val": null,
+            "EstimatedTax": 712.99,
+            "EstimatedTaxWithoutExemptions": 712.99
+          }
+        ]
+      },
+      "RollHistory": [
+        {
+          "Year": 2021,
+          "ImprovementValue": 33620,
+          "LandValue": 15880,
+          "MarketValue": 49500,
+          "AgUseValue": 0,
+          "AppraisedValue": 49500,
+          "AssessedValue": 49500,
+          "TaxableValue": 396000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2022,
+          "ImprovementValue": 40160,
+          "LandValue": 21850,
+          "MarketValue": 62010,
+          "AgUseValue": 0,
+          "AppraisedValue": 62010,
+          "AssessedValue": 62010,
+          "TaxableValue": 496080,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2023,
+          "ImprovementValue": 46250,
+          "LandValue": 28800,
+          "MarketValue": 75050,
+          "AgUseValue": 0,
+          "AppraisedValue": 75050,
+          "AssessedValue": 75050,
+          "TaxableValue": 600400,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2024,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2025,
+          "ImprovementValue": 37200,
+          "LandValue": 28800,
+          "MarketValue": 66000,
+          "AgUseValue": 0,
+          "AppraisedValue": 66000,
+          "AssessedValue": 66000,
+          "TaxableValue": 528000,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2026,
+          "ImprovementValue": 35800,
+          "LandValue": 25920,
+          "MarketValue": 61720,
+          "AgUseValue": 0,
+          "AppraisedValue": 61720,
+          "AssessedValue": 61720,
+          "TaxableValue": 493760,
+          "HomesteadCap": 0,
+          "CircuitBreakerCap": 0
+        },
+        {
+          "Year": 2027,
+          "ImprovementValue": null,
+          "LandValue": null,
+          "MarketValue": null,
+          "AgUseValue": null,
+          "AppraisedValue": null,
+          "AssessedValue": null,
+          "TaxableValue": null,
+          "HomesteadCap": null,
+          "CircuitBreakerCap": null
+        }
+      ],
+      "Agent": null,
+      "GroupCodes": "R"
+    }
+  },
+  "deeds": {
+    "source_http_request": {
+      "method": "GET",
+      "url": "https://hgo.harrisgovern.com/bexar/api/property/property-details/property-deed-history",
+      "multiValueQueryString": {
+        "propertyId": [
+          "150001"
+        ]
+      }
+    },
+    "response": [
+      {
+        "prop_id": 150001,
+        "seq_num": 1,
+        "deed_dt": "06/29/2008",
+        "deed_type_cd": "Deed      ",
+        "deed_type_desc": "Deed",
+        "grantor": "NAVARRO JASPER V & E",
+        "grantee": "MIRELES PROPERTIES LLC",
+        "deed_book_id": "13557               ",
+        "deed_book_page": "0570                ",
+        "deed_num": "20080133768"
+      },
+      {
+        "prop_id": 150001,
+        "seq_num": 0,
+        "deed_dt": "12/10/2008",
+        "deed_type_cd": "WD        ",
+        "deed_type_desc": "Warranty Deed",
+        "grantor": "MIRELES PROPERTIES LLC",
+        "grantee": "FREEZE-VILLARREAL MARIA EUGENIA & RAMIREZ-SANCHEZ ERWIN FLORENTINO",
+        "deed_book_id": "13783               ",
+        "deed_book_page": "1947                ",
+        "deed_num": "20080260944"
+      }
+    ]
+  }
+}
