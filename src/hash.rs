@@ -15,7 +15,8 @@ use crate::property::Property;
 use crate::validate::{scan, Shared};
 use crate::Fail;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -51,9 +52,14 @@ pub struct Hashed {
 
 struct Work<'a> {
     property: &'a Property,
+    /// The files directly in the property that parse, already parsed by `scan`.
+    parsed: &'a BTreeMap<String, Value>,
     blocks: BTreeMap<String, Vec<u8>>,
     /// The files being hashed, outermost first, to stop a cycle of links.
     open: Vec<String>,
+    /// The CID of every JSON file already hashed, by name: a file many relationships link to (a capture's
+    /// `source_document`, linked from every work record mapped from it) is read and hashed once.
+    done: HashMap<String, String>,
 }
 
 impl Work<'_> {
@@ -64,6 +70,9 @@ impl Work<'_> {
         if !image(&name) && !json {
             return Err(format!("cannot link {pointer}: only JSON and image files can be linked"));
         }
+        if let Some(cid) = self.done.get(&name) {
+            return Ok(cid.clone());
+        }
         let missing = || format!("ENOENT: no such file or directory, open '{}'", self.property.path(&name));
         let bytes = self.property.read(&name).ok_or_else(missing)?;
         if !json {
@@ -72,12 +81,18 @@ impl Work<'_> {
         if self.open.contains(&name) {
             return Err(format!("{name} links back to itself through {}", self.open.join(" -> ")));
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|error| format!("{name}: {error}"))?;
+        let parsed = self.parsed;
+        let value: Cow<'_, Value> = match parsed.get(&name) {
+            Some(value) => Cow::Borrowed(value),
+            None => Cow::Owned(serde_json::from_slice(&bytes).map_err(|error| format!("{name}: {error}"))?),
+        };
         self.open.push(name.clone());
         let folder = name.rsplit_once('/').map_or(String::new(), |(folder, _)| format!("{folder}/"));
         let resolved = self.resolve(&value, None, &folder)?;
         self.open.pop();
-        Ok(self.block(&resolved))
+        let cid = self.block(&resolved);
+        self.done.insert(name, cid.clone());
+        Ok(cid)
     }
 
     fn block(&mut self, value: &Value) -> String {
@@ -148,7 +163,8 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
         // A root that came packed is written as it is. It has to be final:
         // resolving a pointer inside an entity would change the entity under the CID it is filed by.
         let ready = value.get("entities").is_some();
-        let mut work = Work { property, blocks: BTreeMap::new(), open: vec![name.clone()] };
+        let mut work =
+            Work { property, parsed: &found.parsed, blocks: BTreeMap::new(), open: vec![name.clone()], done: HashMap::new() };
         let resolved = work.resolve(value, None, "").and_then(|resolved| match ready && resolved != *value {
             true => Err("a packed root has to be final, and this one holds a file pointer or an ipfs_url to resolve".to_string()),
             false => Ok(resolved),
@@ -201,17 +217,22 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
 /// Write a property's hashed ZIP: `<property cid>/<cid>.json` for every block
 /// and `<property cid>/<name>` for every image directly in the property.
 pub fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> {
-    let mut entries: BTreeMap<String, Vec<u8>> =
-        hashed.blocks.iter().map(|(cid, bytes)| (format!("{}/{cid}.json", hashed.cid), bytes.clone())).collect();
+    let mut entries: BTreeMap<String, Cow<'_, [u8]>> = hashed
+        .blocks
+        .iter()
+        .map(|(cid, bytes)| (format!("{}/{cid}.json", hashed.cid), Cow::Borrowed(bytes.as_slice())))
+        .collect();
     for name in property.names().into_iter().filter(|name| image(name)) {
         let bytes = property.read(&name).ok_or_else(|| format!("cannot read {name}"))?;
-        entries.insert(format!("{}/{name}", hashed.cid), bytes.into_owned());
+        entries.insert(format!("{}/{name}", hashed.cid), bytes);
     }
     let failed = |error: &dyn std::fmt::Display| format!("cannot write {}: {error}", file.display());
     if let Some(parent) = file.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| failed(&error))?;
     }
-    let mut writer = zip::ZipWriter::new(File::create(file).map_err(|error| failed(&error))?);
+    // Built in memory and written once: the writer seeks back over every entry it finishes, and a data group of
+    // tens of thousands of linked blocks is that many entries.
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -221,8 +242,8 @@ pub fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), Stri
         writer.start_file(name, options).map_err(|error| failed(&error))?;
         writer.write_all(&bytes).map_err(|error| failed(&error))?;
     }
-    writer.finish().map_err(|error| failed(&error))?;
-    Ok(())
+    let bytes = writer.finish().map_err(|error| failed(&error))?.into_inner();
+    std::fs::write(file, bytes).map_err(|error| failed(&error))
 }
 
 /// A county CAR being written: each property's blocks, a shard block after

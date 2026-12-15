@@ -19,7 +19,7 @@ use crate::validate::{self, Shared};
 use crate::{Done, Fail};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -121,7 +121,7 @@ fn seed_evidence(
     identity: &str,
     request: Option<&Value>,
     captures: &Value,
-    first: &Path,
+    first: Option<&[u8]>,
 ) -> Result<(Value, bool), String> {
     if let Some(path) = path {
         match std::fs::symlink_metadata(path) {
@@ -146,8 +146,8 @@ fn seed_evidence(
             captures["sourceUrl"].as_str().ok_or("Seed needs source_http_request.json or captures.json sourceUrl")?,
         )?,
     };
-    let bytes = std::fs::read(first).map_err(|error| format!("Cannot read first capture: {error}"))?;
-    let document: Value = serde_json::from_slice(&bytes).map_err(|error| format!("Invalid staged capture: {error}"))?;
+    let bytes = first.ok_or("Cannot read first capture: it was not staged")?;
+    let document: Value = serde_json::from_slice(bytes).map_err(|error| format!("Invalid staged capture: {error}"))?;
     Ok((json!({"identity_cid":identity, "request":request, "document":document}), path.is_some()))
 }
 
@@ -155,8 +155,90 @@ fn link(name: &str) -> Value {
     json!({ "/": format!("./{name}") })
 }
 
-fn save_compact(file: &Path, value: &Value) -> Result<(), Fail> {
-    Ok(std::fs::write(file, stringify(value))?)
+fn save_compact(files: &mut BTreeMap<String, Vec<u8>>, name: String, value: &Value) {
+    files.insert(name, stringify(value).into_bytes());
+}
+
+/// What a handler has written: the data group's files, held in memory, and what names them.
+struct Outputs<'a> {
+    reserved: &'a HashSet<String>,
+    max_files: usize,
+    files: BTreeMap<String, Vec<u8>>,
+    written: HashSet<String>,
+    entities: HashSet<String>,
+    relations: Vec<(String, Vec<String>)>,
+    /// Bytes written, against `MAX_OUTPUT_TOTAL_BYTES`.
+    bytes: usize,
+}
+
+impl Outputs<'_> {
+    fn claim(&self, candidate: &str) -> Result<(), String> {
+        if candidate.len() > MAX_OUTPUT_NAME_LEN {
+            return Err(format!("Output name exceeds maximum length ({MAX_OUTPUT_NAME_LEN} bytes)"));
+        }
+        if self.reserved.contains(candidate) {
+            return Err(format!("Reserved output name: {candidate}"));
+        }
+        if !stem(candidate) {
+            return Err(format!("Invalid output name \"{candidate}\". Output names must be snake_case stems."));
+        }
+        if self.written.contains(candidate) {
+            return Err(format!("Duplicate output name: {candidate}"));
+        }
+        Ok(())
+    }
+
+    fn counted(&self) -> Result<(), String> {
+        match self.written.len() >= self.max_files {
+            true => Err(format!("Output file count limit exceeded ({})", self.max_files)),
+            false => Ok(()),
+        }
+    }
+
+    fn put(&mut self, name: &str, serialized: String) -> Result<(), String> {
+        if self.bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
+            return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
+        }
+        self.bytes += serialized.len();
+        self.files.insert(format!("{name}.json"), serialized.into_bytes());
+        self.written.insert(name.to_string());
+        Ok(())
+    }
+
+    /// `writeJson(name, value)`.
+    fn entity(&mut self, name: String, value: Value) -> Result<(), String> {
+        self.counted()?;
+        self.claim(&name)?;
+        if !value.is_object() {
+            return Err("writeJson value must be a JSON object".to_string());
+        }
+        self.put(&name, stringify(&value))?;
+        self.entities.insert(name);
+        Ok(())
+    }
+
+    /// `writeRelationship({ type, name, from, to })`.
+    fn relationship(&mut self, name: String, kind: String, from: &str, to: &str) -> Result<(), String> {
+        self.counted()?;
+        self.claim(&name)?;
+        if kind.len() > MAX_OUTPUT_NAME_LEN {
+            return Err(format!("Relationship type exceeds maximum length ({MAX_OUTPUT_NAME_LEN} bytes)"));
+        }
+        if !self.entities.contains(from) {
+            return Err(format!("Unknown relationship source: {from}"));
+        }
+        if !self.entities.contains(to) {
+            return Err(format!("Unknown relationship target: {to}"));
+        }
+        let body = json!({ "from": link(&format!("{from}.json")), "to": link(&format!("{to}.json")) });
+        self.put(&name, stringify(&body))?;
+        let file = format!("{name}.json");
+        match self.relations.iter_mut().find(|(known, _)| *known == kind) {
+            Some((_, files)) => files.push(file),
+            None => self.relations.push((kind, vec![file])),
+        }
+        Ok(())
+    }
 }
 
 fn cid_of_value(value: &Value) -> String {
@@ -609,18 +691,22 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     *active_work = Some(work_dir.clone());
     let data = work_dir.join("data");
     std::fs::create_dir_all(&data)?;
+    // The data group's files, held in memory: a handler that records work writes tens of thousands of them, and
+    // one file each (written, read back to validate and hash, then deleted) cost far more than the work itself.
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     // The Seed's first entity and its relationship to the parcel: the address (address_has_parcel), or the
     // property when the input has no address (property_has_parcel).
     let (seed_entity, seed_value, seed_relation) = match &seed_property {
         None => ("address", &address, "address_has_parcel"),
         Some(property) => ("property", property, "property_has_parcel"),
     };
-    save_compact(&data.join(format!("{seed_entity}.json")), seed_value)?;
-    save_compact(&data.join("parcel.json"), &parcel)?;
+    save_compact(&mut files, format!("{seed_entity}.json"), seed_value);
+    save_compact(&mut files, "parcel.json".to_string(), &parcel);
     save_compact(
-        &data.join(format!("{seed_relation}.json")),
+        &mut files,
+        format!("{seed_relation}.json"),
         &json!({ "from": link(&format!("{seed_entity}.json")), "to": link("parcel.json") }),
-    )?;
+    );
     let mut seed = json!({ "label": "Seed", "relationships": { seed_relation: link(&format!("{seed_relation}.json")) } });
     let mut resolved_seed = seed_root(seed_value, &parcel, seed_relation);
     let mut new_evidence = None;
@@ -630,10 +716,9 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     if seed_property.is_some() {
         reserved.extend(["property".to_string(), "property_has_parcel".to_string()]);
     }
-    let mut written: HashSet<String> = HashSet::new();
     let mut entities: HashSet<String> = [seed_entity, "parcel"].into_iter().map(str::to_string).collect();
     let staged_captures = if options.embed_captures || sourced_seed || capture::requires_source(&group_schema) {
-        let staged = capture::stage_manifest(&captures, &data, &mut reserved, &mut entities, |raw_path| {
+        let staged = capture::stage_manifest(&captures, &mut files, &mut reserved, &mut entities, |raw_path| {
             let normalized =
                 property::validate_entry_path(raw_path.as_bytes()).map_err(|_| format!("Invalid capture path: {raw_path}"))?;
             input_files
@@ -656,14 +741,18 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             &cid_of_value(&resolved_seed),
             source_http_request.as_ref(),
             &captures,
-            &data.join(format!("{first}.json")),
+            files.get(&format!("{first}.json")).map(Vec::as_slice),
         ) {
             Ok(result) => result,
             Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, Some(&work_dir))),
         };
-        save_compact(&data.join("seed_request.json"), &evidence["request"])?;
-        save_compact(&data.join("seed_document.json"), &evidence["document"])?;
-        save_compact(&data.join("seed_source.json"), &json!({"from":link("seed_request.json"),"to":link("seed_document.json")}))?;
+        save_compact(&mut files, "seed_request.json".to_string(), &evidence["request"]);
+        save_compact(&mut files, "seed_document.json".to_string(), &evidence["document"]);
+        save_compact(
+            &mut files,
+            "seed_source.json".to_string(),
+            &json!({"from":link("seed_request.json"),"to":link("seed_document.json")}),
+        );
         seed["relationships"][SOURCE_LINK] = json!([link("seed_source.json")]);
         let edge = json!({"from":{"/":cid_of_value(&evidence["request"])}, "to":{"/":cid_of_value(&evidence["document"])}});
         resolved_seed["relationships"][SOURCE_LINK] = json!([{"/":cid_of_value(&edge)}]);
@@ -671,33 +760,26 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             new_evidence = Some(evidence);
         }
     }
-    save_compact(&data.join(format!("{seed_cid}.json")), &seed)?;
+    save_compact(&mut files, format!("{seed_cid}.json"), &seed);
     let seed_property_cid = cid_of_value(&resolved_seed);
     // 6. Execute the handler with an immutable Seed and a hard timeout.
-    let mut relations: Vec<(String, Vec<String>)> = Vec::new();
-    let mut output_total_bytes: usize = 0;
+    let mut outputs = Outputs {
+        reserved: &reserved,
+        max_files: options.max_output_files,
+        files,
+        written: HashSet::new(),
+        entities,
+        relations: Vec::new(),
+        bytes: 0,
+    };
+    let documents = staged_captures.as_ref().map(|staged| staged.by_name.clone()).unwrap_or_default();
+    let mut works: HashMap<(String, String, String), String> = HashMap::new();
+    let mut mapped_at = 0usize;
     let flag_timeout_ms = options.timeout_ms;
-    let max_files = options.max_output_files;
     let mut effective_timeout_ms = flag_timeout_ms;
-    let mut host_io_error: Option<String> = None;
 
     let mut bridge = |name: &str, mut arguments: Value| -> Result<Value, String> {
         let text = |at: usize| arguments[at].as_str().unwrap_or_default().to_string();
-        let validate_name = |candidate: &str, written: &HashSet<String>| -> Result<(), String> {
-            if candidate.len() > MAX_OUTPUT_NAME_LEN {
-                return Err(format!("Output name exceeds maximum length ({MAX_OUTPUT_NAME_LEN} bytes)"));
-            }
-            if reserved.contains(candidate) {
-                return Err(format!("Reserved output name: {candidate}"));
-            }
-            if !stem(candidate) {
-                return Err(format!("Invalid output name \"{candidate}\". Output names must be snake_case stems."));
-            }
-            if written.contains(candidate) {
-                return Err(format!("Duplicate output name: {candidate}"));
-            }
-            Ok(())
-        };
         match name {
             "limit" => {
                 let asked = arguments[0].as_f64();
@@ -740,62 +822,48 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 Ok(json!(String::from_utf8_lossy(bytes)))
             }
             "writeJson" => {
-                if written.len() >= max_files {
-                    return Err(format!("Output file count limit exceeded ({max_files})"));
-                }
                 let output_name = arguments.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
-                validate_name(&output_name, &written)?;
                 let payload = arguments.as_array_mut().and_then(|items| items.get_mut(1)).map(Value::take).unwrap_or(Value::Null);
-                if !payload.is_object() {
-                    return Err("writeJson value must be a JSON object".to_string());
-                }
-                let serialized = stringify(&payload);
-                if output_total_bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
-                    return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
-                }
-                if let Err(error) = std::fs::write(data.join(format!("{output_name}.json")), &serialized) {
-                    host_io_error = Some(format!("Failed writing staged entity {output_name}.json: {error}"));
-                    return Err("Host staging I/O error".to_string());
-                }
-                written.insert(output_name.clone());
-                output_total_bytes += serialized.len();
-                entities.insert(output_name);
-                Ok(Value::Null)
+                outputs.entity(output_name, payload).map(|()| Value::Null)
             }
             "writeRelationship" => {
                 let Some(obj) = arguments[0].as_object() else {
                     return Err("writeRelationship requires an object argument".to_string());
                 };
-                if written.len() >= max_files {
-                    return Err(format!("Output file count limit exceeded ({max_files})"));
-                }
                 let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-                let output_name = field("name");
-                validate_name(&output_name, &written)?;
-                let (from, to, kind) = (field("from"), field("to"), field("type"));
-                if kind.len() > MAX_OUTPUT_NAME_LEN {
-                    return Err(format!("Relationship type exceeds maximum length ({MAX_OUTPUT_NAME_LEN} bytes)"));
-                }
-                if !entities.contains(&from) {
-                    return Err(format!("Unknown relationship source: {from}"));
-                }
-                if !entities.contains(&to) {
-                    return Err(format!("Unknown relationship target: {to}"));
-                }
-                let body = json!({ "from": link(&format!("{from}.json")), "to": link(&format!("{to}.json")) });
-                let serialized = stringify(&body);
-                if output_total_bytes.saturating_add(serialized.len()) > MAX_OUTPUT_TOTAL_BYTES {
-                    return Err(format!("Output size limit exceeded ({MAX_OUTPUT_TOTAL_BYTES} bytes)"));
-                }
-                if let Err(error) = std::fs::write(data.join(format!("{output_name}.json")), &serialized) {
-                    host_io_error = Some(format!("Failed writing staged relationship {output_name}.json: {error}"));
-                    return Err("Host staging I/O error".to_string());
-                }
-                written.insert(output_name.clone());
-                output_total_bytes += serialized.len();
-                match relations.iter_mut().find(|(known, _)| *known == kind) {
-                    Some((_, files)) => files.push(format!("{output_name}.json")),
-                    None => relations.push((kind, vec![format!("{output_name}.json")])),
+                outputs.relationship(field("name"), field("type"), &field("from"), &field("to")).map(|()| Value::Null)
+            }
+            // The work records `map` remembered, in one call per chunk rather than three per record: each is
+            // `[capture, from, field, entity, class]`, written exactly as the `writeJson` and `writeRelationship`
+            // calls it stands for.
+            "writeMapped" => {
+                let records = arguments[0].as_array().ok_or("writeMapped requires an array argument")?;
+                for record in records {
+                    let at = |index: usize| record[index].as_str().unwrap_or_default();
+                    let (capture, from, field, entity, class) = (at(0), &record[1], at(2), at(3), at(4));
+                    let unit = from.as_str().map_or_else(|| from.to_string(), str::to_string);
+                    let key = (capture.to_string(), unit, field.to_string());
+                    let work = match works.get(&key) {
+                        Some(work) => work.clone(),
+                        None => {
+                            let work = format!("work_mapped_{}", works.len() + 1);
+                            works.insert(key, work.clone());
+                            let mut payload = Map::new();
+                            payload.insert("stage".to_string(), json!("mapped"));
+                            if !from.is_null() {
+                                payload.insert("from".to_string(), from.clone());
+                            }
+                            payload.insert("to".to_string(), json!(field));
+                            outputs.entity(work.clone(), Value::Object(payload))?;
+                            let document = documents.get(capture).map(String::as_str).unwrap_or_default();
+                            let name = format!("{work}_has_source_document");
+                            outputs.relationship(name, "work_has_source_document".to_string(), &work, document)?;
+                            work
+                        }
+                    };
+                    mapped_at += 1;
+                    let name = format!("{class}_has_work_mapped_{mapped_at}");
+                    outputs.relationship(name, format!("{class}_has_work"), entity, &work)?;
                 }
                 Ok(Value::Null)
             }
@@ -867,9 +935,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
     let _ = watchdog_thread.join();
 
-    if let Some(io_err) = host_io_error {
-        return Err(io_err.into());
-    }
     if let Err(failed) = ran {
         if failed.timed_out {
             return Ok(fail_done(
@@ -895,11 +960,13 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         ));
     }
 
+    let Outputs { mut files, mut written, mut entities, mut relations, .. } = outputs;
+
     // 7. Auto-link embedded captures, enforce non-empty data group, and build data-group root.
     if let Some(staged) = &staged_captures {
         if let Err(reason) = capture::autolink(
             staged,
-            &data,
+            &mut files,
             options.data_group,
             &group_schema,
             &captures,
@@ -956,9 +1023,10 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         return Ok(fail_done(ErrorKind::Validation, first, root_findings, None, Some(&work_dir)));
     }
     save_compact(
-        &data.join(format!("{group_cid}.json")),
+        &mut files,
+        format!("{group_cid}.json"),
         &json!({ "label": options.data_group, "relationships": relationships }),
-    )?;
+    );
 
     // 8. Pre-compile both data-group schemas so missing offline schemas always exit 2.
     let shared = Shared::new(std::mem::replace(schemas, Schemas::new(None, true)));
@@ -979,7 +1047,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
 
     // 9. Validate property files against lexicon.
-    let opened = Property::open(&data).map_err(|error| format!("Cannot open staged property: {error}"))?;
+    let opened = Property::staged(&data, files).map_err(|error| format!("Cannot open staged property: {error}"))?;
     let checked = validate::property(&opened, &shared).map_err(|error| format!("Property validation error: {error}"))?;
     if !checked.rows.is_empty() {
         let count = checked.rows.len();

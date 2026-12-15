@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 enum Files {
     Dir(PathBuf),
-    Zip(BTreeMap<String, Vec<u8>>),
+    /// A ZIP's entries, or files staged in memory (`Property::staged`).
+    Memory(BTreeMap<String, Vec<u8>>),
 }
 
 /// The files of one property. Names are relative to the property, with `/` separators.
@@ -99,13 +100,22 @@ impl Property {
         if let Some(folder) = wrapper.filter(|folder| entries.keys().all(|name| top(name).as_ref() == Some(folder))) {
             entries = entries.into_iter().map(|(name, content)| (name[folder.len() + 1..].to_string(), content)).collect();
         }
-        Ok(Property { name: stem(&base), base, files: Files::Zip(entries) })
+        Ok(Property { name: stem(&base), base, files: Files::Memory(entries) })
+    }
+
+    /// A property whose files are held in memory, reported as if they were in the directory `path`, which must
+    /// exist: `package` stages its data group this way rather than writing (and later reading and deleting) one
+    /// file per entity and relationship.
+    pub fn staged(path: &Path, files: BTreeMap<String, Vec<u8>>) -> Result<Property, String> {
+        let base = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let base = base.canonicalize().unwrap_or(base);
+        Ok(Property { name: stem(&base), base, files: Files::Memory(files) })
     }
 
     /// The files directly in the property, by name in byte order.
     pub fn names(&self) -> Vec<String> {
         match &self.files {
-            Files::Zip(entries) => entries.keys().filter(|name| !name.contains('/')).cloned().collect(),
+            Files::Memory(entries) => entries.keys().filter(|name| !name.contains('/')).cloned().collect(),
             Files::Dir(dir) => names(dir),
         }
     }
@@ -117,7 +127,7 @@ impl Property {
             return None;
         }
         match &self.files {
-            Files::Zip(entries) => entries.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice())),
+            Files::Memory(entries) => entries.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice())),
             Files::Dir(dir) => std::fs::read(dir.join(name)).ok().map(Cow::Owned),
         }
     }

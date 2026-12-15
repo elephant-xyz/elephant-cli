@@ -335,7 +335,7 @@ fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &
     let captures_manifest = if input.join("captures.json").is_file() { Some(load(&input.join("captures.json"))?) } else { None };
 
     let doc_stems: Vec<String> = if let Some(captures) = &captures_manifest {
-        capture::stage_manifest(captures, data, &mut reserved, &mut entities, |path| {
+        capture::stage_manifest(captures, &mut &*data, &mut reserved, &mut entities, |path| {
             let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
             let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
             bytes.map(Cow::Owned).ok_or_else(|| format!("Invalid capture path: {path}"))
@@ -571,19 +571,12 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
   };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
   await exported.handler({ input: { ...input, readCapture }, readCapture, writeJson, writeRelationship, map, logger });
-  // one work record per unit and field, linked from every entity the field was mapped on
-  const documents = input.capture_documents || {};
-  const works = new Map();
-  mapped.forEach((one, at) => {
-    const key = [one.capture, one.from, one.field].join('\u0000');
-    if (!works.has(key)) {
-      const work = `work_mapped_${works.size + 1}`;
-      works.set(key, work);
-      call('writeJson', work, { stage: 'mapped', from: one.from, to: one.field });
-      call('writeRelationship', { type: 'work_has_source_document', name: `${work}_has_source_document`, from: work, to: documents[one.capture] });
-    }
-    call('writeRelationship', { type: `${one.kind}_has_work`, name: `${one.kind}_has_work_mapped_${at + 1}`, from: one.entity, to: works.get(key) });
-  });
+  // one work record per unit and field, linked from every entity the field was mapped on: the CLI writes
+  // `work_mapped_<n>` (stage mapped, from the unit, to the field), its `work_has_source_document` to the
+  // capture's source_document and `<class>_has_work_mapped_<at>` from the entity, a chunk of records per call
+  for (let at = 0; at < mapped.length; at += 1000) {
+    call('writeMapped', mapped.slice(at, at + 1000).map((one) => [one.capture, one.from, one.field, one.entity, `${one.kind}`]));
+  }
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
@@ -611,7 +604,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     let mut entities: HashSet<String> = HashSet::new();
     let staged_captures = if embed_captures {
         Some(
-            capture::stage_manifest(&captures, &data, &mut reserved, &mut entities, |path| {
+            capture::stage_manifest(&captures, &mut data.as_path(), &mut reserved, &mut entities, |path| {
                 let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
                 let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
                 bytes.map(Cow::Owned).ok_or_else(|| format!("Invalid capture path: {path}"))
@@ -731,7 +724,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     if let Some(staged) = &staged_captures {
         capture::autolink(
             staged,
-            &data,
+            &mut data.as_path(),
             label,
             &schema,
             &captures,
