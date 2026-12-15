@@ -2,7 +2,7 @@
 
 `elephant-cli` prepares, transforms, validates, hashes, exports and uploads Elephant county data. Version 2 is a single native binary written in Rust.
 
-> **Status.** Version 2 lives on `main` and has its own releases (tags `v2.*`). 1.x (TypeScript) lives on the [`v1`](https://github.com/elephant-xyz/elephant-cli/tree/v1) branch; the release GitHub marks "Latest" and `npm i @elephant-xyz/cli` are still 1.x.
+> **Status.** Version 2 lives on `main` and has its own releases (tags `v2.*`). 1.x (TypeScript) lives on the [`v1`](https://github.com/elephant-xyz/elephant-cli/tree/v1) branch; `npm i @elephant-xyz/cli` is still 1.x.
 
 ## Table of Contents
 
@@ -69,7 +69,7 @@ sudo mv elephant-cli /usr/local/bin/
 elephant-cli --version
 ```
 
-A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). Name it in the URL; `releases/latest` is 1.x:
+A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). `releases/latest` is the newest stable one; name a pre-release in the URL:
 
 ```bash
 version=v2.0.0-alpha.1
