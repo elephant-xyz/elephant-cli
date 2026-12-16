@@ -1,3 +1,10 @@
+# [2.2.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.1.0...v2.2.0) (2026-12-16)
+
+### Features
+
+* **transform:** `ocr(bytes)` and `readCaptureBytes(name)` in the handler runtime of `transform` and `package` ([#297](https://github.com/elephant-xyz/elephant-cli/pull/297)). `readCaptureBytes` gives a capture's exact bytes as a Buffer. `ocr` returns a PDF's or an image's text page by page, in page order: Apple Vision on macOS (the reader is built into the binary; `ocr(bytes, { engines: true })` gives Vision and LiveText per page), Tesseract with poppler on Linux or with `ELEPHANT_OCR_ENGINE=tesseract`. It stops at the handler's time limit, reads at most 1000 pages, keeps blank pages as empty strings, refuses bytes that are neither a PDF nor an image, and logs `ocr: <n> pages in <s>s (<engines>)`. See "Reading scanned documents (OCR)" in the README.
+* **hash:** Seedless Mortgage groups ([#299](https://github.com/elephant-xyz/elephant-cli/pull/299)). A folder whose only data group is a Mortgage group needs no Seed: `hash` keys it by its own root CID, and the county CAR lists it as `{data_groups, group_cid}` next to properties' `{data_groups, property_cid}`. `validate` and `export-tables` read both (`property_cid` is null for a Seedless group's rows), and `transform --data-group Mortgage` runs on an input with no `address.json` or `parcel.json`. Any other data group still needs a Seed, and CIDs of seeded properties are unchanged. See "Seedless Mortgage groups" in the README.
+
 # [2.1.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.0.0...v2.1.0) (2026-12-16)
 
 ### Features
