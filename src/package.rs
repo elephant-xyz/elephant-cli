@@ -810,7 +810,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 }
                 Ok(input)
             }
-            "readCapture" => {
+            "readCapture" | "readCaptureBytes" => {
                 let wanted = text(0);
                 let listed = captures["captures"].as_array().into_iter().flatten();
                 let found = listed.clone().find(|capture| capture["name"] == wanted.as_str());
@@ -819,6 +819,9 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 let normalized = property::validate_entry_path(raw_path.as_bytes())
                     .map_err(|_| format!("Invalid capture path: {raw_path}"))?;
                 let bytes = input_files.get(&normalized).ok_or_else(|| format!("Invalid capture path: {raw_path}"))?;
+                if name == "readCaptureBytes" {
+                    return Ok(json!(cid::multibase::Base::Base64Pad.encode(bytes)));
+                }
                 Ok(json!(String::from_utf8_lossy(bytes)))
             }
             "writeJson" => {
