@@ -1,3 +1,9 @@
+# [3.0.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.2.0...v3.0.0) (2026-12-16)
+
+### BREAKING CHANGES
+
+* **package:** one work ledger per source document ([#302](https://github.com/elephant-xyz/elephant-cli/pull/302)). With `--record-work`, `package` writes a single `work` per `source_document` (`version`, `source_document`, `counts`, `labels`, `paths`, `shapes`) instead of one `work` per mapped field. The handler's `{stage: "extracted" | "retained", source_units}` strip records are always folded into that ledger and never written, with or without `--record-work`. Needs the `work` schema of [elephant-xyz/lexicon#237](https://github.com/elephant-xyz/lexicon/pull/237), now live; work in the old shapes no longer validates. See "Work ledgers" in the README.
+
 # [2.2.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.1.0...v2.2.0) (2026-12-16)
 
 ### Features
