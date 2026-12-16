@@ -34,7 +34,7 @@ const MAX_STEPS: usize = 1024;
 pub type Mapping = (String, String, String, String);
 
 /// What a ledger holds.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Decoded {
     pub maps: BTreeSet<Mapping>,
     pub extracted: BTreeSet<String>,
@@ -57,7 +57,7 @@ static DIGIT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The paths as a trie of steps; `end` is the terminal of a path ending here.
-#[derive(Default, PartialEq, Eq, Hash)]
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Trie {
     end: Option<Option<u8>>,
     kids: BTreeMap<String, Trie>,
@@ -117,10 +117,8 @@ fn pack(node: &Trie) -> Result<Packed, String> {
     if let Some(end) = node.end {
         put(&mut out, String::new(), Packed::Leaf(end))?;
     }
-    // Numeric siblings by stem, end and subtree, in the order first met.
-    type Group<'a> = (&'a str, &'a str, &'a Trie);
-    let mut groups: Vec<(Group, Vec<u64>)> = Vec::new();
-    let mut known: HashMap<Group, usize> = HashMap::new();
+    // Numeric siblings by stem, end and subtree.
+    let mut groups: BTreeMap<(&str, &str, &Trie), Vec<u64>> = BTreeMap::new();
     for (key, kid) in &node.kids {
         // Never reinterpret leading zeros or split very large integers.
         let number = NUMBER.captures(key).map(|found| found.extract::<3>().1);
@@ -130,12 +128,7 @@ fn pack(node: &Trie) -> Result<Packed, String> {
             continue;
         };
         let value = digits.parse().map_err(|_| format!("bad number in {key}"))?;
-        let group = (stem, end, kid);
-        let at = *known.entry(group).or_insert_with(|| {
-            groups.push((group, Vec::new()));
-            groups.len() - 1
-        });
-        groups[at].1.push(value);
+        groups.entry((stem, end, kid)).or_default().push(value);
     }
     for ((stem, end, kid), numbers) in groups {
         let index = match numbers.as_slice() {

@@ -20,7 +20,7 @@ use crate::validate::{self, Shared};
 use crate::{Done, Fail};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -259,7 +259,9 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
     let stem = |value: &Value| -> Option<String> {
         Some(crate::canonical::link(value)?.strip_prefix("./")?.strip_suffix(".json")?.to_string())
     };
-    let mut units: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    // By document: what its ledger holds, and the entity each (class, CID) in it stands for.
+    type Owners = BTreeMap<(String, String), String>;
+    let mut works: BTreeMap<String, (ledger::Decoded, Owners)> = BTreeMap::new();
     let mut dropped: Vec<(String, String)> = Vec::new();
     let kind = "work_has_source_document";
     for file in outputs.relations.iter().filter(|(known, _)| known == kind).flat_map(|(_, files)| files) {
@@ -277,10 +279,10 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
             .ok()
             .filter(|_| record.as_object().is_some_and(|fields| fields.len() == 2) && record["stage"] == stage.as_str())
             .ok_or(format!("{work} is not {{ stage: '{stage}', source_units: [<path>, ...] }}"))?;
-        let (extracted, retained) = units.entry(document).or_default();
+        let (held, _) = works.entry(document).or_default();
         match stage.as_str() {
-            "extracted" => extracted.extend(paths),
-            _ => retained.extend(paths),
+            "extracted" => held.extracted.extend(paths),
+            _ => held.retained.extend(paths),
         }
         dropped.push((file.clone(), work));
     }
@@ -302,8 +304,6 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
         return Err(format!("{left} links to no source_document by work_has_source_document"));
     }
 
-    let mut maps: BTreeMap<String, BTreeSet<ledger::Mapping>> = BTreeMap::new();
-    let mut owners: BTreeMap<String, BTreeMap<(String, String), String>> = BTreeMap::new();
     let mut cids: HashMap<&str, String> = HashMap::new();
     for [capture, path, field, entity, class] in mapped {
         let document = documents.get(capture).ok_or(format!("map read {capture}, which has no source_document"))?;
@@ -316,27 +316,24 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
                 cid
             }
         };
-        maps.entry(document.clone()).or_default().insert((class.clone(), cid.clone(), path.clone(), field.clone()));
-        owners.entry(document.clone()).or_default().entry((class.clone(), cid)).or_insert_with(|| entity.clone());
+        let (held, owners) = works.entry(document.clone()).or_default();
+        held.maps.insert((class.clone(), cid.clone(), path.clone(), field.clone()));
+        owners.entry((class.clone(), cid)).or_insert_with(|| entity.clone());
     }
 
-    let all: BTreeSet<String> = units.keys().chain(maps.keys()).cloned().collect();
-    for (at, document) in all.iter().enumerate() {
+    for (at, (document, (held, owners))) in works.iter().enumerate() {
         let cid = cid_of_value(&read(&outputs.files, document).ok_or(format!("Unknown relationship target: {document}"))?);
-        let (extracted, retained) = units.remove(document).unwrap_or_default();
-        let maps = maps.remove(document).unwrap_or_default();
         let named = |error: String| format!("The work ledger of {document}: {error}");
-        let value = ledger::encode(&maps, &extracted, &retained, &cid).map_err(named)?;
+        let value = ledger::encode(&held.maps, &held.extracted, &held.retained, &cid).map_err(named)?;
         // As `validate` reads back the CAR: a ledger that does not give back what it was made of is not written.
-        let back = ledger::decode(&value).map_err(named)?;
-        if back != (ledger::Decoded { maps, extracted, retained }) {
+        if ledger::decode(&value).map_err(named)? != *held {
             return Err(format!("The work ledger of {document} does not read back to what it was made of"));
         }
         let work = format!("work_ledger_{}", at + 1);
         outputs.entity(work.clone(), value)?;
         outputs.relationship(format!("{work}_has_source_document"), kind.to_string(), &work, document)?;
-        for (from, ((class, _), entity)) in owners.remove(document).unwrap_or_default().into_iter().enumerate() {
-            outputs.relationship(format!("{class}_has_{work}_{}", from + 1), format!("{class}_has_work"), &entity, &work)?;
+        for (from, ((class, _), entity)) in owners.iter().enumerate() {
+            outputs.relationship(format!("{class}_has_{work}_{}", from + 1), format!("{class}_has_work"), entity, &work)?;
         }
     }
     Ok(())

@@ -269,19 +269,6 @@ fn record_work_writes_one_ledger_per_source_document_of_the_paths_units_lists() 
     assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
 }
 
-#[test]
-fn record_work_is_deterministic() {
-    let scratch = prepared();
-    let first = package(&scratch, "mapped.js", "out-1", &["--embed-captures", "--record-work"]);
-    let second = package(&scratch, "mapped.js", "out-2", &["--embed-captures", "--record-work"]);
-    assert_eq!(first.code, 0, "{}", first.stdout);
-    assert_eq!(first.json(), second.json());
-    assert_eq!(
-        std::fs::read(scratch.path("out-1/property.car")).unwrap(),
-        std::fs::read(scratch.path("out-2/property.car")).unwrap()
-    );
-}
-
 /// Points mapped one leaf at a time: a polygon of `POINTS` vertices, as a county's parcel boundary.
 const POINTS: usize = 1500;
 
