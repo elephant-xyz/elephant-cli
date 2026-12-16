@@ -4,11 +4,6 @@
 
 mod support;
 
-// The reader only: the encoder is held to columns.py in tests/ledger.rs.
-#[allow(dead_code)]
-#[path = "../src/ledger.rs"]
-mod ledger;
-
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use support::{entries, Scratch};
@@ -157,6 +152,28 @@ fn ledgers(county: &Value) -> BTreeMap<String, Value> {
     entities.iter().filter(|(_, entity)| entity.get("labels").is_some()).map(|(cid, work)| (cid.clone(), work.clone())).collect()
 }
 
+/// The work ledgers of a County block by the name of their capture, which stands for the `source_document` CID, and
+/// with each entity CID in `labels` given as the entity it is (`property` or `lot`).
+fn named(county: &Value) -> BTreeMap<String, Value> {
+    let entities = county["entities"].as_object().unwrap();
+    let name = |cid: &Value| {
+        let entity = &entities[cid.as_str().unwrap()];
+        json!(if entity.get("parcel_identifier").is_some() { "property" } else { "lot" })
+    };
+    let mut named = BTreeMap::new();
+    for mut work in ledgers(county).into_values() {
+        let document = entities[work["source_document"].as_str().unwrap()]["name"].as_str().unwrap().to_string();
+        work["source_document"] = json!(document);
+        for group in work["labels"].as_object_mut().unwrap().values_mut() {
+            for entity in group["entities"].as_array_mut().unwrap() {
+                *entity = name(entity);
+            }
+        }
+        named.insert(document, work);
+    }
+    named
+}
+
 /// The entities of a County block other than its work ledgers.
 fn data(county: &Value) -> Value {
     let entities = county["entities"].as_object().unwrap();
@@ -200,25 +217,34 @@ fn record_work_writes_one_ledger_per_source_document_of_the_paths_units_lists() 
 
     let on = county(&scratch, "out-on", &recorded.json());
     let off = county(&scratch, "out-off", &plain.json());
-    let works = ledgers(&on);
-    assert_eq!(works.len(), 2, "one per capture mapped from: {works:?}");
-    let decoded: Vec<ledger::Decoded> = works.values().map(|work| ledger::decode(work).unwrap()).collect();
-    assert!(decoded.iter().all(|one| one.extracted.is_empty() && one.retained.is_empty()), "no strip ran");
-    let triples: BTreeSet<(String, String, String)> = decoded
-        .iter()
-        .flat_map(|one| one.maps.iter().map(|(class, _, path, field)| (class.clone(), path.clone(), field.clone())))
-        .collect();
-    let expected: BTreeSet<(String, String, String)> = [
-        ("property", "/html[1]/body[1]/div[1]/text()[1]", "property_legal_description_text"),
-        ("property", "/html[1]/body[1]/div[2]/text()[1]", "property_type"),
-        ("property", "$.zoning", "zoning"),
-        ("lot", "$.lot.sqft", "lot_area_sqft"),
-        ("lot", "$.lot.unit", "lot_area_sqft"),
-    ]
-    .iter()
-    .map(|(class, path, field)| (class.to_string(), path.to_string(), field.to_string()))
-    .collect();
-    assert_eq!(triples, expected, "missing keys and null values are not units, so they map nothing");
+    // one per capture mapped from; missing keys and null values are not units, so they map nothing
+    let counts = |mapped: usize| json!({ "extracted": 0, "retained": 0, "mapped": mapped, "mapped_retained": 0 });
+    assert_eq!(
+        named(&on),
+        BTreeMap::from([
+            (
+                "account".to_string(),
+                json!({
+                    "version": 1, "source_document": "account", "counts": counts(3), "shapes": [],
+                    "paths": { "$": { ".lot": { ".sqft": null, ".unit": null }, ".zoning": null } },
+                    "labels": {
+                        "lot": { "entities": ["lot"], "fields": { "lot_area_sqft": [[0, 1]] } },
+                        "property": { "entities": ["property"], "fields": { "zoning": [2] } }
+                    }
+                })
+            ),
+            (
+                "property-detail".to_string(),
+                json!({
+                    "version": 1, "source_document": "property-detail", "counts": counts(2), "shapes": [],
+                    "paths": { "/html[1]/body[1]/div[{1,2}]/text()[1]": null },
+                    "labels": {
+                        "property": { "entities": ["property"], "fields": { "property_legal_description_text": [0], "property_type": [1] } }
+                    }
+                })
+            ),
+        ])
+    );
 
     // the paths are the ones `units` lists for the same captures
     let mut listed = BTreeSet::new();
@@ -227,7 +253,10 @@ fn record_work_writes_one_ledger_per_source_document_of_the_paths_units_lists() 
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         listed.extend(ran.json()["paths"].as_array().unwrap().iter().map(|unit| unit["path"].as_str().unwrap().to_string()));
     }
-    assert!(triples.iter().all(|(_, path, _)| listed.contains(path)), "{triples:?} not all in {listed:?}");
+    for path in ["/html[1]/body[1]/div[1]/text()[1]", "/html[1]/body[1]/div[2]/text()[1]", "$.lot.sqft", "$.lot.unit", "$.zoning"]
+    {
+        assert!(listed.contains(path), "{path} not in {listed:?}");
+    }
 
     // each ledger is linked from every entity it names and to its capture's source_document
     assert_linked(&on);
@@ -300,9 +329,13 @@ fn record_work_of_thousands_of_units_maps_every_one() {
     let county = county(&scratch, "out-mapped", &mapped.json());
     let works = ledgers(&county);
     let [work] = works.values().collect::<Vec<_>>()[..] else { panic!("one ledger: {works:?}") };
-    // every leaf and the zoning; on the property every leaf and the zoning, on the lot two leaves and the zoning
+    // every leaf and the zoning ($.zoning sorts last); on the property every leaf and the zoning, on the lot the two
+    // leaves of the first point and the zoning
     assert_eq!(work["counts"]["mapped"], 2 * POINTS + 1);
-    assert_eq!(ledger::decode(work).unwrap().maps.len(), 2 * POINTS + 1 + 2 + 1);
+    let (property, lot) = (&work["labels"]["property"]["fields"], &work["labels"]["lot"]["fields"]);
+    assert_eq!(property["zoning"], json!([(0..=2 * POINTS).collect::<Vec<_>>()]));
+    assert_eq!(lot["lot_area_sqft"][0].as_array().unwrap().len(), 2);
+    assert_eq!(lot["zoning"], json!([2 * POINTS]));
     assert_linked(&county);
     let validated = scratch.run(&["--json", "validate", "out-mapped/property.car", "--output-csv", "errors.csv"]);
     assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
@@ -406,15 +439,15 @@ export async function handler({ input, map, writeJson }) {
     assert_eq!(ran.code, 0, "stdout: {}\nstderr: {}", ran.stdout, ran.stderr);
     let county = county(&scratch, "out-walk", &ran.json());
     // Each walked selector records exactly the units its searched twin records.
-    let mut from: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for work in ledgers(&county).values() {
-        for (_, _, path, field) in ledger::decode(work).unwrap().maps {
-            from.entry(field).or_default().insert(path);
-        }
-    }
-    assert_eq!(from["zoning"], from["property_legal_description_text"]);
-    assert!(from["zoning"].contains("/html[1]/body[1]/table[1]/tbody[1]/tr[37]/td[2]/text()[1]"));
-    assert!(from["zoning"].contains("/html[1]/body[1]/table[1]/tbody[1]/tr[37]/td[2]/b[1]/text()[1]"));
+    let works = named(&county);
+    let fields = &works["property-detail"]["labels"]["property"]["fields"];
+    assert_eq!(fields["zoning"], fields["property_legal_description_text"]);
+    // both twins of a cell: its text and its `<b>`'s, a subtree two rows share
+    let table = json!({ "/tr[37]/td[2]": [0], "/tr[3]": { "/td[1]/text()[1]": null, "/td[2]": [0] } });
+    let paths =
+        json!({ "/html[1]/body[1]": { "/p[2]/text()[1]": null, "/span[1]/text()[1]": null, "/table[1]/tbody[1]": table } });
+    assert_eq!(works["property-detail"]["paths"], paths);
+    assert_eq!(works["property-detail"]["shapes"], json!([{ "/b[1]/text()[1]": null, "/text()[1]": null }]));
 }
 
 /// `handler` wrapped as Transform's `wrapHandlerWithWork` wraps a county handler: after it, per page, the strip
@@ -452,10 +485,6 @@ export async function handler(ctx) {{
     )
 }
 
-fn strings(paths: &[&str]) -> BTreeSet<String> {
-    paths.iter().map(|path| path.to_string()).collect()
-}
-
 #[test]
 fn strip_records_become_ledgers_without_record_work() {
     let scratch = prepared();
@@ -466,34 +495,15 @@ fn strip_records_become_ledgers_without_record_work() {
     assert_eq!(plain.code, 0, "stdout: {}\nstderr: {}", plain.stdout, plain.stderr);
     let (strip, plain) = (county(&scratch, "out-strip", &ran.json()), county(&scratch, "out-plain", &plain.json()));
 
-    let works = ledgers(&strip);
-    assert_eq!(works.len(), 2, "{works:?}");
-    let mut units: Vec<(BTreeSet<String>, BTreeSet<String>)> = works
-        .values()
-        .map(|work| {
-            assert_eq!(work["labels"], json!({}));
-            let decoded = ledger::decode(work).unwrap();
-            (decoded.extracted, decoded.retained)
-        })
-        .collect();
-    units.sort();
-    assert_eq!(
-        units,
-        [
-            (
-                strings(&["$.lot.sqft", "$.lot.unit", "$.owners[0].name", "$.zoning"]),
-                strings(&["$.lot.sqft", "$.owners[0].name", "$.zoning"])
-            ),
-            (
-                strings(&[
-                    "/html[1]/body[1]/div[1]/text()[1]",
-                    "/html[1]/body[1]/h1[1]/text()[1]",
-                    "/html[1]/head[1]/title[1]/text()[1]"
-                ]),
-                strings(&["/html[1]/body[1]/div[1]/text()[1]"])
-            ),
-        ]
-    );
+    let account = json!({ "$": { ".lot": { ".sqft": 1, ".unit": 0 }, ".owners[0].name": 1, ".zoning": 1 } });
+    let page = json!({ "/html[1]": { "/body[1]": { "/div[1]/text()[1]": 1, "/h1[1]/text()[1]": 0 }, "/head[1]/title[1]/text()[1]": 0 } });
+    let ledger = |document: &str, counts: [usize; 2], paths: &Value| {
+        let counts = json!({ "extracted": counts[0], "retained": counts[1], "mapped": 0, "mapped_retained": 0 });
+        let work =
+            json!({ "version": 1, "source_document": document, "counts": counts, "labels": {}, "paths": paths, "shapes": [] });
+        (document.to_string(), work)
+    };
+    assert_eq!(named(&strip), BTreeMap::from([ledger("account", [4, 3], &account), ledger("property-detail", [3, 1], &page)]));
     // the strip records themselves are not written: only the ledgers and their links to the documents
     assert_linked(&strip);
     assert_eq!(data(&strip), plain["entities"]);
@@ -509,18 +519,34 @@ fn record_work_and_the_strip_share_one_ledger_per_source_document() {
     assert_eq!(ran.code, 0, "stdout: {}\nstderr: {}", ran.stdout, ran.stderr);
     let county = county(&scratch, "out-1", &ran.json());
 
-    let works = ledgers(&county);
-    assert_eq!(works.len(), 2, "{works:?}");
-    let decoded: Vec<ledger::Decoded> = works.values().map(|work| ledger::decode(work).unwrap()).collect();
-    let account = decoded.iter().find(|one| one.extracted.contains("$.zoning")).unwrap();
-    let paths = |one: &ledger::Decoded| -> BTreeSet<String> { one.maps.iter().map(|(_, _, path, _)| path.clone()).collect() };
-    assert_eq!(paths(account), strings(&["$.lot.sqft", "$.lot.unit", "$.zoning"]));
-    assert!(!account.retained.contains("$.lot.unit"), "mapped but stripped stays so");
-    let page = decoded.iter().find(|one| !one.extracted.contains("$.zoning")).unwrap();
-    assert_eq!(paths(page), strings(&["/html[1]/body[1]/div[1]/text()[1]", "/html[1]/body[1]/div[2]/text()[1]"]));
-    assert!(!page.extracted.contains("/html[1]/body[1]/div[2]/text()[1]"), "mapped but never extracted stays so");
-    let work = &works[works.iter().find(|(_, work)| work["counts"]["extracted"] == 4).unwrap().0];
-    assert_eq!(work["counts"], json!({ "extracted": 4, "retained": 3, "mapped": 3, "mapped_retained": 2 }));
+    // `$.lot.unit` stays mapped but stripped (0), the `use` div mapped but never extracted (null)
+    let works = named(&county);
+    assert_eq!(
+        works["account"],
+        json!({
+            "version": 1, "source_document": "account", "shapes": [],
+            "counts": { "extracted": 4, "retained": 3, "mapped": 3, "mapped_retained": 2 },
+            "paths": { "$": { ".lot": { ".sqft": 1, ".unit": 0 }, ".owners[0].name": 1, ".zoning": 1 } },
+            "labels": {
+                "lot": { "entities": ["lot"], "fields": { "lot_area_sqft": [[0, 1]] } },
+                "property": { "entities": ["property"], "fields": { "zoning": [3] } }
+            }
+        })
+    );
+    assert_eq!(
+        works["property-detail"],
+        json!({
+            "version": 1, "source_document": "property-detail", "shapes": [],
+            "counts": { "extracted": 3, "retained": 1, "mapped": 2, "mapped_retained": 1 },
+            "paths": { "/html[1]": {
+                "/body[1]": { "/div[1]/text()[1]": 1, "/div[2]/text()[1]": null, "/h1[1]/text()[1]": 0 },
+                "/head[1]/title[1]/text()[1]": 0
+            } },
+            "labels": {
+                "property": { "entities": ["property"], "fields": { "property_legal_description_text": [0], "property_type": [1] } }
+            }
+        })
+    );
 
     assert_linked(&county);
     let validated = scratch.run(&["--json", "validate", "out-1/property.car", "--output-csv", "errors.csv"]);
@@ -546,4 +572,38 @@ fn a_strip_record_of_another_shape_fails_the_parcel() {
     let ran = package(&scratch, "bad.js", "out", &["--embed-captures"]);
     assert_eq!(ran.code, 1, "stdout: {}", ran.stdout);
     assert!(ran.json()["message"].as_str().unwrap().contains("strip_work_extracted_1 is not"), "{}", ran.stdout);
+}
+
+/// A page whose text nests `levels` deep, every level holding text, as its strip records would list it.
+fn deep(scratch: &Scratch, levels: usize) -> support::Ran {
+    let paths: Vec<String> = (0..levels).map(|at| format!("/html[1]{}/text()[1]", "/div[1]".repeat(at))).collect();
+    let units = format!("{{ stage, source_units: name === 'account' ? lists[stage] : {} }}", json!(paths));
+    std::fs::write(scratch.path("deep.js"), stripped(DIRECT).replace("{ stage, source_units: lists[stage] }", &units)).unwrap();
+    package(scratch, "deep.js", &format!("out-{levels}"), &["--embed-captures"])
+}
+
+/// The ledger of a page nested deeper than a packed data group can hold as JSON fails the parcel, naming the
+/// document, rather than writing a block that does not parse.
+#[test]
+fn a_ledger_nested_deeper_than_json_readers_take_fails_the_parcel() {
+    let scratch = prepared();
+    let deepest = deep(&scratch, 124);
+    assert_eq!(deepest.code, 0, "stdout: {}", deepest.stdout);
+    let validated = scratch.run(&["--json", "validate", "out-124/property.car", "--output-csv", "errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
+    let deeper = deep(&scratch, 125);
+    assert_eq!(deeper.code, 1, "stdout: {}", deeper.stdout);
+    let message = deeper.json()["message"].as_str().unwrap().to_string();
+    assert!(message.starts_with("The work ledger of ") && message.contains("nest deeper than 124"), "{message}");
+}
+
+#[test]
+fn a_source_unit_of_too_many_steps_fails_the_parcel() {
+    let scratch = prepared();
+    let long = format!("$.{}", vec!["a"; 2000].join("."));
+    let units = format!("{{ stage, source_units: name === 'account' ? [{}] : lists[stage] }}", json!(long));
+    std::fs::write(scratch.path("long.js"), stripped(DIRECT).replace("{ stage, source_units: lists[stage] }", &units)).unwrap();
+    let ran = package(&scratch, "long.js", "out", &["--embed-captures"]);
+    assert_eq!(ran.code, 1, "stdout: {}", ran.stdout);
+    assert!(ran.json()["message"].as_str().unwrap().contains("more than 1024 steps"), "{}", ran.stdout);
 }

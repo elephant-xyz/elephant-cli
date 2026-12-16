@@ -24,8 +24,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 pub const VERSION: u64 = 1;
-/// Objects and shape references a reader follows down from the root.
-const MAX_DEPTH: usize = 256;
+/// Objects and shape references a reader follows down from `paths`: the deepest that still parses as JSON (serde_json
+/// reads 128 levels) inside a packed data group. `package` reads each ledger back, so a deeper one fails the parcel.
+const MAX_DEPTH: usize = 124;
+/// Steps in one path: building the tree recurses once per step.
+const MAX_STEPS: usize = 1024;
 /// Keys expanded and terminals read in one ledger: a selector such as `{0:999999999999}` costs what it expands to.
 const MAX_EXPANSION: usize = 1 << 20;
 
@@ -117,24 +120,20 @@ fn pack(node: &Trie) -> Result<Packed, String> {
     if let Some(end) = node.end {
         put(&mut out, String::new(), Packed::Leaf(end))?;
     }
-    fn part<'a>(found: &regex::Captures<'a>, at: usize) -> &'a str {
-        found.get(at).map_or("", |part| part.as_str())
-    }
     // Numeric siblings by stem, end and subtree, in the order first met.
     type Group<'a> = (&'a str, &'a str, &'a Trie);
     let mut groups: Vec<(Group, Vec<u64>)> = Vec::new();
     let mut known: HashMap<Group, usize> = HashMap::new();
     for (key, kid) in &node.kids {
         // Never reinterpret leading zeros or split very large integers.
-        let number = NUMBER
-            .captures(key)
-            .filter(|found| !part(found, 1).chars().last().is_some_and(|last| DIGIT.is_match(&last.to_string())));
-        let Some(found) = number else {
+        let number = NUMBER.captures(key).map(|found| found.extract::<3>().1);
+        let number = number.filter(|[stem, ..]| !stem.chars().last().is_some_and(|last| DIGIT.is_match(&last.to_string())));
+        let Some([stem, digits, end]) = number else {
             put(&mut out, key.replace('{', "{{"), pack(kid)?)?;
             continue;
         };
-        let value = part(&found, 2).parse().map_err(|_| format!("bad number in {key}"))?;
-        let group = (part(&found, 1), part(&found, 3), kid);
+        let value = digits.parse().map_err(|_| format!("bad number in {key}"))?;
+        let group = (stem, end, kid);
         let at = *known.entry(group).or_insert_with(|| {
             groups.push((group, Vec::new()));
             groups.len() - 1
@@ -213,12 +212,15 @@ pub fn encode(
     retained: &BTreeSet<String>,
     document: &str,
 ) -> Result<Value, String> {
-    if !retained.is_subset(extracted) {
-        return Err("a retained source unit was not extracted".to_string());
+    if let Some(path) = retained.difference(extracted).next() {
+        return Err(format!("the retained source unit {path} was not extracted"));
     }
     let sources: BTreeSet<&str> = maps.iter().map(|(_, _, path, _)| path.as_str()).collect();
     let names: BTreeSet<&str> = extracted.iter().map(String::as_str).chain(sources.iter().copied()).collect();
     let ids: HashMap<&str, usize> = names.iter().enumerate().map(|(id, name)| (*name, id)).collect();
+    if let Some(path) = names.iter().find(|name| TOKEN.find_iter(name).count() > MAX_STEPS) {
+        return Err(format!("a source unit has more than {MAX_STEPS} steps: {path}"));
+    }
     let mut root = Trie::default();
     for name in &names {
         let node = TOKEN.find_iter(name).fold(&mut root, |node, step| node.kids.entry(step.as_str().to_string()).or_default());
@@ -355,12 +357,8 @@ fn unpack(
     }
 }
 
-/// Read a ledger back, refusing anything `encode` could not have written.
+/// Read a ledger back, refusing anything `encode` would not write the same: bounded first, then written again.
 pub fn decode(ledger: &Value) -> Result<Decoded, String> {
-    let keys: BTreeSet<&str> = ledger.as_object().ok_or("a ledger is an object")?.keys().map(String::as_str).collect();
-    if keys != BTreeSet::from(["counts", "labels", "paths", "shapes", "source_document", "version"]) {
-        return Err(format!("a ledger has exactly counts, labels, paths, shapes, source_document and version, not {keys:?}"));
-    }
     if ledger["version"] != VERSION {
         return Err(format!("not a version {VERSION} ledger"));
     }
@@ -369,36 +367,25 @@ pub fn decode(ledger: &Value) -> Result<Decoded, String> {
     let mut rows = Vec::new();
     let mut budget = MAX_EXPANSION;
     unpack(&ledger["paths"], shapes, "", (shapes.len(), 0), &mut budget, &mut rows)?;
-    let status: BTreeMap<String, Option<u8>> = rows.iter().cloned().collect();
-    if status.len() != rows.len() {
-        return Err("a path is listed twice".to_string());
-    }
+    let status: BTreeMap<String, Option<u8>> = rows.into_iter().collect();
     let names: Vec<&String> = status.keys().collect();
     let mut maps = BTreeSet::new();
     for (label, group) in ledger["labels"].as_object().ok_or("labels is an object")? {
-        let fields = group.as_object().filter(|group| group.len() == 2).and_then(|group| group.get("fields")?.as_object());
         let entities = group["entities"].as_array().and_then(|cids| cids.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
-        let (Some(fields), Some(entities)) = (fields, entities) else {
-            return Err(format!("label {label} has exactly entities (CIDs) and fields"));
+        let (Some(fields), Some(entities)) = (group["fields"].as_object(), entities) else {
+            return Err(format!("label {label} has entities (CIDs) and fields"));
         };
-        if !entities.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(format!("the entities of {label} are not sorted and unique"));
-        }
         for (field, column) in fields {
-            let cells = column.as_array().filter(|cells| cells.len() == entities.len());
-            let cells = cells.ok_or(format!("{label}.{field} has one cell per entity"))?;
-            for (cid, cell) in entities.iter().zip(cells) {
-                let ids: Vec<Option<u64>> = match cell {
-                    Value::Null => continue,
-                    Value::Array(ids) => ids.iter().map(Value::as_u64).collect(),
-                    one => vec![one.as_u64()],
+            for (cid, cell) in entities.iter().zip(column.as_array().into_iter().flatten()) {
+                let ids = match cell {
+                    Value::Array(ids) => ids.iter().collect(),
+                    one => vec![one],
                 };
-                let ids: Option<Vec<usize>> = ids.into_iter().map(|id| id.and_then(|id| usize::try_from(id).ok())).collect();
-                let ids = ids.filter(|ids| !ids.is_empty() && ids.windows(2).all(|pair| pair[0] < pair[1]));
-                let ids = ids
-                    .filter(|ids| ids.iter().all(|id| *id < names.len()))
-                    .ok_or(format!("bad cell {cell} in {label}.{field}"))?;
-                maps.extend(ids.into_iter().map(|id| (label.clone(), cid.to_string(), names[id].clone(), field.clone())));
+                for id in ids.into_iter().filter(|id| !id.is_null()) {
+                    let name = id.as_u64().and_then(|id| names.get(usize::try_from(id).ok()?));
+                    let name = name.ok_or(format!("bad cell {cell} in {label}.{field}"))?;
+                    maps.insert((label.clone(), cid.to_string(), name.to_string(), field.clone()));
+                }
             }
         }
     }
@@ -406,18 +393,133 @@ pub fn decode(ledger: &Value) -> Result<Decoded, String> {
         status.iter().filter(|(_, terminal)| wanted(terminal)).map(|(name, _)| name.clone()).collect()
     };
     let (extracted, retained) = (pick(|terminal| terminal.is_some()), pick(|terminal| *terminal == Some(1)));
-    let sources: BTreeSet<&String> = maps.iter().map(|(_, _, path, _)| path).collect();
-    if let Some(path) = status.iter().find(|(name, terminal)| terminal.is_none() && !sources.contains(name)) {
-        return Err(format!("{} is neither extracted nor mapped", path.0));
-    }
-    let counts = json!({
-        "extracted": extracted.len(),
-        "retained": retained.len(),
-        "mapped": sources.len(),
-        "mapped_retained": sources.iter().filter(|path| retained.contains(**path)).count(),
-    });
-    if ledger["counts"] != counts {
-        return Err(format!("counts {} are not {counts}", ledger["counts"]));
+    if encode(&maps, &extracted, &retained, &document)? != *ledger {
+        return Err("the ledger is not as encode writes it".to_string());
     }
     Ok(Decoded { maps, extracted, retained, document })
+}
+
+/// The encoder held to the reference encoder (`columns.py`) on the cases `tests/fixtures/ledger/generate.py` wrote,
+/// and the reader to what it refuses.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(value: &Value) -> BTreeSet<String> {
+        value.as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn encodes_every_case_byte_for_byte_as_columns_py_and_reads_it_back() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ledger/cases.json");
+        let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        for case in &cases {
+            let name = &case["name"];
+            let maps: BTreeSet<Mapping> = case["maps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let at = |index: usize| row[index].as_str().unwrap().to_string();
+                    (at(0), at(1), at(2), at(3))
+                })
+                .collect();
+            let (extracted, retained, document) =
+                (strings(&case["extracted"]), strings(&case["retained"]), case["doc"].as_str().unwrap());
+            let encoded = encode(&maps, &extracted, &retained, document);
+            if case.get("error").is_some() {
+                assert!(encoded.is_err(), "{name}: columns.py refuses it");
+                continue;
+            }
+            let encoded = encoded.unwrap_or_else(|error| panic!("{name}: {error}"));
+            // Equal values are equal bytes: the bundle writes both through the same canonical JSON.
+            assert_eq!(encoded, case["ledger"], "{name}");
+            let back = decode(&case["ledger"]).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(back, Decoded { maps, extracted, retained, document: document.to_string() }, "{name}");
+        }
+    }
+
+    /// A small ledger to break: mapped, retained, stripped and never-extracted paths.
+    fn good() -> Value {
+        let maps = [("property", "c1", "$.a[1]", "f"), ("property", "c2", "$.b", "g"), ("lot", "c1", "$.a[2]", "f")];
+        let maps = maps.iter().map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string())).collect();
+        let extracted = ["$.a[1]", "$.a[2]", "$.a[3]", "$.c"].map(str::to_string).into();
+        let retained = ["$.a[1]"].map(str::to_string).into();
+        encode(&maps, &extracted, &retained, "doc").unwrap()
+    }
+
+    #[test]
+    fn refuses_what_encode_would_not_write() {
+        let good = good();
+        assert!(decode(&good).is_ok());
+        let with = |pointer: &str, value: Value| {
+            let mut bad = good.clone();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap()[key] = value;
+            bad
+        };
+        let without = |key: &str| {
+            let mut bad = good.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            bad
+        };
+        let tree = |paths: Value, shapes: Value| {
+            let mut bad = good.clone();
+            bad["paths"] = paths;
+            bad["shapes"] = shapes;
+            bad
+        };
+        // A shape per level, each expanding 1024 times what the next holds.
+        let bomb: Vec<Value> =
+            (0..5).map(|at| if at == 0 { json!({"{0:1024}": 1}) } else { json!({"{0:1024}": [at - 1]}) }).collect();
+        let mut deep = json!(1);
+        for _ in 0..300 {
+            deep = json!({ "a": deep });
+        }
+        let cases = [
+            (tree(json!({"$.a{": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{1,}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{:3}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{3:1}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{2:2}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{01,2}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{1:2:3}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{x}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{99999999999999999999}": 1}), json!([])), "malformed selector"),
+            (tree(json!({"$.a{0:99999999999}": 1}), json!([])), "expands past"),
+            (tree(json!({"$.a1": 1, "$.a{1,2}": 0}), json!([])), "bad cell"),
+            (tree(json!({"$.a": true}), json!([])), "bad path status"),
+            (tree(json!({"$.a": 2}), json!([])), "bad path status"),
+            (tree(json!({"$.a": "1"}), json!([])), "bad path status"),
+            (tree(json!({"$.a": 1.0}), json!([])), "bad path status"),
+            (tree(deep, json!([])), "nest deeper"),
+            (tree(json!([0]), json!([])), "bad shape reference"),
+            (tree(json!([0]), json!([{"a": [0]}])), "bad shape reference"),
+            (tree(json!({"a": [0, 1]}), json!([])), "bad shape reference"),
+            (tree(json!({"a": [-1]}), json!([])), "bad shape reference"),
+            (with("/labels", json!({})), "not as encode writes it"),
+            (with("/counts/extracted", json!(99)), "not as encode writes it"),
+            (with("/version", json!(2)), "version 1 ledger"),
+            (with("/stage", json!("mapped")), "not as encode writes it"),
+            (with("/extra", json!(1)), "not as encode writes it"),
+            (without("shapes"), "shapes are objects"),
+            (with("/source_document", json!(1)), "source_document"),
+            (with("/shapes", json!([1])), "shapes are objects"),
+            (with("/labels/property/entities", json!(["c2", "c1"])), "not as encode writes it"),
+            (with("/labels/property/entities", json!(["c1", "c1"])), "not as encode writes it"),
+            (with("/labels/property/fields/f", json!([0])), "not as encode writes it"),
+            (with("/labels/property/fields/f", json!([99, null])), "bad cell"),
+            (with("/labels/property/fields/f", json!([0.0, null])), "bad cell"),
+            (with("/labels/property/fields/f", json!([[], null])), "not as encode writes it"),
+            (with("/labels/property/fields/f", json!([[1, 0], null])), "not as encode writes it"),
+            (with("/labels/property/fields/f", json!([[0, 0], null])), "not as encode writes it"),
+            (with("/labels/property/more", json!({})), "not as encode writes it"),
+            (tree(json!([4]), Value::Array(bomb)), "expands past"),
+        ];
+        for (bad, why) in cases {
+            let error = decode(&bad).expect_err(&format!("{why}: {bad}"));
+            assert!(error.contains(why), "{why}: got {error}");
+        }
+    }
 }

@@ -294,12 +294,13 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
             outputs.written.remove(name.trim_end_matches(".json"));
         }
         outputs.entities.remove(work);
-        for (_, files) in outputs.relations.iter_mut() {
-            files.retain(|known| known != file);
-        }
     }
-    outputs.relations.retain(|(_, files)| !files.is_empty());
-    if let Some(left) = outputs.entities.iter().find(|name| STRIP.is_match(name)) {
+    let files = &outputs.files;
+    outputs.relations.retain_mut(|(_, known)| {
+        known.retain(|file| files.contains_key(file));
+        !known.is_empty()
+    });
+    if let Some(left) = outputs.entities.iter().filter(|name| STRIP.is_match(name)).min() {
         return Err(format!("{left} links to no source_document by work_has_source_document"));
     }
 
@@ -326,9 +327,10 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
         let cid = cid_of_value(&read(&outputs.files, document).ok_or(format!("Unknown relationship target: {document}"))?);
         let (extracted, retained) = units.remove(document).unwrap_or_default();
         let maps = maps.remove(document).unwrap_or_default();
-        let value = ledger::encode(&maps, &extracted, &retained, &cid)?;
+        let named = |error: String| format!("The work ledger of {document}: {error}");
+        let value = ledger::encode(&maps, &extracted, &retained, &cid).map_err(named)?;
         // As `validate` reads back the CAR: a ledger that does not give back what it was made of is not written.
-        let back = ledger::decode(&value)?;
+        let back = ledger::decode(&value).map_err(named)?;
         if (back.maps, back.extracted, back.retained, back.document) != (maps, extracted, retained, cid.clone()) {
             return Err(format!("The work ledger of {document} does not read back to what it was made of"));
         }

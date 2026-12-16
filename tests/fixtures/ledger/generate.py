@@ -1,5 +1,5 @@
 """Write cases.json: inputs of the work ledger and what columns.py (the reference encoder, copied here
-unchanged) makes of them. tests/ledger.rs holds the Rust encoder to these.
+unchanged) makes of them. The tests in src/ledger.rs hold the Rust encoder to these.
 
     python3 -B generate.py
 """
@@ -51,7 +51,7 @@ def synthetic():
     for at in range(100):
         paths = sorted({"".join(rng.choice(alphabet) for _ in range(rng.randint(0, 9))) for _ in range(rng.randint(1, 40))})
         ext = {p for p in paths if rng.random() < 0.8}
-        ret = {p for p in ext if rng.random() < 0.5}
+        ret = {p for p in sorted(ext) if rng.random() < 0.5}
         maps = [(rng.choice("ab"), rng.choice(["c1", "c2", "c3"]), p, rng.choice("fg")) for p in paths if p not in ext or rng.random() < 0.3]
         yield case(f"random {at}", maps, ext, ret, "doc")
 
