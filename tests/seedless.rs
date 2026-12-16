@@ -378,6 +378,13 @@ fn keeps_requiring_the_seed_files_for_a_mortgage_input_with_property_seed_or_see
 
     let ran = package(&scratch, "Mortgage", "evidence", &["--json", "--seed-evidence", "seed.json"]);
     assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
-    assert!(ran.json()["message"].as_str().unwrap().contains("--seed-evidence requires a Seed"), "{}", ran.stdout);
+    assert!(
+        ran.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("--seed-evidence needs a Seed; a Mortgage input with no address.json or parcel.json has none"),
+        "{}",
+        ran.stdout
+    );
     assert!(!scratch.path("seed.json").exists());
 }

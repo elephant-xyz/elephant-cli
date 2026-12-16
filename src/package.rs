@@ -786,7 +786,11 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     if !sourced_seed && options.seed_evidence.is_some() {
         return Ok(fail_done(
             ErrorKind::InvalidInput,
-            "--seed-evidence requires a Seed schema with mandatory sources".to_string(),
+            match seedless {
+                true => "--seed-evidence needs a Seed; a Mortgage input with no address.json or parcel.json has none",
+                false => "--seed-evidence requires a Seed schema with mandatory sources",
+            }
+            .to_string(),
             Vec::new(),
             None,
             None,
