@@ -189,8 +189,21 @@ fn offers_ocr_and_read_capture_bytes_in_the_strict_sandbox_of_package() {
                      await writeRelationship({ type: 'property_has_address', name: 'relationship_property_address', from: 'property', to: 'address' });\n\
                    }\n";
     std::fs::write(scratch.path("handler.js"), handler).unwrap();
-    let args =
-        ["package", "--input-dir", "input", "--handler", "handler.js", "--data-group", "County", "--output-dir", "out", "--json"];
+    // OCR of two pages takes more than package's default 15 s on a slow runner (an Intel Mac in CI)
+    let args = [
+        "package",
+        "--input-dir",
+        "input",
+        "--handler",
+        "handler.js",
+        "--data-group",
+        "County",
+        "--output-dir",
+        "out",
+        "--timeout-ms",
+        "120000",
+        "--json",
+    ];
     let ran = scratch.run(&args);
     assert_eq!((ran.code, &ran.json()["ok"]), (0, &json!(true)), "{}\n{}", ran.stdout, ran.stderr);
     assert!(ran.stderr.contains("ocr: 2 pages in "), "{}", ran.stderr);
