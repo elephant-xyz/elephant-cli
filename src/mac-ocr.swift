@@ -104,7 +104,10 @@ func order(_ boxes: [Box]) -> String {
 
 // MARK: - Vision
 
-func vision(_ image: CGImage) -> [Box] {
+// A line Vision read, in fractions of the image, top-left origin.
+typealias Line = (text: String, left: Double, right: Double, top: Double, bottom: Double)
+
+func recognise(_ image: CGImage) -> [Line] {
   let request = VNRecognizeTextRequest()
   request.recognitionLevel = .accurate
   request.recognitionLanguages = ["en-US"]
@@ -114,8 +117,59 @@ func vision(_ image: CGImage) -> [Box] {
   return (request.results ?? []).compactMap { observation in
     guard let text = observation.topCandidates(1).first?.string else { return nil }
     let b = observation.boundingBox  // bottom-left origin
-    return (text, Double(b.minX), Double(1 - b.minY - b.height), Double(b.height))
+    return (text, Double(b.minX), Double(b.maxX), Double(1 - b.maxY), Double(1 - b.minY))
   }
+}
+
+// Vision on a whole page can merge or leave out a block of dense text that it reads exactly in
+// a smaller crop: on the standard 3010 mortgage it often loses paragraph (E), with the loan
+// amount and the maturity date. Which block it loses depends on the crop, so each page is read
+// twice: whole, and in 2 horizontal strips. In the strip reading each line is kept from the one
+// strip whose half of the page holds its centre (the strips overlap by more than a line, so a
+// line cut by one strip's edge is read whole by the other). The reading with more text is the
+// page's, and a line the other reading found where it has none (no overlapping line) is added.
+// This doubles Vision's time per page.
+let tilings = [1, 2]
+let overlap = 0.04
+
+func strips(_ image: CGImage, _ count: Int) -> [Line] {
+  let height = Double(image.height)
+  var lines: [Line] = []
+  for k in 0..<count {
+    let low = Double(k) / Double(count)
+    let high = Double(k + 1) / Double(count)
+    let top = max(Int(((low - overlap) * height).rounded()), 0)
+    let bottom = min(Int(((high + overlap) * height).rounded()), image.height)
+    guard let crop = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: bottom - top))
+    else { continue }
+    let scale = Double(bottom - top) / height
+    let offset = Double(top) / height
+    for line in recognise(crop) {
+      let placed: Line = (
+        line.text, line.left, line.right, offset + line.top * scale, offset + line.bottom * scale
+      )
+      let centre = (placed.top + placed.bottom) / 2
+      if centre >= low && (centre < high || k == count - 1) { lines.append(placed) }
+    }
+  }
+  return lines
+}
+
+func vision(_ image: CGImage) -> [Box] {
+  let size = { (lines: [Line]) in lines.reduce(0) { $0 + $1.text.count } }
+  let readings = tilings.map { strips(image, $0) }.sorted { size($0) > size($1) }
+  guard let base = readings.first else { return [] }
+  var lines = base
+  for reading in readings.dropFirst() {
+    for line in reading {
+      let known = lines.contains { old in
+        min(old.bottom, line.bottom) - max(old.top, line.top) > 0
+          && min(old.right, line.right) > max(old.left, line.left)
+      }
+      if !known { lines.append(line) }
+    }
+  }
+  return lines.map { ($0.text, $0.left, $0.top, $0.bottom - $0.top) }
 }
 
 // MARK: - LiveText (private VKCImageAnalyzer, as ocrmac calls it)
