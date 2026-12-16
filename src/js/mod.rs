@@ -458,6 +458,22 @@ fn install_common_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>, started: Instant
         "utf8Encode",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
     )?;
+    // the text of a scanned PDF or an image, one string per page (`require('ocr')`, a handler's `ocr`)
+    host.set(
+        "ocr",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<Vec<String>> {
+            crate::ocr::pages(bytes_of(&bytes)).map_err(|reason| Exception::throw_message(&ctx, &reason))
+        })?,
+    )?;
+    host.set(
+        "base64Decode",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| -> rquickjs::Result<TypedArray<'js, u8>> {
+            let bytes = cid::multibase::Base::Base64Pad
+                .decode(&text)
+                .map_err(|error| Exception::throw_message(&ctx, &format!("Invalid base64: {error}")))?;
+            TypedArray::<u8>::new(ctx, bytes)
+        })?,
+    )?;
     host.set(
         "utf8Decode",
         Function::new(ctx.clone(), |bytes: TypedArray<'js, u8>| String::from_utf8_lossy(bytes_of(&bytes)).into_owned())?,

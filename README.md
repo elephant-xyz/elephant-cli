@@ -310,14 +310,14 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json` and the Seed data-group root. |
 | Scripts | `--scripts-zip` | `ownerMapping.js`, `structureMapping.js`, `layoutMapping.js`, `utilityMapping.js` and then `data_extractor.js` run with `input.html` (or `input.json`) and the seed files in their working directory, and write `data/*.json`. The CLI then stamps `source_http_request` and `request_identifier` on each entity, links entities to `property.json`, and writes the County and Seed data-group roots. |
-| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture; `transform` does not record work, see [`package --record-work`](#recording-what-a-handler-mapped). |
+| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture; `transform` does not record work, see [`package --record-work`](#recording-what-a-handler-mapped). |
 
 **Where the JavaScript runs.** County scripts and handlers run on an embedded JavaScript engine (QuickJS), not on Node. What they get:
 
 It offers the part of Node the published county scripts use, and no more. A script that reaches for anything else fails with the name of what is missing.
 
-- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
-- Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
+- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, `ocr` (see [Reading scanned documents](#reading-scanned-documents-ocr)), and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
+- Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex, and `Buffer.from(text, 'base64')`), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
 - Files: only the working directory, which holds the scripts, the seed files and `input.html` or `input.json`.
 - Network: `http.get` and `https.get` only, and nothing with `--offline`.
@@ -355,7 +355,46 @@ elephant-cli transform --input-zip prepared.zip --scripts-zip scripts.zip --outp
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
 ```
 
-When a script fails, the reason on stderr names the script, its exit code, and the last lines it printed.
+When a script fails, the reason on stderr names the script, its exit code, and the last lines it printed. What a handler logs goes to stderr.
+
+#### Reading scanned documents (OCR)
+
+A handler turns a scanned PDF or an image into text in one call:
+
+```js
+export async function handler({ readCaptureBytes, ocr, writeJson }) {
+  const pages = ocr(readCaptureBytes('document')); // ['text of page 1', 'text of page 2', ...]
+  const parcel = pages.join('\n').match(/Parcel Identification Number:\s*([0-9-]+)/)[1];
+  await writeJson('parcel', { parcel_identifier: parcel });
+}
+```
+
+- `readCaptureBytes(name)` returns the capture's bytes exactly as they are on disk, as a `Buffer`. `readCapture(name)` returns text, which breaks a PDF.
+- `ocr(bytes)` returns the text of each page, in page order. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
+- Both are handler arguments in `transform` and in [`package`](#package). County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
+- Each document logs its page count and the seconds it took to stderr: `ocr: 2 pages in 1.24s`.
+
+**The engine** is [Tesseract](https://github.com/tesseract-ocr/tesseract). PDF pages are rendered at 300 dpi by poppler's `pdftoppm` first. The CLI runs both as programs, so its static binaries stay free of C libraries. A machine needs them only if it calls `ocr`:
+
+```bash
+# macOS (the mining node)
+brew install tesseract poppler
+
+# Debian and Ubuntu (CI)
+sudo apt-get install tesseract-ocr poppler-utils
+```
+
+**Example.** [`examples/ocr`](examples/ocr) holds a handler that reads a two-page scanned mortgage and takes its parcel number out with a regex. `input.zip` and `handler.zip` are its `input/` and `handler/` zipped. From the repository root:
+
+```bash
+elephant-cli transform --input-zip examples/ocr/input.zip --transform-zip examples/ocr/handler.zip --output-zip ocr.zip
+```
+
+It prints each page the handler logged, then `ocr: 2 pages in <seconds>s`, and writes `data/parcel.json` with `"parcel_identifier": "012345-0000"`. To read another document, put it at `examples/ocr/input/captures/document.pdf` and zip the input again:
+
+```bash
+(cd examples/ocr/input && zip -qrX ../input.zip address.json parcel.json captures.json captures/document.pdf)
+```
 
 ### package
 
@@ -370,7 +409,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 
 **Strict sandbox & guarantees**
 
-- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`).
+- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`). Handlers get `readCaptureBytes` and `ocr` as arguments, as in [`transform`](#reading-scanned-documents-ocr).
 - Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
 - Bounded handler output: at most `--max-output-files` files (default 100,000) and 16 MiB in total.

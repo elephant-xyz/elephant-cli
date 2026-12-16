@@ -230,7 +230,8 @@ const url = new URL('https://ex.com/a?b=1');
 url.pathname = '/changed';
 const checks = {
   date_text: [tryit(() => new Date(0).toLocaleDateString()), tryit(() => new Date(0).toLocaleTimeString()), tryit(() => new Date(0).toLocaleString('en-US'))],
-  encodings: [tryit(() => Buffer.from('aGk=', 'base64')), tryit(() => Buffer.from('hi').toString('base64'))],
+  // padded base64 is read as Node reads it (modules.js); what Node reads leniently is refused
+  encodings: [tryit(() => Buffer.from('aGk', 'base64')), tryit(() => Buffer.from('hi').toString('base64'))],
   url_kept: url.href,
   absent: ['fetch', 'URLSearchParams', 'TextDecoder', 'setInterval', 'structuredClone'].filter((name) => typeof globalThis[name] !== 'undefined'),
   modules: ['util', 'assert', 'os', 'events', 'child_process'].map((name) => tryit(() => require(name)).code || tryit(() => require(name))),
@@ -243,7 +244,7 @@ fs.writeFileSync('data/probe.json', JSON.stringify({ checks }));
         found,
         json!({
             "date_text": ["RangeError", "RangeError", "RangeError"],
-            "encodings": ["TypeError", "TypeError"],
+            "encodings": ["Error", "TypeError"],
             "url_kept": "https://ex.com/a?b=1",
             "absent": [],
             "modules": ["Error", "Error", "Error", "Error", "Error"],

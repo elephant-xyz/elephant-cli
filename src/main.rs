@@ -19,6 +19,7 @@ mod flow;
 mod hash;
 mod js;
 mod lexicon;
+mod ocr;
 mod package;
 mod packed;
 mod prepare;
