@@ -19,6 +19,7 @@
   - [hash](#hash)
     - [Packed data groups](#packed-data-groups)
     - [Split data-group roots](#split-data-group-roots)
+    - [Seedless Mortgage groups](#seedless-mortgage-groups)
   - [export-tables](#export-tables)
   - [upload](#upload)
   - [units](#units)
@@ -303,6 +304,7 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 
 - `--input-zip`: the prepared ZIP, or for seed mode a ZIP holding `seed.csv`.
 - For scripts mode, `--scripts-zip`; for handler mode, `--transform-zip`.
+- The prepared ZIP holds `address.json` and `parcel.json`, except for a handler with `--data-group Mortgage`: a loan with no known parcel comes with neither, and the handler gets `input.address` and `input.parcel` as `null`. It writes the address the loan secures itself, making a [Seedless Mortgage group](#seedless-mortgage-groups).
 
 **Modes.** The options given choose the mode:
 
@@ -542,7 +544,7 @@ from an HTTP request to its captured source document.
 
 - **integrity:** every block's bytes hash to its CID.
 - **root:** exactly one root, a `CountyIndex` version 1 with a numeric `properties` count and a `shards` array of links.
-- **index:** every shard decodes, the entries add up to `properties`, and every `property_cid` and `data_groups` link is in the file.
+- **index:** every shard decodes, the entries add up to `properties`, and every `property_cid`, `group_cid` and `data_groups` link is in the file. An entry holds `property_cid` or `group_cid`, never both; a `group_cid` entry lists exactly that one data group, and it must be a Mortgage group. For such an entry, a finding's `property_cid` column holds the group CID.
 - **graph:** every link below the root is in the file.
 - **lexicon:** every data-group root listed in a shard validates against the schema it is keyed by, with links resolved from the CAR. A [packed](#packed-data-groups) root is checked as for a property, its four packing findings included.
 - **orphans:** every block is reachable from the root.
@@ -579,6 +581,7 @@ elephant-cli --json validate county.car | jq .errors
 **Required inputs**
 
 - One property ZIP or directory, or a directory of properties (the same rules as [`validate`](#validate)). Each property needs a Seed data group: its CID is the property CID.
+- The one exception is a Seedless Mortgage group: a folder whose only data group is a Mortgage group, such as a loan linked by `loan_has_address` to an address no parcel is known for. It needs no Seed and is keyed by its own root CID, its group CID. See [Seedless Mortgage groups](#seedless-mortgage-groups). Any other data group without a Seed fails the property, as before.
 
 **What happens**
 
@@ -591,9 +594,9 @@ elephant-cli --json validate county.car | jq .errors
 **Outputs**
 
 - `--output-zip`: for one property, a ZIP with `<property CID>/<cid>.json` for every block and the property's images. For a directory of properties, a directory that receives one such ZIP per property.
-- `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group.
+- `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. A Seedless Mortgage group's row leaves `propertyCid` empty; its group CID is `dataCid`.
 - `--output-car`: the county CAR. Each property's blocks, a shard block after every 5000 properties, and the `CountyIndex` last, as the root.
-- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`.
+- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For one property the report names its `Property CID`, or the `Group CID` of a Seedless Mortgage group; the `--json` document gives it as `property_cid` or `group_cid`, the other `null`.
 - Unless `--linked`: the `--json` document counts the data groups written packed under `packed` and those that had to stay linked under `not_packed`, Seed data groups left out, and names the first 20 of them under `not_packed_first` (`<property>: <file>`); stderr warns about them.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 
@@ -674,6 +677,21 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 - A root up to 2 MiB is never split, so its bytes and CID are those of earlier releases. A Seed root is never split. A root that is split already is written as it is, so `hash` gives the same CIDs for the hashed ZIP that `package` wrote.
 - Readers that walk a root themselves have to join the parts; elephant-cli releases before this one report a split root as invalid.
 
+#### Seedless Mortgage groups
+
+Most archived mortgages print the address of the property they secure but no parcel number. Their Mortgage group links each loan to that address with `loan_has_address`, and has no Seed. Only a Mortgage group may go without a Seed. Since the Mortgage group schema of lexicon PR 236, it requires no parcel or property.
+
+- [`transform`](#transform) runs a Mortgage handler on an input with no `address.json` or `parcel.json`.
+- [`validate`](#validate) checks it like any other data group.
+- [`hash`](#hash) keys it by its own root CID, its group CID, when it is the only data group in its folder. It refuses a folder that holds a Mortgage group with no Seed next to other data groups. CIDs of seeded properties are unchanged.
+- In the county CAR, its shard entry is `{"data_groups": {"<Mortgage schema CID>": <group root>}, "group_cid": <group root>}`; a property's stays `{"data_groups": {...}, "property_cid": <Seed root>}`. One CAR can hold both.
+- [`export-tables`](#export-tables) exports its entities and relationships with a null `property_cid`.
+
+```bash
+elephant-cli hash ./mortgages --output-zip ./hashed --output-csv hash.csv --output-car county.car
+elephant-cli validate county.car --output-csv errors.csv
+```
+
 ### export-tables
 
 **Purpose:** turn a validated county CAR into Parquet tables, and write its Atlas page entry.
@@ -687,6 +705,7 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 **Outputs**
 
 - `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` from the index. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
+- A [Seedless Mortgage group](#seedless-mortgage-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
 - `<output>/tables.car`: one dag-json block, the `CountyTables` document, recording every part by CID, rows and bytes. Part CIDs are UnixFS CIDs as `ipfs add --cid-version 1 --raw-leaves` computes them.
 - `--output-json`: the summary (`output`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`), under the names 1.x gave them.
 - `--json`: the same values under snake_case names (`county_root`, `part_size_bytes`, `exported_at`), with `command` and `input`, like every other command's document.

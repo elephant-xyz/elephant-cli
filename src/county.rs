@@ -164,7 +164,9 @@ fn links(value: &Value, into: &mut Vec<Cid>) {
 }
 
 struct Entry {
+    /// The property CID, or a Seedless Mortgage group's own root CID (`group_cid`).
     property: Cid,
+    seeded: bool,
     groups: Vec<(String, Cid)>,
 }
 
@@ -292,6 +294,12 @@ fn property(
                 found.rows.push(row("lexicon", message.to_string()));
                 continue;
             };
+            // Only a Mortgage group may go without a Seed.
+            if !entry.seeded && value.get("label").and_then(Value::as_str) != Some("Mortgage") {
+                found
+                    .rows
+                    .push(row("index", "a data group listed by group_cid, without a Seed, must be a Mortgage group".to_string()));
+            }
             let group = &groups[schema];
             let (packing, checked) = packed::validate(group, value, &source);
             found.rows.extend(packing.into_iter().map(|(path, message)| row(&path, message)));
@@ -441,17 +449,38 @@ impl Check<'_> {
         };
         let mut entries = Vec::with_capacity(listed.len());
         for item in listed {
-            let property = item.get("property_cid").and_then(link);
+            // A property is listed by property_cid; a Seedless Mortgage group by group_cid, its own root.
+            let keys = (item.get("property_cid").and_then(link), item.get("group_cid").and_then(link));
             let pointers = item.get("data_groups").and_then(Value::as_object);
-            let (Some(property), Some(pointers)) = (property, pointers) else {
+            let (property, seeded) = match keys {
+                (Some(property), None) => (property, true),
+                (None, Some(group)) => (group, false),
+                _ => {
+                    self.note(
+                        INDEX,
+                        &shard.to_string(),
+                        "shard entry must hold one property_cid or group_cid link and a data_groups object".to_string(),
+                    )?;
+                    entries.push(None);
+                    continue;
+                }
+            };
+            let Some(pointers) = pointers else {
                 self.note(
                     INDEX,
                     &shard.to_string(),
-                    "shard entry must hold a property_cid link and a data_groups object".to_string(),
+                    "shard entry must hold one property_cid or group_cid link and a data_groups object".to_string(),
                 )?;
                 entries.push(None);
                 continue;
             };
+            if !seeded && (pointers.len() != 1 || pointers.values().any(|pointer| link(pointer) != Some(property))) {
+                self.note(
+                    INDEX,
+                    &shard.to_string(),
+                    format!("shard entry for group_cid {property} must list exactly that data group in data_groups"),
+                )?;
+            }
             let name = property.to_string();
             self.resolve(view, &property, shard, Some((&name, "")))?;
             let mut groups = Vec::with_capacity(pointers.len());
@@ -463,7 +492,7 @@ impl Check<'_> {
                 self.resolve(view, &data, shard, Some((&name, schema)))?;
                 groups.push((schema.clone(), data));
             }
-            entries.push(Some(Entry { property, groups }));
+            entries.push(Some(Entry { property, seeded, groups }));
         }
         Ok(entries)
     }
