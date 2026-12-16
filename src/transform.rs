@@ -350,10 +350,11 @@ fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &
         let mut stems = Vec::with_capacity(capture_files.len());
         for file in capture_files {
             let bytes = std::fs::read(input.join(&file))?;
-            let doc = capture::encode_individual(&file, None, &file, &bytes).map_err(Fail::from)?;
-            let stem = capture::entity_stem(&file, &mut used);
-            save(&data.join(format!("{stem}.json")), &doc)?;
-            stems.push(stem);
+            for doc in capture::encode_individual(&file, None, &file, &bytes).map_err(Fail::from)? {
+                let stem = capture::entity_stem(doc["name"].as_str().unwrap_or(&file), &mut used);
+                save(&data.join(format!("{stem}.json")), &doc)?;
+                stems.push(stem);
+            }
         }
         stems
     };

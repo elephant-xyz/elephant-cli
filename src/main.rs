@@ -271,7 +271,8 @@ struct ExportTables {
     #[arg(long, value_name = "CODE")]
     fips: Option<String>,
     /// Decode gzip+base64 individual source_document rows to UTF-8 (identity) in Parquet for
-    /// better cross-row ZSTD compression and direct SQL querying
+    /// better cross-row ZSTD compression and direct SQL querying. PDF rows stay gzip+base64; their
+    /// bytes are written to source_documents/<property_cid>/<name>.pdf, parts joined into one file
     #[arg(long)]
     decode_source_documents: bool,
 }
@@ -625,6 +626,12 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         exported.tables.len(),
         exported.root
     );
+    if exported.sources > 0 {
+        summary["sourceFiles"] = json!(exported.sources);
+        let noun = if exported.sources == 1 { "file" } else { "files" };
+        let dir = args.output.join("source_documents");
+        text += &format!("Source files written: {} ({} {noun})\n", dir.display(), exported.sources);
+    }
     if let (Some(page), Some(group)) = (&args.atlas_page, &exported.group) {
         summary["atlas"] = json!({ "page": whole(page), "group": group });
         text += &format!("Atlas page written: {} group {group}\n", page.display());
