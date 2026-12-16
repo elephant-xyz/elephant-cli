@@ -273,10 +273,8 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
             continue;
         };
         let record = read(&outputs.files, &work).unwrap_or_default();
-        let paths = record["source_units"]
-            .as_array()
-            .and_then(|list| list.iter().map(|unit| unit.as_str().map(str::to_string)).collect::<Option<Vec<_>>>());
-        let paths = paths
+        let paths = serde_json::from_value::<Vec<String>>(record["source_units"].clone())
+            .ok()
             .filter(|_| record.as_object().is_some_and(|fields| fields.len() == 2) && record["stage"] == stage.as_str())
             .ok_or(format!("{work} is not {{ stage: '{stage}', source_units: [<path>, ...] }}"))?;
         let (extracted, retained) = units.entry(document).or_default();
@@ -331,7 +329,7 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
         let value = ledger::encode(&maps, &extracted, &retained, &cid).map_err(named)?;
         // As `validate` reads back the CAR: a ledger that does not give back what it was made of is not written.
         let back = ledger::decode(&value).map_err(named)?;
-        if (back.maps, back.extracted, back.retained, back.document) != (maps, extracted, retained, cid.clone()) {
+        if back != (ledger::Decoded { maps, extracted, retained }) {
             return Err(format!("The work ledger of {document} does not read back to what it was made of"));
         }
         let work = format!("work_ledger_{}", at + 1);
@@ -941,17 +939,8 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             // What `map` remembered, in one call per chunk: each is `[capture, path, field, entity, class]`, for
             // the work ledgers written after the handler returns.
             "writeMapped" => {
-                let records = arguments[0].as_array().ok_or("writeMapped requires an array argument")?;
-                for record in records {
-                    let fields =
-                        record.as_array().and_then(|fields| fields.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
-                    let Some([capture, path, field, entity, class]) =
-                        fields.as_deref().and_then(|fields| <[&str; 5]>::try_from(fields).ok())
-                    else {
-                        return Err(format!("writeMapped: {record} is not [capture, path, field, entity, class]"));
-                    };
-                    mapped.push([capture, path, field, entity, class].map(str::to_string));
-                }
+                let records = serde_json::from_value::<Vec<[String; 5]>>(arguments[0].take());
+                mapped.extend(records.map_err(|error| format!("writeMapped: {error}"))?);
                 Ok(Value::Null)
             }
             "recordWork" => Ok(json!(options.record_work)),

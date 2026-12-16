@@ -530,8 +530,9 @@ The ledger links to the document by `work_has_source_document`, and every entity
   strip removed is kept as such.
 - The encoding is byte for byte that of the reference encoder in `tests/fixtures/ledger/columns.py`; `version`
   changes with any rule that changes the bytes. The CLI reads each ledger back before writing it.
-- A ledger whose `paths` nest deeper than 124 levels (a page with text at every level of 124 nested elements), or
-  with a source unit of more than 1024 steps, fails the parcel: a packed data group that deep does not parse as JSON.
+- A ledger whose `paths` nest deeper than 124 levels (a page with text at every level of more than 124 nested
+  elements) fails the parcel: a packed data group that deep does not parse as JSON. So does a source unit of more than
+  1024 steps.
 - The names `work_ledger_<n>`, `work_ledger_<n>_has_source_document` and `<class>_has_work_ledger_<n>_<m>` are the
   CLI's.
 

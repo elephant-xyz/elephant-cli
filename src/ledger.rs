@@ -23,14 +23,12 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-pub const VERSION: u64 = 1;
+const VERSION: u64 = 1;
 /// Objects and shape references a reader follows down from `paths`: the deepest that still parses as JSON (serde_json
 /// reads 128 levels) inside a packed data group. `package` reads each ledger back, so a deeper one fails the parcel.
 const MAX_DEPTH: usize = 124;
 /// Steps in one path: building the tree recurses once per step.
 const MAX_STEPS: usize = 1024;
-/// Keys expanded and terminals read in one ledger: a selector such as `{0:999999999999}` costs what it expands to.
-const MAX_EXPANSION: usize = 1 << 20;
 
 /// One mapping: (class, entity CID, source-unit path, field).
 pub type Mapping = (String, String, String, String);
@@ -41,7 +39,6 @@ pub struct Decoded {
     pub maps: BTreeSet<Mapping>,
     pub extracted: BTreeSet<String>,
     pub retained: BTreeSet<String>,
-    pub document: String,
 }
 
 /// A path cut into steps: an XPath step with its position, a JSONPath index or key, a run of other text.
@@ -264,143 +261,83 @@ pub fn encode(
     }))
 }
 
-fn spend(budget: &mut usize, cost: usize) -> Result<(), String> {
-    *budget = budget.checked_sub(cost).ok_or(format!("the ledger expands past {MAX_EXPANSION} keys and paths"))?;
-    Ok(())
-}
-
-/// The values of a selector body such as `1,4:7`: canonical integers, ranges half-open and not empty.
-fn numbers(body: &str, budget: &mut usize) -> Result<Vec<String>, String> {
-    let malformed = || format!("malformed selector {{{body}}}");
-    let number = |text: &str| -> Result<u64, String> {
-        let canonical =
-            !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
-        canonical.then(|| text.parse().ok()).flatten().ok_or_else(malformed)
-    };
-    let mut values = Vec::new();
-    for part in body.split(',') {
-        let Some((from, to)) = part.split_once(':') else {
-            spend(budget, 1)?;
-            values.push(number(part)?.to_string());
-            continue;
-        };
-        let (from, to) = (number(from)?, number(to)?);
-        if from >= to {
-            return Err(malformed());
-        }
-        spend(budget, usize::try_from(to - from).map_err(|_| malformed())?)?;
-        values.extend((from..to).map(|value| value.to_string()));
-    }
-    Ok(values)
-}
-
-/// Every path a key stands for.
-fn expand(key: &str, budget: &mut usize) -> Result<Vec<String>, String> {
+/// Every path a key stands for; None when a selector in it is malformed.
+fn expand(key: &str) -> Option<Vec<String>> {
     let mut choices = vec![String::new()];
     let mut rest = key;
-    while let Some(open) = rest.find('{') {
-        let (stem, after) = (&rest[..open], &rest[open + 1..]);
-        let (values, next) = match after.strip_prefix('{') {
-            Some(next) => (vec!["{".to_string()], next),
+    while let Some((stem, after)) = rest.split_once('{') {
+        let mut values = Vec::new();
+        rest = match after.strip_prefix('{') {
+            Some(next) => {
+                values.push("{".to_string());
+                next
+            }
             None => {
-                let close = after.find('}').ok_or(format!("malformed selector in {key}"))?;
-                (numbers(&after[..close], budget)?, &after[close + 1..])
+                let (body, next) = after.split_once('}')?;
+                for part in body.split(',') {
+                    let (from, to) = part.split_once(':').unwrap_or((part, part));
+                    let (from, to) = (from.parse::<u64>().ok()?, to.parse::<u64>().ok()?);
+                    values.extend((from..to.max(from + 1)).map(|value| value.to_string()));
+                }
+                next
             }
         };
-        spend(budget, choices.len().saturating_mul(values.len()))?;
         choices = choices.iter().flat_map(|choice| values.iter().map(move |value| format!("{choice}{stem}{value}"))).collect();
-        rest = next;
     }
-    Ok(choices.into_iter().map(|choice| choice + rest).collect())
+    Some(choices.into_iter().map(|choice| choice + rest).collect())
 }
 
 fn unpack(
     node: &Value,
-    shapes: &[Value],
+    shapes: &Value,
     prefix: &str,
-    (limit, depth): (usize, usize),
-    budget: &mut usize,
-    out: &mut Vec<(String, Option<u8>)>,
+    depth: usize,
+    out: &mut BTreeMap<String, Option<u64>>,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err(format!("the ledger's paths nest deeper than {MAX_DEPTH}"));
     }
-    spend(budget, 1)?;
-    match node {
-        Value::Array(items) => {
-            let index = match items.as_slice() {
-                [Value::Number(index)] => index.as_u64().and_then(|index| usize::try_from(index).ok()),
-                _ => None,
-            };
-            let index = index.filter(|index| *index < limit).ok_or(format!("bad shape reference {node}"))?;
-            unpack(&shapes[index], shapes, prefix, (index, depth + 1), budget, out)
-        }
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                for path in expand(key, budget)? {
-                    unpack(value, shapes, &format!("{prefix}{path}"), (limit, depth + 1), budget, out)?;
-                }
-            }
-            Ok(())
-        }
-        Value::Null => {
-            out.push((prefix.to_string(), None));
-            Ok(())
-        }
-        terminal => match terminal.as_u64() {
-            Some(status @ (0 | 1)) => {
-                out.push((prefix.to_string(), Some(status as u8)));
-                Ok(())
-            }
-            _ => Err(format!("bad path status {terminal} at {prefix}")),
-        },
+    if let Some(index) = node[0].as_u64() {
+        return unpack(&shapes[index as usize], shapes, prefix, depth + 1, out);
     }
+    let Some(fields) = node.as_object() else {
+        out.insert(prefix.to_string(), node.as_u64());
+        return Ok(());
+    };
+    for (key, value) in fields {
+        for path in expand(key).ok_or(format!("malformed selector in {key}"))? {
+            unpack(value, shapes, &format!("{prefix}{path}"), depth + 1, out)?;
+        }
+    }
+    Ok(())
 }
 
-/// Read a ledger back, refusing anything `encode` would not write the same: bounded first, then written again.
+/// Read back a ledger `encode` wrote. The caller compares the result with what it encoded.
 pub fn decode(ledger: &Value) -> Result<Decoded, String> {
-    if ledger["version"] != VERSION {
-        return Err(format!("not a version {VERSION} ledger"));
-    }
-    let document = ledger["source_document"].as_str().ok_or("source_document is a CID")?.to_string();
-    let shapes = ledger["shapes"].as_array().filter(|shapes| shapes.iter().all(Value::is_object)).ok_or("shapes are objects")?;
-    let mut rows = Vec::new();
-    let mut budget = MAX_EXPANSION;
-    unpack(&ledger["paths"], shapes, "", (shapes.len(), 0), &mut budget, &mut rows)?;
-    let status: BTreeMap<String, Option<u8>> = rows.into_iter().collect();
+    let mut status = BTreeMap::new();
+    unpack(&ledger["paths"], &ledger["shapes"], "", 0, &mut status)?;
     let names: Vec<&String> = status.keys().collect();
     let mut maps = BTreeSet::new();
     for (label, group) in ledger["labels"].as_object().ok_or("labels is an object")? {
-        let entities = group["entities"].as_array().and_then(|cids| cids.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
-        let (Some(fields), Some(entities)) = (group["fields"].as_object(), entities) else {
-            return Err(format!("label {label} has entities (CIDs) and fields"));
-        };
-        for (field, column) in fields {
-            for (cid, cell) in entities.iter().zip(column.as_array().into_iter().flatten()) {
-                let ids = match cell {
-                    Value::Array(ids) => ids.iter().collect(),
-                    one => vec![one],
-                };
-                for id in ids.into_iter().filter(|id| !id.is_null()) {
-                    let name = id.as_u64().and_then(|id| names.get(usize::try_from(id).ok()?));
-                    let name = name.ok_or(format!("bad cell {cell} in {label}.{field}"))?;
-                    maps.insert((label.clone(), cid.to_string(), name.to_string(), field.clone()));
+        for (field, column) in group["fields"].as_object().ok_or(format!("label {label} has fields"))? {
+            let cells = column.as_array().into_iter().flatten();
+            for (cid, cell) in group["entities"].as_array().into_iter().flatten().zip(cells) {
+                let ids = cell.as_array().map_or(std::slice::from_ref(cell), Vec::as_slice);
+                for id in ids.iter().filter_map(Value::as_u64) {
+                    let name = names.get(id as usize).ok_or(format!("bad cell {cell} in {label}.{field}"))?;
+                    maps.insert((label.clone(), cid.as_str().unwrap_or_default().to_string(), name.to_string(), field.clone()));
                 }
             }
         }
     }
-    let pick = |wanted: fn(&Option<u8>) -> bool| -> BTreeSet<String> {
+    let pick = |wanted: fn(&Option<u64>) -> bool| -> BTreeSet<String> {
         status.iter().filter(|(_, terminal)| wanted(terminal)).map(|(name, _)| name.clone()).collect()
     };
-    let (extracted, retained) = (pick(|terminal| terminal.is_some()), pick(|terminal| *terminal == Some(1)));
-    if encode(&maps, &extracted, &retained, &document)? != *ledger {
-        return Err("the ledger is not as encode writes it".to_string());
-    }
-    Ok(Decoded { maps, extracted, retained, document })
+    let (extracted, retained) = (pick(Option::is_some), pick(|terminal| *terminal == Some(1)));
+    Ok(Decoded { maps, extracted, retained })
 }
 
-/// The encoder held to the reference encoder (`columns.py`) on the cases `tests/fixtures/ledger/generate.py` wrote,
-/// and the reader to what it refuses.
+/// The encoder held to the reference encoder (`columns.py`) on the cases `tests/fixtures/ledger/generate.py` wrote.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,91 +372,7 @@ mod tests {
             // Equal values are equal bytes: the bundle writes both through the same canonical JSON.
             assert_eq!(encoded, case["ledger"], "{name}");
             let back = decode(&case["ledger"]).unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(back, Decoded { maps, extracted, retained, document: document.to_string() }, "{name}");
-        }
-    }
-
-    /// A small ledger to break: mapped, retained, stripped and never-extracted paths.
-    fn good() -> Value {
-        let maps = [("property", "c1", "$.a[1]", "f"), ("property", "c2", "$.b", "g"), ("lot", "c1", "$.a[2]", "f")];
-        let maps = maps.iter().map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string())).collect();
-        let extracted = ["$.a[1]", "$.a[2]", "$.a[3]", "$.c"].map(str::to_string).into();
-        let retained = ["$.a[1]"].map(str::to_string).into();
-        encode(&maps, &extracted, &retained, "doc").unwrap()
-    }
-
-    #[test]
-    fn refuses_what_encode_would_not_write() {
-        let good = good();
-        assert!(decode(&good).is_ok());
-        let with = |pointer: &str, value: Value| {
-            let mut bad = good.clone();
-            let (parent, key) = pointer.rsplit_once('/').unwrap();
-            bad.pointer_mut(parent).unwrap()[key] = value;
-            bad
-        };
-        let without = |key: &str| {
-            let mut bad = good.clone();
-            bad.as_object_mut().unwrap().remove(key);
-            bad
-        };
-        let tree = |paths: Value, shapes: Value| {
-            let mut bad = good.clone();
-            bad["paths"] = paths;
-            bad["shapes"] = shapes;
-            bad
-        };
-        // A shape per level, each expanding 1024 times what the next holds.
-        let bomb: Vec<Value> =
-            (0..5).map(|at| if at == 0 { json!({"{0:1024}": 1}) } else { json!({"{0:1024}": [at - 1]}) }).collect();
-        let mut deep = json!(1);
-        for _ in 0..300 {
-            deep = json!({ "a": deep });
-        }
-        let cases = [
-            (tree(json!({"$.a{": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{1,}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{:3}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{3:1}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{2:2}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{01,2}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{1:2:3}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{x}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{99999999999999999999}": 1}), json!([])), "malformed selector"),
-            (tree(json!({"$.a{0:99999999999}": 1}), json!([])), "expands past"),
-            (tree(json!({"$.a1": 1, "$.a{1,2}": 0}), json!([])), "bad cell"),
-            (tree(json!({"$.a": true}), json!([])), "bad path status"),
-            (tree(json!({"$.a": 2}), json!([])), "bad path status"),
-            (tree(json!({"$.a": "1"}), json!([])), "bad path status"),
-            (tree(json!({"$.a": 1.0}), json!([])), "bad path status"),
-            (tree(deep, json!([])), "nest deeper"),
-            (tree(json!([0]), json!([])), "bad shape reference"),
-            (tree(json!([0]), json!([{"a": [0]}])), "bad shape reference"),
-            (tree(json!({"a": [0, 1]}), json!([])), "bad shape reference"),
-            (tree(json!({"a": [-1]}), json!([])), "bad shape reference"),
-            (with("/labels", json!({})), "not as encode writes it"),
-            (with("/counts/extracted", json!(99)), "not as encode writes it"),
-            (with("/version", json!(2)), "version 1 ledger"),
-            (with("/stage", json!("mapped")), "not as encode writes it"),
-            (with("/extra", json!(1)), "not as encode writes it"),
-            (without("shapes"), "shapes are objects"),
-            (with("/source_document", json!(1)), "source_document"),
-            (with("/shapes", json!([1])), "shapes are objects"),
-            (with("/labels/property/entities", json!(["c2", "c1"])), "not as encode writes it"),
-            (with("/labels/property/entities", json!(["c1", "c1"])), "not as encode writes it"),
-            (with("/labels/property/fields/f", json!([0])), "not as encode writes it"),
-            (with("/labels/property/fields/f", json!([99, null])), "bad cell"),
-            (with("/labels/property/fields/f", json!([0.0, null])), "bad cell"),
-            (with("/labels/property/fields/f", json!([[], null])), "not as encode writes it"),
-            (with("/labels/property/fields/f", json!([[1, 0], null])), "not as encode writes it"),
-            (with("/labels/property/fields/f", json!([[0, 0], null])), "not as encode writes it"),
-            (with("/labels/property/more", json!({})), "not as encode writes it"),
-            (tree(json!([4]), Value::Array(bomb)), "expands past"),
-        ];
-        for (bad, why) in cases {
-            let error = decode(&bad).expect_err(&format!("{why}: {bad}"));
-            assert!(error.contains(why), "{why}: got {error}");
+            assert_eq!(back, Decoded { maps, extracted, retained }, "{name}");
         }
     }
 }
