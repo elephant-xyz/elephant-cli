@@ -1,3 +1,9 @@
+# [2.1.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.0.0...v2.1.0) (2026-12-16)
+
+### Features
+
+* **capture:** embed PDF captures byte for byte ([#296](https://github.com/elephant-xyz/elephant-cli/pull/296)). `package --embed-captures` and `transform --embed-captures` type `.pdf` captures `application/pdf` and embed their raw bytes as gzip+base64, never reading them as text. A PDF over 512 KiB is carried in parts (`<name>#part-<n>-of-<count>`), so no block passes 2 MiB and the PDF needs no pin of its own. `export-tables --decode-source-documents` writes each PDF back to `source_documents/<property_cid>/<name>.pdf`, parts joined in order. Needs the `source_document` schema of [elephant-xyz/lexicon#236](https://github.com/elephant-xyz/lexicon/pull/236), now live.
+
 # [2.0.0](https://github.com/elephant-xyz/elephant-cli/compare/v1.58.1...v2.0.0) (2026-12-16)
 
 Elephant CLI is now a single native binary written in Rust. See "Migrating from 1.x" in the README for the full table.
