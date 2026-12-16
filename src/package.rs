@@ -615,6 +615,22 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             None,
         ));
     }
+    // A Mortgage input with neither address.json nor parcel.json is Seedless (a loan secured by an address no parcel
+    // is known for): no Seed is staged, the handler gets `input.address` and `input.parcel` as null, and the group is
+    // keyed by its own root CID. Every other input needs the Seed files, as before.
+    let seedless = options.data_group == "Mortgage"
+        && !options.property_seed
+        && !input_files.contains_key("address.json")
+        && !input_files.contains_key("parcel.json");
+    if seedless && options.seed_evidence.is_some() {
+        return Ok(fail_done(
+            ErrorKind::InvalidInput,
+            "--seed-evidence needs a Seed; a Mortgage input with no address.json or parcel.json has none".to_string(),
+            Vec::new(),
+            None,
+            None,
+        ));
+    }
     // The Seed is the address and the parcel. With --property-seed, an input with no address.json gets the Seed
     // the lexicon allows without an address (property_has_parcel): its property.json and the parcel.
     let seed_property = if options.property_seed && !input_files.contains_key("address.json") {
@@ -627,14 +643,18 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     };
     let address = match &seed_property {
         Some(_) => Value::Null,
+        None if seedless => Value::Null,
         None => match parse_required_object(&input_files, "address.json") {
             Ok(value) => value,
             Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
         },
     };
-    let parcel = match parse_required_object(&input_files, "parcel.json") {
-        Ok(value) => value,
-        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
+    let parcel = match seedless {
+        true => Value::Null,
+        false => match parse_required_object(&input_files, "parcel.json") {
+            Ok(value) => value,
+            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
+        },
     };
     let source_http_request = if input_files.contains_key("source_http_request.json") {
         match parse_required_object(&input_files, "source_http_request.json") {
@@ -673,8 +693,11 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
     let group_schema = schemas.get(&group_cid).map_err(|error| format!("Schema error: {error}"))?;
 
-    let seed_schema = schemas.get(&seed_cid).map_err(|error| format!("Schema error: {error}"))?;
-    let sourced_seed = capture::requires_source(&seed_schema);
+    // A Seedless input stages no Seed, so it does not need the Seed schema.
+    let sourced_seed = match seedless {
+        true => false,
+        false => capture::requires_source(&schemas.get(&seed_cid).map_err(|error| format!("Schema error: {error}"))?),
+    };
     if !sourced_seed && options.seed_evidence.is_some() {
         return Ok(fail_done(
             ErrorKind::InvalidInput,
@@ -700,23 +723,30 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         None => ("address", &address, "address_has_parcel"),
         Some(property) => ("property", property, "property_has_parcel"),
     };
-    save_compact(&mut files, format!("{seed_entity}.json"), seed_value);
-    save_compact(&mut files, "parcel.json".to_string(), &parcel);
-    save_compact(
-        &mut files,
-        format!("{seed_relation}.json"),
-        &json!({ "from": link(&format!("{seed_entity}.json")), "to": link("parcel.json") }),
-    );
+    if !seedless {
+        save_compact(&mut files, format!("{seed_entity}.json"), seed_value);
+        save_compact(&mut files, "parcel.json".to_string(), &parcel);
+        save_compact(
+            &mut files,
+            format!("{seed_relation}.json"),
+            &json!({ "from": link(&format!("{seed_entity}.json")), "to": link("parcel.json") }),
+        );
+    }
     let mut seed = json!({ "label": "Seed", "relationships": { seed_relation: link(&format!("{seed_relation}.json")) } });
     let mut resolved_seed = seed_root(seed_value, &parcel, seed_relation);
     let mut new_evidence = None;
 
-    let mut reserved: HashSet<String> =
-        RESERVED_OUTPUTS.iter().map(|name| (*name).to_string()).chain([seed_cid.clone(), group_cid.clone()]).collect();
+    // A Seedless input has no Seed files to protect: the handler names its own address, as `transform` lets it.
+    let mut reserved: HashSet<String> = RESERVED_OUTPUTS
+        .iter()
+        .filter(|_| !seedless)
+        .map(|name| (*name).to_string())
+        .chain([seed_cid.clone(), group_cid.clone()])
+        .collect();
     if seed_property.is_some() {
         reserved.extend(["property".to_string(), "property_has_parcel".to_string()]);
     }
-    let mut entities: HashSet<String> = [seed_entity, "parcel"].into_iter().map(str::to_string).collect();
+    let mut entities: HashSet<String> = [seed_entity, "parcel"].into_iter().filter(|_| !seedless).map(str::to_string).collect();
     let staged_captures = if options.embed_captures || sourced_seed || capture::requires_source(&group_schema) {
         let staged = capture::stage_manifest(&captures, &mut files, &mut reserved, &mut entities, |raw_path| {
             let normalized =
@@ -760,8 +790,14 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             new_evidence = Some(evidence);
         }
     }
-    save_compact(&mut files, format!("{seed_cid}.json"), &seed);
-    let seed_property_cid = cid_of_value(&resolved_seed);
+    if !seedless {
+        save_compact(&mut files, format!("{seed_cid}.json"), &seed);
+    }
+    // A Seedless group has no property CID: its findings leave it empty until the group is hashed.
+    let seed_property_cid = match seedless {
+        true => String::new(),
+        false => cid_of_value(&resolved_seed),
+    };
     // 6. Execute the handler with an immutable Seed and a hard timeout.
     let mut outputs = Outputs {
         reserved: &reserved,
@@ -1036,7 +1072,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     {
         let mut guard = shared.lock().expect("shared state");
         let Shared { lexicon, schemas: cached } = &mut *guard;
-        for cid in [&seed_cid, &group_cid] {
+        for cid in [&seed_cid, &group_cid].into_iter().filter(|cid| !seedless || **cid == group_cid) {
             match &*lexicon.group(cid, cached) {
                 Group::Missing(reason) | Group::Broken(reason) => {
                     return Err(format!("Schema error for {cid}: {reason}").into());
@@ -1138,11 +1174,13 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     let (blocks, root_cid) = archive.close()?;
 
     hash::zip(&staged_zip, &opened, &hashed).map_err(|error| format!("Failed writing hashed.zip: {error}"))?;
+    // A Seedless group has no property: its CSV row and findings leave the property empty, as `hash` writes them.
+    let owner = if hashed.seeded { hashed.cid.as_str() } else { "" };
     {
         let mut csv = BufWriter::new(File::create(&staged_csv)?);
         writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
         for (group, cid, file) in &hashed.groups {
-            writeln!(csv, "{},{group},{cid},{file},", hashed.cid)?;
+            writeln!(csv, "{owner},{group},{cid},{file},")?;
         }
         csv.flush()?;
     }
@@ -1160,7 +1198,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             ErrorKind::Validation,
             format!("Generated CAR failed self-validation with {car_errors} error(s)"),
             car_report.into_rows(),
-            Some((&hashed.cid, &opened.name)),
+            Some((owner, &opened.name)),
             Some(&work_dir),
         ));
     }
@@ -1186,11 +1224,16 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             })
         })
         .collect();
+    // A property is reported by its property CID, a Seedless Mortgage group by its own root CID.
+    let (key, label) = match hashed.seeded {
+        true => ("property_cid", "Property CID:"),
+        false => ("group_cid", "Group CID:   "),
+    };
     let doc = json!({
         "schema_version": 1,
         "ok": true,
         "layout": "packed",
-        "property_cid": hashed.cid,
+        key: hashed.cid,
         "root_cid": root_cid,
         "counts": {
             "blocks": blocks,
@@ -1206,7 +1249,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         },
     });
     let text = format!(
-        "Package report\n  Property CID:  {}\n  Root CID:      {root_cid}\n  Blocks:        {blocks}\n  Data groups:   {} (packed: {}, linked: {linked})\n  Output dir:    {}\n",
+        "Package report\n  {label}  {}\n  Root CID:      {root_cid}\n  Blocks:        {blocks}\n  Data groups:   {} (packed: {}, linked: {linked})\n  Output dir:    {}\n",
         hashed.cid,
         hashed.groups.len(),
         hashed.packed,

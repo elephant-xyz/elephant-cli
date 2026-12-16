@@ -408,7 +408,7 @@ It prints each page the handler logged, then `ocr: 2 pages in <seconds>s`, and w
 
 **Required inputs**
 
-- `--input-zip <PATH>` or `--input-dir <PATH>`: prepared property input (`parcel.json`, `address.json`, `captures.json`, and `captures/*`).
+- `--input-zip <PATH>` or `--input-dir <PATH>`: prepared property input (`parcel.json`, `address.json`, `captures.json`, and `captures/*`). With `--data-group Mortgage`, an input with neither `parcel.json` nor `address.json` is a [Seedless Mortgage group](#seedless-mortgage-groups).
 - `--handler <PATH>`: path to a single `handler.js` file (ESM or CommonJS).
 - `--data-group <LABEL>`: lexicon data-group label the handler builds (for example, `County`).
 - `--output-dir <DIR>`: destination directory for outputs.
@@ -421,6 +421,7 @@ It prints each page the handler logged, then `ocr: 2 pages in <seconds>s`, and w
 - Bounded handler output: at most `--max-output-files` files (default 100,000) and 16 MiB in total.
 - Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
 - Seed without an address (`--property-seed`, off by default): an input with no `address.json` gets the lexicon's Seed `property_has_parcel` from its `property.json` and `parcel.json` (the Seed Atlas published for parcels with no situs). `property` and `property_has_parcel` are then reserved too, and the handler reads the property as `input.property` (`input.address` is `null`). Inputs with an `address.json` are unaffected.
+- Seedless Mortgage group (`--data-group Mortgage`, an input with neither `address.json` nor `parcel.json`, no `--property-seed` or `--seed-evidence`): no Seed is staged, the handler gets `input.address` and `input.parcel` as `null` and writes the address the loan secures itself (`address`, `parcel` and `address_has_parcel` are not reserved), and the group is hashed by its own root CID. The `--json` document gives it as `group_cid` in place of `property_cid`, the text report as `Group CID`, and `hash-results.csv` leaves `propertyCid` empty, as [`hash`](#hash) does. Any other data group, or a Mortgage input with only one of the two files, still needs both.
 - When the Seed schema requires sources, put the original capture first in `captures.json` and supply the request as `source_http_request.json` or a GET `sourceUrl` in `captures.json`. Both Seed forms link this first request and document. The target group links the current captures.
 - Use the same `--seed-evidence ./parcel-12345.json` for every group and refresh of a property. Preserve this file with the input. It contains the original request and page, bound to the CID of the address (or property) and parcel Seed. Reusing it for another identity fails. Without it, changing the first capture changes the property CID. Moving from a source-free Seed to a sourced one changes the CID once.
 - Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
@@ -682,6 +683,7 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 Most archived mortgages print the address of the property they secure but no parcel number. Their Mortgage group links each loan to that address with `loan_has_address`, and has no Seed. Only a Mortgage group may go without a Seed. Since the Mortgage group schema of lexicon PR 236, it requires no parcel or property.
 
 - [`transform`](#transform) runs a Mortgage handler on an input with no `address.json` or `parcel.json`.
+- [`package`](#package) does the same, and writes the group's CAR, hashed ZIP and CSV keyed by its group CID (`group_cid` in `--json`).
 - [`validate`](#validate) checks it like any other data group.
 - [`hash`](#hash) keys it by its own root CID, its group CID, when it is the only data group in its folder. It refuses a folder that holds a Mortgage group with no Seed next to other data groups. CIDs of seeded properties are unchanged.
 - In the county CAR, its shard entry is `{"data_groups": {"<Mortgage schema CID>": <group root>}, "group_cid": <group root>}`; a property's stays `{"data_groups": {...}, "property_cid": <Seed root>}`. One CAR can hold both.

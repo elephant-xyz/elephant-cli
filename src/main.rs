@@ -170,7 +170,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Runs a Transform v2 handler in a strict QuickJS sandbox (no network, no filesystem, hard memory and time ceilings), validates against the lexicon, hashes in packed layout, self-validates the CAR, and writes property.car, hashed.zip and hash-results.csv into --output-dir only on complete success.\n\nExample:\n  elephant-cli package --input-zip prepared.zip --handler handler.js --data-group County --output-dir ./out --json"
+    after_help = "Runs a Transform v2 handler in a strict QuickJS sandbox (no network, no filesystem, hard memory and time ceilings), validates against the lexicon, hashes in packed layout, self-validates the CAR, and writes property.car, hashed.zip and hash-results.csv into --output-dir only on complete success.\n\nWith --data-group Mortgage, an input with neither parcel.json nor address.json is a Seedless Mortgage group: no Seed is staged, input.address and input.parcel are null, and the group is keyed by its own root CID (group_cid in --json).\n\nExample:\n  elephant-cli package --input-zip prepared.zip --handler handler.js --data-group County --output-dir ./out --json"
 )]
 struct Package {
     /// Prepared input ZIP (parcel.json, address.json, captures.json, captures/*)
