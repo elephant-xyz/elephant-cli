@@ -523,7 +523,10 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     let mut text = String::new();
     if let Some(cid) = &outcome.cid {
         text += "Hash report\n";
-        text += &format!("  Property CID:        {cid}\n");
+        match outcome.seeded {
+            true => text += &format!("  Property CID:        {cid}\n"),
+            false => text += &format!("  Group CID:           {cid}\n"),
+        }
         text += &format!("  Data groups hashed:  {}\n", outcome.groups);
         if !args.linked {
             text += &format!("  Data groups packed:  {}\n", outcome.packed);
@@ -567,7 +570,8 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
             "packed": outcome.packed,
             "not_packed": outcome.left,
             "not_packed_first": outcome.first,
-            "property_cid": outcome.cid,
+            "property_cid": outcome.cid.as_ref().filter(|_| outcome.seeded),
+            "group_cid": outcome.cid.as_ref().filter(|_| !outcome.seeded),
             "output_zip": args.output_zip,
             "output_csv": args.output_csv,
             "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),

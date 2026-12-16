@@ -670,7 +670,8 @@ impl Export<'_> {
     }
 
     /// Write an entity block as a row of its class table, once.
-    fn entity(&mut self, view: &ShardView<'_>, table: &Table, cid: &Cid, property: &str, group: &str) -> Result<(), Fail> {
+    fn entity(&mut self, view: &ShardView<'_>, table: &Table, cid: &Cid, entry: &Entry, group: &str) -> Result<(), Fail> {
+        let property = entry.property.as_str();
         // Every property gets its own copy of a decoded PDF, even one whose row another property wrote,
         // so the block is read before the claim (`block` hands a packed entity out only once).
         let extract = self.decode_source_documents && table.name == "source_document" && !self.local_seen.contains(cid);
@@ -692,7 +693,7 @@ impl Export<'_> {
         for (column, kind) in &table.columns {
             let extra = match column.as_str() {
                 "cid" => Some(Value::String(name.clone())),
-                "property_cid" => Some(Value::String(property.to_string())),
+                "property_cid" => entry.owner().map(|owner| Value::String(owner.to_string())),
                 "data_group_cid" => Some(Value::String(group.to_string())),
                 _ => None,
             };
@@ -710,8 +711,17 @@ fn relation() -> Vec<(String, Kind)> {
 }
 
 struct Entry {
+    /// The property CID, or a Seedless Mortgage group's own root CID (`group_cid`).
     property: String,
+    seeded: bool,
     groups: Vec<(String, Cid)>,
+}
+
+impl Entry {
+    /// What a row's `property_cid` column holds: nothing for a Seedless group.
+    fn owner(&self) -> Option<&str> {
+        self.seeded.then_some(self.property.as_str())
+    }
 }
 
 struct Head {
@@ -768,8 +778,22 @@ fn parse_shard(shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<En
     };
     let mut entries = Vec::with_capacity(listed.len());
     for item in listed {
-        let (Some(property), Some(pointers)) = (link(&item["property_cid"]), item["data_groups"].as_object()) else {
-            return Err(format!("index: shard entry must hold a property_cid link and a data_groups object ({shard})").into());
+        // A property is listed by property_cid; a Seedless Mortgage group by group_cid, its own root.
+        let (property, seeded) = match (link(&item["property_cid"]), link(&item["group_cid"])) {
+            (Some(property), None) => (property, true),
+            (None, Some(group)) => (group, false),
+            _ => {
+                return Err(format!(
+                    "index: shard entry must hold one property_cid or group_cid link and a data_groups object ({shard})"
+                )
+                .into())
+            }
+        };
+        let Some(pointers) = item["data_groups"].as_object() else {
+            return Err(format!(
+                "index: shard entry must hold one property_cid or group_cid link and a data_groups object ({shard})"
+            )
+            .into());
         };
         present(&property, shard)?;
         let mut groups = Vec::with_capacity(pointers.len());
@@ -780,7 +804,7 @@ fn parse_shard(shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<En
             present(&data, shard)?;
             groups.push((schema.clone(), data));
         }
-        entries.push(Entry { property: property.to_string(), groups });
+        entries.push(Entry { property: property.to_string(), seeded, groups });
     }
     Ok(entries)
 }
@@ -1096,12 +1120,15 @@ pub fn export(
         let shard_entries = parse_shard(shard, place, view)?;
         for entry in &shard_entries {
             export.local_seen.clear();
-            let mut row = vec![Cell::Text(entry.property.clone())];
-            for group in &groups {
-                let data = entry.groups.iter().find(|(schema, _)| schema == group);
-                row.push(data.map_or(Cell::Null, |(_, data)| Cell::Text(data.to_string())));
+            // A Seedless Mortgage group is no property: it has no row in `properties`.
+            if entry.seeded {
+                let mut row = vec![Cell::Text(entry.property.clone())];
+                for group in &groups {
+                    let data = entry.groups.iter().find(|(schema, _)| schema == group);
+                    row.push(data.map_or(Cell::Null, |(_, data)| Cell::Text(data.to_string())));
+                }
+                export.writer(&properties)?.push(row)?;
             }
-            export.writer(&properties)?.push(row)?;
             for (group, data) in &entry.groups {
                 export.inline.clear();
                 // A packed root is exported as the linked root it stands for.
@@ -1147,10 +1174,12 @@ pub fn export(
                             return Err(format!("relationship {pointer} does not link from and to").into());
                         };
                         let table = Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
-                        let row = [pointer.to_string(), from.to_string(), to.to_string(), entry.property.clone(), group.clone()];
-                        export.writer(&table)?.push(row.map(Cell::Text).into())?;
-                        export.entity(view, from_class, &from, &entry.property, group)?;
-                        export.entity(view, to_class, &to, &entry.property, group)?;
+                        let owner = entry.owner().map_or(Cell::Null, |owner| Cell::Text(owner.to_string()));
+                        let ends = [pointer.to_string(), from.to_string(), to.to_string()].map(Cell::Text);
+                        let row = ends.into_iter().chain([owner, Cell::Text(group.clone())]).collect();
+                        export.writer(&table)?.push(row)?;
+                        export.entity(view, from_class, &from, entry, group)?;
+                        export.entity(view, to_class, &to, entry, group)?;
                     }
                 }
             }

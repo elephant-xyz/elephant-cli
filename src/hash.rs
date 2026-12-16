@@ -36,8 +36,10 @@ fn image(name: &str) -> bool {
 
 /// One property, hashed.
 pub struct Hashed {
-    /// The CID of its link-resolved Seed data group.
+    /// The CID of its link-resolved Seed data group; for a Seedless Mortgage group, the CID of that group's root.
     pub cid: String,
+    /// Whether `cid` is a property CID (a Seed's) and not a Seedless group's own root CID.
+    pub seeded: bool,
     /// One per data-group root: schema CID, root CID, file name. The seed comes first.
     pub groups: Vec<(String, String, String)>,
     /// Every JSON block reached, by CID.
@@ -140,8 +142,26 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
     let found = scan(property, shared)?;
     let seed = shared.lock().expect("shared state").schemas.group("Seed")?;
     let seeded = |cid: &String| cid == SEED || Some(cid) == seed.as_ref();
-    let Some(first) = found.roots.iter().position(|(_, cid)| seeded(cid)) else {
-        return Err("Property CID could not be determined: the property has no Seed data group".to_string());
+    let position = found.roots.iter().position(|(_, cid)| seeded(cid));
+    // Only a Mortgage group may go without a Seed (a loan secured by an address no parcel is known for); alone in
+    // its folder, it is keyed by its own root CID. Any other data group without a Seed is an unfinished property.
+    let mortgage = shared.lock().expect("shared state").schemas.group("Mortgage")?;
+    let seedless = position.is_none() && found.roots.iter().any(|(_, cid)| Some(cid) == mortgage.as_ref());
+    if seedless && found.roots.len() > 1 {
+        let names: Vec<&str> = found.roots.iter().map(|(name, _)| name.as_str()).collect();
+        return Err(format!(
+            "Group CID could not be determined: a Mortgage group without a Seed is keyed by its own root CID, so it must be the only data group in its folder; found {}: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    let Some(first) = position.or(seedless.then_some(0)) else {
+        let labels: Vec<&str> =
+            found.roots.iter().filter_map(|(name, _)| found.parsed[name].get("label").and_then(Value::as_str)).collect();
+        return Err(format!(
+            "Property CID could not be determined: the property has no Seed data group (only a Mortgage group may go without one; found {})",
+            labels.join(", ")
+        ));
     };
     // The CID of the linked Seed root is the property CID: a packed one would give the property another.
     if let Some((name, _)) = found.roots.iter().find(|(name, cid)| seeded(cid) && found.parsed[name].get("entities").is_some()) {
@@ -150,6 +170,7 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
     let mut hashed = Hashed {
         // Until the seed resolves, the property goes by the CID of the seed file as written.
         cid: crate::canonical::cid(&found.parsed[&found.roots[first].0]).to_string(),
+        seeded: !seedless,
         groups: Vec::new(),
         blocks: BTreeMap::new(),
         errors: Vec::new(),
@@ -209,6 +230,10 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
                 cid
             }
         };
+        // A Seedless group goes by its root's CID as written: split, packed or linked.
+        if seedless {
+            hashed.cid = cid.clone();
+        }
         hashed.groups.push((group.clone(), cid, name.clone()));
     }
     Ok(hashed)
@@ -295,7 +320,12 @@ impl Archive {
         // One entry per schema; of two roots with the same schema the later file wins.
         let groups: BTreeMap<&str, &str> = hashed.groups.iter().map(|(group, cid, _)| (group.as_str(), cid.as_str())).collect();
         let listed: Vec<String> = groups.iter().map(|(group, cid)| format!("\"{group}\":{}", linked(cid))).collect();
-        self.pending.push(format!("{{\"data_groups\":{{{}}},\"property_cid\":{}}}", listed.join(","), linked(&hashed.cid)));
+        // A property is listed by its property CID, a Seedless Mortgage group by its own root CID.
+        let key = match hashed.seeded {
+            true => "property_cid",
+            false => "group_cid",
+        };
+        self.pending.push(format!("{{\"data_groups\":{{{}}},\"{key}\":{}}}", listed.join(","), linked(&hashed.cid)));
         self.properties += 1;
         if self.pending.len() == SHARD {
             self.shard()?;
@@ -338,8 +368,10 @@ pub struct Outcome {
     pub groups: usize,
     /// Whether the input was a directory of properties.
     pub batch: bool,
-    /// The property CID, when the input was a single property.
+    /// The property CID, when the input was a single property; a group CID when that was a Seedless Mortgage group.
     pub cid: Option<String>,
+    /// Whether `cid` is a property CID.
+    pub seeded: bool,
     /// Blocks in the CAR and its root, when one was asked for.
     pub car: Option<(u64, String)>,
     /// Data groups written packed.
@@ -398,6 +430,7 @@ pub fn run(
         groups: 0,
         batch: !single,
         cid: None,
+        seeded: true,
         car: None,
         packed: 0,
         left: 0,
@@ -426,8 +459,10 @@ pub fn run(
                     continue;
                 }
             };
+            // A Seedless group has no property: its row leaves the property column empty.
+            let owner = if hashed.seeded { hashed.cid.as_str() } else { "" };
             for (group, cid, file) in &hashed.groups {
-                writeln!(csv, "{},{group},{cid},{file},", hashed.cid)?;
+                writeln!(csv, "{owner},{group},{cid},{file},")?;
             }
             if let Some(archive) = archive.as_mut() {
                 archive.add(&hashed)?;
@@ -441,6 +476,7 @@ pub fn run(
             if !hashed.errors.is_empty() {
                 outcome.failed.push(name.clone());
             }
+            outcome.seeded = hashed.seeded;
             outcome.cid = single.then_some(hashed.cid);
         }
     }

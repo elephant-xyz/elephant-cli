@@ -263,3 +263,43 @@ pub fn write_car(file: &Path, root: &Cid, blocks: &[Block]) {
     }
     std::fs::write(file, out).unwrap();
 }
+
+fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
+    let mut value = 0;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[*at];
+        *at += 1;
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// The dag-json blocks of a CARv1 file by CID, and its root: the CountyIndex.
+pub fn read_car(file: &Path) -> (Value, std::collections::BTreeMap<String, Value>) {
+    let bytes = std::fs::read(file).unwrap();
+    let mut at = 0;
+    let header = unvarint(&bytes, &mut at);
+    // the root follows tag 42 and a byte-string head (0x58, length) and the 0x00 multibase prefix
+    let head = &bytes[at..at + header];
+    let tag = head.windows(2).position(|pair| pair == [0xd8, 0x2a]).unwrap();
+    let len = usize::from(head[tag + 3]);
+    let root = Cid::try_from(&head[tag + 5..tag + 4 + len]).unwrap().to_string();
+    at += header;
+    let mut blocks: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    while at < bytes.len() {
+        let len = unvarint(&bytes, &mut at);
+        let mut cursor = std::io::Cursor::new(&bytes[at..at + len]);
+        let cid = Cid::read_bytes(&mut cursor).unwrap();
+        let body = &bytes[at + cursor.position() as usize..at + len];
+        if cid.codec() == DAG_JSON {
+            blocks.insert(cid.to_string(), serde_json::from_slice(body).unwrap());
+        }
+        at += len;
+    }
+    let index = blocks[&root].clone();
+    (index, blocks)
+}

@@ -1,0 +1,1 @@
+{"label":"Mortgage","relationships":{"loan_has_address":[{"/":"./relationship_loan_has_address.json"}],"loan_has_source_http_request":[{"/":"./relationship_loan_has_source_http_request.json"}],"source_http_request_has_source_document":[{"/":"./relationship_source_http_request_has_source_document.json"}]}}

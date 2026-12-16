@@ -1,0 +1,200 @@
+//! Seedless Mortgage groups: a Mortgage group with no Seed, its loan linked to the address it
+//! secures and not to a parcel, validated, hashed and listed in a county CAR by its own root CID
+//! (`group_cid`) instead of a `property_cid`. Only a Mortgage group may go without a Seed.
+//!
+//! The schema cache is `tests/fixtures/lexicon-mortgage`: the live lexicon after lexicon PR 236,
+//! whose Mortgage group requires only `source_http_request_has_source_document`.
+
+mod support;
+
+use serde_json::{json, Value};
+use support::{read_car, Scratch};
+
+/// The Mortgage group schema of `lexicon-mortgage`.
+const MORTGAGE: &str = "bafkreibtzseceeapegbz2amjltnp5paitkk4jrarl73yzxyl7bnz7skujq";
+
+fn scratch() -> Scratch {
+    let scratch = Scratch::new();
+    scratch.copy("lexicon-mortgage", "schemas");
+    scratch
+}
+
+/// Every shard entry of a county CAR, in order.
+fn entries(car: &str, scratch: &Scratch) -> Vec<Value> {
+    let (index, blocks) = read_car(&scratch.path(car));
+    assert_eq!(index["label"], "CountyIndex");
+    let shards = index["shards"].as_array().unwrap();
+    shards.iter().flat_map(|shard| blocks[shard["/"].as_str().unwrap()]["properties"].as_array().unwrap().clone()).collect()
+}
+
+#[test]
+fn validates_a_mortgage_group_with_no_seed() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let ran = scratch.run(&["--json", "validate", "loan", "--output-csv", "errors.csv"]);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, scratch.text("errors.csv"));
+    assert_eq!(ran.json()["data_groups"], json!(1));
+}
+
+#[test]
+fn hashes_a_seedless_group_by_its_own_root_cid_into_a_car_validate_accepts() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let args = ["--json", "hash", "loan", "--output-zip", "hashed.zip", "--output-csv", "hash.csv", "--output-car", "county.car"];
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let summary = ran.json();
+    let group = summary["group_cid"].as_str().expect("group_cid").to_string();
+    assert_eq!(summary["property_cid"], Value::Null);
+    assert_eq!(
+        entries("county.car", &scratch),
+        vec![json!({ "data_groups": { MORTGAGE: { "/": group } }, "group_cid": { "/": group } })]
+    );
+    // the hashed ZIP is filed under the group, and the CSV leaves the property column empty
+    assert!(support::entries(&scratch.path("hashed.zip")).keys().all(|name| name.starts_with(&format!("{group}/"))));
+    assert_eq!(
+        scratch.rows("hash.csv"),
+        vec![vec![String::new(), MORTGAGE.to_string(), group.clone(), "mortgage.json".to_string(), String::new()]]
+    );
+    // the text report names it as a group
+    let text = scratch.run(&args[1..]);
+    assert!(text.stdout.contains(&format!("Group CID:           {group}")), "{}", text.stdout);
+    let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, scratch.text("errors.csv"));
+    assert_eq!(checked.json()["data_groups"], json!(1));
+}
+
+#[test]
+fn lists_seeded_properties_by_property_cid_and_seedless_groups_by_group_cid_in_one_car() {
+    let scratch = scratch();
+    scratch.copy("lexicon", "schemas");
+    scratch.copy("lexicon-mortgage", "schemas");
+    scratch.copy("validate/clean", "county/house");
+    scratch.copy("seedless/mortgage", "county/loan");
+    let ran = scratch.run(&[
+        "--json",
+        "hash",
+        "county",
+        "--output-zip",
+        "hashed",
+        "--output-csv",
+        "hash.csv",
+        "--output-car",
+        "county.car",
+    ]);
+    assert_eq!((ran.code, &ran.json()["succeeded"]), (0, &json!(2)), "{}", ran.stderr);
+    let listed = entries("county.car", &scratch);
+    let keys: Vec<Vec<&String>> = listed.iter().map(|entry| entry.as_object().unwrap().keys().collect()).collect();
+    assert_eq!(keys, vec![vec!["data_groups", "property_cid"], vec!["data_groups", "group_cid"]]);
+    assert_eq!(listed[1]["data_groups"][MORTGAGE], listed[1]["group_cid"]);
+}
+
+#[test]
+fn keeps_refusing_any_other_data_group_with_no_seed() {
+    let scratch = scratch();
+    scratch.copy("lexicon", "schemas");
+    scratch.copy("validate/clean", "house");
+    std::fs::remove_file(scratch.path("house/seed.json")).unwrap();
+    let ran = scratch.run(&["hash", "house", "--output-zip", "hashed.zip", "--output-csv", "hash.csv"]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "the property has no Seed data group (only a Mortgage group may go without one; found Property Management)"
+        ),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn refuses_a_seedless_folder_that_holds_more_than_one_data_group() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    std::fs::copy(scratch.path("loan/mortgage.json"), scratch.path("loan/second.json")).unwrap();
+    let ran = scratch.run(&["hash", "loan", "--output-zip", "hashed.zip", "--output-csv", "hash.csv"]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("a Mortgage group without a Seed is keyed by its own root CID, so it must be the only data group in its folder; found 2: mortgage.json, second.json"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn exports_tables_from_a_car_with_a_seedless_group() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let ran = scratch.run(&[
+        "--json",
+        "hash",
+        "loan",
+        "--output-zip",
+        "hashed.zip",
+        "--output-csv",
+        "hash.csv",
+        "--output-car",
+        "county.car",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let exported = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables"]);
+    assert_eq!(exported.code, 0, "{}\n{}", exported.stdout, exported.stderr);
+    let tables = exported.json()["tables"].clone();
+    assert_eq!(
+        (&tables["properties"]["rows"], &tables["loan"]["rows"], &tables["loan_has_address"]["rows"]),
+        (&json!(0), &json!(1), &json!(1)),
+        "{tables}"
+    );
+    // the loan belongs to no property: its property_cid is null, its data_group_cid the group
+    let file = std::fs::File::open(scratch.path("tables/loan/part-00000.parquet")).unwrap();
+    let reader = parquet::file::reader::SerializedFileReader::new(file).unwrap();
+    let row = parquet::file::reader::FileReader::get_row_iter(&reader, None).unwrap().next().unwrap().unwrap().to_json_value();
+    let group = ran.json()["group_cid"].clone();
+    assert_eq!(
+        (&row["property_cid"], &row["data_group_cid"], &row["loan_identifier"]),
+        (&Value::Null, &json!(MORTGAGE), &json!("12031:2020000001")),
+        "{row} {group}"
+    );
+}
+
+#[test]
+fn flags_a_car_that_lists_any_other_data_group_by_group_cid() {
+    let scratch = scratch();
+    scratch.copy("lexicon", "schemas");
+    scratch.copy("validate/clean", "house");
+    let ran = scratch.run(&[
+        "hash",
+        "house",
+        "--linked",
+        "--output-zip",
+        "hashed.zip",
+        "--output-csv",
+        "hash.csv",
+        "--output-car",
+        "house.car",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    // the same blocks, the Property Management group listed alone by group_cid
+    let (_, blocks) = read_car(&scratch.path("house.car"));
+    let rows = scratch.rows("hash.csv");
+    let row = rows.iter().find(|row| row[3] == "property_management.json").unwrap();
+    let (schema, root) = (row[1].clone(), row[2].clone());
+    let mut kept: Vec<support::Block> = blocks
+        .values()
+        .filter(|value| value.get("properties").is_none() && value.get("shards").is_none())
+        .map(support::node)
+        .collect();
+    let shard =
+        support::node(&json!({ "properties": [{ "data_groups": { schema: { "/": root } }, "group_cid": { "/": root } }] }));
+    let index =
+        support::node(&json!({ "label": "CountyIndex", "properties": 1, "shards": [support::link(&shard.cid)], "version": 1 }));
+    kept.push(shard);
+    kept.push(index.clone());
+    support::write_car(&scratch.path("county.car"), &index.cid, &kept);
+    let checked = scratch.run(&["validate", "county.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 1, "{}", checked.stdout);
+    assert!(
+        scratch.text("errors.csv").contains("a data group listed by group_cid, without a Seed, must be a Mortgage group"),
+        "{}",
+        scratch.text("errors.csv")
+    );
+}

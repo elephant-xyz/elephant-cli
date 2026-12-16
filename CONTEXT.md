@@ -8,6 +8,10 @@ This context describes the county data preparation and transformation language u
 The canonical request metadata for one parcel lookup, represented by `address.json` and `parcel.json`.
 _Avoid_: Legacy seed file, property seed when referring to the v2 structure
 
+**Seedless Mortgage Group**:
+A Mortgage data group with no Seed: its loans link to the address they secure (`loan_has_address`), not to a parcel. It is keyed by its own root CID, its group CID, where a property is keyed by its property CID. Only a Mortgage group may be Seedless.
+_Avoid_: Orphan loan, parcel-less property
+
 **Capture Manifest**:
 The `captures.json` file produced by Browser Flow v2 that names captured source pages and their relative HTML paths.
 _Avoid_: Input manifest, HTML list
