@@ -10,6 +10,7 @@ use crate::cids;
 use crate::county;
 use crate::hash;
 use crate::js::{self, Deadline, StrictSandbox};
+use crate::ledger;
 use crate::lexicon::Group;
 use crate::property::{self, Property, Work};
 use crate::report::{Report, Row};
@@ -19,7 +20,7 @@ use crate::validate::{self, Shared};
 use crate::{Done, Fail};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -73,8 +74,8 @@ pub struct Options<'a> {
     /// (identity when `<= 4 KiB`, deterministic gzip+base64 otherwise) and auto-link unlinked captures
     /// via `source_http_request_has_source_document`.
     pub embed_captures: bool,
-    /// `--record-work`: the handler's `map` calls are written as `work` records (`stage: mapped`), each linked
-    /// from its entity and to its capture's `source_document`. Needs `embed_captures`. Off: `map` only reads.
+    /// `--record-work`: what the handler's `map` calls read goes into the work ledger of its capture's
+    /// `source_document` (see `ledgers`). Needs `embed_captures`. Off: `map` only reads.
     pub record_work: bool,
 }
 
@@ -239,6 +240,106 @@ impl Outputs<'_> {
         }
         Ok(())
     }
+}
+
+/// The strip records Transform's handler wrapper writes: `strip_work_<stage>_<n>`, `{ stage, source_units }`.
+static STRIP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^strip_work_(extracted|retained)_[0-9]+$").expect("valid strip regex"));
+
+/// One work ledger per source document with work: what `map` read from it (`mapped`, `[capture, path, field, entity,
+/// class]`) and the strip records the handler wrote for it, linked by `work_has_source_document`. The strip records
+/// are the handler's intermediates: they always leave the outputs, `--record-work` or not. Each ledger links to its
+/// document by `work_has_source_document`, and every entity mapped to it by `<class>_has_work`. A ledger names an
+/// entity by the CID of its file as written, which hashing keeps: `validate` takes an `ipfs_url` only as `ipfs://` or
+/// a `./` file a package cannot hold.
+fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapped: &[[String; 5]]) -> Result<(), String> {
+    let read = |files: &BTreeMap<String, Vec<u8>>, name: &str| -> Option<Value> {
+        serde_json::from_slice(files.get(&format!("{name}.json"))?).ok()
+    };
+    let stem = |value: &Value| -> Option<String> {
+        Some(crate::canonical::link(value)?.strip_prefix("./")?.strip_suffix(".json")?.to_string())
+    };
+    let mut units: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut dropped: Vec<(String, String)> = Vec::new();
+    let kind = "work_has_source_document";
+    for file in outputs.relations.iter().filter(|(known, _)| known == kind).flat_map(|(_, files)| files) {
+        let relation = outputs.files.get(file).and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        let (Some(work), Some(document)) =
+            relation.map_or((None, None), |relation| (stem(&relation["from"]), stem(&relation["to"])))
+        else {
+            continue;
+        };
+        let Some(stage) = STRIP.captures(&work).and_then(|found| found.get(1)).map(|stage| stage.as_str().to_string()) else {
+            continue;
+        };
+        let record = read(&outputs.files, &work).unwrap_or_default();
+        let paths = record["source_units"]
+            .as_array()
+            .and_then(|list| list.iter().map(|unit| unit.as_str().map(str::to_string)).collect::<Option<Vec<_>>>());
+        let paths = paths
+            .filter(|_| record.as_object().is_some_and(|fields| fields.len() == 2) && record["stage"] == stage.as_str())
+            .ok_or(format!("{work} is not {{ stage: '{stage}', source_units: [<path>, ...] }}"))?;
+        let (extracted, retained) = units.entry(document).or_default();
+        match stage.as_str() {
+            "extracted" => extracted.extend(paths),
+            _ => retained.extend(paths),
+        }
+        dropped.push((file.clone(), work));
+    }
+    for (file, work) in &dropped {
+        for name in [file.clone(), format!("{work}.json")] {
+            if let Some(bytes) = outputs.files.remove(&name) {
+                outputs.bytes = outputs.bytes.saturating_sub(bytes.len());
+            }
+            outputs.written.remove(name.trim_end_matches(".json"));
+        }
+        outputs.entities.remove(work);
+        for (_, files) in outputs.relations.iter_mut() {
+            files.retain(|known| known != file);
+        }
+    }
+    outputs.relations.retain(|(_, files)| !files.is_empty());
+    if let Some(left) = outputs.entities.iter().find(|name| STRIP.is_match(name)) {
+        return Err(format!("{left} links to no source_document by work_has_source_document"));
+    }
+
+    let mut maps: BTreeMap<String, BTreeSet<ledger::Mapping>> = BTreeMap::new();
+    let mut owners: BTreeMap<String, BTreeMap<(String, String), String>> = BTreeMap::new();
+    let mut cids: HashMap<&str, String> = HashMap::new();
+    for [capture, path, field, entity, class] in mapped {
+        let document = documents.get(capture).ok_or(format!("map read {capture}, which has no source_document"))?;
+        let cid = match cids.get(entity.as_str()) {
+            Some(cid) => cid.clone(),
+            None => {
+                let value = read(&outputs.files, entity).filter(|_| outputs.entities.contains(entity));
+                let cid = cid_of_value(&value.ok_or(format!("Unknown relationship source: {entity}"))?);
+                cids.insert(entity, cid.clone());
+                cid
+            }
+        };
+        maps.entry(document.clone()).or_default().insert((class.clone(), cid.clone(), path.clone(), field.clone()));
+        owners.entry(document.clone()).or_default().entry((class.clone(), cid)).or_insert_with(|| entity.clone());
+    }
+
+    let all: BTreeSet<String> = units.keys().chain(maps.keys()).cloned().collect();
+    for (at, document) in all.iter().enumerate() {
+        let cid = cid_of_value(&read(&outputs.files, document).ok_or(format!("Unknown relationship target: {document}"))?);
+        let (extracted, retained) = units.remove(document).unwrap_or_default();
+        let maps = maps.remove(document).unwrap_or_default();
+        let value = ledger::encode(&maps, &extracted, &retained, &cid)?;
+        // As `validate` reads back the CAR: a ledger that does not give back what it was made of is not written.
+        let back = ledger::decode(&value)?;
+        if (back.maps, back.extracted, back.retained, back.document) != (maps, extracted, retained, cid.clone()) {
+            return Err(format!("The work ledger of {document} does not read back to what it was made of"));
+        }
+        let work = format!("work_ledger_{}", at + 1);
+        outputs.entity(work.clone(), value)?;
+        outputs.relationship(format!("{work}_has_source_document"), kind.to_string(), &work, document)?;
+        for (from, ((class, _), entity)) in owners.remove(document).unwrap_or_default().into_iter().enumerate() {
+            outputs.relationship(format!("{class}_has_{work}_{}", from + 1), format!("{class}_has_work"), &entity, &work)?;
+        }
+    }
+    Ok(())
 }
 
 fn cid_of_value(value: &Value) -> String {
@@ -773,8 +874,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         bytes: 0,
     };
     let documents = staged_captures.as_ref().map(|staged| staged.by_name.clone()).unwrap_or_default();
-    let mut works: HashMap<(String, String, String), String> = HashMap::new();
-    let mut mapped_at = 0usize;
+    let mut mapped: Vec<[String; 5]> = Vec::new();
     let flag_timeout_ms = options.timeout_ms;
     let mut effective_timeout_ms = flag_timeout_ms;
 
@@ -836,37 +936,19 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
                 let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
                 outputs.relationship(field("name"), field("type"), &field("from"), &field("to")).map(|()| Value::Null)
             }
-            // The work records `map` remembered, in one call per chunk rather than three per record: each is
-            // `[capture, from, field, entity, class]`, written exactly as the `writeJson` and `writeRelationship`
-            // calls it stands for.
+            // What `map` remembered, in one call per chunk: each is `[capture, path, field, entity, class]`, for
+            // the work ledgers written after the handler returns.
             "writeMapped" => {
                 let records = arguments[0].as_array().ok_or("writeMapped requires an array argument")?;
                 for record in records {
-                    let at = |index: usize| record[index].as_str().unwrap_or_default();
-                    let (capture, from, field, entity, class) = (at(0), &record[1], at(2), at(3), at(4));
-                    let unit = from.as_str().map_or_else(|| from.to_string(), str::to_string);
-                    let key = (capture.to_string(), unit, field.to_string());
-                    let work = match works.get(&key) {
-                        Some(work) => work.clone(),
-                        None => {
-                            let work = format!("work_mapped_{}", works.len() + 1);
-                            works.insert(key, work.clone());
-                            let mut payload = Map::new();
-                            payload.insert("stage".to_string(), json!("mapped"));
-                            if !from.is_null() {
-                                payload.insert("from".to_string(), from.clone());
-                            }
-                            payload.insert("to".to_string(), json!(field));
-                            outputs.entity(work.clone(), Value::Object(payload))?;
-                            let document = documents.get(capture).map(String::as_str).unwrap_or_default();
-                            let name = format!("{work}_has_source_document");
-                            outputs.relationship(name, "work_has_source_document".to_string(), &work, document)?;
-                            work
-                        }
+                    let fields =
+                        record.as_array().and_then(|fields| fields.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
+                    let Some([capture, path, field, entity, class]) =
+                        fields.as_deref().and_then(|fields| <[&str; 5]>::try_from(fields).ok())
+                    else {
+                        return Err(format!("writeMapped: {record} is not [capture, path, field, entity, class]"));
                     };
-                    mapped_at += 1;
-                    let name = format!("{class}_has_work_mapped_{mapped_at}");
-                    outputs.relationship(name, format!("{class}_has_work"), entity, &work)?;
+                    mapped.push([capture, path, field, entity, class].map(str::to_string));
                 }
                 Ok(Value::Null)
             }
@@ -963,6 +1045,9 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         ));
     }
 
+    if let Err(reason) = ledgers(&mut outputs, &documents, &mapped) {
+        return Ok(fail_done(ErrorKind::Script, reason, Vec::new(), None, Some(&work_dir)));
+    }
     let Outputs { mut files, mut written, mut entities, mut relations, .. } = outputs;
 
     // 7. Auto-link embedded captures, enforce non-empty data group, and build data-group root.
