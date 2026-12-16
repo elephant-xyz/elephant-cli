@@ -196,12 +196,7 @@ fn intern(root: Packed) -> Result<(Value, Vec<Value>), String> {
 }
 
 /// The ledger of one source document (`document`, its CID): its mappings and its extracted and retained units.
-pub fn encode(
-    maps: &BTreeSet<Mapping>,
-    extracted: &BTreeSet<String>,
-    retained: &BTreeSet<String>,
-    document: &str,
-) -> Result<Value, String> {
+pub fn encode(Decoded { maps, extracted, retained }: &Decoded, document: &str) -> Result<Value, String> {
     if let Some(path) = retained.difference(extracted).next() {
         return Err(format!("the retained source unit {path} was not extracted"));
     }
@@ -345,7 +340,8 @@ mod tests {
             let [extracted, retained] =
                 ["extracted", "retained"].map(|key| serde_json::from_value::<BTreeSet<String>>(case[key].clone()).unwrap());
             let document = case["doc"].as_str().unwrap();
-            let encoded = encode(&maps, &extracted, &retained, document);
+            let held = Decoded { maps, extracted, retained };
+            let encoded = encode(&held, document);
             if case.get("error").is_some() {
                 assert!(encoded.is_err(), "{name}: columns.py refuses it");
                 continue;
@@ -354,7 +350,7 @@ mod tests {
             // Equal values are equal bytes: the bundle writes both through the same canonical JSON.
             assert_eq!(encoded, case["ledger"], "{name}");
             let back = decode(&case["ledger"]).unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(back, Decoded { maps, extracted, retained }, "{name}");
+            assert_eq!(back, held, "{name}");
         }
     }
 }

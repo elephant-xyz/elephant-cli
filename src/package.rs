@@ -324,7 +324,7 @@ fn ledgers(outputs: &mut Outputs<'_>, documents: &BTreeMap<String, String>, mapp
     for (at, (document, (held, owners))) in works.iter().enumerate() {
         let cid = cid_of_value(&read(&outputs.files, document).ok_or(format!("Unknown relationship target: {document}"))?);
         let named = |error: String| format!("The work ledger of {document}: {error}");
-        let value = ledger::encode(&held.maps, &held.extracted, &held.retained, &cid).map_err(named)?;
+        let value = ledger::encode(held, &cid).map_err(named)?;
         // As `validate` reads back the CAR: a ledger that does not give back what it was made of is not written.
         if ledger::decode(&value).map_err(named)? != *held {
             return Err(format!("The work ledger of {document} does not read back to what it was made of"));
