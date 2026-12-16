@@ -720,15 +720,6 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
         && !options.property_seed
         && !input_files.contains_key("address.json")
         && !input_files.contains_key("parcel.json");
-    if seedless && options.seed_evidence.is_some() {
-        return Ok(fail_done(
-            ErrorKind::InvalidInput,
-            "--seed-evidence needs a Seed; a Mortgage input with no address.json or parcel.json has none".to_string(),
-            Vec::new(),
-            None,
-            None,
-        ));
-    }
     // The Seed is the address and the parcel. With --property-seed, an input with no address.json gets the Seed
     // the lexicon allows without an address (property_has_parcel): its property.json and the parcel.
     let seed_property = if options.property_seed && !input_files.contains_key("address.json") {
@@ -747,12 +738,10 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
         },
     };
-    let parcel = match seedless {
-        true => Value::Null,
-        false => match parse_required_object(&input_files, "parcel.json") {
-            Ok(value) => value,
-            Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
-        },
+    let parcel = match parse_required_object(&input_files, "parcel.json") {
+        Ok(value) => value,
+        Err(_) if seedless => Value::Null,
+        Err(reason) => return Ok(fail_done(ErrorKind::InvalidInput, reason, Vec::new(), None, None)),
     };
     let source_http_request = if input_files.contains_key("source_http_request.json") {
         match parse_required_object(&input_files, "source_http_request.json") {
@@ -791,11 +780,9 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     }
     let group_schema = schemas.get(&group_cid).map_err(|error| format!("Schema error: {error}"))?;
 
-    // A Seedless input stages no Seed, so it does not need the Seed schema.
-    let sourced_seed = match seedless {
-        true => false,
-        false => capture::requires_source(&schemas.get(&seed_cid).map_err(|error| format!("Schema error: {error}"))?),
-    };
+    // A Seedless input stages no Seed, so it needs neither the Seed schema nor --seed-evidence.
+    let sourced_seed =
+        !seedless && capture::requires_source(&schemas.get(&seed_cid).map_err(|error| format!("Schema error: {error}"))?);
     if !sourced_seed && options.seed_evidence.is_some() {
         return Ok(fail_done(
             ErrorKind::InvalidInput,
@@ -1247,7 +1234,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
     let (blocks, root_cid) = archive.close()?;
 
     hash::zip(&staged_zip, &opened, &hashed).map_err(|error| format!("Failed writing hashed.zip: {error}"))?;
-    // A Seedless group has no property: its CSV row and findings leave the property empty, as `hash` writes them.
+    // A Seedless group has no property: its CSV row leaves the property empty, as `hash` writes it.
     let owner = if hashed.seeded { hashed.cid.as_str() } else { "" };
     {
         let mut csv = BufWriter::new(File::create(&staged_csv)?);
@@ -1271,7 +1258,7 @@ fn run_inner(options: &Options<'_>, schemas: &mut Schemas, active_work: &mut Opt
             ErrorKind::Validation,
             format!("Generated CAR failed self-validation with {car_errors} error(s)"),
             car_report.into_rows(),
-            Some((owner, &opened.name)),
+            Some((&hashed.cid, &opened.name)),
             Some(&work_dir),
         ));
     }
