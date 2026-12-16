@@ -106,21 +106,26 @@ func order(_ boxes: [Box]) -> String {
 
 // Vision on a whole page can merge or leave out a block of dense text that it reads exactly in
 // a smaller crop: on the standard 3010 mortgage it often loses paragraph (E), with the loan
-// amount and the maturity date. So a page is read in two halves, top and bottom, that overlap
-// by 4% of the page, more than a line. Each line is kept from the half that holds its centre: a
-// line cut by one half's edge is read whole by the other, and no line is read twice.
+// amount and the maturity date. So a page is read in two halves, top and bottom, each reaching 4%
+// of the page past the middle. The top half keeps the lines whose centre is above the middle.
+// Vision measures a line a little differently in each half, so the bottom half keeps the lines
+// whose centre is below 2% above the middle, unless a line the top half kept holds that centre: a
+// line at the middle is neither lost nor read twice. An image under 1000 pixels tall is read
+// whole, since 2% of it can be less than half a line.
 let overlap = 0.04
 
 func vision(_ image: CGImage) -> [Box] {
   let height = Double(image.height)
+  let halves = image.height < 1000 ? 1 : 2
   var boxes: [Box] = []
-  for half in 0..<2 {
-    let low = Double(half) / 2
-    let high = Double(half + 1) / 2
+  var kept: [CGRect] = []
+  for half in 0..<halves {
+    let low = Double(half) / Double(halves)
+    let high = Double(half + 1) / Double(halves)
     let top = max(Int(((low - overlap) * height).rounded()), 0)
     let bottom = min(Int(((high + overlap) * height).rounded()), image.height)
     guard let crop = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: bottom - top))
-    else { continue }
+    else { return [] }
     let scale = Double(bottom - top) / height
     let offset = Double(top) / height
     let request = VNRecognizeTextRequest()
@@ -128,14 +133,17 @@ func vision(_ image: CGImage) -> [Box] {
     request.recognitionLanguages = ["en-US"]
     do {
       try VNImageRequestHandler(cgImage: crop, options: [:]).perform([request])
-    } catch { continue }
+    } catch { return [] }
     for observation in request.results ?? [] {
       guard let text = observation.topCandidates(1).first?.string else { continue }
       let b = observation.boundingBox  // bottom-left origin, in the half
-      let lineTop = offset + (1 - b.maxY) * scale
-      let lineHeight = b.height * scale
-      let centre = lineTop + lineHeight / 2
-      if centre >= low && (centre < high || half == 1) { boxes.append((text, Double(b.minX), lineTop, lineHeight)) }
+      let line = CGRect(x: b.minX, y: offset + (1 - b.maxY) * scale, width: b.width, height: b.height * scale)
+      if line.midY >= high { continue }
+      if line.midY < low - overlap / 2 || kept.contains(where: { $0.contains(CGPoint(x: line.midX, y: line.midY)) }) {
+        continue
+      }
+      if half == 0 { kept.append(line) }
+      boxes.append((text, line.minX, line.minY, line.height))
     }
   }
   return boxes

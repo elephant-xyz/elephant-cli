@@ -43,12 +43,15 @@ fn input(scratch: &Scratch) {
         std::fs::copy(example().join("input").join(name), into.join(name)).unwrap();
     }
     std::fs::write(into.join("captures/notes.html"), "<html><body>not a scan</body></html>").unwrap();
-    std::fs::copy(support::fixtures().join("ocr/blank-last.tiff"), into.join("captures/blank-last.tiff")).unwrap();
+    for name in ["blank-last", "one-line"] {
+        std::fs::copy(support::fixtures().join(format!("ocr/{name}.tiff")), into.join(format!("captures/{name}.tiff"))).unwrap();
+    }
     let captures = json!({ "version": 2, "sourceUrl": "https://or.duvalclerk.com/", "captures": [
         { "name": "document", "path": "captures/document.pdf", "type": "pdf" },
         { "name": "page-two", "path": "captures/page-two.png", "type": "png" },
         { "name": "notes", "path": "captures/notes.html", "type": "html" },
         { "name": "blank-last", "path": "captures/blank-last.tiff", "type": "tiff" },
+        { "name": "one-line", "path": "captures/one-line.tiff", "type": "tiff" },
     ]});
     std::fs::write(into.join("captures.json"), captures.to_string()).unwrap();
     zip_dir(&into, &scratch.path("input.zip"));
@@ -234,6 +237,24 @@ fn keeps_a_blank_page_of_a_tiff_as_an_empty_string() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(written(&scratch, "pages"), json!({ "pages": ["FIRST PAGE", ""] }));
     assert!(ran.stderr.contains("ocr: 2 pages in "), "{}", ran.stderr);
+}
+
+#[test]
+fn reads_a_line_once_on_a_short_image_and_across_the_middle_of_a_page() {
+    // Vision reads a page in two halves; a 700x60 image is too short for halves, and a line
+    // centred near the middle of a 2550x3300 page is in both halves
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let scratch = Scratch::new();
+    let ran = transform(
+        &scratch,
+        "export async function handler({ readCaptureBytes, ocr, writeJson }) {\n\
+           await writeJson('pages', { pages: ocr(readCaptureBytes('one-line')) });\n\
+         }\n",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(written(&scratch, "pages"), json!({ "pages": vec!["Parcel Number 012345-0000"; 4] }));
 }
 
 /// A directory of stand-ins for the OCR programs, first on PATH, and a TMPDIR of its own to look in.
