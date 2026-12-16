@@ -595,8 +595,17 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     }
     let captures = std::fs::read(input.join("captures.json")).map_err(|_| "captures.json is required for transform v2")?;
     let captures: Value = serde_json::from_slice(&captures).map_err(|_| "captures.json is invalid JSON")?;
-    let address = load(&input.join("address.json"))?;
-    let parcel = load(&input.join("parcel.json"))?;
+    // A Mortgage group may go without a Seed (a loan secured by an address no parcel is known for): its input may
+    // hold no seed files, and the handler gets `input.address` and `input.parcel` as null. Every other group needs them.
+    let seed = |name: &str| -> Result<Value, Fail> {
+        let path = input.join(name);
+        if label == "Mortgage" && !path.exists() {
+            return Ok(Value::Null);
+        }
+        load(&path)
+    };
+    let address = seed("address.json")?;
+    let parcel = seed("parcel.json")?;
     let source_path = input.join("source_http_request.json");
     let source_http_request = if source_path.is_file() { Some(load(&source_path)?) } else { None };
     std::fs::create_dir_all(&data)?;

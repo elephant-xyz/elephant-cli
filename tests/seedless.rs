@@ -198,3 +198,88 @@ fn flags_a_car_that_lists_any_other_data_group_by_group_cid() {
         scratch.text("errors.csv")
     );
 }
+
+/// A Mortgage handler that writes one loan and the address it secures, linking the parcel only
+/// when the input has one.
+const MORTGAGE_HANDLER: &str = r#"
+export async function handler({ input, readCapture, writeJson, writeRelationship }) {
+  const loan = JSON.parse(await readCapture('loan'));
+  await writeJson('loan_1', loan);
+  await writeJson('address_1', { unnormalized_address: loan.property_address_as_written });
+  await writeRelationship({ type: 'loan_has_address', name: 'loan_has_address_1', from: 'loan_1', to: 'address_1' });
+  if (input.parcel) await writeRelationship({ type: 'parcel_has_loan', name: 'parcel_has_loan_1', from: 'parcel', to: 'loan_1' });
+}
+"#;
+
+/// A prepared input with only captures: the loan as JSON, no address.json or parcel.json.
+fn seedless_input(scratch: &Scratch, handler: &str) {
+    let loan = scratch.text("loan/loan.json");
+    let captures = r#"{"version":2,"sourceUrl":"https://or.duvalclerk.com/Details/GetDocumentByInstrumentNumber/OR/2020000001","captures":[{"name":"loan","path":"captures/loan.json"}]}"#;
+    support::zip_of(&[("captures.json", captures), ("captures/loan.json", &loan)], &scratch.path("prepared.zip"));
+    support::zip_of(&[("handler.js", handler)], &scratch.path("handler.zip"));
+}
+
+#[test]
+fn transforms_a_mortgage_input_with_no_seed_files_into_a_seedless_group_hash_and_validate_accept() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    seedless_input(&scratch, MORTGAGE_HANDLER);
+    let args = [
+        "transform",
+        "--input-zip",
+        "prepared.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--data-group",
+        "Mortgage",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ];
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    // the handler saw no parcel: no Seed record and no parcel_has_loan
+    let names: Vec<String> = support::entries(&scratch.path("out.zip")).into_keys().collect();
+    let seeded = ["/parcel.json", "/address.json", "/parcel_has_loan_1.json"];
+    assert!(!names.iter().any(|name| seeded.iter().any(|end| name.ends_with(end))), "{names:?}");
+    assert!(names.iter().any(|name| name.ends_with("/loan_has_address_1.json")), "{names:?}");
+    std::fs::create_dir(scratch.path("group")).unwrap();
+    let unzipped =
+        std::process::Command::new("unzip").args(["-q", "../out.zip"]).current_dir(scratch.path("group")).status().unwrap();
+    assert!(unzipped.success());
+    let hashed = scratch.run(&[
+        "--json",
+        "hash",
+        "group/data",
+        "--output-zip",
+        "hashed.zip",
+        "--output-csv",
+        "hash.csv",
+        "--output-car",
+        "county.car",
+    ]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    assert!(hashed.json()["group_cid"].is_string(), "{}", hashed.stdout);
+    let checked = scratch.run(&["validate", "county.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, scratch.text("errors.csv"));
+}
+
+#[test]
+fn keeps_requiring_the_seed_files_for_any_other_data_group() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    seedless_input(&scratch, "export async function handler() {}");
+    let ran = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "prepared.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--data-group",
+        "County",
+        "--output-zip",
+        "out.zip",
+    ]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("address.json"), "{}", ran.stderr);
+}

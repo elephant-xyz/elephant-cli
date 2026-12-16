@@ -304,6 +304,7 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 
 - `--input-zip`: the prepared ZIP, or for seed mode a ZIP holding `seed.csv`.
 - For scripts mode, `--scripts-zip`; for handler mode, `--transform-zip`.
+- The prepared ZIP holds `address.json` and `parcel.json`, except for a handler with `--data-group Mortgage`: a loan with no known parcel comes with neither, and the handler gets `input.address` and `input.parcel` as `null`. It writes the address the loan secures itself, making a [Seedless Mortgage group](#seedless-mortgage-groups).
 
 **Modes.** The options given choose the mode:
 
@@ -637,6 +638,7 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 
 Most archived mortgages print the address of the property they secure but no parcel number. Their Mortgage group links each loan to that address with `loan_has_address`, and has no Seed. Only a Mortgage group may go without a Seed. Since the Mortgage group schema of lexicon PR 236, it requires no parcel or property.
 
+- [`transform`](#transform) runs a Mortgage handler on an input with no `address.json` or `parcel.json`.
 - [`validate`](#validate) checks it like any other data group.
 - [`hash`](#hash) keys it by its own root CID, its group CID, when it is the only data group in its folder. It refuses a folder that holds a Mortgage group with no Seed next to other data groups. CIDs of seeded properties are unchanged.
 - In the county CAR, its shard entry is `{"data_groups": {"<Mortgage schema CID>": <group root>}, "group_cid": <group root>}`; a property's stays `{"data_groups": {...}, "property_cid": <Seed root>}`. One CAR can hold both.
