@@ -694,6 +694,25 @@ elephant-cli hash ./mortgages --output-zip ./hashed --output-csv hash.csv --outp
 elephant-cli validate county.car --output-csv errors.csv
 ```
 
+##### From PDF to validated CAR on a Mac
+
+One archived mortgage PDF with no parcel, in a folder:
+
+```text
+loan/
+  captures.json           {"sourceUrl": "...", "captures": [{"name": "document", "path": "captures/document.pdf"}, {"name": "receipt", "path": "captures/receipt.json"}]}
+  captures/receipt.json   {"fips", "loans": [{"instrumentNumber", "requestIdentifier", "recordDate", "state", "county", "sourceUrl", "document": "document"}]}
+  captures/document.pdf   the archived document
+```
+
+No `parcel.json` and no `address.json`: that is what makes it a Seedless Mortgage group. The handler is county-scripts' `dist/mortgage/handler.js` (`npm run build` there; see its README, "Mortgage package"). It OCRs the PDF with Apple Vision and LiveText, which can take minutes, so give it `--timeout-ms 300000`:
+
+```bash
+elephant-cli package --input-dir loan --handler dist/mortgage/handler.js --data-group Mortgage --embed-captures --timeout-ms 300000 --output-dir out
+```
+
+`out/` holds `property.car`, `hashed.zip` and `hash-results.csv`, and the report names the `Group CID`. `package` validates every record against the lexicon and verifies the CAR it wrote before it writes anything, so a CAR in `out/` is already validated; `elephant-cli validate out/property.car` checks it again on its own.
+
 ### export-tables
 
 **Purpose:** turn a validated county CAR into Parquet tables, and write its Atlas page entry.
