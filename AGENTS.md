@@ -35,7 +35,7 @@
 ## CLI rules
 
 - stdout is the result: a text report, or exactly one JSON document with `--json`. Everything else goes to stderr.
-- Every `--json` document names its `command` and `input` and uses snake_case keys, except `package` which uses the frozen `schema_version: 1` envelope (`ok`, `property_cid`/`root_cid`/`counts`/`groups`/`files` on exit 0; `ok: false`, `error_kind`, `message`, `findings`/`total_findings` on exit 1). The `--output-json` files of `export-tables` and `upload` keep the camelCase record 1.x wrote, because publication notes hold them.
+- Every `--json` document names its `command` and `input` and uses snake_case keys, except `package` which uses the frozen `schema_version: 1` envelope (`ok`, `property_cid` (`group_cid` for a Seedless Mortgage group)/`root_cid`/`counts`/`groups`/`files` on exit 0; `ok: false`, `error_kind`, `message`, `findings`/`total_findings` on exit 1). The `--output-json` files of `export-tables` and `upload` keep the camelCase record 1.x wrote, because publication notes hold them.
 - A reader that closes stdout early (`| head`) does not change the exit code or print an error.
 - Exit `0` success, `1` the input failed its checks, `2` the command could not run.
 - No prompts, no colour, no emoji, no progress bars, no network call that the command does not need.
