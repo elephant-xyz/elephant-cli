@@ -283,3 +283,108 @@ fn keeps_requiring_the_seed_files_for_any_other_data_group() {
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(ran.stderr.contains("address.json"), "{}", ran.stderr);
 }
+
+/// `package` on the Seedless input of `seedless_input`, building `group` with `handler.js` into `out`.
+fn package(scratch: &Scratch, group: &str, out: &str, extra: &[&str]) -> support::Ran {
+    std::fs::write(scratch.path("handler.js"), MORTGAGE_HANDLER).unwrap();
+    let mut args =
+        vec!["package", "--input-zip", "prepared.zip", "--handler", "handler.js", "--data-group", group, "--output-dir", out];
+    args.extend(extra);
+    scratch.run(&args)
+}
+
+#[test]
+fn packages_a_mortgage_input_with_no_seed_files_as_a_seedless_group_keyed_by_group_cid() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    seedless_input(&scratch, MORTGAGE_HANDLER);
+    let ran = package(&scratch, "Mortgage", "out", &["--json"]);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let doc = ran.json();
+    let group = doc["group_cid"].as_str().expect("group_cid").to_string();
+    assert!(doc.get("property_cid").is_none(), "{doc}");
+    assert_eq!(doc["groups"], json!([{ "data_group_cid": MORTGAGE, "data_cid": group, "file": format!("{MORTGAGE}.json") }]));
+    // no Seed: the CAR lists the group by its own root, the CSV leaves the property empty, the ZIP is filed under the group
+    assert_eq!(
+        entries("out/property.car", &scratch),
+        vec![json!({ "data_groups": { MORTGAGE: { "/": group } }, "group_cid": { "/": group } })]
+    );
+    assert_eq!(
+        scratch.rows("out/hash-results.csv"),
+        vec![vec![String::new(), MORTGAGE.to_string(), group.clone(), format!("{MORTGAGE}.json"), String::new()]]
+    );
+    let zipped = support::entries(&scratch.path("out/hashed.zip"));
+    assert!(zipped.keys().all(|name| name.starts_with(&format!("{group}/"))), "{:?}", zipped.keys());
+    let checked = scratch.run(&["validate", "out/property.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, scratch.text("errors.csv"));
+    // the text report names it as a group
+    let text = package(&scratch, "Mortgage", "text", &[]);
+    assert_eq!(text.code, 0, "{}", text.stderr);
+    assert!(text.stdout.contains(&format!("Group CID:     {group}")), "{}", text.stdout);
+
+    // the same group `transform --embed-captures` and `hash` give
+    let transformed = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "prepared.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--data-group",
+        "Mortgage",
+        "--embed-captures",
+        "--output-zip",
+        "transformed.zip",
+    ]);
+    assert_eq!(transformed.code, 0, "{}", transformed.stderr);
+    let hashed = scratch.run(&["--json", "hash", "transformed.zip", "--output-zip", "hashed.zip", "--output-csv", "hash.csv"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    assert_eq!(hashed.json()["group_cid"], json!(group));
+}
+
+#[test]
+fn keeps_requiring_the_seed_files_when_packaging_any_other_data_group() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    seedless_input(&scratch, MORTGAGE_HANDLER);
+    let ran = package(&scratch, "County", "out", &["--json"]);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
+    assert!(ran.json()["message"].as_str().unwrap().contains("Missing required input file: address.json"), "{}", ran.stdout);
+    assert!(!scratch.path("out/property.car").exists());
+
+    // a Mortgage input with only one of the two Seed files is an unfinished Seed, not a Seedless group
+    let parcel = r#"{"parcel_identifier":"1","request_identifier":"1"}"#;
+    let loan = scratch.text("loan/loan.json");
+    let captures = r#"{"version":2,"captures":[{"name":"loan","path":"captures/loan.json"}]}"#;
+    support::zip_of(
+        &[("captures.json", captures), ("captures/loan.json", &loan), ("parcel.json", parcel)],
+        &scratch.path("prepared.zip"),
+    );
+    let ran = package(&scratch, "Mortgage", "half", &["--json"]);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.json()["message"].as_str().unwrap().contains("Missing required input file: address.json"), "{}", ran.stdout);
+}
+
+#[test]
+fn keeps_requiring_the_seed_files_for_a_mortgage_input_with_property_seed_or_seed_evidence() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    seedless_input(&scratch, MORTGAGE_HANDLER);
+    let ran = package(&scratch, "Mortgage", "out", &["--json", "--property-seed"]);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
+    assert!(ran.json()["message"].as_str().unwrap().contains("Missing required input file: property.json"), "{}", ran.stdout);
+    assert!(!scratch.path("out/property.car").exists());
+
+    let ran = package(&scratch, "Mortgage", "evidence", &["--json", "--seed-evidence", "seed.json"]);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(
+        ran.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("--seed-evidence needs a Seed; a Mortgage input with no address.json or parcel.json has none"),
+        "{}",
+        ran.stdout
+    );
+    assert!(!scratch.path("seed.json").exists());
+}
