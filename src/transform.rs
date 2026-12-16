@@ -463,9 +463,8 @@ fn finish(work: &Path, embed_captures: bool, schemas: &mut Schemas) -> Result<()
 /// `map(capture, selector, { entity, field, class })` reads one value of a capture and, when the run records
 /// work (`package --record-work`), remembers which source units it came from: their paths come from
 /// `units.within` (HTML, a CSS selector) or `units.withinJson` (JSON, an array of keys), the functions
-/// `elephant-cli units` lists a page with. After the handler returns, each remembered unit is written as a
-/// `work` record (`stage: mapped`, `from` the path, `to` the field) linked from the entity by
-/// `<class>_has_work` and to the capture's `source_document` by `work_has_source_document`.
+/// `elephant-cli units` lists a page with. After the handler returns, the CLI records each remembered unit in the
+/// work ledger of the capture's `source_document`, linked from the entity by `<class>_has_work`.
 pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
   if (typeof exported.handler !== 'function') throw new Error('Transform v2 package must export a handler function');
@@ -575,9 +574,7 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
   };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
   await exported.handler({ input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger });
-  // one work record per unit and field, linked from every entity the field was mapped on: the CLI writes
-  // `work_mapped_<n>` (stage mapped, from the unit, to the field), its `work_has_source_document` to the
-  // capture's source_document and `<class>_has_work_mapped_<at>` from the entity, a chunk of records per call
+  // what was mapped, a chunk per call: the CLI folds it into the work ledger of each capture's source_document
   for (let at = 0; at < mapped.length; at += 1000) {
     call('writeMapped', mapped.slice(at, at + 1000).map((one) => [one.capture, one.from, one.field, one.entity, `${one.kind}`]));
   }

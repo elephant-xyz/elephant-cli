@@ -18,6 +18,7 @@ mod county;
 mod flow;
 mod hash;
 mod js;
+mod ledger;
 mod lexicon;
 mod ocr;
 mod package;
@@ -207,9 +208,9 @@ struct Package {
     /// and auto-link source_http_request_has_source_document. Automatic when the schema requires it
     #[arg(long)]
     embed_captures: bool,
-    /// Write what the handler read with `map` as work records (stage mapped: from the source-unit path,
-    /// to the field), linked from the entity (<class>_has_work) and to the capture's source_document
-    /// (work_has_source_document). Needs --embed-captures. Without it, `map` only returns the value
+    /// Record what the handler read with `map` (source-unit path to field) in the work ledger of the capture's
+    /// source_document: one `work` per document, linked from every entity mapped (<class>_has_work) and to the
+    /// document (work_has_source_document). Needs --embed-captures. Without it, `map` only returns the value
     #[arg(long)]
     record_work: bool,
 }

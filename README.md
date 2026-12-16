@@ -73,7 +73,7 @@ elephant-cli --version
 A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). `releases/latest` is the newest stable one; name a version or pre-release in the URL to pin it:
 
 ```bash
-version=v2.2.0
+version=v3.0.0
 curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz
 ```
 
@@ -95,7 +95,7 @@ There is no library to import: a function in any language ships the static binar
    - In a layer of your own, as `bin/elephant-cli`; Lambda puts `/opt/bin` on the `PATH`:
 
      ```bash
-     version=v2.2.0                      # or build-<commit>
+     version=v3.0.0                      # or build-<commit>
      target=aarch64-unknown-linux-musl   # for x86_64: x86_64-unknown-linux-musl
      mkdir bin
      curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz -C bin
@@ -447,7 +447,7 @@ It prints each page the handler logged, then `ocr: 2 pages in <seconds>s`, and w
 | `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
 | `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise; a PDF is always `gzip` + base64 of its raw bytes, in parts past 512 KiB, see [Embedding PDF captures](#embedding-pdf-captures)) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for each capture without a direct request link. A work link alone still needs a request link. | Automatic when required by the Seed or target schema |
 | `--seed-evidence FILE` | Reuse the first validated Seed request and document for this property. If the file is absent, create it after CAR validation. Requires a Seed schema with mandatory sources. | Off |
-| `--record-work` | Write what the handler read with `map` as `work` records (`stage: mapped`), each linked from its entity and to its capture's `source_document`. Needs `--embed-captures`. Without it `map` only returns the value. See [Recording what a handler mapped](#recording-what-a-handler-mapped). | Off |
+| `--record-work` | Record what the handler read with `map` in the work ledger of its capture's `source_document`, linked from every entity mapped. Needs `--embed-captures`. Without it `map` only returns the value. See [Recording what a handler mapped](#recording-what-a-handler-mapped). | Off |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
 
 **Example**
@@ -483,17 +483,59 @@ export async function handler({ input, map, writeJson, writeRelationship }) {
 
 `map` returns the value. With `--record-work` it also notes the [source units](docs/source-units.md) the selection
 covers, with the same function `units` lists them with (`units.within` for HTML, `units.withinJson` for JSON), so a
-mapped path is written exactly as the strip writes it. After the handler returns, the CLI writes one `work` record
-`{ stage: 'mapped', from: <unit path>, to: <field> }` per unit and field, `<class>_has_work` from each entity it was
-mapped on, and `work_has_source_document` to the capture's `source_document`.
+mapped path is written exactly as the strip writes it. After the handler returns, the CLI writes what was mapped into
+the [work ledger](#work-ledgers) of the capture's `source_document`, and `<class>_has_work` from each entity mapped
+to it.
 
 - A selection that covers several units (a table row, a JSON object) maps each of them.
 - `null`, `""`, a missing key or an empty selection holds no unit and records nothing.
 - Every other entity and relationship is what the run writes without the option: the requests still link every
   capture (`source_http_request_has_source_document`).
 - `map` on an entity the handler never wrote fails the parcel (`Unknown relationship source`).
-- The names `work_mapped_<n>`, `<class>_has_work_mapped_<n>` and `work_mapped_<n>_has_source_document` are the CLI's.
 - A handler that reads captures itself keeps working; what it reads that way is not recorded.
+
+#### Work ledgers
+
+A work ledger is the `work` of one `source_document`: which of its source units were extracted, which the strip
+kept, and which fed which field of which entity. About 15 KB for a parcel (p50 9.2 KB in Cobb, 14.9 KB in Bexar).
+`package` writes one for each `source_document` with work, from two inputs:
+
+- with `--record-work`, what the handler read with `map` from the document;
+- the strip records Transform's handler wrapper writes after a county handler: `strip_work_extracted_<n>` and
+  `strip_work_retained_<n>`, each `{ stage, source_units }` and linked to the document by `work_has_source_document`.
+  They are the handler's intermediates: `package` always folds them into the ledger, with or without
+  `--record-work` (without it, `labels` is empty), and never writes them. One of another shape fails the parcel.
+
+The ledger links to the document by `work_has_source_document`, and every entity in its `labels` links to it by
+`<class>_has_work`.
+
+```json
+{
+  "version": 1,
+  "source_document": "<cid>",
+  "counts": { "extracted": 475, "retained": 232, "mapped": 173, "mapped_retained": 148 },
+  "labels": { "deed": { "entities": ["<cid>", "<cid>"], "fields": { "book": [88, 114], "deed_type": [null, 67] } } },
+  "paths": { "/html[1]/body[1]/main[1]/section[{2:5}]/div[1]": { "": 1, "/text()[1]": 0 } },
+  "shapes": []
+}
+```
+
+- A path ID is the position of a path among all extracted and mapped paths of the document, sorted by UTF-8 bytes.
+  `labels` has, per class, the entity CIDs sorted and one cell per entity and field: `null`, a path ID, or a sorted
+  list of path IDs.
+- `paths` is a prefix tree of those paths: keys concatenate to a path, `""` ends a path inside the tree, and a
+  terminal is `1` (extracted and retained), `0` (extracted and stripped) or `null` (mapped, never extracted).
+  In a key, `{{` is a literal `{` and `{2:5}` stands for 2, 3 and 4 (`{1,7}` for 1 and 7); `[n]` stands for
+  `shapes[n]`, a subtree the tree holds in more than one place.
+- `counts.mapped` counts distinct mapped paths, `mapped_retained` those of them the strip kept. A mapped path the
+  strip removed is kept as such.
+- The encoding is byte for byte that of the reference encoder in `tests/fixtures/ledger/columns.py`; `version`
+  changes with any rule that changes the bytes. The CLI reads each ledger back before writing it.
+- A ledger whose `paths` nest deeper than 124 levels (a page with text at every level of more than 124 nested
+  elements) fails the parcel: a packed data group that deep does not parse as JSON. So does a source unit of more than
+  1024 steps.
+- The names `work_ledger_<n>`, `work_ledger_<n>_has_source_document` and `<class>_has_work_ledger_<n>_<m>` are the
+  CLI's.
 
 #### Embedding PDF captures
 
