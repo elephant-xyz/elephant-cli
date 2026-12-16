@@ -370,11 +370,12 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 ```
 
 - `readCaptureBytes(name)` returns the capture's bytes exactly as they are on disk, as a `Buffer`. `readCapture(name)` returns text, which breaks a PDF.
-- `ocr(bytes)` returns the text of each page, in page order. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
+- `ocr(bytes)` returns the text of each page, in page order; a blank page is an empty string. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
+- Limits: a PDF may have at most 1000 pages. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
 - Both are handler arguments in `transform` and in [`package`](#package). County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
 - Each document logs its page count and the seconds it took to stderr: `ocr: 2 pages in 1.24s`.
 
-**The engine** is [Tesseract](https://github.com/tesseract-ocr/tesseract). PDF pages are rendered at 300 dpi by poppler's `pdftoppm` first. The CLI runs both as programs, so its static binaries stay free of C libraries. A machine needs them only if it calls `ocr`:
+**The engine** is [Tesseract](https://github.com/tesseract-ocr/tesseract). For a PDF, poppler's `pdfinfo` counts the pages and `pdftoppm` renders them first, a few at a time, each with its long side at 3300 pixels (300 dpi for a letter page). The CLI runs both as programs, so its static binaries stay free of C libraries. A machine needs them only if it calls `ocr`:
 
 ```bash
 # macOS (the mining node)
