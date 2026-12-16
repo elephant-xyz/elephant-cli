@@ -71,6 +71,7 @@
   class Buffer extends Uint8Array {
     static from(value, encoding) {
       if (typeof value === 'string') {
+        if (/^base64$/i.test(encoding || '')) return Buffer.from(host.base64Decode(value));
         utf8(encoding);
         return Buffer.from(host.utf8Encode(value));
       }
@@ -517,6 +518,19 @@
         packages.cheerio = module.exports;
       }
       return packages.cheerio;
+    }
+    if (plain === 'ocr') {
+      if (!packages.ocr) {
+        // one string per page, the first engine's text (Apple Vision on macOS, Tesseract elsewhere); with
+        // `{ engines: true }`, each page's text per engine: `{ vision, livetext }` or `{ tesseract }`
+        packages.ocr = (bytes, options) => {
+          if (!(bytes instanceof Uint8Array)) throw new TypeError('ocr needs the bytes of a PDF or an image, as readCaptureBytes returns them');
+          const pages = JSON.parse(host.ocr(bytes));
+          if (options && options.engines) return pages;
+          return pages.map((page) => page.vision ?? page.tesseract ?? '');
+        };
+      }
+      return packages.ocr;
     }
     if (plain === 'units') {
       if (!packages.units) packages.units = new Function(`return (${host.units()})`)()(builtin('cheerio'));

@@ -312,14 +312,14 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json` and the Seed data-group root. |
 | Scripts | `--scripts-zip` | `ownerMapping.js`, `structureMapping.js`, `layoutMapping.js`, `utilityMapping.js` and then `data_extractor.js` run with `input.html` (or `input.json`) and the seed files in their working directory, and write `data/*.json`. The CLI then stamps `source_http_request` and `request_identifier` on each entity, links entities to `property.json`, and writes the County and Seed data-group roots. |
-| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture; `transform` does not record work, see [`package --record-work`](#recording-what-a-handler-mapped). |
+| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture; `transform` does not record work, see [`package --record-work`](#recording-what-a-handler-mapped). |
 
 **Where the JavaScript runs.** County scripts and handlers run on an embedded JavaScript engine (QuickJS), not on Node. What they get:
 
 It offers the part of Node the published county scripts use, and no more. A script that reaches for anything else fails with the name of what is missing.
 
-- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
-- Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
+- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, `ocr` (see [Reading scanned documents](#reading-scanned-documents-ocr)), and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
+- Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex, and `Buffer.from(text, 'base64')`), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
 - Files: only the working directory, which holds the scripts, the seed files and `input.html` or `input.json`.
 - Network: `http.get` and `https.get` only, and nothing with `--offline`.
@@ -357,7 +357,50 @@ elephant-cli transform --input-zip prepared.zip --scripts-zip scripts.zip --outp
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
 ```
 
-When a script fails, the reason on stderr names the script, its exit code, and the last lines it printed.
+When a script fails, the reason on stderr names the script, its exit code, and the last lines it printed. What a handler logs goes to stderr.
+
+#### Reading scanned documents (OCR)
+
+A handler turns a scanned PDF or an image into text in one call:
+
+```js
+export async function handler({ readCaptureBytes, ocr, writeJson }) {
+  const pages = ocr(readCaptureBytes('document')); // ['text of page 1', 'text of page 2', ...]
+  const parcel = pages.join('\n').match(/Parcel Identification Number:\s*([0-9-]+)/)[1];
+  await writeJson('parcel', { parcel_identifier: parcel });
+}
+```
+
+- `readCaptureBytes(name)` returns the capture's bytes exactly as they are on disk, as a `Buffer`. `readCapture(name)` returns text, which breaks a PDF.
+- `ocr(bytes)` returns the text of each page, in page order; a blank page is an empty string. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
+- `ocr(bytes, { engines: true })` returns each page's text per engine instead: `{ vision, livetext }` on macOS, `{ tesseract }` elsewhere. This is the page shape the mortgage package's `record()` reads.
+- Limits: a document may have at most 1000 pages. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
+- Both are handler arguments in `transform` and in [`package`](#package). County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
+- Each document logs its page count, the seconds it took and the engines to stderr: `ocr: 10 pages in 15.80s (vision, livetext)`.
+
+**The engines.** One per platform:
+
+| Platform | Engine | Needs |
+| --- | --- | --- |
+| macOS (the mining node) | Apple Vision, and LiveText when it works. The reader is the mining node's (elephant-xyz/mining-node#7), and a page's text is in the reading order of the mortgage package's `orderPage`. | Nothing: the reader is built into the binary. |
+| Linux (CI, AWS Lambda) | [Tesseract](https://github.com/tesseract-ocr/tesseract), with poppler's `pdfinfo` and `pdftoppm` for PDFs. | `sudo apt-get install tesseract-ocr poppler-utils` |
+
+- LiveText is a private Apple API, so a macOS update can break it. When it fails on any page of a document, that document's pages carry Vision's text alone.
+- A page is rendered at 300 dpi, or smaller so that its long side is at most 3300 pixels, a few pages at a time.
+- `ELEPHANT_OCR_ENGINE=tesseract` reads with Tesseract on macOS too (after `brew install tesseract poppler`), to compare the two. `apple` asks for the Apple engine, which only macOS has.
+- Building elephant-cli on macOS compiles the reader with `swiftc`, which comes with the Xcode command-line tools that Rust on macOS already needs.
+
+**Example.** [`examples/ocr`](examples/ocr) holds a handler that reads a two-page scanned mortgage and takes its parcel number out with a regex. `input.zip` and `handler.zip` are its `input/` and `handler/` zipped. From the repository root:
+
+```bash
+elephant-cli transform --input-zip examples/ocr/input.zip --transform-zip examples/ocr/handler.zip --output-zip ocr.zip
+```
+
+It prints each page the handler logged, then `ocr: 2 pages in <seconds>s`, and writes `data/parcel.json` with `"parcel_identifier": "012345-0000"`. To read another document, put it at `examples/ocr/input/captures/document.pdf` and zip the input again:
+
+```bash
+(cd examples/ocr/input && zip -qrX ../input.zip address.json parcel.json captures.json captures/document.pdf)
+```
 
 ### package
 
@@ -372,7 +415,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 
 **Strict sandbox & guarantees**
 
-- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`).
+- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`). Handlers get `readCaptureBytes` and `ocr` as arguments, as in [`transform`](#reading-scanned-documents-ocr).
 - Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
 - Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
 - Bounded handler output: at most `--max-output-files` files (default 100,000) and 16 MiB in total.
@@ -822,6 +865,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `validate`, `hash`, `transform` | The lexicon manifest; a URL or a local file path. Default `https://lexicon.elephant.xyz/api/manifest`. |
+| `ELEPHANT_OCR_ENGINE` | `transform`, `package` | The engine `ocr()` reads with: `apple` (macOS only, the default there) or `tesseract` (the default elsewhere). See [Reading scanned documents](#reading-scanned-documents-ocr). |
 | `ELEPHANT_MAX_OUTPUT_FILES` | `package` | Most files a handler may write (`--max-output-files`). |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |

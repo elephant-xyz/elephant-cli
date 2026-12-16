@@ -63,6 +63,21 @@ jobs:
             | tar -xz -C "$RUNNER_TEMP/obscura"
           echo "OBSCURA_BIN=$RUNNER_TEMP/obscura/obscura" >> "$GITHUB_ENV"
 
+      # `ocr` runs Tesseract and poppler's pdftoppm; tests/ocr.rs fails instead of skipping with this set
+      - name: Install the OCR engine
+        # a runner's third-party apt source can fail `apt-get update` (403, unsigned); Ubuntu's own
+        # sources still update, and a failed install fails this step, not the tests after it
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install tesseract poppler
+          else
+            sudo apt-get update || echo "apt-get update reported errors; installing from the sources it fetched"
+            sudo apt-get install -y tesseract-ocr poppler-utils
+          fi
+          tesseract --version
+          pdftoppm -v
+          echo "ELEPHANT_OCR_REQUIRED=1" >> "$GITHUB_ENV"
+
       - name: Run the tests
         run: cargo test --locked
 

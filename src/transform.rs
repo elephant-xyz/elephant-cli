@@ -474,6 +474,9 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
   const input = call('input');
   const recording = call('recordWork') === true;
   const readCapture = async (name) => call('readCapture', name);
+  // the bytes of a capture as they are on disk, for a PDF or an image; `ocr(bytes)` reads its text, page by page
+  const readCaptureBytes = (name) => Buffer.from(call('readCaptureBytes', name), 'base64');
+  const ocr = builtin('ocr');
   const writeJson = async (name, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       throw new TypeError('writeJson value must be a JSON object');
@@ -571,7 +574,7 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
     return value;
   };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
-  await exported.handler({ input: { ...input, readCapture }, readCapture, writeJson, writeRelationship, map, logger });
+  await exported.handler({ input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger });
   // one work record per unit and field, linked from every entity the field was mapped on: the CLI writes
   // `work_mapped_<n>` (stage mapped, from the unit, to the field), its `work_has_source_document` to the
   // capture's source_document and `<class>_has_work_mapped_<at>` from the entity, a chunk of records per call
@@ -666,7 +669,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 }
                 Ok(payload)
             }
-            "readCapture" => {
+            "readCapture" | "readCaptureBytes" => {
                 let wanted = text(0);
                 let listed = captures["captures"].as_array().into_iter().flatten();
                 let found = listed.clone().find(|capture| capture["name"] == wanted.as_str());
@@ -674,6 +677,9 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
                 let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
                 let bytes = bytes.ok_or(format!("Invalid capture path: {path}"))?;
+                if name == "readCaptureBytes" {
+                    return Ok(json!(cid::multibase::Base::Base64Pad.encode(&bytes)));
+                }
                 Ok(json!(String::from_utf8_lossy(&bytes)))
             }
             "writeJson" => {
@@ -717,6 +723,10 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         network: !schemas.offline(),
     };
     let ran = js::run(Start::Call { file: &entry, entry: HANDLER }, &sandbox, Some(&mut bridge));
+    // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
+    if let Ok(done) = &ran {
+        eprint!("{}{}", done.stdout, done.stderr);
+    }
     if let Err(failed) = ran {
         if failed.timed_out {
             return Err(format!("Transform v2 timed out after {timeout}ms").into());

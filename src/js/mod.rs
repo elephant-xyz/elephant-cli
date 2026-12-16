@@ -433,7 +433,12 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
 }
 
 /// Host helpers shared verbatim between `build` (`transform`) and `build_strict` (`package`).
-fn install_common_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>, started: Instant) -> rquickjs::Result<()> {
+fn install_common_host<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    started: Instant,
+    limit: &Rc<Cell<Instant>>,
+) -> rquickjs::Result<()> {
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
     host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
@@ -457,6 +462,26 @@ fn install_common_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>, started: Instant
     host.set(
         "utf8Encode",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
+    )?;
+    // the text of a scanned PDF or an image, one string per page (`require('ocr')`, a handler's `ocr`),
+    // stopped at the run's time limit as it stands when called
+    let stop = limit.clone();
+    host.set(
+        "ocr",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<String> {
+            let pages =
+                crate::ocr::pages(bytes_of(&bytes), stop.get()).map_err(|reason| Exception::throw_message(&ctx, &reason))?;
+            Ok(serde_json::Value::from(pages.into_iter().map(serde_json::Value::Object).collect::<Vec<_>>()).to_string())
+        })?,
+    )?;
+    host.set(
+        "base64Decode",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| -> rquickjs::Result<TypedArray<'js, u8>> {
+            let bytes = cid::multibase::Base::Base64Pad
+                .decode(&text)
+                .map_err(|error| Exception::throw_message(&ctx, &format!("Invalid base64: {error}")))?;
+            TypedArray::<u8>::new(ctx, bytes)
+        })?,
     )?;
     host.set(
         "utf8Decode",
@@ -510,7 +535,7 @@ fn build<'js>(
     };
     host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
     host.set("entry", entry)?;
-    install_common_host(ctx, &host, Instant::now())?;
+    install_common_host(ctx, &host, Instant::now(), limit)?;
     let streams = out.clone();
     host.set(
         "print",
@@ -818,7 +843,7 @@ fn build_strict<'js>(
     host.set("strict", true)?;
     host.set("cwd", "/sandbox")?;
     host.set("entry", "handler.js")?;
-    install_common_host(ctx, &host, started)?;
+    install_common_host(ctx, &host, started, limit)?;
     let streams = out.clone();
     let cap = sandbox.output_cap;
     host.set(

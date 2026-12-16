@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "sourceUrl": "https://or.duvalclerk.com/",
+  "captures": [
+    {
+      "name": "document",
+      "path": "captures/document.pdf",
+      "type": "pdf"
+    }
+  ]
+}

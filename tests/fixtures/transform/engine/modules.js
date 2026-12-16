@@ -36,6 +36,7 @@ checks.buffer = tryit(() => [
   Buffer.from([104, 105]).toString('utf8'),
   Buffer.from(new Uint8Array([1, 2]).buffer).length,
   `${Buffer.from('in a template')}`,
+  Buffer.from('JVBERi0xLjQK/w==', 'base64').toString('hex'),
 ]);
 
 checks.crypto = tryit(() => {
