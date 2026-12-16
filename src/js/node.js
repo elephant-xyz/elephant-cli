@@ -522,10 +522,14 @@
     if (plain === 'ocr') {
       if (!packages.ocr) {
         // one string per page, the first engine's text (Apple Vision on macOS, Tesseract elsewhere); with
-        // `{ engines: true }`, each page's text per engine: `{ vision, livetext }` or `{ tesseract }`
+        // `{ engines: true }`, each page's text per engine: `{ vision, livetext }` or `{ tesseract }`;
+        // with `{ pages: n }`, the first n pages only
         packages.ocr = (bytes, options) => {
           if (!(bytes instanceof Uint8Array)) throw new TypeError('ocr needs the bytes of a PDF or an image, as readCaptureBytes returns them');
-          const pages = JSON.parse(host.ocr(bytes));
+          const limit = options ? options.pages : undefined;
+          if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 1000))
+            throw new TypeError('ocr: pages is how many pages to read from the start, a whole number from 1 to 1000');
+          const pages = JSON.parse(host.ocr(bytes, limit));
           if (options && options.engines) return pages;
           return pages.map((page) => page.vision ?? page.tesseract ?? '');
         };

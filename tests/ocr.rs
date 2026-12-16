@@ -129,6 +129,41 @@ fn reads_text_page_by_page_in_page_order_from_a_pdf_and_from_an_image() {
 }
 
 #[test]
+fn reads_only_the_first_pages_asked_for() {
+    if !engine() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let ran = transform(
+        &scratch,
+        "export async function handler({ readCaptureBytes, ocr, writeJson }) {\n\
+           const first = ocr(readCaptureBytes('document'), { pages: 1 });\n\
+           const more = ocr(readCaptureBytes('document'), { pages: 5 });\n\
+           await writeJson('pages', { first, more });\n\
+         }\n",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let pages = written(&scratch, "pages");
+    assert_eq!(pages["first"].as_array().unwrap().len(), 1, "{pages}");
+    assert!(pages["first"][0].as_str().unwrap().starts_with("MORTGAGE"), "{pages}");
+    assert_eq!(pages["more"].as_array().unwrap().len(), 2, "a limit past the last page reads them all: {pages}");
+    assert!(ran.stderr.contains("ocr: 1 page in ") && ran.stderr.contains("ocr: 2 pages in "), "{}", ran.stderr);
+}
+
+#[test]
+fn refuses_a_page_limit_that_is_not_a_whole_number_of_pages() {
+    for limit in ["0", "2.5", "'4'", "1001"] {
+        let scratch = Scratch::new();
+        let handler = format!(
+            "export async function handler({{ readCaptureBytes, ocr }}) {{ ocr(readCaptureBytes('document'), {{ pages: {limit} }}); }}\n"
+        );
+        let ran = transform(&scratch, &handler);
+        assert_eq!(ran.code, 2, "{limit}: {}", ran.stderr);
+        assert!(ran.stderr.contains("ocr: pages is how many pages to read from the start"), "{limit}: {}", ran.stderr);
+    }
+}
+
+#[test]
 fn reads_capture_bytes_exactly_as_they_are_on_disk() {
     let scratch = Scratch::new();
     let ran = transform(

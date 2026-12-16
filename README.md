@@ -374,7 +374,8 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 - `readCaptureBytes(name)` returns the capture's bytes exactly as they are on disk, as a `Buffer`. `readCapture(name)` returns text, which breaks a PDF.
 - `ocr(bytes)` returns the text of each page, in page order; a blank page is an empty string. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
 - `ocr(bytes, { engines: true })` returns each page's text per engine instead: `{ vision, livetext }` on macOS, `{ tesseract }` elsewhere. This is the page shape the mortgage package's `record()` reads.
-- Limits: a document may have at most 1000 pages. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
+- `ocr(bytes, { pages: n })` reads only the first `n` pages (1 to 1000), or every page of a shorter document: a long document then costs what its first pages cost. The mortgage package reads its first 4 pages this way. It combines with `engines`.
+- Limits: a document may have at most 1000 pages, unless `pages` asks for fewer. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
 - Both are handler arguments in `transform` and in [`package`](#package). County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
 - Each document logs its page count, the seconds it took and the engines to stderr: `ocr: 10 pages in 15.80s (vision, livetext)`.
 

@@ -10,8 +10,8 @@
 //!   (`apt-get install tesseract-ocr poppler-utils`, or `brew install tesseract poppler`).
 //!
 //! Each page is a map from engine to text: `vision` and `livetext`, or `tesseract`. What a
-//! document may cost is bounded: at most `PAGES` pages, each rendered with its long side at most
-//! `SIDE` pixels, a batch of pages at a time. Every program is stopped at the caller's deadline,
+//! document may cost is bounded: at most `PAGES` pages (or the first pages the caller asks for),
+//! each rendered with its long side at most `SIDE` pixels, a batch of pages at a time. Every program is stopped at the caller's deadline,
 //! and the scratch directory goes with it.
 
 use serde_json::{Map, Value};
@@ -148,10 +148,14 @@ fn engine() -> Result<&'static str, String> {
     }
 }
 
-/// The page count, refused when there is none or more than `PAGES`.
-fn counted(count: usize, what: &str) -> Result<usize, String> {
+/// How many pages to read: all of them, or the `first` ones asked for. Refused when there is none,
+/// or when all are asked for and there are more than `PAGES`.
+fn counted(count: usize, first: Option<usize>, what: &str) -> Result<usize, String> {
     if count == 0 {
         return Err(format!("ocr: the {what} has no pages"));
+    }
+    if let Some(first) = first {
+        return Ok(count.min(first.clamp(1, PAGES)));
     }
     if count > PAGES {
         return Err(format!("ocr: the {what} has {count} pages; ocr reads at most {PAGES}"));
@@ -159,12 +163,13 @@ fn counted(count: usize, what: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-/// The text of a PDF or an image, page by page: each page maps an engine to its text.
+/// The text of a PDF or an image, page by page: each page maps an engine to its text. With
+/// `first`, only the first pages are read: a long document costs what its first pages cost.
 ///
 /// Stops at `deadline`, killing what runs. Logs the page count, the seconds taken and the engines
 /// to stderr. Bytes that are neither a PDF nor an image are refused with an error that says so,
 /// never answered with empty text.
-pub fn pages(bytes: &[u8], deadline: Instant) -> Result<Vec<Map<String, Value>>, String> {
+pub fn pages(bytes: &[u8], first: Option<usize>, deadline: Instant) -> Result<Vec<Map<String, Value>>, String> {
     let began = Instant::now();
     let Some(kind) = kind(bytes) else {
         let head: String = bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
@@ -179,8 +184,8 @@ pub fn pages(bytes: &[u8], deadline: Instant) -> Result<Vec<Map<String, Value>>,
     let source = scratch.0.join(if kind == "pdf" { "document.pdf" } else { "image" });
     std::fs::write(&source, bytes).map_err(|error| format!("ocr: cannot write {}: {error}", source.display()))?;
     let pages = match engine {
-        "apple" => apple(&source, kind, &scratch.0, deadline)?,
-        _ => tesseract(&source, kind, &scratch.0, deadline)?
+        "apple" => apple(&source, kind, first, &scratch.0, deadline)?,
+        _ => tesseract(&source, kind, first, &scratch.0, deadline)?
             .into_iter()
             .map(|text| Map::from_iter([("tesseract".to_string(), Value::String(text))]))
             .collect(),
@@ -197,9 +202,11 @@ pub fn pages(bytes: &[u8], deadline: Instant) -> Result<Vec<Map<String, Value>>,
 }
 
 /// Tesseract's text, one string per page.
-fn tesseract(source: &Path, kind: &str, scratch: &Path, deadline: Instant) -> Result<Vec<String>, String> {
+fn tesseract(source: &Path, kind: &str, first: Option<usize>, scratch: &Path, deadline: Instant) -> Result<Vec<String>, String> {
     if kind != "pdf" {
-        return batch(&[source.to_path_buf()], deadline);
+        let frames = batch(&[source.to_path_buf()], deadline)?;
+        let count = counted(frames.len(), first, "image")?;
+        return Ok(frames.into_iter().take(count).collect());
     }
     let info = program("pdfinfo", Command::new("pdfinfo").arg(source), &scratch.join("info.txt"), deadline)?;
     let count = info
@@ -207,7 +214,7 @@ fn tesseract(source: &Path, kind: &str, scratch: &Path, deadline: Instant) -> Re
         .find_map(|line| line.strip_prefix("Pages:"))
         .and_then(|count| count.trim().parse::<usize>().ok())
         .ok_or("ocr: `pdfinfo` gave no page count for the PDF")?;
-    let count = counted(count, "PDF")?;
+    let count = counted(count, first, "PDF")?;
     let step = std::thread::available_parallelism().map_or(1, usize::from);
     let mut pages = Vec::with_capacity(count);
     for first in (1..=count).step_by(step) {
@@ -246,7 +253,13 @@ const READER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mac-ocr"));
 
 /// Apple Vision's text and, when it works for every page, LiveText's.
 #[cfg(target_os = "macos")]
-fn apple(source: &Path, kind: &str, scratch: &Path, deadline: Instant) -> Result<Vec<Map<String, Value>>, String> {
+fn apple(
+    source: &Path,
+    kind: &str,
+    first: Option<usize>,
+    scratch: &Path,
+    deadline: Instant,
+) -> Result<Vec<Map<String, Value>>, String> {
     use std::os::unix::fs::PermissionsExt;
     // written once per build, named for its contents, under the user's cache directory
     let digest = <sha2::Sha256 as sha2::Digest>::digest(READER);
@@ -267,7 +280,7 @@ fn apple(source: &Path, kind: &str, scratch: &Path, deadline: Instant) -> Result
         program("mac-ocr", Command::new(&reader).arg("--count").arg(source), &scratch.join("count.txt"), deadline)?;
     let what = if kind == "pdf" { "PDF" } else { "image" };
     let count = counted_text.trim().parse::<usize>().map_err(|_| format!("ocr: could not count the {what}'s pages"))?;
-    let count = counted(count, what)?;
+    let count = counted(count, first, what)?;
     // the reader renders a batch in memory: a few pages at a time
     let step = std::thread::available_parallelism().map_or(1, usize::from).min(8);
     let mut pages: Vec<Map<String, Value>> = Vec::with_capacity(count);
@@ -295,7 +308,7 @@ fn apple(source: &Path, kind: &str, scratch: &Path, deadline: Instant) -> Result
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apple(_: &Path, _: &str, _: &Path, _: Instant) -> Result<Vec<Map<String, Value>>, String> {
+fn apple(_: &Path, _: &str, _: Option<usize>, _: &Path, _: Instant) -> Result<Vec<Map<String, Value>>, String> {
     Err("ocr: the Apple engine needs macOS".to_string())
 }
 
@@ -317,9 +330,19 @@ mod tests {
     #[test]
     fn refuses_bytes_that_are_neither_a_pdf_nor_an_image() {
         let later = Instant::now() + Duration::from_secs(60);
-        let refused = pages(b"<html><body>not a scan</body></html>", later).unwrap_err();
+        let refused = pages(b"<html><body>not a scan</body></html>", None, later).unwrap_err();
         assert!(refused.contains("needs the bytes of a PDF or an image"), "{refused}");
         assert!(refused.contains("3c68746d"), "{refused}");
-        assert!(pages(b"", later).unwrap_err().contains("given no bytes"));
+        assert!(pages(b"", None, later).unwrap_err().contains("given no bytes"));
+    }
+
+    #[test]
+    fn reads_the_first_pages_asked_for() {
+        assert_eq!(counted(18, Some(4), "PDF"), Ok(4));
+        assert_eq!(counted(2, Some(4), "PDF"), Ok(2));
+        assert_eq!(counted(1500, Some(4), "PDF"), Ok(4));
+        assert_eq!(counted(18, None, "PDF"), Ok(18));
+        assert!(counted(1500, None, "PDF").unwrap_err().contains("at most 1000"));
+        assert!(counted(0, Some(4), "PDF").unwrap_err().contains("no pages"));
     }
 }

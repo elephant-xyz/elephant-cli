@@ -464,15 +464,19 @@ fn install_common_host<'js>(
         Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
     )?;
     // the text of a scanned PDF or an image, one string per page (`require('ocr')`, a handler's `ocr`),
-    // stopped at the run's time limit as it stands when called
+    // the first `first` pages when given, stopped at the run's time limit as it stands when called
     let stop = limit.clone();
     host.set(
         "ocr",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<String> {
-            let pages =
-                crate::ocr::pages(bytes_of(&bytes), stop.get()).map_err(|reason| Exception::throw_message(&ctx, &reason))?;
-            Ok(serde_json::Value::from(pages.into_iter().map(serde_json::Value::Object).collect::<Vec<_>>()).to_string())
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>, first: Option<u32>| -> rquickjs::Result<String> {
+                let first = first.map(|first| first as usize);
+                let pages = crate::ocr::pages(bytes_of(&bytes), first, stop.get())
+                    .map_err(|reason| Exception::throw_message(&ctx, &reason))?;
+                Ok(serde_json::Value::from(pages.into_iter().map(serde_json::Value::Object).collect::<Vec<_>>()).to_string())
+            },
+        )?,
     )?;
     host.set(
         "base64Decode",
