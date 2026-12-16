@@ -285,44 +285,25 @@ fn record_work_is_deterministic() {
 /// Points mapped one leaf at a time: a polygon of `POINTS` vertices, as a county's parcel boundary.
 const POINTS: usize = 1500;
 
-/// The entities and relationships both handlers below write themselves.
-const WRITTEN: &str = r#"
-  await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: 'LOT 1',
-    property_type: 'SingleFamily', zoning: 'R-1' });
-  await writeJson('lot', { ...LOT, lot_area_sqft: 5000 });
-  await writeRelationship({ type: 'property_has_address', name: 'rel_address', from: 'property', to: 'address' });
-  await writeRelationship({ type: 'property_has_lot', name: 'rel_lot', from: 'property', to: 'lot' });
-"#;
-
 /// Thousands of units through `map`, more than one call carries: every leaf of the polygon, a unit mapped to a
-/// second field, a unit and field mapped on two entities, and a selection mapped twice.
-fn many_mapped() -> String {
-    format!(
-        r#"{LOT_FIELDS}
-export async function handler({{ input, map, writeJson, writeRelationship }}) {{
-  map('account', ['pts'], {{ entity: 'property', field: 'zoning' }});
-  map('account', ['pts', 0], {{ entity: 'lot', field: 'lot_area_sqft' }});
-  map('account', ['zoning'], {{ entity: 'property', field: 'zoning' }});
-  map('account', ['zoning'], {{ entity: 'lot', class: 'lot', field: 'zoning' }});
-  map('account', ['pts'], {{ entity: 'property', field: 'zoning' }});
-  {WRITTEN}
-}}
-"#
-    )
-}
-
-const LOT_FIELDS: &str =
-    "const LOT = Object.fromEntries(['lot_type', 'lot_length_feet', 'lot_width_feet', 'landscaping_features', \
-    'view', 'fencing_type', 'fence_height', 'fence_length', 'driveway_material', 'driveway_condition', \
-    'lot_condition_issues'].map((key) => [key, null]));";
+/// second field, a unit and field mapped on two entities, and a selection mapped twice. Put into `DIRECT`.
+const MANY: &str = r#"
+  map('account', ['pts'], { entity: 'property', field: 'zoning' });
+  map('account', ['pts', 0], { entity: 'lot', field: 'lot_area_sqft' });
+  map('account', ['zoning'], { entity: 'property', field: 'zoning' });
+  map('account', ['zoning'], { entity: 'lot', class: 'lot', field: 'zoning' });
+  map('account', ['pts'], { entity: 'property', field: 'zoning' });
+  await writeJson('property', {"#;
 
 #[test]
 fn record_work_of_thousands_of_units_maps_every_one() {
     let scratch = prepared();
     let points: Vec<Value> = (0..POINTS).map(|at| json!([at as f64 * 1.5, at as f64 * 2.25])).collect();
-    let account = json!({ "zoning": "R-1", "pts": points });
+    let account = json!({ "zoning": "R-1", "lot": { "sqft": 5000 }, "pts": points });
     std::fs::write(scratch.path("prepared/captures/account.json"), account.to_string()).unwrap();
-    std::fs::write(scratch.path("many-mapped.js"), many_mapped()).unwrap();
+    let handler =
+        DIRECT.replace("readCapture, writeJson", "readCapture, map, writeJson").replace("  await writeJson('property', {", MANY);
+    std::fs::write(scratch.path("many-mapped.js"), handler).unwrap();
 
     let mapped = package(&scratch, "many-mapped.js", "out-mapped", &["--embed-captures", "--record-work"]);
     assert_eq!(mapped.code, 0, "stdout: {}\nstderr: {}", mapped.stdout, mapped.stderr);

@@ -342,27 +342,16 @@ pub fn decode(ledger: &Value) -> Result<Decoded, String> {
 mod tests {
     use super::*;
 
-    fn strings(value: &Value) -> BTreeSet<String> {
-        value.as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect()
-    }
-
     #[test]
     fn encodes_every_case_byte_for_byte_as_columns_py_and_reads_it_back() {
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ledger/cases.json");
         let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         for case in &cases {
             let name = &case["name"];
-            let maps: BTreeSet<Mapping> = case["maps"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| {
-                    let at = |index: usize| row[index].as_str().unwrap().to_string();
-                    (at(0), at(1), at(2), at(3))
-                })
-                .collect();
-            let (extracted, retained, document) =
-                (strings(&case["extracted"]), strings(&case["retained"]), case["doc"].as_str().unwrap());
+            let maps: BTreeSet<Mapping> = serde_json::from_value(case["maps"].clone()).unwrap();
+            let [extracted, retained] =
+                ["extracted", "retained"].map(|key| serde_json::from_value::<BTreeSet<String>>(case[key].clone()).unwrap());
+            let document = case["doc"].as_str().unwrap();
             let encoded = encode(&maps, &extracted, &retained, document);
             if case.get("error").is_some() {
                 assert!(encoded.is_err(), "{name}: columns.py refuses it");
