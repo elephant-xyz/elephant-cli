@@ -387,7 +387,7 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 
 - LiveText is a private Apple API, so a macOS update can break it. When it fails on any page of a document, that document's pages carry Vision's text alone.
 - A page is rendered at 300 dpi, or smaller so that its long side is at most 3300 pixels, a few pages at a time.
-- Vision reads each page twice, whole and in two overlapping horizontal strips, and keeps the reading with more text, adding any line the other found where it has none. On a whole page Vision can merge or leave out a block of dense text that it reads exactly in a smaller crop: on the standard 3010 mortgage form it often loses paragraph (E), with the loan amount and the maturity date. This doubles Vision's time per page.
+- Vision reads each page in two halves, top and bottom, that overlap by a few lines; each line comes from the half that holds its centre, so none is cut or read twice. On a whole page Vision can merge or leave out a block of dense text that it reads exactly in a smaller crop: on the standard 3010 mortgage form it often loses paragraph (E), with the loan amount and the maturity date. Reading two halves costs about a third more Vision time than one whole page.
 - `ELEPHANT_OCR_ENGINE=tesseract` reads with Tesseract on macOS too (after `brew install tesseract poppler`), to compare the two. `apple` asks for the Apple engine, which only macOS has.
 - Building elephant-cli on macOS compiles the reader with `swiftc`, which comes with the Xcode command-line tools that Rust on macOS already needs.
 
