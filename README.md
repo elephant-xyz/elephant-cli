@@ -340,7 +340,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
-| `--embed-captures` | Stage each source capture (`captures.json` entries in `--transform-zip` mode, or raw HTML/JSON/CSV/TSV/XML/text files in `--scripts-zip` mode) as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise), expose stems via `input.capture_documents` in handler mode, and auto-link `source_http_request_has_source_document` (plus `property_has_source_http_request` in scripts mode). Refused in seed mode. | Off |
+| `--embed-captures` | Stage each source capture (`captures.json` entries in `--transform-zip` mode, or raw HTML/JSON/CSV/TSV/XML/text files in `--scripts-zip` mode) as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise; a PDF is always `gzip` + base64 of its raw bytes, in parts past 512 KiB, see [Embedding PDF captures](#embedding-pdf-captures)), expose stems via `input.capture_documents` in handler mode, and auto-link `source_http_request_has_source_document` (plus `property_has_source_http_request` in scripts mode). Refused in seed mode. | Off |
 
 **Examples**
 
@@ -399,7 +399,7 @@ When a script fails, the reason on stderr names the script, its exit code, and t
 | `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
 | `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. A parcel of 60,036 files gives a `hashed.zip` of 27.4 MB. | `100000` |
 | `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
-| `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for each capture without a direct request link. A work link alone still needs a request link. | Automatic when required by the Seed or target schema |
+| `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise; a PDF is always `gzip` + base64 of its raw bytes, in parts past 512 KiB, see [Embedding PDF captures](#embedding-pdf-captures)) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for each capture without a direct request link. A work link alone still needs a request link. | Automatic when required by the Seed or target schema |
 | `--seed-evidence FILE` | Reuse the first validated Seed request and document for this property. If the file is absent, create it after CAR validation. Requires a Seed schema with mandatory sources. | Off |
 | `--record-work` | Write what the handler read with `map` as `work` records (`stage: mapped`), each linked from its entity and to its capture's `source_document`. Needs `--embed-captures`. Without it `map` only returns the value. See [Recording what a handler mapped](#recording-what-a-handler-mapped). | Off |
 | `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
@@ -448,6 +448,31 @@ mapped on, and `work_has_source_document` to the capture's `source_document`.
 - `map` on an entity the handler never wrote fails the parcel (`Unknown relationship source`).
 - The names `work_mapped_<n>`, `<class>_has_work_mapped_<n>` and `work_mapped_<n>_has_source_document` are the CLI's.
 - A handler that reads captures itself keeps working; what it reads that way is not recorded.
+
+#### Embedding PDF captures
+
+A capture whose `type` is `pdf` or whose path ends in `.pdf` becomes a `source_document` with
+`content_type: "application/pdf"`, as lexicon PR 236 defines it. Its raw bytes are gzipped
+(deterministic, as for text) and base64-encoded; they are never read as text, so the bytes
+come back exactly.
+
+A PDF over 512 KiB is carried in parts, so no block passes the 2 MiB IPFS limit and the PDF
+needs no pin of its own: each part is a `source_document` named `<name>#part-<n>-of-<count>`
+holding the gzip of the next 512 KiB of the file, and every part is linked from the capture's
+`source_http_request`. `input.capture_documents` names the first part.
+
+```json
+{
+  "name": "mortgage#part-1-of-21",
+  "scope": "individual",
+  "content_type": "application/pdf",
+  "content_encoding": "gzip",
+  "content": "H4sIAAAAAAAA/+y9..."
+}
+```
+
+`export-tables --decode-source-documents` writes each PDF back to
+`source_documents/<property_cid>/<name>.pdf` in its output directory, its parts joined in order.
 
 ### validate
 
@@ -637,7 +662,7 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
-| `--decode-source-documents` | Decode `gzip`+base64 individual `source_document` rows back to plain UTF-8 (`identity`) in Parquet so ZSTD compresses boilerplate across rows and SQL engines can query HTML directly. | Off |
+| `--decode-source-documents` | Decode `gzip`+base64 individual `source_document` rows back to plain UTF-8 (`identity`) in Parquet so ZSTD compresses boilerplate across rows and SQL engines can query HTML directly. A PDF row keeps its `gzip`+base64; its bytes are written to `source_documents/<property_cid>/<name>.pdf` in the output directory, parts joined into one file. | Off |
 
 **Example**
 

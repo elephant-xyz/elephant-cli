@@ -1,11 +1,16 @@
 //! Host-side `source_document` encoding and staging for `--embed-captures`.
 //!
-//! Turns captured source files (HTML, JSON, CSV/TSV, XML, plain text) into
+//! Turns captured source files (HTML, JSON, CSV/TSV, XML, plain text, PDF) into
 //! deterministic `source_document` lexicon entities (`scope: "individual"`):
-//! small payloads (`<= 4096` UTF-8 bytes) stay plain UTF-8 (`identity`), while
+//! small text payloads (`<= 4096` UTF-8 bytes) stay plain UTF-8 (`identity`), while
 //! larger payloads are compressed with deterministic gzip (`mtime = 0`,
 //! `os = 255`, level 6) and encoded as standard base64 so packed data groups
 //! stay well under the 1 MiB packed block ceiling with zero extra IPFS blocks.
+//!
+//! A PDF is binary: its raw bytes are always gzipped, never read as text. One over
+//! `PART_BYTES` is carried in parts, each its own `source_document` named
+//! `<name>#part-<n>-of-<count>` holding the gzip of the next `PART_BYTES` of the file,
+//! so every block stays under the 2 MiB IPFS limit and the PDF needs no pin of its own.
 
 use crate::canonical::stringify;
 use cid::multibase::Base;
@@ -20,6 +25,11 @@ use std::path::Path;
 pub const INLINE_GZIP_THRESHOLD: usize = 4096;
 const GZIP_LEVEL: u32 = 6;
 const MAX_STEM_LEN: usize = 128;
+/// Raw bytes of a PDF carried by one `source_document`: a scan barely compresses, so its gzip
+/// in base64 is about 700 KiB, inside a 1 MiB packed block with room for the rest.
+pub const PART_BYTES: usize = 512 * 1024;
+/// The MIME type carried as raw bytes rather than text.
+pub const PDF: &str = "application/pdf";
 
 /// Infer a lexicon `source_document.content_type` enum value from the capture's
 /// declared `type` and/or file path extension.
@@ -31,6 +41,7 @@ pub fn content_type(declared: Option<&str>, path: &str) -> &'static str {
         "tsv" | "text/tab-separated-values" => Some("text/tab-separated-values"),
         "xml" | "text/xml" | "application/xml" => Some("text/xml"),
         "txt" | "text" | "text/plain" => Some("text/plain"),
+        "pdf" | "application/pdf" => Some(PDF),
         _ => None,
     };
     if let Some(found) = declared.and_then(normalize) {
@@ -84,28 +95,57 @@ pub fn gzip_base64(bytes: &[u8]) -> Result<String, String> {
     Ok(Base::Base64Pad.encode(&compressed))
 }
 
-/// Build an individual `source_document` entity JSON value from raw capture bytes.
-pub fn encode_individual(name: &str, declared_type: Option<&str>, path: &str, bytes: &[u8]) -> Result<Value, String> {
+/// Build the individual `source_document` entities of a capture from its raw bytes: one, or for a
+/// PDF over `PART_BYTES`, one per part in order.
+pub fn encode_individual(name: &str, declared_type: Option<&str>, path: &str, bytes: &[u8]) -> Result<Vec<Value>, String> {
     if name.trim().is_empty() {
         return Err("Capture name must not be empty".to_string());
     }
     if bytes.is_empty() {
         return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
     }
-    let text = String::from_utf8_lossy(bytes);
     let mime = content_type(declared_type, path);
-    let (encoding, content) = if text.len() <= INLINE_GZIP_THRESHOLD {
-        ("identity", text.into_owned())
-    } else {
-        ("gzip", gzip_base64(text.as_bytes())?)
+    let document = |name: &str, encoding: &str, content: String| {
+        json!({
+            "name": name,
+            "scope": "individual",
+            "content_type": mime,
+            "content_encoding": encoding,
+            "content": content,
+        })
     };
-    Ok(json!({
-        "name": name,
-        "scope": "individual",
-        "content_type": mime,
-        "content_encoding": encoding,
-        "content": content,
-    }))
+    if mime == PDF {
+        let chunks: Vec<&[u8]> = bytes.chunks(PART_BYTES).collect();
+        if let [whole] = chunks[..] {
+            return Ok(vec![document(name, "gzip", gzip_base64(whole)?)]);
+        }
+        let count = chunks.len();
+        return chunks
+            .iter()
+            .enumerate()
+            .map(|(at, chunk)| Ok(document(&format!("{name}#part-{}-of-{count}", at + 1), "gzip", gzip_base64(chunk)?)))
+            .collect();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= INLINE_GZIP_THRESHOLD {
+        return Ok(vec![document(name, "identity", text.into_owned())]);
+    }
+    Ok(vec![document(name, "gzip", gzip_base64(text.as_bytes())?)])
+}
+
+/// The capture name and 1-based part of a `source_document` name: `mortgage#part-2-of-9` is
+/// (`mortgage`, 2, 9), and a name without a part suffix is the whole file, (`name`, 1, 1).
+pub fn part(name: &str) -> (&str, usize, usize) {
+    let Some((base, suffix)) = name.rsplit_once("#part-") else {
+        return (name, 1, 1);
+    };
+    let Some((at, count)) = suffix.split_once("-of-") else {
+        return (name, 1, 1);
+    };
+    match (at.parse::<usize>(), count.parse::<usize>()) {
+        (Ok(at), Ok(count)) if at >= 1 && at <= count => (base, at, count),
+        _ => (name, 1, 1),
+    }
 }
 
 /// Build a canonical GET `source_http_request` JSON object from a full URL string.
@@ -154,9 +194,10 @@ impl Store for BTreeMap<String, Vec<u8>> {
 
 /// Captures staged as `source_document` JSON entities before running a handler.
 pub struct Staged {
-    /// Capture name (`captures[].name`) -> entity stem (without `.json`).
+    /// Capture name (`captures[].name`) -> entity stem (without `.json`); for a capture carried in
+    /// parts, the stem of its first part.
     pub by_name: BTreeMap<String, String>,
-    /// Entity stems in manifest order.
+    /// Entity stems in manifest order, every part of a capture in order.
     pub stems: Vec<String>,
 }
 
@@ -181,14 +222,15 @@ pub fn stage_manifest<'a>(
         let path = entry["path"].as_str().ok_or_else(|| format!("Capture \"{name}\" is missing a string \"path\""))?;
         let declared = entry["type"].as_str();
         let bytes = read(path)?;
-        let doc = encode_individual(name, declared, path, &bytes)?;
-        let stem = entity_stem(name, &mut used);
-        data.put(&format!("{stem}.json"), stringify(&doc).into_bytes())
-            .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
-        reserved.insert(stem.clone());
-        entities.insert(stem.clone());
-        by_name.insert(name.to_string(), stem.clone());
-        stems.push(stem);
+        for doc in encode_individual(name, declared, path, &bytes)? {
+            let stem = entity_stem(doc["name"].as_str().unwrap_or(name), &mut used);
+            data.put(&format!("{stem}.json"), stringify(&doc).into_bytes())
+                .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
+            reserved.insert(stem.clone());
+            entities.insert(stem.clone());
+            by_name.entry(name.to_string()).or_insert_with(|| stem.clone());
+            stems.push(stem);
+        }
     }
     Ok(Staged { by_name, stems })
 }
@@ -320,7 +362,10 @@ mod tests {
     #[test]
     fn encodes_small_capture_as_identity_and_large_capture_as_deterministic_gzip() {
         let small = b"<html><body>hi</body></html>";
-        let doc = encode_individual("property-detail", Some("html"), "captures/property-detail.html", small).unwrap();
+        let [doc] = &encode_individual("property-detail", Some("html"), "captures/property-detail.html", small).unwrap()[..]
+        else {
+            panic!("one document");
+        };
         assert_eq!(doc["name"], "property-detail");
         assert_eq!(doc["scope"], "individual");
         assert_eq!(doc["content_type"], "text/html");
@@ -335,9 +380,10 @@ mod tests {
         let second =
             encode_individual("property-detail", Some("html"), "captures/property-detail.html", big_html.as_bytes()).unwrap();
         assert_eq!(first, second, "gzip encoding must be deterministic");
-        assert_eq!(first["content_encoding"], "gzip");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["content_encoding"], "gzip");
 
-        let b64 = first["content"].as_str().unwrap();
+        let b64 = first[0]["content"].as_str().unwrap();
         let gz_bytes = Base::Base64Pad.decode(b64).unwrap();
         // Verify deterministic RFC 1952 header: mtime = 0 (bytes 4..8), OS = 255 (byte 9)
         assert_eq!(&gz_bytes[4..8], &[0, 0, 0, 0]);
@@ -355,11 +401,42 @@ mod tests {
         assert_eq!(content_type(None, "rows.tsv"), "text/tab-separated-values");
         assert_eq!(content_type(None, "data.xml"), "text/xml");
         assert_eq!(content_type(None, "unknown.bin"), "text/plain");
+        assert_eq!(content_type(None, "captures/mortgage.pdf"), "application/pdf");
+        assert_eq!(content_type(Some("pdf"), "captures/mortgage"), "application/pdf");
 
         let mut used = HashSet::new();
         assert_eq!(entity_stem("property-detail", &mut used), "source_document_property_detail");
         assert_eq!(entity_stem("property_detail", &mut used), "source_document_property_detail_2");
         assert_eq!(entity_stem("01000100010.html", &mut used), "source_document_01000100010_html");
+    }
+
+    #[test]
+    fn carries_pdf_bytes_gzipped_and_in_parts_past_part_bytes() {
+        let unzip = |doc: &Value| {
+            let gz = Base::Base64Pad.decode(doc["content"].as_str().unwrap()).unwrap();
+            let mut raw = Vec::new();
+            GzDecoder::new(gz.as_slice()).read_to_end(&mut raw).unwrap();
+            raw
+        };
+        // Not UTF-8, and small: still gzip, never identity, never lossy.
+        let small = b"%PDF-1.4\n\xff\xfe\x00\x80%%EOF\n".to_vec();
+        let docs = encode_individual("mortgage", None, "captures/mortgage.pdf", &small).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["name"], "mortgage");
+        assert_eq!(docs[0]["content_type"], "application/pdf");
+        assert_eq!(docs[0]["content_encoding"], "gzip");
+        assert_eq!(unzip(&docs[0]), small);
+
+        let big: Vec<u8> = (0..2 * PART_BYTES + 7).map(|at| (at * 31 % 251) as u8).collect();
+        let docs = encode_individual("mortgage", None, "captures/mortgage.pdf", &big).unwrap();
+        let names: Vec<&str> = docs.iter().map(|doc| doc["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["mortgage#part-1-of-3", "mortgage#part-2-of-3", "mortgage#part-3-of-3"]);
+        let joined: Vec<u8> = docs.iter().flat_map(unzip).collect();
+        assert_eq!(joined, big);
+
+        assert_eq!(part("mortgage#part-2-of-3"), ("mortgage", 2, 3));
+        assert_eq!(part("mortgage"), ("mortgage", 1, 1));
+        assert_eq!(part("odd#part-4-of-3"), ("odd#part-4-of-3", 1, 1));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! as a 1.x export of the same archive.
 
 use crate::canonical::{self, stringify};
+use crate::capture;
 use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
@@ -312,6 +313,8 @@ pub struct Exported {
     pub tables: Vec<(String, u64, usize)>,
     /// The Atlas group key written, when a page was asked for.
     pub group: Option<String>,
+    /// Binary source files (PDFs) written under `source_documents/` by `--decode-source-documents`.
+    pub sources: usize,
 }
 
 /// Blocks between two shard boundaries, by CID.
@@ -412,6 +415,92 @@ struct Export<'a> {
     inline: HashMap<Cid, Value>,
     /// Decode gzip+base64 individual `source_document` rows to UTF-8 (`identity`) in Parquet.
     decode_source_documents: bool,
+    /// The decoded PDFs being written: the file -> its part count and the parts written so far.
+    sources: BTreeMap<PathBuf, (usize, Vec<usize>)>,
+}
+
+/// Write the gzip+base64 bytes of an individual PDF `source_document` under
+/// `<output>/source_documents/<property>/`: a whole PDF as `<name>.pdf`, a part as
+/// `<name>.pdf.part-<n>` until `join_sources` puts the parts together.
+fn extract_source(
+    output: &Path,
+    property: &str,
+    cid: &Cid,
+    block: &Map<String, Value>,
+    sources: &mut BTreeMap<PathBuf, (usize, Vec<usize>)>,
+) -> Result<(), Fail> {
+    let field = |key: &str| block.get(key).and_then(Value::as_str);
+    if field("scope") != Some("individual")
+        || field("content_type") != Some(capture::PDF)
+        || field("content_encoding") != Some("gzip")
+    {
+        return Ok(());
+    }
+    let (Some(name), Some(encoded)) = (field("name"), field("content")) else {
+        return Ok(());
+    };
+    let gz =
+        Base::Base64Pad.decode(encoded).map_err(|error| format!("source_document {cid}: invalid base64 content: {error}"))?;
+    let mut raw = Vec::new();
+    GzDecoder::new(gz.as_slice())
+        .take(MAX_DECODED_SOURCE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("source_document {cid}: invalid gzip content: {error}"))?;
+    if raw.len() as u64 > MAX_DECODED_SOURCE_BYTES {
+        return Err(format!("source_document {cid}: decoded content exceeds {MAX_DECODED_SOURCE_BYTES}-byte safety cap").into());
+    }
+    let (base, at, count) = capture::part(name);
+    // A capture name is free text: keep it to a safe file name inside the property's directory.
+    let safe: String =
+        base.chars().map(|letter| if letter.is_ascii_alphanumeric() || "._-".contains(letter) { letter } else { '_' }).collect();
+    let safe = safe.trim_start_matches('.');
+    let stem = if safe.is_empty() { "document" } else { safe };
+    let file = match stem.to_ascii_lowercase().ends_with(".pdf") {
+        true => stem.to_string(),
+        false => format!("{stem}.pdf"),
+    };
+    let dir = output.join("source_documents").join(property);
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join(file);
+    let entry = sources.entry(target.clone()).or_insert((count, Vec::new()));
+    if entry.0 != count {
+        return Err(format!("source_document {cid}: {name} says {count} parts, another part of {base} said {}", entry.0).into());
+    }
+    entry.1.push(at);
+    if count == 1 {
+        std::fs::write(&target, raw)?;
+        return Ok(());
+    }
+    std::fs::write(part_path(&target, at), raw)?;
+    Ok(())
+}
+
+fn part_path(target: &Path, at: usize) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".part-{at}"));
+    PathBuf::from(name)
+}
+
+/// Join every PDF written in parts into its file, in part order, and remove the parts.
+fn join_sources(sources: &BTreeMap<PathBuf, (usize, Vec<usize>)>) -> Result<(), Fail> {
+    for (target, (count, written)) in sources {
+        if *count == 1 {
+            continue;
+        }
+        let mut have = written.clone();
+        have.sort_unstable();
+        have.dedup();
+        if have != (1..=*count).collect::<Vec<_>>() {
+            return Err(format!("{}: {} of {count} parts in the car", target.display(), have.len()).into());
+        }
+        let mut joined = File::create(target)?;
+        for at in 1..=*count {
+            let part = part_path(target, at);
+            std::io::copy(&mut File::open(&part)?, &mut joined)?;
+            std::fs::remove_file(&part)?;
+        }
+    }
+    Ok(())
 }
 
 /// Decode a gzip+base64 individual `source_document` entity in place into raw UTF-8 (`identity`)
@@ -421,6 +510,10 @@ fn decode_source_document(cid: &Cid, block: &mut Map<String, Value>) -> Result<(
         return Ok(());
     }
     if block.get("content_encoding").and_then(Value::as_str) != Some("gzip") {
+        return Ok(());
+    }
+    // A PDF is bytes, not text: its row keeps the gzip+base64 and `extract_source` writes the file.
+    if block.get("content_type").and_then(Value::as_str) == Some(capture::PDF) {
         return Ok(());
     }
     let Some(encoded) = block.get("content").and_then(Value::as_str) else {
@@ -578,10 +671,19 @@ impl Export<'_> {
 
     /// Write an entity block as a row of its class table, once.
     fn entity(&mut self, view: &ShardView<'_>, table: &Table, cid: &Cid, property: &str, group: &str) -> Result<(), Fail> {
-        if !self.claim(*cid) {
+        // Every property gets its own copy of a decoded PDF, even one whose row another property wrote,
+        // so the block is read before the claim (`block` hands a packed entity out only once).
+        let extract = self.decode_source_documents && table.name == "source_document" && !self.local_seen.contains(cid);
+        if !extract && !self.claim(*cid) {
             return Ok(());
         }
         let mut block = self.block(view, cid)?;
+        if extract {
+            extract_source(self.output, property, cid, &block, &mut self.sources)?;
+            if !self.claim(*cid) {
+                return Ok(());
+            }
+        }
         if self.decode_source_documents && table.name == "source_document" {
             decode_source_document(cid, &mut block)?;
         }
@@ -976,6 +1078,7 @@ pub fn export(
         repeated,
         inline: HashMap::new(),
         decode_source_documents,
+        sources: BTreeMap::new(),
     };
 
     let properties = Table {
@@ -1058,6 +1161,7 @@ pub fn export(
     for writer in &mut export.writers {
         writer.seal()?;
     }
+    join_sources(&export.sources)?;
 
     // `tables.car`: one dag-json block naming every part, tables by name.
     let tables: BTreeMap<&str, Value> = export
@@ -1113,6 +1217,7 @@ pub fn export(
         county_root: root.to_string(),
         tables: export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect(),
         group,
+        sources: export.sources.len(),
     })
 }
 
