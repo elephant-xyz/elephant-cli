@@ -1,3 +1,14 @@
+# [2.4.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.3.0...v2.4.0) (2026-12-16)
+
+### Features
+
+* **package:** Seedless Mortgage groups in `package` ([#303](https://github.com/elephant-xyz/elephant-cli/pull/303)). `package --data-group Mortgage` accepts an input with neither `parcel.json` nor `address.json`: the handler gets `input.address` and `input.parcel` as `null`, and the group is hashed by its own root, reported as `group_cid` in `--json` and `Group CID` in text, with `propertyCid` empty in `hash-results.csv`. Every other case still needs the Seed files, and seeded outputs are unchanged.
+* **ocr:** `ocr(bytes, { pages: n })` reads only the first `n` pages (1 to 1000), on both engines, and combines with `engines` ([#307](https://github.com/elephant-xyz/elephant-cli/pull/307)). With a limit, a document over 1000 pages is read for its first pages instead of being refused.
+
+### Bug Fixes
+
+* **ocr:** on macOS, Vision reads each page in two halves, so it keeps blocks of dense text it merged or left out on a whole page, such as paragraph (E) of the 3010 mortgage with the loan amount and maturity date ([#306](https://github.com/elephant-xyz/elephant-cli/pull/306)). An image under 1000 pixels tall is still read whole. Vision takes about a third longer per page.
+
 # [2.3.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.2.0...v2.3.0) (2026-12-16)
 
 ### BREAKING CHANGES
