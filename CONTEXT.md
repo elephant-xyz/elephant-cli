@@ -69,8 +69,12 @@ The directory holding the lexicon manifest and one `<cid>.json` per schema; with
 _Avoid_: Schema folder, lexicon directory
 
 **Source Unit**:
-One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON; the lexicon's `work.source_units`.
+One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON; the `paths` of a **Work Ledger**.
 _Avoid_: Field, cell, node when the value is meant
+
+**Work Ledger**:
+The one `work` entity `package` writes per `source_document`: which of its **Source Units** were extracted, which the strip kept, and which fed which field of which entity (README "Work ledgers").
+_Avoid_: Work record, mapped work, lineage record
 
 **Part**:
 A **Source Unit** path with its value, learned as boilerplate because it appears identically on the sample pages of a county.

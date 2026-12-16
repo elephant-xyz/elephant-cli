@@ -1,9 +1,9 @@
 # Source unit paths
 
 A **source unit** is one value a captured county page holds. Its **path** names it. The strip story counts the units
-a page has (`work` stage `extracted`) and keeps those that are not boilerplate (`retained`); the mapping story records
-the unit each lexicon field came from (`mapped`, `from`). Coverage is mapped ÷ retained, so both must write the same
-string for the same unit. This document fixes that string. The lexicon calls these paths `work.source_units`.
+a page has (extracted) and keeps those that are not boilerplate (retained); the mapping story records the unit each
+lexicon field came from (mapped). Coverage is mapped ÷ retained, so both must write the same string for the same unit.
+This document fixes that string. A work ledger (README, "Work ledgers") holds these paths in its `paths`.
 
 One implementation, `assets/units.js`, gives the paths. `elephant-cli units` and `learn-selectors` run it, and county
 scripts get it as `require('units')` (or `import units from 'units'`) in `transform` and `package`.
@@ -54,8 +54,8 @@ A county script selects with cheerio (CSS selectors) or walks parsed JSON. It tu
 - `units.withinJson(page, ['owners', 0])`: the paths of every unit at or under those keys of a parsed JSON page.
 
 A Transform v2 handler need not call these itself: `map(capture, selector, { entity, field })` reads the value and,
-under `package --record-work`, writes the `mapped` work records with these paths (README, "Recording what a handler
-mapped").
+under `package --record-work`, records these paths in the work ledger of the capture (README, "Recording what a
+handler mapped").
 
 These are the functions `units` uses, so a mapped path equals the listed path whenever the script parsed the page
 with `cheerio.load(html)` and the default options, as county scripts do. Parsing with `xml: true`, or as a fragment
