@@ -468,8 +468,10 @@ fn install_common_host<'js>(
     let stop = limit.clone();
     host.set(
         "ocr",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<Vec<String>> {
-            crate::ocr::pages(bytes_of(&bytes), stop.get()).map_err(|reason| Exception::throw_message(&ctx, &reason))
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<String> {
+            let pages =
+                crate::ocr::pages(bytes_of(&bytes), stop.get()).map_err(|reason| Exception::throw_message(&ctx, &reason))?;
+            Ok(serde_json::Value::from(pages.into_iter().map(serde_json::Value::Object).collect::<Vec<_>>()).to_string())
         })?,
     )?;
     host.set(

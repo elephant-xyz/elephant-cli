@@ -1,8 +1,10 @@
 //! `ocr(bytes)` and `readCaptureBytes(name)` for handlers, in `transform` and in `package`.
 //!
 //! The inputs are those of `examples/ocr`: a two-page scanned PDF (images only, no text layer) and
-//! the second page alone as a PNG. OCR runs Tesseract and poppler's `pdftoppm`; without them on PATH
-//! these tests are skipped, unless `ELEPHANT_OCR_REQUIRED` is set, as CI sets it.
+//! the second page alone as a PNG. On macOS `ocr` reads with Apple Vision and LiveText, built into
+//! the binary; elsewhere, and with `ELEPHANT_OCR_ENGINE=tesseract`, with Tesseract and poppler's
+//! `pdftoppm`. Without those on PATH the Tesseract tests are skipped, unless `ELEPHANT_OCR_REQUIRED`
+//! is set, as CI sets it.
 
 mod support;
 
@@ -15,8 +17,8 @@ fn example() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("ocr")
 }
 
-/// Whether the OCR programs are there; panics when they are required and missing.
-fn engine() -> bool {
+/// Whether Tesseract and pdftoppm are there; panics when they are required and missing.
+fn tesseract() -> bool {
     let there = |program: &str, flag: &str| Command::new(program).arg(flag).output().is_ok_and(|ran| ran.status.success());
     let found = there("tesseract", "--version") && there("pdftoppm", "-v");
     if !found && std::env::var_os("ELEPHANT_OCR_REQUIRED").is_some() {
@@ -26,6 +28,11 @@ fn engine() -> bool {
         eprintln!("skipped: tesseract and pdftoppm are needed on PATH");
     }
     found
+}
+
+/// Whether the default engine can run: Apple's, built in, on macOS; Tesseract elsewhere.
+fn engine() -> bool {
+    cfg!(target_os = "macos") || tesseract()
 }
 
 /// The example input, with the PNG and an HTML page added as captures.
@@ -232,6 +239,7 @@ fn stand_ins(scratch: &Scratch, programs: &[(&str, &str)]) -> Vec<(String, Strin
         ("PATH".to_string(), path),
         ("TMPDIR".to_string(), scratch.path("tmp").display().to_string()),
         ("PIDFILE".to_string(), scratch.path("tesseract.pid").display().to_string()),
+        ("ELEPHANT_OCR_ENGINE".to_string(), "tesseract".to_string()),
     ]
 }
 
@@ -304,4 +312,70 @@ fn refuses_a_pdf_of_more_pages_than_ocr_reads() {
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(ran.stderr.contains("the PDF has 1001 pages; ocr reads at most 1000"), "{}", ran.stderr);
     assert_eq!(left(&scratch), Vec::<String>::new());
+}
+
+/// What a handler reading every engine's text of the PDF wrote, run with extra environment.
+fn engines(scratch: &Scratch, env: &[(&str, &str)]) -> (support::Ran, Value) {
+    scratch.lexicon_v2();
+    input(scratch);
+    let source = "export async function handler({ readCaptureBytes, ocr, writeJson }) {\n\
+                    await writeJson('pages', { pages: ocr(readCaptureBytes('document'), { engines: true }) });\n\
+                  }\n";
+    zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
+    let ran = scratch
+        .run_with(&["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"], env);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let pages = written(scratch, "pages")["pages"].clone();
+    (ran, pages)
+}
+
+#[test]
+fn gives_each_engines_text_per_page_when_asked() {
+    if !engine() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let (ran, pages) = engines(&scratch, &[]);
+    let pages = pages.as_array().unwrap().clone();
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    let keys: Vec<&str> = pages[0].as_object().unwrap().keys().map(String::as_str).collect();
+    if cfg!(target_os = "macos") {
+        // LiveText is a private API: when it fails, Vision alone
+        assert!(keys == ["vision", "livetext"] || keys == ["vision"], "{keys:?}");
+        assert!(pages[0]["vision"].as_str().unwrap().contains("Parcel Identification Number: 012345-0000"), "{pages:?}");
+        assert!(ran.stderr.contains("(vision"), "{}", ran.stderr);
+        return;
+    }
+    assert_eq!(keys, ["tesseract"]);
+    assert!(pages[1]["tesseract"].as_str().unwrap().starts_with("PAGE TWO"), "{pages:?}");
+}
+
+#[test]
+fn reads_with_tesseract_on_any_platform_when_asked() {
+    if !tesseract() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let (ran, pages) = engines(&scratch, &[("ELEPHANT_OCR_ENGINE", "tesseract")]);
+    assert_eq!(pages.as_array().unwrap().len(), 2, "{pages}");
+    assert!(pages[0]["tesseract"].as_str().unwrap().contains("Parcel Identification Number: 012345-0000"), "{pages}");
+    assert!(pages[1]["tesseract"].as_str().unwrap().starts_with("PAGE TWO"), "{pages}");
+    assert!(ran.stderr.contains("(tesseract)"), "{}", ran.stderr);
+}
+
+#[test]
+fn refuses_an_engine_it_does_not_know() {
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
+    input(&scratch);
+    zip_of(
+        &[("handler.js", "export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }\n")],
+        &scratch.path("handler.zip"),
+    );
+    let ran = scratch.run_with(
+        &["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
+        &[("ELEPHANT_OCR_ENGINE", "paper")],
+    );
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("ELEPHANT_OCR_ENGINE is \"paper\"; it may be apple or tesseract"), "{}", ran.stderr);
 }

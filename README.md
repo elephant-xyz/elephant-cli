@@ -371,19 +371,22 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 
 - `readCaptureBytes(name)` returns the capture's bytes exactly as they are on disk, as a `Buffer`. `readCapture(name)` returns text, which breaks a PDF.
 - `ocr(bytes)` returns the text of each page, in page order; a blank page is an empty string. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
-- Limits: a PDF may have at most 1000 pages. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
+- `ocr(bytes, { engines: true })` returns each page's text per engine instead: `{ vision, livetext }` on macOS, `{ tesseract }` elsewhere. This is the page shape the mortgage package's `record()` reads.
+- Limits: a document may have at most 1000 pages. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
 - Both are handler arguments in `transform` and in [`package`](#package). County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
-- Each document logs its page count and the seconds it took to stderr: `ocr: 2 pages in 1.24s`.
+- Each document logs its page count, the seconds it took and the engines to stderr: `ocr: 10 pages in 15.80s (vision, livetext)`.
 
-**The engine** is [Tesseract](https://github.com/tesseract-ocr/tesseract). For a PDF, poppler's `pdfinfo` counts the pages and `pdftoppm` renders them first, a few at a time, each with its long side at 3300 pixels (300 dpi for a letter page). The CLI runs both as programs, so its static binaries stay free of C libraries. A machine needs them only if it calls `ocr`:
+**The engines.** One per platform:
 
-```bash
-# macOS (the mining node)
-brew install tesseract poppler
+| Platform | Engine | Needs |
+| --- | --- | --- |
+| macOS (the mining node) | Apple Vision, and LiveText when it works. The reader is the mining node's (elephant-xyz/mining-node#7), and a page's text is in the reading order of the mortgage package's `orderPage`. | Nothing: the reader is built into the binary. |
+| Linux (CI, AWS Lambda) | [Tesseract](https://github.com/tesseract-ocr/tesseract), with poppler's `pdfinfo` and `pdftoppm` for PDFs. | `sudo apt-get install tesseract-ocr poppler-utils` |
 
-# Debian and Ubuntu (CI)
-sudo apt-get install tesseract-ocr poppler-utils
-```
+- LiveText is a private Apple API, so a macOS update can break it. When it fails on any page of a document, that document's pages carry Vision's text alone.
+- A page is rendered at 300 dpi, or smaller so that its long side is at most 3300 pixels, a few pages at a time.
+- `ELEPHANT_OCR_ENGINE=tesseract` reads with Tesseract on macOS too (after `brew install tesseract poppler`), to compare the two. `apple` asks for the Apple engine, which only macOS has.
+- Building elephant-cli on macOS compiles the reader with `swiftc`, which comes with the Xcode command-line tools that Rust on macOS already needs.
 
 **Example.** [`examples/ocr`](examples/ocr) holds a handler that reads a two-page scanned mortgage and takes its parcel number out with a regex. `input.zip` and `handler.zip` are its `input/` and `handler/` zipped. From the repository root:
 
@@ -818,6 +821,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `validate`, `hash`, `transform` | The lexicon manifest; a URL or a local file path. Default `https://lexicon.elephant.xyz/api/manifest`. |
+| `ELEPHANT_OCR_ENGINE` | `transform`, `package` | The engine `ocr()` reads with: `apple` (macOS only, the default there) or `tesseract` (the default elsewhere). See [Reading scanned documents](#reading-scanned-documents-ocr). |
 | `ELEPHANT_MAX_OUTPUT_FILES` | `package` | Most files a handler may write (`--max-output-files`). |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |

@@ -521,9 +521,13 @@
     }
     if (plain === 'ocr') {
       if (!packages.ocr) {
-        packages.ocr = (bytes) => {
+        // one string per page, the first engine's text (Apple Vision on macOS, Tesseract elsewhere); with
+        // `{ engines: true }`, each page's text per engine: `{ vision, livetext }` or `{ tesseract }`
+        packages.ocr = (bytes, options) => {
           if (!(bytes instanceof Uint8Array)) throw new TypeError('ocr needs the bytes of a PDF or an image, as readCaptureBytes returns them');
-          return host.ocr(bytes);
+          const pages = JSON.parse(host.ocr(bytes));
+          if (options && options.engines) return pages;
+          return pages.map((page) => page.vision ?? page.tesseract ?? '');
         };
       }
       return packages.ocr;
