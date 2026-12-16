@@ -56,7 +56,6 @@ Choose one. Node is not needed.
 | Linux x86_64, static | `x86_64-unknown-linux-musl` |
 | Linux arm64, static | `aarch64-unknown-linux-musl` |
 | macOS Apple silicon | `aarch64-apple-darwin` |
-| macOS Intel | `x86_64-apple-darwin` |
 
 The `gnu` binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). The static ones need nothing from the system: use them on AWS Lambda, Amazon Linux, Alpine and older distributions.
 

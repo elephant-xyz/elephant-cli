@@ -27,7 +27,6 @@ jobs:
           # static: any Linux, among them AWS Lambda (glibc 2.34 and older) and Alpine
           - { target: x86_64-unknown-linux-musl, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-22.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +38,6 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Run the tests
-        # the x86_64 macOS binary is cross-built on an arm64 runner, where Rosetta runs it
         run: cargo test --release --locked --target ${{ matrix.target }}
       - name: Pull the AWS Lambda base image
         id: image
