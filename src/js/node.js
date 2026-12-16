@@ -526,7 +526,7 @@
         // with `{ pages: n }`, the first n pages only
         packages.ocr = (bytes, options) => {
           if (!(bytes instanceof Uint8Array)) throw new TypeError('ocr needs the bytes of a PDF or an image, as readCaptureBytes returns them');
-          const limit = options ? options.pages : undefined;
+          const limit = options?.pages;
           if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 1000))
             throw new TypeError('ocr: pages is how many pages to read from the start, a whole number from 1 to 1000');
           const pages = JSON.parse(host.ocr(bytes, limit));

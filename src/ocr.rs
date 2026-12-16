@@ -10,9 +10,9 @@
 //!   (`apt-get install tesseract-ocr poppler-utils`, or `brew install tesseract poppler`).
 //!
 //! Each page is a map from engine to text: `vision` and `livetext`, or `tesseract`. What a
-//! document may cost is bounded: at most `PAGES` pages (or the first pages the caller asks for),
-//! each rendered with its long side at most `SIDE` pixels, a batch of pages at a time. Every program is stopped at the caller's deadline,
-//! and the scratch directory goes with it.
+//! document may cost is bounded: at most `PAGES` pages, or the first pages the caller asks for,
+//! each rendered with its long side at most `SIDE` pixels, a batch of pages at a time. Every
+//! program is stopped at the caller's deadline, and the scratch directory goes with it.
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -148,14 +148,12 @@ fn engine() -> Result<&'static str, String> {
     }
 }
 
-/// How many pages to read: all of them, or the `first` ones asked for. Refused when there is none,
-/// or when all are asked for and there are more than `PAGES`.
-fn counted(count: usize, first: Option<usize>, what: &str) -> Result<usize, String> {
+/// How many pages to read: all of them, or the first `limit`. Refused when there is none, or more
+/// than `PAGES`.
+fn counted(count: usize, limit: Option<usize>, what: &str) -> Result<usize, String> {
+    let count = limit.map_or(count, |limit| count.min(limit));
     if count == 0 {
         return Err(format!("ocr: the {what} has no pages"));
-    }
-    if let Some(first) = first {
-        return Ok(count.min(first.clamp(1, PAGES)));
     }
     if count > PAGES {
         return Err(format!("ocr: the {what} has {count} pages; ocr reads at most {PAGES}"));
@@ -164,12 +162,13 @@ fn counted(count: usize, first: Option<usize>, what: &str) -> Result<usize, Stri
 }
 
 /// The text of a PDF or an image, page by page: each page maps an engine to its text. With
-/// `first`, only the first pages are read: a long document costs what its first pages cost.
+/// `limit`, only the first pages are read: a long PDF costs what its first pages cost (Tesseract
+/// still reads every frame of a multi-page image).
 ///
 /// Stops at `deadline`, killing what runs. Logs the page count, the seconds taken and the engines
 /// to stderr. Bytes that are neither a PDF nor an image are refused with an error that says so,
 /// never answered with empty text.
-pub fn pages(bytes: &[u8], first: Option<usize>, deadline: Instant) -> Result<Vec<Map<String, Value>>, String> {
+pub fn pages(bytes: &[u8], limit: Option<usize>, deadline: Instant) -> Result<Vec<Map<String, Value>>, String> {
     let began = Instant::now();
     let Some(kind) = kind(bytes) else {
         let head: String = bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
@@ -184,8 +183,8 @@ pub fn pages(bytes: &[u8], first: Option<usize>, deadline: Instant) -> Result<Ve
     let source = scratch.0.join(if kind == "pdf" { "document.pdf" } else { "image" });
     std::fs::write(&source, bytes).map_err(|error| format!("ocr: cannot write {}: {error}", source.display()))?;
     let pages = match engine {
-        "apple" => apple(&source, kind, first, &scratch.0, deadline)?,
-        _ => tesseract(&source, kind, first, &scratch.0, deadline)?
+        "apple" => apple(&source, kind, limit, &scratch.0, deadline)?,
+        _ => tesseract(&source, kind, limit, &scratch.0, deadline)?
             .into_iter()
             .map(|text| Map::from_iter([("tesseract".to_string(), Value::String(text))]))
             .collect(),
@@ -202,10 +201,10 @@ pub fn pages(bytes: &[u8], first: Option<usize>, deadline: Instant) -> Result<Ve
 }
 
 /// Tesseract's text, one string per page.
-fn tesseract(source: &Path, kind: &str, first: Option<usize>, scratch: &Path, deadline: Instant) -> Result<Vec<String>, String> {
+fn tesseract(source: &Path, kind: &str, limit: Option<usize>, scratch: &Path, deadline: Instant) -> Result<Vec<String>, String> {
     if kind != "pdf" {
         let frames = batch(&[source.to_path_buf()], deadline)?;
-        let count = counted(frames.len(), first, "image")?;
+        let count = counted(frames.len(), limit, "image")?;
         return Ok(frames.into_iter().take(count).collect());
     }
     let info = program("pdfinfo", Command::new("pdfinfo").arg(source), &scratch.join("info.txt"), deadline)?;
@@ -214,7 +213,7 @@ fn tesseract(source: &Path, kind: &str, first: Option<usize>, scratch: &Path, de
         .find_map(|line| line.strip_prefix("Pages:"))
         .and_then(|count| count.trim().parse::<usize>().ok())
         .ok_or("ocr: `pdfinfo` gave no page count for the PDF")?;
-    let count = counted(count, first, "PDF")?;
+    let count = counted(count, limit, "PDF")?;
     let step = std::thread::available_parallelism().map_or(1, usize::from);
     let mut pages = Vec::with_capacity(count);
     for first in (1..=count).step_by(step) {
@@ -256,7 +255,7 @@ const READER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mac-ocr"));
 fn apple(
     source: &Path,
     kind: &str,
-    first: Option<usize>,
+    limit: Option<usize>,
     scratch: &Path,
     deadline: Instant,
 ) -> Result<Vec<Map<String, Value>>, String> {
@@ -280,7 +279,7 @@ fn apple(
         program("mac-ocr", Command::new(&reader).arg("--count").arg(source), &scratch.join("count.txt"), deadline)?;
     let what = if kind == "pdf" { "PDF" } else { "image" };
     let count = counted_text.trim().parse::<usize>().map_err(|_| format!("ocr: could not count the {what}'s pages"))?;
-    let count = counted(count, first, what)?;
+    let count = counted(count, limit, what)?;
     // the reader renders a batch in memory: a few pages at a time
     let step = std::thread::available_parallelism().map_or(1, usize::from).min(8);
     let mut pages: Vec<Map<String, Value>> = Vec::with_capacity(count);
