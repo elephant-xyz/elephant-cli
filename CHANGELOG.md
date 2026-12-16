@@ -1,4 +1,4 @@
-# [3.0.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.2.0...v3.0.0) (2026-12-16)
+# [2.3.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.2.0...v2.3.0) (2026-12-16)
 
 ### BREAKING CHANGES
 
