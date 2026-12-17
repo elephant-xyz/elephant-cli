@@ -37,6 +37,11 @@ jobs:
       - name: Publish build-${{ github.sha }}
         run: |
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          # A failed platform can succeed on retry after we published a partial build.
+          if [[ "$GITHUB_RUN_ATTEMPT" -gt 1 ]] && gh release view "build-$GITHUB_SHA" >/dev/null; then
+            gh release upload "build-$GITHUB_SHA" dist/*.tar.gz dist/SHA256SUMS --clobber
+            exit 0
+          fi
           gh release create "build-$GITHUB_SHA" dist/*.tar.gz dist/SHA256SUMS \
             --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Build ${GITHUB_SHA::7}" \

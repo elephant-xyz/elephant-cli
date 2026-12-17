@@ -71,4 +71,6 @@ A release of version 2 is a tag `v2.*` on `main`. 1.x lives on the `v1` branch a
 
 Every commit on `main` is also built by the `Build` workflow and published as the pre-release `build-<commit>`, so `main` can be installed without a Rust toolchain. The newest 50 are kept.
 
-The `Release` workflow builds binaries for Linux (x86_64 and arm64, each with GNU and musl builds) and macOS (Apple silicon). It attaches them to a GitHub release with their SHA-256 sums. A version with a hyphen is marked as a pre-release. A stable version becomes "Latest".
+`Release` waits for the successful `Build` run on `main` at the tagged commit. It downloads the tested Linux (x86_64 and arm64, GNU and musl) and macOS (Apple silicon) archives from that run and publishes them with their SHA-256 sums. A version with a hyphen is marked as a pre-release. A stable version becomes "Latest".
+
+If a platform fails, rerun the failed `Build` jobs before rerunning `Release`. For expired artifacts, rerun the entire `Build` for that commit first. A manual `Release` run checks the selected commit’s artifacts without publishing.
