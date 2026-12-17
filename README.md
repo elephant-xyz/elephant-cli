@@ -76,7 +76,7 @@ elephant-cli --version
 A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). `releases/latest` is the newest stable one; name a version or pre-release in the URL to pin it:
 
 ```bash
-version=v2.6.0
+version=v2.7.0
 curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz
 ```
 
@@ -98,7 +98,7 @@ There is no library to import: a function in any language ships the static binar
    - In a layer of your own, as `bin/elephant-cli`; Lambda puts `/opt/bin` on the `PATH`:
 
      ```bash
-     version=v2.6.0                      # or build-<commit>
+     version=v2.7.0                      # or build-<commit>
      target=aarch64-unknown-linux-musl   # for x86_64: x86_64-unknown-linux-musl
      mkdir bin
      curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz -C bin
@@ -1058,7 +1058,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 
 ## Migrating from 1.x
 
-The commands a county publication uses keep their names and options: `validate <input> --output-csv`, `hash <input> --output-zip --output-csv --output-car`, `export-tables` with its Atlas options, and `upload` with `--api`, `--token`, `--gateway`, `--timeout` and `--output-json` all work as before. `hash` produces the same bytes and CIDs.
+The commands a county publication uses keep their names and options: `validate <input> --output-csv`, `hash <input> --output-zip --output-csv --output-car`, `export-tables` with its Atlas options, and `upload` with `--api`, `--token`, `--gateway`, `--timeout` and `--output-json` all work as before. New CARs use [one data-group schema per archive](#hash). Rebuilding a 1.x CAR in this format changes its root CID.
 
 What changed:
 
