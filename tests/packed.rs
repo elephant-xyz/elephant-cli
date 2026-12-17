@@ -68,6 +68,10 @@ fn packs_a_data_group_into_the_block_the_reference_packer_wrote() {
         assert!(ran.stdout.contains("CAR written: out/county.car (3 blocks, root "), "{}", ran.stdout);
         let car = std::fs::read(scratch.path("out/county.car")).unwrap();
         assert!(car.windows(golden.len()).any(|window| window == golden), "{input}: the packed block is in the CAR");
+        let reopened = scratch.run(&["hash", "out/hashed.zip", "--output-car", "again.car"]);
+        assert_eq!(reopened.code, 0, "{}", reopened.stderr);
+        assert_eq!(entries(&scratch.path("hashed-data.zip")), zipped, "{input}: rehashing must keep the Seed blocks");
+        assert!(std::fs::read(scratch.path("again.car")).unwrap() == car, "{input}: rehashing changed the CAR");
     }
 }
 
@@ -504,4 +508,95 @@ fn refuses_an_unpacked_standalone_group_without_writing_its_blocks() {
     assert!(scratch.rows("out/hash.csv").is_empty());
     assert!(entries(&scratch.path("out/hashed.zip")).is_empty());
     assert!(!scratch.path("out/county.car").exists());
+}
+
+fn receipt() -> (Scratch, Vec<u8>, &'static str) {
+    // Python tarfile pads this 9,216-byte JSON string to two 10 KiB records.
+    // The 10,752 bytes after the file are all zero. Kubo supplied the CID.
+    let encoded = "H4sIAAAAAAACE+3NQQqCUBiF0X8p4gLi9TD3I+FABxZq0PJ71CScJ0jnTD64kzv31364r6dxuU3xI6lom+bdYtOcv7bPfk65vUSVYgePZe3mch//qX4CAAAAAAAAAAAHVQcAAAAAAAAAAAAAh/ICHQib+gBQAAA=";
+    let archive = cid::multibase::Base::Base64Pad.decode(encoded).unwrap();
+    let cid = "bafkreieq2w6f526yxbl4pi2l2e5ibcw6auzhe5dsmdwk7iwvxfvzg736wy";
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let property = scratch.path("property");
+    std::fs::create_dir(&property).unwrap();
+    let doc = json!({"name":"receipt","scope":"individual","content_type":"application/json","content_encoding":"tar.gz","content":{"/":"./payload.tar.gz"}});
+    std::fs::write(property.join("payload.tar.gz"), &archive).unwrap();
+    std::fs::write(property.join("doc.json"), doc.to_string()).unwrap();
+    std::fs::write(property.join("request.json"), r#"{"url":"https://example.org","method":"GET"}"#).unwrap();
+    std::fs::write(property.join("link.json"), r#"{"from":{"/":"./request.json"},"to":{"/":"./doc.json"}}"#).unwrap();
+    std::fs::write(
+        property.join("county.json"),
+        r#"{"label":"County","relationships":{"source_http_request_has_source_document":[{"/":"./link.json"}]}}"#,
+    )
+    .unwrap();
+
+    (scratch, archive, cid)
+}
+
+#[test]
+fn accepts_tar_record_padding_when_validating_and_decoding() {
+    let (scratch, _, _) = receipt();
+    let hashed = hash(&scratch);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let checked = scratch.run(&["validate", "out/county.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 0, "{}", scratch.text("errors.csv"));
+    let exported = scratch.run(&["export-tables", "out/county.car", "--output", "tables", "--decode-source-documents"]);
+    assert_eq!(exported.code, 0, "{}", exported.stderr);
+    assert_eq!(tables(&scratch.path("tables"))["source_document"].1[0]["content"], format!("\"{}\"", "x".repeat(9214)));
+}
+
+#[test]
+fn packs_the_document_and_keeps_its_archive_in_both_outputs() {
+    let (scratch, archive, cid) = receipt();
+    let ran = hash(&scratch);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    let group = scratch.rows("out/hash.csv")[0][2].clone();
+    let zipped = entries(&scratch.path("out/hashed.zip"));
+    assert_eq!(zipped[&format!("{group}/{cid}.tar.gz")], archive);
+    let (index, blocks) = support::read_car(&scratch.path("out/county.car"));
+    assert_eq!(index["label"], "DataGroupIndex");
+    assert_eq!(index["version"], 2);
+    assert_eq!(blocks[index["shards"][0]["/"].as_str().unwrap()]["groups"], json!([{"/":group}]));
+    let root = &blocks[&group];
+    let relation = &root["relationships"]["source_http_request_has_source_document"][0];
+    let doc = &root["entities"][relation["to"].as_str().unwrap()];
+    assert_eq!(doc["content"], json!({"/":cid}));
+    let car = std::fs::read(scratch.path("out/county.car")).unwrap();
+    assert!(car.windows(archive.len()).any(|bytes| bytes == archive));
+    let reopened = scratch.run(&["hash", "out/hashed.zip", "--output-car", "again.car", "--output-zip", "again.zip"]);
+    assert_eq!(reopened.code, 0, "{} {}", reopened.stdout, reopened.stderr);
+    assert!(std::fs::read(scratch.path("again.car")).unwrap() == car, "re-hashing dropped source blocks");
+}
+
+#[test]
+fn stores_a_shared_source_archive_once_per_shard() {
+    let (scratch, archive, _) = receipt();
+    let property = scratch.path("property");
+    let county = scratch.path("county");
+    std::fs::create_dir(&county).unwrap();
+    for name in ["first.zip", "second.zip"] {
+        zip_dir(&property, &county.join(name));
+    }
+    let run = scratch.run(&["--json", "hash", "county", "--output-car", "county.car"]);
+    assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
+    assert_eq!(run.json()["properties"], 2);
+    let car = std::fs::read(scratch.path("county.car")).unwrap();
+    assert_eq!(car.windows(archive.len()).filter(|b| *b == archive).count(), 1);
+}
+
+#[test]
+fn rejects_a_document_without_its_source_archive() {
+    let (scratch, _, _) = receipt();
+    std::fs::remove_file(scratch.path("property/payload.tar.gz")).unwrap();
+    let run = hash(&scratch);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("payload.tar.gz"), "{}", run.stderr);
+
+    let mut doc: Value = serde_json::from_str(&scratch.text("property/doc.json")).unwrap();
+    doc.as_object_mut().unwrap().remove("content");
+    std::fs::write(scratch.path("property/doc.json"), doc.to_string()).unwrap();
+    let run = hash(&scratch);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("content"), "{}", run.stderr);
 }

@@ -22,6 +22,9 @@ _Avoid_: Input manifest, HTML list
 A named source file under `captures/` that a transform handler can read, such as HTML, JSON or a PDF.
 _Avoid_: Page, response file
 
+**Source Document**:
+A `source_document` entity that records the capture name, MIME type and how to find the source bytes. For every individual capture, `content_encoding` is `tar.gz` and `content` links to a single-file tar.gz archive, first by local path and then by UnixFS CID.
+
 **Transform v2 Handler Package**:
 A ZIP package with a root `handler.js` entrypoint that transforms prepared captures into Elephant data-group records.
 _Avoid_: Scripts ZIP, generated scripts bundle
@@ -43,7 +46,7 @@ The CID-named JSON file with `label` and `relationships` that indexes relationsh
 _Avoid_: Manifest, bundle root
 
 **Packed Data Group**:
-A **Data-Group Root** that also holds `entities`: its relationships and the entities they name are inside the one block, referenced by plain CID strings, as `hash` writes every non-Seed group. The optional Seed retains its linked root for property identity.
+A **Data-Group Root** that also holds `entities`: its relationships and the entities they name are inside the one block, referenced by plain CID strings, as `hash` writes every non-Seed group. A **Source Document** keeps its link to the source archive. The optional Seed retains its linked root for property identity.
 _Avoid_: Bundled group, inlined group, compact root
 
 **County CAR**:

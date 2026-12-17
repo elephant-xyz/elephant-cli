@@ -59,7 +59,7 @@ impl Scratch {
     }
 
     /// Embed the captures in prepared/ and build a CAR for the table export tests.
-    pub fn embed_captures(&self) -> Ran {
+    pub fn embed_captures(&self) {
         self.copy("transform/scripts-mode/input", "prepared");
         zip_dir(&self.path("prepared"), &self.path("prepared.zip"));
         pack("transform/scripts-mode/scripts", &self.path("scripts.zip"));
@@ -74,7 +74,8 @@ impl Scratch {
             "transformed.zip",
         ]);
         assert_eq!(transformed.code, 0, "{}", transformed.stderr);
-        self.run(&["hash", "transformed.zip", "--output-car", "county.car"])
+        let hashed = self.run(&["hash", "transformed.zip", "--output-car", "county.car"]);
+        assert_eq!(hashed.code, 0, "{}", hashed.stderr);
     }
 
     /// The data rows of a CSV the CLI wrote.
@@ -109,7 +110,7 @@ impl Scratch {
         self.copy("lexicon-source-class", "schemas");
     }
 
-    /// Fill the schema cache with the source_document + work + source_http_request lexicon snapshot.
+    /// Fill the schema cache with the linked source_document lexicon snapshot.
     pub fn lexicon_source_document(&self) {
         self.copy("lexicon-source-document", "schemas");
     }
@@ -254,6 +255,35 @@ pub fn link(cid: &Cid) -> Value {
     json!({ "/": cid.to_string() })
 }
 
+/// A County group using the old schema and an individual gzip+base64 HTML capture.
+pub fn legacy_car(scratch: &Scratch) {
+    source_car(
+        scratch,
+        &json!({
+            "content":"H4sIAAAAAAAAE7MpsPNJTU9MrrTRL7ADAF3jbLQNAAAA",
+            "content_encoding":"gzip","content_type":"text/html","name":"detail","scope":"individual"
+        }),
+    );
+}
+
+pub fn source_car(scratch: &Scratch, source: &Value) {
+    scratch.copy("lexicon-pdf-source-document", "schemas");
+    county_with_source(scratch, node(source));
+}
+
+pub fn county_with_source(scratch: &Scratch, doc: Block) {
+    let manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
+    let schema = manifest["County"]["ipfsCid"].as_str().unwrap();
+    let request = node(&json!({"method":"GET","url":"https://example.com/parcel"}));
+    let relation = node(&json!({"from":link(&request.cid),"to":link(&doc.cid)}));
+    let group =
+        node(&json!({"label":"County","relationships":{"source_http_request_has_source_document":[link(&relation.cid)]}}));
+    let shard = node(&json!({"properties":[{"data_groups":{(schema):link(&group.cid)},"group_cid":link(&group.cid)}]}));
+    let index = node(&json!({"label":"CountyIndex","properties":1,"shards":[link(&shard.cid)],"version":1}));
+    let root = index.cid;
+    write_car(&scratch.path("legacy.car"), &root, &[group, relation, request, doc, shard, index]);
+}
+
 fn varint(mut value: usize, into: &mut Vec<u8>) {
     while value >= 0x80 {
         into.push((value as u8 & 0x7f) | 0x80);
@@ -284,7 +314,7 @@ pub fn write_car(file: &Path, root: &Cid, blocks: &[Block]) {
     std::fs::write(file, out).unwrap();
 }
 
-fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
+pub fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
     let mut value = 0;
     let mut shift = 0;
     loop {

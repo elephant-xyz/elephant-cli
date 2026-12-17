@@ -8,6 +8,7 @@
 //! right before the shard block that lists it. Each eligible data group
 //! becomes one block (see `packed`).
 
+use crate::archive;
 use crate::canonical::canonical;
 use crate::car;
 use crate::cids::{self, RAW};
@@ -16,7 +17,7 @@ use crate::validate::{scan, Shared};
 use crate::Fail;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ struct Entry {
     file: String,
     seed: bool,
     blocks: BTreeMap<String, Vec<u8>>,
+    /// Complete tar.gz files by UnixFS root. The ZIP keeps these whole and the CAR stores their blocks.
+    archives: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -61,11 +64,20 @@ struct Work<'a> {
     /// The files directly in the property that parse, already parsed by `scan`.
     parsed: &'a BTreeMap<String, Value>,
     blocks: BTreeMap<String, Vec<u8>>,
+    archives: BTreeMap<String, Vec<u8>>,
     /// The files being hashed, outermost first, to stop a cycle of links.
     open: Vec<String>,
     /// The CID of every JSON file already hashed, by name: a file many relationships link to (a capture's
     /// `source_document`, linked from multiple requests) is read and hashed once.
     done: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Document,
+    Entities,
+    IpfsUrl,
+    Other,
 }
 
 impl Work<'_> {
@@ -94,7 +106,7 @@ impl Work<'_> {
         };
         self.open.push(name.clone());
         let folder = name.rsplit_once('/').map_or(String::new(), |(folder, _)| format!("{folder}/"));
-        let resolved = self.resolve(&value, None, &folder)?;
+        let resolved = self.resolve(&value, Field::Document, &folder)?;
         self.open.pop();
         let cid = self.block(&resolved);
         self.done.insert(name, cid.clone());
@@ -109,9 +121,9 @@ impl Work<'_> {
     }
 
     /// Replace file pointers by CIDs, and `ipfs_url` values by `ipfs://` URIs.
-    fn resolve(&mut self, value: &Value, field: Option<&str>, folder: &str) -> Result<Value, String> {
+    fn resolve(&mut self, value: &Value, field: Field, folder: &str) -> Result<Value, String> {
         match value {
-            Value::String(text) if field == Some("ipfs_url") => Ok(Value::String(match text {
+            Value::String(text) if matches!(field, Field::IpfsUrl) => Ok(Value::String(match text {
                 text if text.starts_with("ipfs://") => text.clone(),
                 text if cids::parses(text) => format!("ipfs://{text}"),
                 text if image(text) => format!("ipfs://{}", self.file(text, folder)?),
@@ -123,6 +135,11 @@ impl Work<'_> {
             Value::Object(fields) => {
                 if let (1, Some(Value::String(pointer))) = (fields.len(), fields.get("/")) {
                     if cids::parses(pointer) {
+                        // Rehashing a ZIP must retain the blocks the Seed links to.
+                        let name = format!("{pointer}.json");
+                        if self.parsed.contains_key(&name) && self.file(&name, "")? != *pointer {
+                            return Err(format!("{name} does not match its CID"));
+                        }
                         return Ok(value.clone());
                     }
                     let mut link = Map::new();
@@ -130,8 +147,25 @@ impl Work<'_> {
                     return Ok(Value::Object(link));
                 }
                 let mut resolved = Map::with_capacity(fields.len());
+                let document = match field {
+                    Field::Document => archive::pointer(value)?,
+                    _ => None,
+                };
+                if let Some(pointer) = document {
+                    let (cid, bytes) = archive::local(self.property, pointer, folder)?;
+                    self.archives.entry(cid.clone()).or_insert_with(|| bytes.into_owned());
+                    resolved.insert("content".into(), serde_json::json!({"/":cid}));
+                }
                 for (key, inner) in fields {
-                    resolved.insert(key.clone(), self.resolve(inner, Some(key), folder)?);
+                    if document.is_none() || key != "content" {
+                        let next = match (field, key.as_str()) {
+                            (Field::Document, "entities") => Field::Entities,
+                            (Field::Entities, _) => Field::Document,
+                            (_, "ipfs_url") => Field::IpfsUrl,
+                            _ => Field::Other,
+                        };
+                        resolved.insert(key.clone(), self.resolve(inner, next, folder)?);
+                    }
                 }
                 Ok(Value::Object(resolved))
             }
@@ -172,9 +206,15 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
         // A root that came packed is written as it is. It has to be final:
         // resolving a pointer inside an entity would change the entity under the CID it is filed by.
         let ready = value.get("entities").is_some();
-        let mut work =
-            Work { property, parsed: &found.parsed, blocks: BTreeMap::new(), open: vec![name.clone()], done: HashMap::new() };
-        let resolved = work.resolve(value, None, "").and_then(|resolved| match ready && resolved != *value {
+        let mut work = Work {
+            property,
+            parsed: &found.parsed,
+            blocks: BTreeMap::new(),
+            archives: BTreeMap::new(),
+            open: vec![name.clone()],
+            done: HashMap::new(),
+        };
+        let resolved = work.resolve(value, Field::Document, "").and_then(|resolved| match ready && resolved != *value {
             true => Err("a packed root has to be final, and this one holds a file pointer or an ipfs_url to resolve".to_string()),
             false => Ok(resolved),
         });
@@ -210,7 +250,14 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
         if Some(at) == position {
             hashed.property_cid = Some(cid.clone());
         }
-        hashed.entries.push(Entry { schema: group.clone(), cid, file: name.clone(), seed: seeded(group), blocks: work.blocks });
+        hashed.entries.push(Entry {
+            schema: group.clone(),
+            cid,
+            file: name.clone(),
+            seed: seeded(group),
+            blocks: work.blocks,
+            archives: work.archives,
+        });
     }
     Ok(hashed)
 }
@@ -229,6 +276,9 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
         .flat_map(|entry| &entry.blocks)
         .map(|(cid, bytes)| (format!("{prefix}{cid}.json"), Cow::Borrowed(bytes.as_slice())))
         .collect();
+    for (cid, bytes) in hashed.entries.iter().flat_map(|entry| &entry.archives) {
+        entries.insert(format!("{prefix}{cid}.tar.gz"), Cow::Borrowed(bytes));
+    }
     for name in property.names().into_iter().filter(|name| image(name)) {
         let bytes = property.read(&name).ok_or_else(|| format!("cannot read {name}"))?;
         entries.insert(format!("{prefix}{name}"), bytes);
@@ -258,6 +308,8 @@ struct Archive {
     out: BufWriter<NamedTempFile>,
     schema: Option<String>,
     pending: Vec<String>,
+    /// UnixFS blocks already written for this shard.
+    written: HashSet<cid::Cid>,
     shards: Vec<String>,
     count: u64,
     blocks: u64,
@@ -277,7 +329,16 @@ impl Archive {
             BufWriter::new(NamedTempFile::new_in(dir).map_err(|error| format!("cannot write {}: {error}", path.display()))?);
         // The root is only known at the end: a placeholder of the same length holds its place.
         out.write_all(&car::header(&[cids::of(cids::DAG_JSON, b"{}")]))?;
-        Ok(Archive { path: path.to_path_buf(), out, pending: Vec::new(), shards: Vec::new(), schema: None, count: 0, blocks: 0 })
+        Ok(Archive {
+            path: path.to_path_buf(),
+            out,
+            pending: Vec::new(),
+            written: HashSet::new(),
+            shards: Vec::new(),
+            schema: None,
+            count: 0,
+            blocks: 0,
+        })
     }
 
     fn put(&mut self, json: String) -> Result<String, Fail> {
@@ -291,11 +352,13 @@ impl Archive {
         let shard = self.put(format!("{{\"groups\":[{}]}}", self.pending.join(",")))?;
         self.shards.push(shard);
         self.pending.clear();
+        self.written.clear();
         Ok(())
     }
 
-    fn add(&mut self, schema: &str, cid: &str, bytes: &[u8]) -> Result<(), Fail> {
-        let first = self.schema.get_or_insert_with(|| schema.to_owned());
+    fn add(&mut self, entry: &Entry) -> Result<(), Fail> {
+        let Entry { schema, cid, file, blocks, archives, .. } = entry;
+        let first = self.schema.get_or_insert_with(|| schema.clone());
         if first != schema {
             return Err(format!(
                 "{}: a CAR can contain only one data-group schema, found {first} and {schema}",
@@ -303,8 +366,18 @@ impl Archive {
             )
             .into());
         }
-        car::put(&mut self.out, &cid::Cid::try_from(cid)?, bytes)?;
+        let bytes = blocks.get(cid).ok_or_else(|| format!("missing packed block {cid} for {file}"))?;
+        car::put(&mut self.out, &cid::Cid::try_from(cid.as_str())?, bytes)?;
         self.blocks += 1;
+        for bytes in archives.values() {
+            crate::unixfs::blocks(bytes.as_slice(), |cid, chunk| {
+                if self.written.insert(*cid) {
+                    car::put(&mut self.out, cid, chunk)?;
+                    self.blocks += 1;
+                }
+                Ok(())
+            })?;
+        }
         self.pending.push(linked(cid));
         self.count += 1;
         if self.pending.len() == SHARD {
@@ -415,8 +488,9 @@ pub fn run(
         first: Vec::new(),
     };
     let mut done = 0;
-    // A slice of the batch at a time: hashed on every core, written in order.
-    for slice in inputs.chunks(threads * 64) {
+    // Each result holds its source archives until written. Keep only one
+    // property per worker in memory, preserving the order of the inputs.
+    for slice in inputs.chunks(threads) {
         let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, work);
         for result in results {
             let name = &names[done];
@@ -437,14 +511,12 @@ pub fn run(
             let owner = hashed.property_cid.as_deref().unwrap_or_default();
             outcome.groups += hashed.entries.len();
             for entry in hashed.entries {
-                let Entry { schema, cid, file, seed, blocks } = entry;
-                writeln!(csv, "{owner},{schema},{cid},{file},")?;
-                if let Some(archive) = archive.as_mut().filter(|_| !seed) {
-                    let bytes = blocks.get(&cid).ok_or_else(|| format!("missing packed block {cid} for {file}"))?;
-                    archive.add(&schema, &cid, bytes)?;
+                writeln!(csv, "{owner},{},{},{},", entry.schema, entry.cid, entry.file)?;
+                if let Some(archive) = archive.as_mut().filter(|_| !entry.seed) {
+                    archive.add(&entry)?;
                 }
                 if single && hashed.property_cid.is_none() {
-                    outcome.group_cids.push(cid);
+                    outcome.group_cids.push(entry.cid);
                 }
             }
             if single {

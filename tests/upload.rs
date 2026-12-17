@@ -113,6 +113,43 @@ fn county(scratch: &Scratch) {
 }
 
 #[test]
+fn refuses_inline_sources_and_unresolved_links_before_sending_anything() {
+    let scratch = Scratch::new();
+    let server = node(Fault::None);
+    // The linked document occurs after the first chunk boundary.
+    support::legacy_car(&scratch);
+    let doc = json!({"scope":"individual","name":"page","content":"<p>inline</p>"});
+    let group = support::node(&json!({"label":"County","entities":{support::node(&doc).cid.to_string():doc}}));
+    support::write_car(&scratch.path("packed.car"), &group.cid, std::slice::from_ref(&group));
+    let local = support::text(
+        r#"{"scope":"individual","name":"page","content_type":"text/html","content_encoding":"tar.gz","content":{"/":"./page.tar.gz"}}"#,
+    );
+    support::write_car(&scratch.path("local.car"), &local.cid, std::slice::from_ref(&local));
+    for file in ["legacy.car", "packed.car", "local.car"] {
+        for chunk in [&[][..], &["--chunk-bytes", "1"]] {
+            let mut args = vec!["upload", file, "--api", &server.url, "--gateway", &server.url];
+            args.extend(chunk);
+            let run = scratch.run(&args);
+            assert!(server.requests().is_empty(), "{args:?}");
+            assert_eq!(run.code, 2);
+            assert!(run.stderr.contains("individual source") && run.stderr.contains("tar.gz"), "{}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn uploads_a_county_with_an_individual_source_archive() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    scratch.copy("transform/v2/input", "prepared");
+    scratch.embed_captures();
+    let server = node(Fault::None);
+    let run = scratch.run(&["upload", "county.car", "--api", &server.url, "--gateway", &server.url]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(file(&server.requests()[0]), std::fs::read(scratch.path("county.car")).unwrap());
+}
+
+#[test]
 fn imports_a_car_and_reads_its_root_back() {
     let scratch = Scratch::new();
     county(&scratch);
@@ -275,11 +312,13 @@ fn uploads_a_car_in_chunks_retries_transient_502_and_pins_only_the_root() {
                 stored.insert(cid.to_string(), bytes.clone());
             }
             imports_seen.lock().unwrap().push((request.path.clone(), found.len()));
-            return ok(format!(
-                "{}\n{}\n",
-                json!({ "Root": { "Cid": { "/": root.to_string() }, "PinErrorMsg": "" } }),
-                json!({ "Stats": { "BlockCount": found.len(), "BlockBytesCount": 1 } })
-            ));
+            let stats = json!({ "Stats": { "BlockCount": found.len(), "BlockBytesCount": 1 } });
+            // Kubo reports only statistics when it imports a chunk without pinning.
+            if request.path.contains("pin-roots=false") {
+                return ok(format!("{stats}\n"));
+            }
+            let pinned = json!({ "Root": { "Cid": { "/": root.to_string() }, "PinErrorMsg": "" } });
+            return ok(format!("{pinned}\n{stats}\n"));
         }
         let cid = path.trim_start_matches("/ipfs/");
         match stored.get(cid) {
@@ -315,4 +354,22 @@ fn uploads_a_car_in_chunks_retries_transient_502_and_pins_only_the_root() {
     assert!(calls.last().unwrap().0.contains("pin-roots=true"), "final chunk must pin root");
     let imported_blocks: u64 = calls.iter().map(|(_, n)| *n as u64).sum();
     assert_eq!(summary["blocks"], json!(imported_blocks));
+}
+
+#[test]
+fn rejects_a_short_chunk_import_and_missing_final_root() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    for (limit, expected) in [("1", "block count mismatch (expected 1)"), ("1g", "0 roots, expected one")] {
+        let server = serve(|request| {
+            let (_, found) = blocks(&file(request));
+            let count = if request.path.contains("pin-roots=false") { 0 } else { found.len() };
+            ok(json!({"Stats":{"BlockCount":count}}).to_string())
+        });
+        let run =
+            scratch.run(&["upload", "in/county.car", "--api", &server.url, "--gateway", &server.url, "--chunk-bytes", limit]);
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains(expected), "{}", run.stderr);
+        assert_eq!(server.requests().len(), 1);
+    }
 }

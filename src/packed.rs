@@ -33,12 +33,28 @@ fn linked(value: &Value) -> bool {
     }
 }
 
+/// An individual source's content is the only link that can leave a packed group.
+pub fn extra_links(value: &Value) -> bool {
+    let extra_link = |entity: &Value| {
+        if crate::archive::individual(entity) && link(&entity["content"]).is_some() {
+            return entity.as_object().is_some_and(|fields| fields.iter().any(|(key, v)| key != "content" && linked(v)));
+        }
+        linked(entity)
+    };
+    value.as_object().is_some_and(|root| {
+        root.iter().any(|(key, v)| match (key.as_str(), v) {
+            ("entities", Value::Object(entities)) => link(v).is_some() || entities.values().any(extra_link),
+            _ => linked(v),
+        })
+    })
+}
+
 /// Encode a packed root, including one supplied already packed.
 pub fn encode(value: &Value) -> Result<(String, Vec<u8>), String> {
     if !cids::dag_json(value) {
         return Err("packed root is not dag-json".into());
     }
-    if linked(value) {
+    if extra_links(value) {
         return Err("packed root contains an extra link".into());
     }
     let text = canonical(value);
