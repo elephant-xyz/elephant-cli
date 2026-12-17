@@ -135,9 +135,7 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         let local = |value: &Value| part(canonical::link(value)?);
         for (name, relation) in listed.filter_map(local) {
             used.insert(name.as_str());
-            for (file, _) in [&relation["from"], &relation["to"]].into_iter().filter_map(local) {
-                used.insert(file);
-            }
+            used.extend([&relation["from"], &relation["to"]].into_iter().filter_map(local).map(|(file, _)| file.as_str()));
         }
     }
     for name in &names {
