@@ -274,7 +274,8 @@ impl Browser {
         let result = f(self);
         let expired = self.deadline.is_some_and(|end| Instant::now() >= end);
         self.deadline = deadline;
-        if expired && result.is_ok() {
+        // Slow cleanup cannot undo a rate limit already received.
+        if expired && result.as_ref().is_ok_and(|reply| reply["status"] != 429) {
             return Err("browser operation timed out".into());
         }
         result
@@ -306,12 +307,11 @@ impl Browser {
         // Fragment changes keep the document and its sockets alive.
         self.frames.clear_history();
         let answer = self.call("Page.navigate", json!({ "url": url }))?;
-        if let Some(reason) = answer["errorText"].as_str() {
-            return Err(format!("navigation failed: {reason}").into());
-        }
-        let Some(loader) = answer["loaderId"].as_str() else {
+        let error = answer["errorText"].as_str();
+        let loader = answer["loaderId"].as_str().unwrap_or_default();
+        if loader.is_empty() && error.is_none() {
             return Ok(None); // same-document navigation
-        };
+        }
         let until = self.deadline.ok_or("missing navigation deadline")?;
         let mut committed = None;
         let mut document = None;
@@ -347,6 +347,11 @@ impl Browser {
                     }
                     return Ok(document.filter(|doc| doc["loaderId"] == params["loaderId"]));
                 }
+            }
+            // Chrome reports an empty HTTP error page as a failed navigation
+            // after sending its response headers.
+            if let Some(reason) = error {
+                return Err(format!("navigation failed: {reason}").into());
             }
             let left = until.checked_duration_since(Instant::now()).ok_or("browser timed out waiting for page load")?;
             if let Some(event) = self.read(left)? {

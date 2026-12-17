@@ -325,6 +325,9 @@ impl Workflow {
                     let url = reply["url"].as_str().ok_or("Missing capture URL")?;
                     let mut request = match reply.get("request") {
                         Some(request) => request.clone(),
+                        None if !url.starts_with("https://") && !url.starts_with("http://") => {
+                            return Err("A browser capture needs an HTTP or HTTPS source URL".into());
+                        }
                         None => capture::source_request_from_url(url)?,
                     };
                     if let Some(post) = reply["post"].as_object() {

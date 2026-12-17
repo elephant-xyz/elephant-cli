@@ -33,6 +33,28 @@ fn page_fetch_preserves_image_bytes_and_request_query() {
 }
 
 #[test]
+fn a_blob_cannot_be_recorded_as_an_http_source() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Runtime.evaluate" => json!({"result":{"value":{
+            "url":"blob:https://example.org/id","status":200,"headers":{},"encoded":"eHl6"
+        }}}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let js = r#"export async function fetch({tools: {page, capture}}) {
+        const blob = await page.fetch('blob:https://example.org/id')
+        if (blob.text() !== 'xyz') throw Error('unreadable blob')
+        await capture.save('scan', blob)
+    }"#;
+    let ran = fetch(&dir, js, &["--cdp-url", &url, "--target-id", "mine"]);
+    calls.join().unwrap();
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("HTTP or HTTPS"), "{}", ran.stderr);
+    assert!(!dir.path("out.zip").exists());
+}
+
+#[test]
 fn browser_form_posts_record_the_body_and_detect_generic_pdf_downloads() {
     let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
         "Target.attachToTarget" => json!({"sessionId":"sid"}),

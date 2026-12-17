@@ -25,18 +25,21 @@
         throw Error(`Cannot fill form control: ${name}`);
       }
       control.value = value;
-      if (control instanceof HTMLSelectElement && !control.selectedOptions[0]?.matches(':enabled')) {
+      if (control.matches('select') && !control.options[control.selectedIndex]?.matches(':enabled')) {
         throw Error(`No available option for ${name}`);
       }
-      // Browsers silently clear invalid dates and numbers, even on optional fields.
-      if (control.value === '' && String(value) !== '') throw Error(`Invalid value for ${name}`);
+      // Reject silently cleared dates, clamped ranges and other changed filters.
+      const expected = control.matches('textarea') ? String(value).replace(/\r\n?/g, '\n') : String(value);
+      if (control.value !== expected) throw Error(`Invalid value for ${name}`);
       for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true }));
     }
     const target = document.querySelector(selector);
     if (fields === undefined) return fill(target, selector, value);
-    if (!(target instanceof HTMLFormElement)) throw Error(`Expected a form: ${selector}`);
+    if (!target || !Element.prototype.matches.call(target, 'form')) throw Error(`Expected a form: ${selector}`);
+    // A form field named elements can hide the native collection.
+    const controls = Reflect.get(HTMLFormElement.prototype, 'elements', target);
     for (const [name, value] of Object.entries(fields)) {
-      const control = target.elements.namedItem(name);
+      const control = controls.namedItem(name);
       // namedItem also matches an id, which is never sent with the form.
       if (control?.name !== name) throw Error(`Missing form field: ${name}`);
       fill(control, name, value);

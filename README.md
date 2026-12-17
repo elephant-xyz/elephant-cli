@@ -298,12 +298,12 @@ export async function fetch({ input, tools: { page, capture } }) {
 | `url()`, `content()` | Read the current URL synchronously or await the rendered HTML. |
 | `evaluate(fn, ...args)` | Run a function in the page with JSON arguments and await its result. A string with arguments is called as a function. A string alone is evaluated as written and must be a single expression on BiDi. |
 | `waitForSelector(selector)`, `click(selector)` | Wait for a matching element or click the first match. Use CSS selectors. |
-| `fill(selector, value)` | Set an editable input, textarea or select and dispatch `input` and `change`. Use `click` for checkboxes and radio buttons. |
+| `fill(selector, value)` | Set an editable input, textarea or select and dispatch `input` and `change`. If the browser clears or changes the requested value, the call fails. Use `click` for checkboxes and radio buttons. |
 | `submitForm(selector, { fields, submitter } = {})` | Fill named controls in the existing form, preserve other fields such as generated tokens and call native `requestSubmit`. An optional CSS selector chooses the submit button. Validation or a submit handler can stop submission. Wait separately for the result. |
 | `fetch(url, { method, headers, body } = {})` | Fetch a relative or absolute URL in the tab. Browser cookie and cross-origin rules apply. Redirects fail. Defaults to GET. POST takes a string body and defaults to `application/x-www-form-urlencoded`. Use a JSON object or array encoded as a string for `application/json`. The decoded response limit is 64 MiB. |
 | `screenshot()` | Return the visible viewport as PNG bytes. Pass the result directly to `capture.save` to record it with the page URL. |
 
-Like `tools.http.request`, `goto` and `page.fetch` return `url`, `status`, lowercase `headers`, `body` (bytes), `text()` and `json()`. An HTTP 429 from any of these calls stops the workflow, even if the handler catches the error. If the browser cannot provide the navigation body, for example on BiDi versions without network data collectors, reading or saving that body fails. You can still use `page.content()` or `capture.html` for the rendered page. PNG and JPEG captures use `.png` and `.jpg`. Review captures for sensitive data before sharing them.
+Like `tools.http.request`, `goto` and `page.fetch` return `url`, `status`, lowercase `headers`, `body` (bytes), `text()` and `json()`. An HTTP 429 from any of these calls stops the workflow, even if the handler catches the error. If the browser cannot provide the navigation body, for example on BiDi versions without network data collectors, reading or saving that body fails. You can still use `page.content()` or `capture.html` for the rendered page. Browser captures require an HTTP or HTTPS source URL. You can read a temporary `blob:` response in the handler, but cannot save it as a source request. PNG and JPEG captures use `.png` and `.jpg`. Review captures for sensitive data before sharing them.
 
 **WebSocket messages (CDP only)**
 
@@ -1007,7 +1007,7 @@ What changed:
 ```bash
 cargo test                                   # unit and CLI tests
 OBSCURA_BIN=/path/to/obscura cargo test      # also the legacy browser tests
-ELEPHANT_CHROME_BIN=/path/to/chrome cargo test        # also the local Chrome workflow tests
+ELEPHANT_CHROME_BIN=/path/to/chrome cargo test  # also the local Chrome workflow tests
 cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 

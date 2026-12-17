@@ -414,6 +414,20 @@ fn a_rate_limited_document_stops_the_workflow_before_slow_subresources_finish() 
 }
 
 #[test]
+fn an_empty_rate_limit_response_takes_precedence_over_chromes_navigation_error() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"errorText":"net::ERR_HTTP_RESPONSE_CODE_FAILURE","loaderId":"L","frameId":"main","events":[
+            {"method":"Network.responseReceived","params":{"type":"Document","frameId":"main","loaderId":"L",
+                "response":{"url":"https://example.org/","status":429,"headers":{"Retry-After":"13"}}}}
+        ]}),
+        _ => json!({}),
+    });
+    check_rate_limit("--cdp-url", &url);
+    calls.join().unwrap();
+}
+
+#[test]
 fn a_rate_limited_replacement_document_stops_the_workflow_too() {
     let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
         "Target.attachToTarget" => json!({"sessionId":"sid"}),
@@ -436,6 +450,7 @@ fn bidi_preserves_a_rate_limit_when_the_document_never_finishes_loading() {
             assert!(call["params"]["events"].as_array().unwrap().contains(&json!("network.responseStarted")));
             json!({"subscription":"sub"})
         }
+        "network.removeDataCollector" => json!({"noReply":true}),
         "network.addDataCollector" => json!({"collector":"ours"}),
         "browsingContext.navigate" => json!({"noReply":true,"events":[
             {"method":"network.responseStarted","params":{"navigation":"n","context":"mine","response":{
