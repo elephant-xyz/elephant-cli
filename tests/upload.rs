@@ -113,6 +113,43 @@ fn county(scratch: &Scratch) {
 }
 
 #[test]
+fn refuses_inline_sources_and_unresolved_links_before_sending_anything() {
+    let scratch = Scratch::new();
+    let server = node(Fault::None);
+    // The linked document occurs after the first chunk boundary.
+    support::legacy_car(&scratch);
+    let doc = json!({"scope":"individual","name":"page","content_type":"text/html","content_encoding":"gzip","content":"H4sI"});
+    let group = support::node(&json!({"label":"County","entities":{support::node(&doc).cid.to_string():doc}}));
+    support::write_car(&scratch.path("packed.car"), &group.cid, std::slice::from_ref(&group));
+    let local = support::text(
+        r#"{"scope":"individual","name":"page","content_type":"text/html","content_encoding":"tar.gz","content":{"/":"./page.tar.gz"}}"#,
+    );
+    support::write_car(&scratch.path("local.car"), &local.cid, std::slice::from_ref(&local));
+    for file in ["legacy.car", "packed.car", "local.car"] {
+        for chunk in [&[][..], &["--chunk-bytes", "1"]] {
+            let mut args = vec!["upload", file, "--api", &server.url, "--gateway", &server.url];
+            args.extend(chunk);
+            let run = scratch.run(&args);
+            assert!(server.requests().is_empty(), "{args:?}");
+            assert_eq!(run.code, 2);
+            assert!(run.stderr.contains("individual source") && run.stderr.contains("tar.gz"), "{}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn uploads_a_county_with_an_individual_source_archive() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    scratch.copy("transform/v2/input", "prepared");
+    scratch.embed_captures();
+    let server = node(Fault::None);
+    let run = scratch.run(&["upload", "county.car", "--api", &server.url, "--gateway", &server.url]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(file(&server.requests()[0]), std::fs::read(scratch.path("county.car")).unwrap());
+}
+
+#[test]
 fn imports_a_car_and_reads_its_root_back() {
     let scratch = Scratch::new();
     county(&scratch);

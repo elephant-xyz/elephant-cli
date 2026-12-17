@@ -1,63 +1,66 @@
-//! County captures made before individual documents linked to tar.gz archives.
+//! An older lexicon must not let inline source documents through.
 
 mod support;
 
-use parquet::file::reader::{FileReader, SerializedFileReader};
-use serde_json::{json, Value};
-use std::fs;
+use serde_json::json;
 use support::Scratch;
 
 #[test]
-fn validates_hashes_and_decodes_inline_html_and_split_pdf() {
+fn hash_rejects_inline_documents_in_both_layouts() {
     let scratch = Scratch::new();
-    scratch.copy("lexicon-pdf-source-document", "schemas");
-    let dir = scratch.path("legacy");
-    fs::create_dir(&dir).unwrap();
-    let write = |file: &str, doc: Value| fs::write(dir.join(file), doc.to_string()).unwrap();
-    write("request.json", json!({"method":"GET","url":"https://example.com/parcel"}));
-    let mut links = Vec::new();
-    // Fixed gzip+base64 payloads, independent of the CLI's current capture writer.
-    for (name, mime, content) in [
-        ("deed#part-2-of-2", "application/pdf", "H4sIAAAAAAAAE+NSVXX1d+MCAK7XpvYHAAAA"),
-        ("DEED#part-1-of-2", "application/pdf", "H4sIAAAAAAACE1MNcHHTNdQz5/oAAJDbSLMKAAAA"),
-        ("detail", "text/html", "H4sIAAAAAAAAE7MpsPNJTU9MrrTRL7ADAF3jbLQNAAAA"),
-        ("DEED#part-2-of-2", "application/pdf", "H4sIAAAAAAACE+NSVXX1d+MCAK7XpvYHAAAA"),
-        ("deed#part-1-of-2", "application/pdf", "H4sIAAAAAAAAE1MNcHHTNdQz4VL9/w8Ak49aJAwAAAA="),
+    scratch.copy("seedless/mortgage", "loan");
+    scratch.copy("lexicon-mortgage", "schemas");
+    for (name, mime, encoding, body) in [
+        ("page", "text/html", "identity", "<p>Legacy</p>"),
+        ("deed#part-1-of-2", "application/pdf", "gzip", "H4sIAAAAAAACE1MNcHHTNdQz4VL9/w8Ak49aJAwAAAA="),
+        ("index", "application/json", "zstd", "KLUv/SACEQAAe30="),
+        ("page", "text/html", "tar.gz", "page.tar.gz"),
     ] {
-        let i = links.len();
-        write(
-            &format!("source_{i}.json"),
-            json!({
-                "name": name,"scope":"individual","content_type":mime,"content_encoding":"gzip","content":content
-            }),
-        );
-        write(&format!("link_{i}.json"), json!({"from":{"/":"./request.json"},"to":{"/":format!("./source_{i}.json")}}));
-        links.push(json!({"/": format!("./link_{i}.json")}));
-    }
-    write("county.json", json!({"label":"County","relationships":{"source_http_request_has_source_document":links}}));
-    let hashed = scratch.run(&["--json", "hash", "legacy", "--output-car", "legacy.car"]);
-    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
-    let group = hashed.json()["group_cid"].as_str().unwrap().to_owned();
-    let checked = scratch.run(&["validate", "legacy.car", "--output-csv", "errors.csv"]);
-    assert_eq!(checked.code, 0, "{} {}", checked.stderr, scratch.text("errors.csv"));
-    let exported = scratch.run(&["export-tables", "legacy.car", "--output", "tables", "--decode-source-documents"]);
-    assert_eq!(exported.code, 0, "{}", exported.stderr);
-    let dir = scratch.path(&format!("tables/source_documents/{group}"));
-    let pdfs = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
-    assert_eq!(pdfs.len(), 2);
-    assert!(pdfs.iter().any(|p| p.to_string_lossy().ends_with("-2.pdf")));
-    for path in pdfs {
-        let bytes = fs::read(&path).unwrap();
-        if path.file_name().unwrap().to_str().unwrap().starts_with("DEED") {
-            assert_eq!(bytes, b"%PDF-1.7\n\xf0\n%%EOF\n");
-        } else {
-            assert_eq!(bytes, b"%PDF-1.4\n%\xff\xfe\n%%EOF\n");
+        let doc = json!({"name":name,"scope":"individual","content_type":mime,"content_encoding":encoding,"content":body});
+        std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
+        for layout in [None, Some("--linked")] {
+            let mut args = vec!["hash", "loan", "--output-car", "loan.car"];
+            args.extend(layout);
+            let hashed = scratch.run(&args);
+            assert_eq!(hashed.code, 1, "{encoding} {layout:?}: {}", hashed.stdout);
+            assert!(hashed.stderr.contains("tar.gz"), "{}", hashed.stderr);
+            assert!(scratch.rows("hash-results.csv").is_empty());
         }
     }
-    let file = fs::File::open(scratch.path("tables/source_document/part-00000.parquet")).unwrap();
-    let table = SerializedFileReader::new(file).unwrap();
-    let page =
-        table.get_row_iter(None).unwrap().map(|row| row.unwrap().to_json_value()).find(|doc| doc["name"] == "detail").unwrap();
-    assert_eq!(page["content_encoding"], "identity");
-    assert_eq!(page["content"], "<p>Legacy</p>");
+}
+
+#[test]
+fn validates_against_the_current_source_format_even_with_an_old_county_schema() {
+    let scratch = Scratch::new();
+    support::legacy_car(&scratch);
+    let checked = scratch.run(&["validate", "legacy.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{} {}", checked.stdout, scratch.text("issues.csv"));
+    assert!(scratch.text("issues.csv").contains("tar.gz"), "{}", scratch.text("issues.csv"));
+}
+
+#[test]
+fn rejects_a_local_inline_document_even_when_the_schema_allows_it() {
+    let scratch = Scratch::new();
+    scratch.copy("lexicon-pdf-source-document", "schemas");
+    for file in ["source.json", "nested/source.json"] {
+        let relation = json!({"from":{"/":"./request.json"},"to":{"/":format!("./{file}")}});
+        support::zip_of(
+            &[
+                ("request.json", r#"{"method":"GET","url":"https://example.com/parcel"}"#),
+                (
+                    file,
+                    r#"{"name":"page","scope":"individual","content_type":"text/html","content_encoding":"identity","content":"<p>Legacy</p>"}"#,
+                ),
+                ("rel.json", &relation.to_string()),
+                (
+                    "county.json",
+                    r#"{"label":"County","relationships":{"source_http_request_has_source_document":[{"/":"./rel.json"}]}}"#,
+                ),
+            ],
+            &scratch.path("data.zip"),
+        );
+        let checked = scratch.run(&["validate", "data.zip", "--output-csv", "issues.csv"]);
+        assert_eq!(checked.code, 1, "{file}: {} {}", checked.stdout, scratch.text("issues.csv"));
+        assert!(scratch.text("issues.csv").contains("tar.gz"), "{}", scratch.text("issues.csv"));
+    }
 }

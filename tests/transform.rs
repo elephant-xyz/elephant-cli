@@ -591,3 +591,19 @@ fn scripts_can_build_a_county_group_without_seed_records() {
     assert_eq!(hashed.code, 0, "{}", hashed.stderr);
     assert!(hashed.json()["group_cid"].is_string());
 }
+
+#[test]
+fn rejects_inline_sources_written_directly_by_a_handler() {
+    let scratch = Scratch::new();
+    let ran = handle(
+        &scratch,
+        r#"
+        export async function handler({writeJson}) {
+            await writeJson('detail', {scope:'individual',name:'detail',content_type:'text/html',
+                                        content_encoding:'identity',content:'<p>Old format</p>'});
+        }"#,
+    );
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("tar.gz"), "{}", ran.stderr);
+    assert!(!scratch.path("out.zip").exists());
+}

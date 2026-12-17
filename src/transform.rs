@@ -51,13 +51,18 @@ fn link(name: &str) -> Value {
 
 /// Pack the files of `data/` as the output ZIP, each under `data/`.
 fn pack(data: &Path, output: &Path) -> Result<Vec<String>, Fail> {
+    let listed = names(data);
+    for name in listed.iter().filter(|name| name.ends_with(".json")) {
+        for doc in crate::archive::documents(&load(&data.join(name))?) {
+            crate::archive::pointer(doc).map_err(|error| format!("{name}: {error}"))?;
+        }
+    }
     if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let file = std::fs::File::create(output).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     let mut writer = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let listed = names(data);
     for name in &listed {
         writer.start_file(format!("data/{name}"), options)?;
         writer.write_all(&std::fs::read(data.join(name))?)?;

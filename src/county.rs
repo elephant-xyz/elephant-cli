@@ -305,10 +305,7 @@ fn property(
                     found.archives.insert(uri.to_string());
                 }
             } else if crate::archive::individual(doc) {
-                let Some(root) = link(&doc["content"]) else {
-                    found.flagged.push((*cid, "tar.gz content must link to a UnixFS file".into()));
-                    continue;
-                };
+                let Some(root) = link(&doc["content"]) else { continue };
                 match crate::archive::member(doc) {
                     Ok(member) => found.sources.push((root, member)),
                     Err(message) => found.flagged.push((*cid, message)),

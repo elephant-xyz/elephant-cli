@@ -196,6 +196,53 @@ fn refuses_bad_options_before_writing_tables() {
 }
 
 #[test]
+fn refuses_inline_sources_even_without_decoding() {
+    let scratch = Scratch::new();
+    support::legacy_car(&scratch);
+    for extra in [None, Some("--decode-source-documents")] {
+        let mut args = vec!["export-tables", "legacy.car", "--output", "tables"];
+        args.extend(extra);
+        let run = scratch.run(&args);
+        assert_eq!(run.code, 2, "{args:?} {}", run.stderr);
+        assert!(run.stderr.contains("individual source") && run.stderr.contains("tar.gz"), "{}", run.stderr);
+        assert!(!scratch.path("tables/tables.car").exists());
+    }
+}
+
+#[test]
+fn requires_a_cid_for_an_individual_source_labelled_tar_gz() {
+    let uri = format!("/ipfs/{}", support::text("source").cid);
+    for content in [json!("page.tar.gz"), json!({"/":uri})] {
+        let scratch = Scratch::new();
+        support::source_car(
+            &scratch,
+            &json!({
+                "content":content,"content_encoding":"tar.gz","content_type":"text/html","name":"detail","scope":"individual"
+            }),
+        );
+        let run = scratch.run(&["export-tables", "legacy.car", "--output", "tables"]);
+        assert_eq!(run.code, 2, "{content} {}", run.stderr);
+        assert!(run.stderr.contains("tar.gz"), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn keeps_shared_archive_references_when_decoding_individual_sources() {
+    let scratch = Scratch::new();
+    let url = "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    support::source_car(
+        &scratch,
+        &json!({
+            "name":"roll.txt","scope":"archive","content_type":"text/plain","archive_ipfs_url":url
+        }),
+    );
+    let run = scratch.run(&["export-tables", "legacy.car", "--output", "tables", "--decode-source-documents"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, rows) = table(&scratch.path("tables/source_document"));
+    assert_eq!(rows[0]["archive_ipfs_url"], url);
+}
+
+#[test]
 fn decode_source_documents_restores_text_from_the_archive() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();

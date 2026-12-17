@@ -254,6 +254,32 @@ pub fn link(cid: &Cid) -> Value {
     json!({ "/": cid.to_string() })
 }
 
+/// A County group using the old schema and an individual gzip+base64 HTML capture.
+pub fn legacy_car(scratch: &Scratch) {
+    source_car(
+        scratch,
+        &json!({
+            "content":"H4sIAAAAAAAAE7MpsPNJTU9MrrTRL7ADAF3jbLQNAAAA",
+            "content_encoding":"gzip","content_type":"text/html","name":"detail","scope":"individual"
+        }),
+    );
+}
+
+pub fn source_car(scratch: &Scratch, source: &Value) {
+    scratch.copy("lexicon-pdf-source-document", "schemas");
+    let manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
+    let schema = manifest["County"]["ipfsCid"].as_str().unwrap();
+    let request = node(&json!({"method":"GET","url":"https://example.com/parcel"}));
+    let doc = node(source);
+    let relation = node(&json!({"from":link(&request.cid),"to":link(&doc.cid)}));
+    let group =
+        node(&json!({"label":"County","relationships":{"source_http_request_has_source_document":[link(&relation.cid)]}}));
+    let shard = node(&json!({"properties":[{"data_groups":{(schema):link(&group.cid)},"group_cid":link(&group.cid)}]}));
+    let index = node(&json!({"label":"CountyIndex","properties":1,"shards":[link(&shard.cid)],"version":1}));
+    let root = index.cid;
+    write_car(&scratch.path("legacy.car"), &root, &[group, relation, request, doc, shard, index]);
+}
+
 fn varint(mut value: usize, into: &mut Vec<u8>) {
     while value >= 0x80 {
         into.push((value as u8 & 0x7f) | 0x80);

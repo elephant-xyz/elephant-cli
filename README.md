@@ -558,8 +558,14 @@ same bytes under the same member name give the same archive. A gateway may downl
 under its CID. Save it with a `.tar.gz` suffix and extract it to get the named file.
 
 Captures must be nonempty and at most 255 MiB each. The CLI limits the compressed file to
-256 MiB. Use a lexicon manifest that supports `tar.gz` for new captures. Existing inline
-sources and shared county archives (`scope` set to `archive`) remain readable.
+256 MiB. Every individual source must link to a `tar.gz` archive, including sources that
+scripts or handlers write directly. The CLI rejects inline `identity`, `gzip` and `zstd`
+content and the old multipart PDF format, even when an older schema permits them.
+Shared county archives still use `scope: "archive"` with `archive_ipfs_url`.
+
+To migrate, rerun `transform --embed-captures` on the original captures with the updated
+Lexicon manifest, then `validate` and `hash`. Reassemble any split PDF before using it as
+a capture. Expect new CIDs for the documents and the groups that reference them.
 
 ### validate
 
@@ -630,7 +636,7 @@ elephant-cli --json validate county.car | jq .errors
 
 **What happens**
 
-- Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. The `content` link of an individual `tar.gz` source becomes the UnixFS CID of its archive. Links to other file types fail the data group.
+- Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. Each individual source requires a `content` link to a `tar.gz` file. The link becomes the UnixFS CID of its archive. Links to other file types fail the data group.
 - Both layouts include the source bytes in the CAR. Archives up to 256 KiB use one raw block. Larger archives use 256 KiB raw chunks under a balanced dag-pb tree. The document links to the file root. Uploading the county CAR covers the sources too.
 - JSON is canonicalised (RFC 8785, with arrays of links sorted) and given a CIDv1: dag-json, sha2-256.
 - By default the CLI packs the JSON metadata of a data group into one block. See [Packed data groups](#packed-data-groups). `--linked` writes one block per JSON file.
@@ -797,7 +803,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
-| `--decode-source-documents` | Decode individual `tar.gz` and legacy gzip+base64 sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, joining legacy parts and numbering colliding filenames, including names that differ only in case. Without this flag, a `tar.gz` row holds the archive CID as text. | Off |
+| `--decode-source-documents` | Decode individual `tar.gz` sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, numbering colliding filenames, including names that differ only in case. Without this flag, the row holds the archive CID as text. Both modes reject inline source documents. | Off |
 
 **Example**
 
@@ -818,6 +824,7 @@ elephant-cli export-tables county.car --output ./county-tables \
 
 **What is verified**
 
+- Before sending a CAR or any of its chunks, the CLI checks that individual sources link to `tar.gz` archives by CID. Run `validate` first to check the archive bytes.
 - For a CAR: the node reports the root the archive declares, and the gateway serves the root block with bytes that hash to its CID.
 - For a tables directory: every part has the size `tables.car` records before anything is sent; the node's CID for every part equals the recorded one; then `tables.car` is imported as above and the first part is read back.
 

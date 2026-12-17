@@ -23,7 +23,7 @@ A named source file under `captures/` that a transform handler can read, such as
 _Avoid_: Page, response file
 
 **Source Document**:
-A `source_document` entity that records the capture name, MIME type and how to find the source bytes. For a new individual capture, `content` links to a single-file tar.gz archive, first by local path and then by UnixFS CID.
+A `source_document` entity that records the capture name, MIME type and how to find the source bytes. For every individual capture, `content_encoding` is `tar.gz` and `content` links to a single-file tar.gz archive, first by local path and then by UnixFS CID.
 
 **Transform v2 Handler Package**:
 A ZIP package with a root `handler.js` entrypoint that transforms prepared captures into Elephant data-group records.

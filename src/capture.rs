@@ -65,21 +65,6 @@ fn entity_stem(capture_name: &str, used: &mut HashSet<String>) -> String {
     unreachable!("u32 suffix space exhausted")
 }
 
-/// The capture name and 1-based part of a `source_document` name: `mortgage#part-2-of-9` is
-/// (`mortgage`, 2, 9), and a name without a part suffix is the whole file, (`name`, 1, 1).
-pub fn part(name: &str) -> (&str, usize, usize) {
-    let Some((base, suffix)) = name.rsplit_once("#part-") else {
-        return (name, 1, 1);
-    };
-    let Some((at, count)) = suffix.split_once("-of-") else {
-        return (name, 1, 1);
-    };
-    match (at.parse::<usize>(), count.parse::<usize>()) {
-        (Ok(at), Ok(count)) if at >= 1 && at <= count => (base, at, count),
-        _ => (name, 1, 1),
-    }
-}
-
 /// Build a canonical GET `source_http_request` JSON object from a full URL string.
 pub fn source_request_from_url(raw_url: &str) -> Result<Value, String> {
     let parsed = url::Url::parse(raw_url).map_err(|error| format!("Invalid capture sourceUrl \"{raw_url}\": {error}"))?;
@@ -302,12 +287,5 @@ mod tests {
         assert_eq!(entity_stem("property-detail", &mut used), "source_document_property_detail");
         assert_eq!(entity_stem("property_detail", &mut used), "source_document_property_detail_2");
         assert_eq!(entity_stem("01000100010.html", &mut used), "source_document_01000100010_html");
-    }
-
-    #[test]
-    fn recognizes_legacy_pdf_parts() {
-        assert_eq!(part("mortgage#part-2-of-3"), ("mortgage", 2, 3));
-        assert_eq!(part("mortgage"), ("mortgage", 1, 1));
-        assert_eq!(part("odd#part-4-of-3"), ("odd#part-4-of-3", 1, 1));
     }
 }

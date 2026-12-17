@@ -42,7 +42,29 @@ pub fn encode(name: &str, mime: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn individual(value: &Value) -> bool {
-    value["scope"] == "individual" && value["content_encoding"] == "tar.gz"
+    value["scope"] == "individual" && (value.get("content_type").is_some() || value.get("content_encoding").is_some())
+}
+
+/// Enforce the source format even when an older schema would accept inline bytes.
+pub fn pointer(doc: &Value) -> Result<Option<&str>, String> {
+    if !individual(doc) {
+        return Ok(None);
+    }
+    crate::canonical::link(&doc["content"])
+        .filter(|_| doc["content_encoding"] == "tar.gz")
+        .map(Some)
+        .ok_or_else(|| "individual source content must link to a tar.gz archive".into())
+}
+
+pub fn require_link(doc: &Value) -> Result<Option<cid::Cid>, String> {
+    pointer(doc)?
+        .map(|link| {
+            cid::Cid::try_from(link)
+                .ok()
+                .filter(|cid| cid.to_string() == link)
+                .ok_or_else(|| "individual source content must link to a tar.gz archive by CID".into())
+        })
+        .transpose()
 }
 
 /// A linked block can be a source itself. A packed block holds its sources in entities.

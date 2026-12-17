@@ -7,6 +7,7 @@
 //! it must equal the one `tables.car` records.
 
 use crate::car::{self, Car, Place};
+use crate::cids::{DAG_JSON, RAW};
 use crate::property::Work;
 use crate::report::now;
 use crate::Fail;
@@ -185,6 +186,27 @@ fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Pl
     Ok(())
 }
 
+/// Check the whole archive before the first POST, even when importing it in chunks.
+fn sources(car: &Car) -> Result<(), Fail> {
+    for entry in car.blocks() {
+        let (cid, place) = entry?;
+        let bytes = car.bytes(place);
+        let value = match cid.codec() {
+            DAG_JSON => serde_json::from_slice::<Value>(bytes).map_err(|e| format!("{cid}: {e}"))?,
+            // The legacy encoder used raw for some JSON entities as well as binary data.
+            RAW if bytes.trim_ascii_start().starts_with(b"{") => {
+                let Ok(value) = serde_json::from_slice(bytes) else { continue };
+                value
+            }
+            _ => continue,
+        };
+        for doc in crate::archive::documents(&value) {
+            crate::archive::require_link(doc).map_err(|error| format!("{cid}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Import a CAR and read its root block back through the gateway.
 /// When `chunk_bytes` is set and the CAR is larger than that limit, non-root blocks are uploaded in
 /// chunk CARs (`pin-roots=false`, retried on transient failures) before importing and pinning the
@@ -201,6 +223,7 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
         )
         .into());
     }
+    sources(&archive)?;
     let total_size = std::fs::metadata(file)?.len();
     let (blocks, chunks) = match chunk_bytes.filter(|limit| total_size > *limit) {
         None => (import_car_file(file, &root, true, target, 1)?, 1),

@@ -18,9 +18,7 @@ use crate::schemas::Schemas;
 use crate::split;
 use crate::unixfs;
 use crate::Fail;
-use cid::multibase::Base;
 use cid::Cid;
-use flate2::read::GzDecoder;
 use parquet::basic::{Compression, ConvertedType, Repetition, Type as Physical, ZstdLevel};
 use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
 use parquet::file::metadata::KeyValue;
@@ -31,7 +29,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -43,8 +41,6 @@ const EXTRAS: [&str; 3] = ["cid", "property_cid", "data_group_cid"];
 const WRITER_DRAIN: u64 = 16 << 20;
 /// Total rows held across all writers before the largest writer flushes a row group.
 const DRAIN: u64 = 64 << 20;
-/// Maximum uncompressed UTF-8 size accepted when decoding gzipped `source_document` payloads.
-const MAX_DECODED_SOURCE_BYTES: u64 = 32 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -417,133 +413,47 @@ struct Export<'a> {
     decode_source_documents: bool,
     /// A shared PDF is written once per property, even when several requests point to it.
     copies: HashSet<(Cid, String)>,
-    sources: Sources,
+    /// Reserve a unique filename per PDF even on case-insensitive filesystems.
+    sources: HashSet<PathBuf>,
 }
 
-/// Reserve filenames without regard to case. Only legacy split PDFs hold pending parts.
-type Sources = BTreeMap<PathBuf, Option<Box<Parts>>>;
-
-struct Parts {
-    target: PathBuf,
-    name: String,
-    count: usize,
-    written: HashSet<usize>,
-}
-
-/// Decode text into its row and write PDFs to disk, including legacy inline gzip parts.
+/// Decode text into its row and write PDFs to disk.
 fn extract_source(
     output: &Path,
     property: &str,
-    cid: &Cid,
-    block: &mut Map<String, Value>,
-    sources: &mut Sources,
+    root: &Cid,
+    block: &mut Value,
+    sources: &mut HashSet<PathBuf>,
     view: &ShardView<'_>,
 ) -> Result<(), Fail> {
-    let field = |key: &str| block.get(key).and_then(Value::as_str);
-    if field("scope") != Some("individual") {
-        return Ok(());
-    }
-    let (Some(name), Some(mime)) = (field("name"), field("content_type")) else { return Ok(()) };
-    let (raw, (base, at, count)) = match field("content_encoding") {
-        Some("tar.gz") => {
-            let root =
-                block.get("content").and_then(link).ok_or_else(|| format!("source_document {cid}: missing archive link"))?;
-            let bytes = unixfs::read(&root, |key| view.bytes(key))?;
-            let mut raw = Vec::new();
-            crate::archive::decode(crate::archive::filename(name, mime)?, &bytes, &mut raw)
-                .map_err(|error| format!("source_document {cid}: {error}"))?;
-            (raw, (name, 1, 1))
-        }
-        Some("gzip") => {
-            let Some(encoded) = field("content") else { return Ok(()) };
-            (inline_source(cid, encoded)?, capture::part(name))
-        }
-        _ => return Ok(()),
-    };
+    let name = block["name"].as_str().ok_or("missing source name")?;
+    let mime = block["content_type"].as_str().ok_or("missing content_type")?;
+    let bytes = unixfs::read(root, |key| view.bytes(key))?;
+    let mut raw = Vec::new();
+    crate::archive::decode(crate::archive::filename(name, mime)?, &bytes, &mut raw)?;
     if mime != capture::PDF {
         let text = String::from_utf8(raw).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        block.insert("content".into(), Value::String(text));
-        block.insert("content_encoding".into(), Value::String("identity".into()));
+        block["content"] = Value::String(text);
+        block["content_encoding"] = Value::String("identity".into());
         return Ok(());
     }
     // A capture name is free text: keep it to a safe file name inside the property's directory.
     let safe: String =
-        base.chars().map(|letter| if letter.is_ascii_alphanumeric() || "._-".contains(letter) { letter } else { '_' }).collect();
+        name.chars().map(|letter| if letter.is_ascii_alphanumeric() || "._-".contains(letter) { letter } else { '_' }).collect();
     let safe = safe.trim_start_matches('.');
     let stem = if safe.is_empty() { "document" } else { safe };
     let (stem, extension) =
         if stem.to_ascii_lowercase().ends_with(".pdf") { stem.split_at(stem.len() - 4) } else { (stem, ".pdf") };
     let dir = output.join("source_documents").join(property);
     std::fs::create_dir_all(&dir)?;
-    // Only parts of the same original PDF share a target. Preserve case on disk.
     let mut file = format!("{stem}{extension}");
     let mut suffix = 2;
-    let key = loop {
-        let key = dir.join(file.to_ascii_lowercase());
-        match sources.get(&key) {
-            None => break key,
-            Some(Some(parts)) if count > 1 && parts.name == base => break key,
-            _ => {
-                file = format!("{stem}-{suffix}{extension}");
-                suffix += 1;
-            }
-        }
-    };
-    if count == 1 {
-        std::fs::write(dir.join(file), raw)?;
-        sources.insert(key, None);
-        return Ok(());
+    while !sources.insert(dir.join(file.to_ascii_lowercase())) {
+        file = format!("{stem}-{suffix}{extension}");
+        suffix += 1;
     }
-    let parts = sources
-        .entry(key)
-        .or_default()
-        .get_or_insert_with(|| Box::new(Parts { target: dir.join(file), name: base.to_owned(), count, written: HashSet::new() }));
-    if parts.count != count {
-        return Err(
-            format!("source_document {cid}: {name} says {count} parts, another part of {base} said {}", parts.count).into()
-        );
-    }
-    parts.written.insert(at);
-    std::fs::write(part_path(&parts.target, at), raw)?;
+    std::fs::write(dir.join(file), raw)?;
     Ok(())
-}
-
-fn part_path(target: &Path, at: usize) -> PathBuf {
-    let mut name = target.as_os_str().to_os_string();
-    name.push(format!(".part-{at}"));
-    PathBuf::from(name)
-}
-
-/// Join every PDF written in parts into its file, in part order, and remove the parts.
-fn join_sources(sources: &Sources) -> Result<(), Fail> {
-    for parts in sources.values().flatten() {
-        let Parts { target, count, written, .. } = parts.as_ref();
-        // capture::part accepts only indices in 1..=count.
-        if written.len() != *count {
-            return Err(format!("{}: {} of {count} parts in the car", target.display(), written.len()).into());
-        }
-        let mut joined = File::create(target)?;
-        for at in 1..=*count {
-            let part = part_path(target, at);
-            std::io::copy(&mut File::open(&part)?, &mut joined)?;
-            std::fs::remove_file(&part)?;
-        }
-    }
-    Ok(())
-}
-
-fn inline_source(cid: &Cid, encoded: &str) -> Result<Vec<u8>, Fail> {
-    let gz =
-        Base::Base64Pad.decode(encoded).map_err(|error| format!("source_document {cid}: invalid base64 content: {error}"))?;
-    let mut raw = Vec::new();
-    GzDecoder::new(gz.as_slice())
-        .take(MAX_DECODED_SOURCE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|error| format!("source_document {cid}: invalid gzip content: {error}"))?;
-    if raw.len() as u64 > MAX_DECODED_SOURCE_BYTES {
-        return Err(format!("source_document {cid}: decoded content exceeds {MAX_DECODED_SOURCE_BYTES}-byte safety cap").into());
-    }
-    Ok(raw)
 }
 
 /// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
@@ -683,19 +593,24 @@ impl Export<'_> {
     /// Write an entity block as a row of its class table, once.
     fn entity(&mut self, view: &ShardView<'_>, table: &Table, cid: &Cid, entry: &Entry, group: &str) -> Result<(), Fail> {
         let property = entry.property.as_str();
-        let extract = self.decode_source_documents && table.name == "source_document" && !self.local_seen.contains(cid);
+        let source = table.name == "source_document";
+        let extract = source && self.decode_source_documents && !self.local_seen.contains(cid);
         let first = self.claim(*cid);
         if !first && !extract {
             return Ok(());
         }
-        let mut block = self.block(view, cid)?;
-        if extract {
-            let pdf = block.get("content_type").and_then(Value::as_str) == Some(capture::PDF);
-            if pdf && self.repeated.contains_key(cid) && !self.copies.insert((*cid, property.to_string())) {
-                return Ok(());
-            }
-            if first || pdf {
-                extract_source(self.output, property, cid, &mut block, &mut self.sources, view)?;
+        let mut block = Value::Object(self.block(view, cid)?);
+        if source {
+            let root = crate::archive::require_link(&block).map_err(|error| format!("source_document {cid}: {error}"))?;
+            if let Some(root) = root.filter(|_| extract) {
+                let pdf = block["content_type"] == capture::PDF;
+                if pdf && self.repeated.contains_key(cid) && !self.copies.insert((*cid, property.to_string())) {
+                    return Ok(());
+                }
+                if first || pdf {
+                    extract_source(self.output, property, &root, &mut block, &mut self.sources, view)
+                        .map_err(|error| format!("source_document {cid}: {error}"))?;
+                }
             }
             if !first {
                 return Ok(());
@@ -1115,7 +1030,7 @@ pub fn export(
         repeated,
         inline: HashMap::new(),
         decode_source_documents,
-        sources: BTreeMap::new(),
+        sources: HashSet::new(),
         copies: HashSet::new(),
     };
 
@@ -1212,7 +1127,6 @@ pub fn export(
     for writer in &mut export.writers {
         writer.seal()?;
     }
-    join_sources(&export.sources)?;
 
     // `tables.car`: one dag-json block naming every part, tables by name.
     let tables: BTreeMap<&str, Value> = export

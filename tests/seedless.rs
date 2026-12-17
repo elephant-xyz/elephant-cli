@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use support::{read_car, Scratch};
 
 /// The Mortgage group schema of `lexicon-mortgage`.
-const MORTGAGE: &str = "bafkreifis4kkmpkaucdad43umbadwi5uo5sbxb33tgw7kmxi7f56zimoga";
+const MORTGAGE: &str = "bafkreicfnr3o4jb4knjoq7beynndxoy3r433zayqrom5buvweezvwdfgia";
 
 fn scratch() -> Scratch {
     let scratch = Scratch::new();
@@ -413,4 +413,17 @@ fn reports_bad_archives_in_stable_order_across_linked_and_packed_cars() {
         results.push(issues.into_iter().map(|row| (row[2].clone(), row[4].clone())).collect::<Vec<_>>());
     }
     assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn preserves_individual_scope_in_a_request_body() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let request = json!({"method":"POST","url":"https://example.com/search",
+        "headers":{"content-type":"application/json"},"json":{"scope":"individual"}});
+    std::fs::write(scratch.path("loan/source_http_request.json"), request.to_string()).unwrap();
+    let hashed = scratch.run(&["hash", "loan", "--output-car", "loan.car"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 0, "{}", scratch.text("issues.csv"));
 }

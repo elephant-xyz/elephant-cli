@@ -9,7 +9,7 @@
 //! becomes one block (see `packed`); 1.58.1 and older wrote the linked layout only.
 
 use crate::archive;
-use crate::canonical::{canonical, link};
+use crate::canonical::canonical;
 use crate::car;
 use crate::cids::{self, RAW};
 use crate::property::Property;
@@ -141,15 +141,14 @@ impl Work<'_> {
                     return Ok(Value::Object(link));
                 }
                 let mut resolved = Map::with_capacity(fields.len());
-                let document = archive::individual(value);
-                if document {
-                    let pointer = link(&value["content"]).ok_or("tar.gz content must be a link")?;
+                let document = archive::pointer(value)?;
+                if let Some(pointer) = document {
                     let (cid, bytes) = archive::local(self.property, pointer, folder)?;
                     self.archives.entry(cid.clone()).or_insert_with(|| bytes.into_owned());
                     resolved.insert("content".into(), serde_json::json!({"/":cid}));
                 }
                 for (key, inner) in fields {
-                    if !document || key != "content" {
+                    if document.is_none() || key != "content" {
                         resolved.insert(key.clone(), self.resolve(inner, Some(key), folder)?);
                     }
                 }
@@ -182,8 +181,7 @@ fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result
     if let Some((name, _)) = found.roots.iter().find(|(name, cid)| seeded(cid) && found.parsed[name].get("entities").is_some()) {
         return Err(format!("Property CID could not be determined: the Seed data group in {name} is packed"));
     }
-    // Legacy inputs leave final links untouched. A hashed ZIP with source
-    // archives needs its links followed again to include the UnixFS blocks.
+    // A hashed ZIP with sources needs its links followed again to include the UnixFS blocks.
     let follow_cids = found.parsed.values().flat_map(archive::documents).any(archive::individual);
     let mut hashed = Hashed::default();
     let mut owner = position.map(|first| Entry {
