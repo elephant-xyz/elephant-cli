@@ -262,7 +262,7 @@ Save this as `handler.js` and run `zip workflow.zip handler.js`. The CLI runs th
 - `list({ from, to, params, tools })` returns an array or an object with `rows` and optional `portal_total`, `listed_count`, `truncated` and `gaps` (an array of strings). Counts default to `null`, `truncated` to `false` and `gaps` to `[]`. The CLI also accepts `portalTotal` and `listedCount`.
 - `fetch({ input, params, tools })` receives a JSON record directly. For a ZIP it receives `parcel`, `address`, `property`, `request_identifier`, `source_http_request` and `url`. Missing fields are `null`. Supply identifiers as strings.
 - A ZIP containing just `source_http_request.json` is enough. The CLI checks that file first, then the request in the parcel, then the address. Use `await tools.http.request(input.source_http_request)` to replay it. A workflow can also build the request from a parcel or address alone. Both ZIP interfaces use the same [record names and identifier priority](#legacy-zip-and-csv-usage). When either record is missing, the CLI moves an identifier from the request file into the manifest and keeps the request separate.
-- `tools.http.get(url)` and `tools.http.request({ url, method, headers, multiValueQueryString, json, body })` support GET and POST. For POST supply either `json` or a string `body`. An `application/json` POST must contain an object or array. The CLI validates it before sending and records it as `json` in the Capture Manifest. Responses expose `status`, `headers`, `body` (bytes), `text()` and `json()`. Cookies persist within one invocation and are separate from browser cookies. Redirects are returned to the workflow. Use `tools.cheerio.load(response.text())` to parse HTML and `tools.logger.info(...)` to log.
+- `tools.http.get(url)` and `tools.http.request({ url, method, headers, multiValueQueryString, json, body })` support GET and POST. For POST supply either `json` or a string `body`. An `application/json` POST must contain an object or array. The CLI validates it before sending and records it as `json` in the Capture Manifest. For both HTTP and browser JSON POSTs, send large identifiers as strings. Numbers outside JavaScript's safe integer range (±9,007,199,254,740,991) are rejected to avoid recording a different identifier. Responses expose `status`, `headers`, `body` (bytes), `text()` and `json()`. Cookies persist within one invocation and are separate from browser cookies. Redirects are returned to the workflow. Use `tools.cheerio.load(response.text())` to parse HTML and `tools.logger.info(...)` to log.
 - A fetch must save at least one capture. Use `await tools.capture.save(name, response)` for a successful HTTP response. Names must be unique and use lowercase letters, digits and single hyphens between words. The CLI preserves response bytes. Request URLs, query parameters, POST bodies and input ZIP files can contain sensitive data. Review them before publishing.
 - When you run [transform](#transform) with `--transform-zip` and `--embed-captures`, the CLI links each document to its recorded request unless the handler already linked it. Use text or PDF captures for embedding. Other binary files can be read with `readCaptureBytes`.
 
@@ -275,15 +275,56 @@ elephant-cli prepare fetch --prepare-zip browser.zip --input request.zip \
   --output-zip prepared.zip --cdp-url "$CDP_WS_URL"
 ```
 
-A browser workflow can use `goto`, `evaluate`, `click`, `waitForSelector`, `url` and `content` alongside the HTTP tools. Pass a function to `evaluate` for portability across browsers. BiDi accepts a string only if it is a single expression. This fetch saves the rendered HTML after the parcel details appear.
+The CLI keeps the browser's JavaScript settings. Both operations can use the page methods below. Only `fetch` can save captures. This workflow submits a search form, waits for the result, then downloads a scan with the browser session's cookies.
 
 ```js
-export async function fetch({ input, tools }) {
-  await tools.page.goto(input.url);
-  await tools.page.waitForSelector('#details');
-  await tools.capture.html('property-detail');
+export async function fetch({ input, tools: { page, capture } }) {
+  await page.goto(input.url);
+  await page.waitForSelector('#search');
+  await page.submitForm('#search', {
+    fields: { parcel: input.request_identifier },
+    submitter: '#search-button',
+  });
+  await page.waitForSelector('#details img');
+  await capture.html('property-detail');
+  const url = await page.evaluate(() => document.querySelector('#details img').src);
+  await capture.save('page-0001', await page.fetch(url));
+  await capture.save('viewer', await page.screenshot());
 }
 ```
+
+| Method on `tools.page` | Behavior |
+| --- | --- |
+| `goto(url, { timeoutMs, waitForWebSocket } = {})` | Navigate and wait for the document to load. Returns the final document response, or `null` when there is no document response, such as a fragment change. An optional positive timeout covers navigation and WebSocket readiness together. |
+| `url()`, `content()` | Read the current URL synchronously or await the rendered HTML. |
+| `evaluate(fn, ...args)` | Run a function in the page with JSON arguments and await its result. A string with arguments is called as a function. A string alone is evaluated as written and must be a single expression on BiDi. |
+| `waitForSelector(selector)`, `click(selector)` | Wait for a matching element or click the first match. Use CSS selectors. |
+| `fill(selector, value)` | Set an editable input, textarea or select and dispatch `input` and `change`. If the browser clears or changes the requested value, the call fails. Use `click` for checkboxes and radio buttons. |
+| `submitForm(selector, { fields, submitter } = {})` | Fill named controls in the existing form, preserve other fields such as generated tokens and call native `requestSubmit`. An optional CSS selector chooses the submit button. The CLI rechecks requested values after change handlers run. Validation or a submit handler can stop submission. Wait separately for the result. |
+| `fetch(url, { method, headers, body } = {})` | Fetch a relative or absolute URL in the tab. Browser cookie and cross-origin rules apply. Redirects fail. Defaults to GET. POST takes a string body and defaults to `application/x-www-form-urlencoded`. Use a JSON object or array encoded as a string for `application/json`. The decoded response limit is 64 MiB. |
+| `screenshot()` | Return the visible viewport as PNG bytes. Pass the result directly to `capture.save` to record it with the page URL. |
+
+For `fill` and `submitForm`, pass strings, finite numbers or booleans. Missing values such as an undefined parcel identifier fail before the page changes. Use an empty string to clear a text field. Each select takes one value, including multi-select controls.
+
+Like `tools.http.request`, `goto` and `page.fetch` return `url`, `status`, lowercase `headers`, `body` (bytes), `text()` and `json()`. An HTTP 429 from any of these calls stops the workflow, even if the handler catches the error. A 204 or 205 has an empty body. Chrome can return navigation text re-encoded as UTF-8. Use `page.fetch` when the original character encoding matters. If the browser cannot provide the navigation body, for example on BiDi versions without network data collectors, reading or saving that body fails. You can still use `page.content()` or `capture.html` for the rendered page. Browser captures require an HTTP or HTTPS source URL. You can read a temporary `blob:` response in the handler, but cannot save it as a source request. PNG and JPEG captures use `.png` and `.jpg`. Review captures for sensitive data before sharing them.
+
+**WebSocket messages (CDP only)**
+
+Pass `waitForWebSocket: true` to `goto` to wait for socket creation, or `'frame'` to wait for a text message from the server. The default is `false`. Readiness waits have a 120-second default from the start of navigation and are skipped on HTTP errors and on 204 or 205 responses. All waits are bounded by the workflow deadline. BiDi rejects WebSocket observation, including readiness options, before navigating.
+
+```js
+await page.goto(url, { waitForWebSocket: 'frame', timeoutMs: 30000 });
+const { lastSeq } = await page.websocketFrames();
+await page.click('#next');
+const reply = await page.waitForWebSocketFrame(
+  frame => frame.direction === 'received' && frame.payload.includes('results'),
+  { since: lastSeq, timeoutMs: 10000 },
+);
+```
+
+- `websocketFrames({ since } = {})` returns `{ urls, frames, lastSeq }`. Each text frame has `seq`, `url`, `direction` (`sent` or `received`), `payload` and `timestamp` (observation time in Unix milliseconds). Binary frames are ignored.
+- `waitForWebSocketFrame(predicate, { since, timeoutMs } = {})` checks buffered and incoming frames until the synchronous predicate matches. The default timeout is 60 seconds. Both methods read frames with sequence numbers greater than `since` (default 0).
+- Observation starts at attachment. Each `goto` clears the message history and keeps sequence numbers increasing. A new document drops the previous sockets. A fragment change keeps them. The CLI tracks the last 128 socket creations and retains the newest 2,000 text frames within 8 MiB of URLs and payloads. Oversized frames are skipped.
 
 #### Legacy ZIP and CSV usage
 
@@ -988,7 +1029,8 @@ What changed:
 
 ```bash
 cargo test                                   # unit and CLI tests
-OBSCURA_BIN=/path/to/obscura cargo test      # also the browser tests of prepare
+OBSCURA_BIN=/path/to/obscura cargo test      # also the legacy browser tests
+ELEPHANT_CHROME_BIN=/path/to/chrome cargo test  # also the local Chrome workflow tests
 cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 
