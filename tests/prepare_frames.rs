@@ -88,6 +88,7 @@ fn a_new_navigation_forgets_previously_opened_sockets_and_frames() {
     let snapshot = list(js, move |method| match method {
         "Network.enable" => json!({"events":events.take()}),
         "Page.navigate" => json!({"frameId":"main","loaderId":"new","events":[
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"new"}}},
             frame("Received","late message from old page"),
             {"method":"Page.lifecycleEvent","params":{"frameId":"main","loaderId":"new","name":"load"}}
         ]}),
@@ -129,6 +130,7 @@ fn socket_creation_alone_cannot_satisfy_a_wait_for_a_server_frame() {
     "#;
     let error = list(js, move |method| match method {
         "Page.navigate" => json!({"frameId":"main","loaderId":"new","events":[
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"new"}}},
             socket(), frame("Sent","hello"),
             {"method":"Page.lifecycleEvent","params":{"frameId":"main","loaderId":"new","name":"load"}}
         ]}),
@@ -261,4 +263,45 @@ fn bidi_rejects_frame_observation_before_navigating_the_borrowed_tab() {
         let error = report["error"].as_str().unwrap();
         assert!(error.contains("WebSocket") && error.contains("BiDi") && error.contains("CDP"), "{error}");
     }
+}
+
+#[test]
+fn a_socket_opened_by_the_departing_document_cannot_make_the_new_one_ready() {
+    let js = r#"
+        await page.goto('https://example.org/new', {waitForWebSocket:'frame', timeoutMs:1000});
+        const { frames } = await page.websocketFrames();
+        return [{ payloads: frames.map(f => f.payload) }];
+    "#;
+    let mut fresh = socket();
+    fresh["params"]["requestId"] = json!("2");
+    let mut reply = frame("Received", "new");
+    reply["params"]["requestId"] = json!("2");
+    let row = list(js, move |method| match method {
+        "Page.navigate" => json!({"frameId":"main","loaderId":"new","events":[
+            socket(), frame("Received","stale"),
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"new"}}},
+            fresh, reply, frame("Received","late"),
+            {"method":"Page.lifecycleEvent","params":{"frameId":"main","loaderId":"new","name":"load"}}
+        ]}),
+        _ => json!({}),
+    })
+    .unwrap();
+    assert_eq!(row, json!({"payloads":["new"]}));
+}
+
+#[test]
+fn a_fragment_change_keeps_the_socket_and_discards_its_previous_messages() {
+    let js = r#"
+        await page.goto('https://example.org/#records');
+        const {frames} = await page.websocketFrames();
+        return [{ payloads: frames.map(f => f.payload) }];
+    "#;
+    let row = list(js, |method| match method {
+        "Network.enable" => json!({"events":[socket(),frame("Received","before")]}),
+        "Page.navigate" => json!({"frameId":"main", "events":[frame("Received","during")]}),
+        "Page.getFrameTree" => json!({"events":[frame("Received","after")]}),
+        _ => json!({}),
+    })
+    .unwrap();
+    assert_eq!(row, json!({"payloads":["during","after"]}));
 }

@@ -19,6 +19,10 @@ impl Frames {
     /// Keep sequence numbers unique for the lifetime of this workflow.
     pub fn reset(&mut self) {
         self.sockets.clear();
+        self.clear_history();
+    }
+
+    pub fn clear_history(&mut self) {
         self.frames.clear();
         self.bytes = 0;
     }

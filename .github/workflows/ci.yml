@@ -80,7 +80,7 @@ jobs:
 
       - name: Enable local Chrome workflow tests
         if: runner.os == 'Linux' && !matrix.target
-        run: echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+        run: echo "ELEPHANT_CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
 
       - name: Run the tests
         run: cargo test --locked

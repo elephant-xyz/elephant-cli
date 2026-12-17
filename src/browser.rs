@@ -163,9 +163,14 @@ impl Browser {
     }
 
     fn note(&mut self, event: Value, navigating: bool) {
+        let main = event["method"] == "Page.frameNavigated" && event["params"]["frame"]["parentId"].is_null();
         if self.deadline.is_some() {
             if event["sessionId"].as_str().is_some_and(|id| id != self.session) {
                 return;
+            }
+            // The departing document can still open sockets until the next commit.
+            if main {
+                self.frames.reset();
             }
             if event["method"].as_str().is_some_and(|m| m.starts_with("Network.webSocket")) {
                 self.frames.note(&event);
@@ -179,7 +184,6 @@ impl Browser {
                 return;
             }
         }
-        let main = event["method"] == "Page.frameNavigated" && event["params"]["frame"]["parentId"].is_null();
         if main {
             self.navigations += 1;
         }
@@ -223,6 +227,18 @@ impl Browser {
                 continue;
             };
             if message["id"].as_u64() != Some(id) {
+                // BiDi waits for all subresources before replying. A document
+                // rate limit already identifies the navigation we must stop.
+                if method == "browsingContext.navigate"
+                    && message["method"] == "network.responseCompleted"
+                    && message["params"]["context"] == command["params"]["context"]
+                    && message["params"]["navigation"].is_string()
+                    && message["params"]["response"]["status"].as_f64() == Some(429.0)
+                {
+                    let navigation = json!({"navigation":message["params"]["navigation"]});
+                    self.note(message, true);
+                    return Ok(navigation);
+                }
                 self.note(message, matches!(method, "Page.navigate" | "browsingContext.navigate"));
                 continue;
             }
@@ -287,7 +303,8 @@ impl Browser {
     pub fn navigate(&mut self, url: &str) -> Result<Option<Value>, Fail> {
         self.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))?;
         self.events.clear();
-        self.frames.reset();
+        // Fragment changes keep the document and its sockets alive.
+        self.frames.clear_history();
         let answer = self.call("Page.navigate", json!({ "url": url }))?;
         if let Some(reason) = answer["errorText"].as_str() {
             return Err(format!("navigation failed: {reason}").into());
@@ -303,6 +320,10 @@ impl Browser {
                 let params = &event["params"];
                 let frame = &params["frame"];
                 if event["method"] == "Network.responseReceived" && params["frameId"] == answer["frameId"] {
+                    // Subresources can stall load long after the server told us to stop.
+                    if params["loaderId"] == loader && params["response"]["status"].as_f64() == Some(429.0) {
+                        return Ok(Some(params.clone()));
+                    }
                     document = Some(params.clone());
                 }
                 // Ignore old commits until the requested document arrives, then follow
@@ -318,6 +339,10 @@ impl Browser {
                     && params["frameId"] == answer["frameId"]
                     && params["loaderId"] == committed.as_deref().unwrap_or(loader)
                 {
+                    if committed.is_none() {
+                        // Some peers report only load. Do not reuse the old document's sockets.
+                        self.frames.reset();
+                    }
                     return Ok(document.filter(|doc| doc["loaderId"] == params["loaderId"]));
                 }
             }

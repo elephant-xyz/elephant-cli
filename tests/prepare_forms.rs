@@ -112,3 +112,24 @@ fn a_form_with_unfillable_fields_or_an_unavailable_submitter_does_not_submit() {
         json!({"submitted":0}),
     );
 }
+
+#[test]
+fn an_invalid_date_filter_cannot_turn_into_an_unbounded_search() {
+    check(
+        r#"
+        await page.evaluate(() => {
+            document.body.innerHTML = '<form><input type=date name=from></form>'
+            window.submitted = false
+            document.addEventListener('submit', e => { e.preventDefault(); window.submitted = true })
+        })
+        try {
+            await page.submitForm('form', {fields: {from: '2026-02-30'}})
+        } catch (e) {
+            if (!e.message.includes('from')) throw e
+            return [{submitted: await page.evaluate('window.submitted')}]
+        }
+        throw Error('The browser cleared an invalid date without reporting it')
+    "#,
+        json!({"submitted":false}),
+    );
+}

@@ -28,6 +28,8 @@
       if (control instanceof HTMLSelectElement && !control.selectedOptions[0]?.matches(':enabled')) {
         throw Error(`No available option for ${name}`);
       }
+      // Browsers silently clear invalid dates and numbers, even on optional fields.
+      if (control.value === '' && String(value) !== '') throw Error(`Invalid value for ${name}`);
       for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true }));
     }
     const target = document.querySelector(selector);

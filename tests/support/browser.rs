@@ -17,6 +17,10 @@ pub fn endpoint(mut reply: impl FnMut(&Value) -> Value + Send + 'static) -> (Str
             for event in result["events"].as_array().into_iter().flatten() {
                 socket.send(Message::Text(event.to_string().into())).unwrap();
             }
+            if result["noReply"] == true {
+                calls.push(request);
+                continue;
+            }
             let answer = if let Some(reason) = result.as_str() {
                 json!({"id":request["id"],"type":"error","error":"no such frame","message":reason})
             } else {
@@ -75,8 +79,8 @@ impl Chrome {
     pub fn start() -> Option<Self> {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
-        let Some(binary) = std::env::var_os("CHROME_BIN") else {
-            eprintln!("skipped: set CHROME_BIN to run browser tests with Chrome");
+        let Some(binary) = std::env::var_os("ELEPHANT_CHROME_BIN") else {
+            eprintln!("skipped: set ELEPHANT_CHROME_BIN to run browser tests with Chrome");
             return None;
         };
         let profile = Scratch::new();

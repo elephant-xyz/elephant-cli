@@ -385,3 +385,51 @@ fn navigation_body_retrieval_is_part_of_the_navigation_timeout() {
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert!(ran.json()["error"].as_str().unwrap().contains("timed out"));
 }
+
+#[test]
+fn a_rate_limited_document_stops_the_workflow_before_slow_subresources_finish() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"loaderId":"L","frameId":"main","events":[
+            {"method":"Network.responseReceived","params":{"type":"Document","frameId":"main","loaderId":"L",
+                "response":{"url":"https://example.org/","status":429,"headers":{"Retry-After":"13"}}}}
+        ]}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "try { await page.goto('https://example.org/', {timeoutMs: 300}) } catch {} return [];",
+        &["--cdp-url", &url, "--target-id", "mine", "--json"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(ran.json()["error_kind"], "rate_limited");
+    assert_eq!(ran.json()["retry_after_seconds"], 13);
+    assert!(!dir.path("rows.jsonl").exists());
+}
+
+#[test]
+fn bidi_preserves_a_rate_limit_when_the_document_never_finishes_loading() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "session.subscribe" => json!({"subscription":"sub"}),
+        "network.addDataCollector" => json!({"collector":"ours"}),
+        "browsingContext.navigate" => json!({"noReply":true,"events":[
+            {"method":"network.responseCompleted","params":{"navigation":"n","context":"mine","response":{
+                "url":"https://example.org/","status":429,"headers":[{"name":"Retry-After","value":{"type":"string","value":"13"}}]
+            }}}
+        ]}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "try { await page.goto('https://example.org/', {timeoutMs: 300}) } catch {} return [];",
+        &["--bidi-url", &url, "--target-id", "mine", "--json"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(ran.json()["error_kind"], "rate_limited");
+    assert_eq!(ran.json()["retry_after_seconds"], 13);
+    assert!(!dir.path("rows.jsonl").exists());
+}

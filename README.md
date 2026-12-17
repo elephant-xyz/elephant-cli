@@ -321,7 +321,7 @@ const reply = await page.waitForWebSocketFrame(
 
 - `websocketFrames({ since } = {})` returns `{ urls, frames, lastSeq }`. Each text frame has `seq`, `url`, `direction` (`sent` or `received`), `payload` and `timestamp` (observation time in Unix milliseconds). Binary frames are ignored.
 - `waitForWebSocketFrame(predicate, { since, timeoutMs } = {})` checks buffered and incoming frames until the synchronous predicate matches. The default timeout is 60 seconds. Both methods read frames with sequence numbers greater than `since` (default 0).
-- Observation starts at attachment. Each `goto` clears the history and keeps sequence numbers increasing. The CLI tracks the last 128 socket creations and retains the newest 2,000 text frames within 8 MiB of URLs and payloads. Oversized frames are skipped.
+- Observation starts at attachment. Each `goto` clears the message history and keeps sequence numbers increasing. A new document drops the previous sockets. A fragment change keeps them. The CLI tracks the last 128 socket creations and retains the newest 2,000 text frames within 8 MiB of URLs and payloads. Oversized frames are skipped.
 
 #### Legacy ZIP and CSV usage
 
@@ -1007,7 +1007,7 @@ What changed:
 ```bash
 cargo test                                   # unit and CLI tests
 OBSCURA_BIN=/path/to/obscura cargo test      # also the legacy browser tests
-CHROME_BIN=/path/to/chrome cargo test        # also the local Chrome workflow tests
+ELEPHANT_CHROME_BIN=/path/to/chrome cargo test        # also the local Chrome workflow tests
 cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 
