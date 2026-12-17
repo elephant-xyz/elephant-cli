@@ -1,20 +1,112 @@
 (async (module, call, _limit, builtin) => {
   const { action, input, params, browser } = call('context');
+  function response(reply) {
+    if (reply.status === 429) call('rateLimit', reply.headers['retry-after']);
+    if (reply.bodyError) {
+      const unavailable = () => { throw Error(reply.bodyError); };
+      return { ...reply, get body() { return unavailable(); }, get encoded() { return unavailable(); },
+        text: unavailable, json: unavailable };
+    }
+    const body = Buffer.from(reply.encoded, 'base64');
+    // Some recorders serve PDFs as generic binary downloads.
+    const type = body.subarray(0, 5).toString() === '%PDF-' ? 'application/pdf'
+      : (reply.headers['content-type'] ?? 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    return { ...reply, type, body, text: () => body.toString(), json: () => JSON.parse(body.toString()) };
+  }
   const http = {
     get: url => http.request({ url }),
-    async request(spec) {
-      const response = call('http', spec);
-      const body = Buffer.from(response.encoded, 'base64');
-      return { ...response, body, text: () => body.toString(), json: () => JSON.parse(body.toString()) };
-    },
+    request: async spec => response(call('http', spec)),
   };
+  // Runs in the page so changes and native submission see the same live form.
+  function edit(selector, { value, fields, submitter }) {
+    function fill(control, name, value) {
+      if (!control?.matches?.('input:enabled, textarea:enabled, select:enabled') || control.readOnly ||
+          ['checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'image'].includes(control.type)) {
+        throw Error(`Cannot fill form control: ${name}`);
+      }
+      control.value = value;
+      if (control instanceof HTMLSelectElement && !control.selectedOptions[0]?.matches(':enabled')) {
+        throw Error(`No available option for ${name}`);
+      }
+      for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true }));
+    }
+    const target = document.querySelector(selector);
+    if (fields === undefined) return fill(target, selector, value);
+    if (!(target instanceof HTMLFormElement)) throw Error(`Expected a form: ${selector}`);
+    for (const [name, value] of Object.entries(fields)) fill(target.elements.namedItem(name), name, value);
+    const button = submitter === undefined ? null : document.querySelector(submitter);
+    if (submitter !== undefined && !button?.matches(':enabled')) throw Error(`Unavailable submitter: ${submitter}`);
+    HTMLFormElement.prototype.requestSubmit.call(target, button);
+  }
+  function deadlineAfter(timeoutMs = 120000) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw Error('Invalid timeoutMs');
+    return Date.now() + timeoutMs;
+  }
+  async function waitForSocket(mode, deadline, since = 0) {
+    while (Date.now() < deadline) {
+      const { urls, frames, lastSeq } = call('frames', since, Math.max(1, deadline - Date.now()));
+      if (mode === true && urls.length) return;
+      for (const frame of frames) {
+        if (mode === 'frame' ? frame.direction === 'received' : mode(frame)) return frame;
+      }
+      since = Math.max(since, lastSeq);
+      await new Promise(resolve => setTimeout(resolve, Math.min(50, deadline - Date.now())));
+    }
+    throw Error(mode === true ? 'Timed out waiting for WebSocket creation' : 'Timed out waiting for WebSocket frame');
+  }
   const page = browser ? {
-    goto: async url => call('goto', url),
-    evaluate: async (fn, ...args) => call('evaluate', typeof fn === 'function'
+    async goto(url, { timeoutMs, waitForWebSocket = false } = {}) {
+      if (![false, true, 'frame'].includes(waitForWebSocket)) throw Error('Invalid waitForWebSocket');
+      const deadline = deadlineAfter(timeoutMs);
+      const reply = call('goto', url, timeoutMs, !!waitForWebSocket);
+      const result = reply && response(reply);
+      if (waitForWebSocket && !(result?.status >= 400)) await waitForSocket(waitForWebSocket, deadline);
+      return result;
+    },
+    evaluate: async (fn, ...args) => call('evaluate', typeof fn === 'function' || args.length
       ? `(${fn})(...${JSON.stringify(args)})` : fn),
+    async fetch(url, { method = 'GET', headers = {}, body } = {}) {
+      if (method !== 'GET' && method !== 'POST') throw Error('Expected a GET or POST request');
+      if (method === 'GET' && body != null) throw Error('GET cannot have a body');
+      if (body != null && typeof body !== 'string') throw Error('Expected a string body');
+      const options = { method, headers: { ...headers }, body };
+      let post;
+      if (method === 'POST') {
+        const key = Object.keys(headers).find(k => k.toLowerCase() === 'content-type');
+        if (!key) options.headers['content-type'] = 'application/x-www-form-urlencoded';
+        post = call('post', options.headers[key ?? 'content-type'], body ?? '');
+      }
+      const reply = await page.evaluate(async (target, init) => {
+        const res = await globalThis.fetch(target, { ...init, redirect: 'error' });
+        const headers = Object.fromEntries(res.headers);
+        if (res.status === 429) return { status: 429, headers };
+        // Bound the decoded body even when Content-Length describes compressed data.
+        let binary = '';
+        for await (const bytes of res.body ?? []) {
+          if (binary.length + bytes.length > 64 * 1024 * 1024) throw Error('Browser download exceeds 64 MiB');
+          for (let i = 0; i < bytes.length; i += 32768) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+          }
+        }
+        return { url: res.url, status: res.status, headers, encoded: btoa(binary) };
+      }, url, options);
+      return response({ ...reply, post });
+    },
     content: async () => call('evaluate', 'document.documentElement.outerHTML'),
     url: () => call('evaluate', 'location.href'),
+    async screenshot() {
+      const url = page.url();
+      const encoded = call('screenshot');
+      return Object.assign(Buffer.from(encoded, 'base64'), { encoded, url, type: 'image/png', status: 200 });
+    },
     click: async selector => page.evaluate(s => document.querySelector(s).click(), selector),
+    fill: (selector, value) => page.evaluate(edit, selector, { value }),
+    submitForm: (selector, { fields = {}, submitter } = {}) => page.evaluate(edit, selector, { fields, submitter }),
+    websocketFrames: async ({ since = 0 } = {}) => call('frames', since),
+    async waitForWebSocketFrame(predicate, { since = 0, timeoutMs = 60000 } = {}) {
+      if (typeof predicate !== 'function') throw Error('Expected a WebSocket frame predicate');
+      return waitForSocket(predicate, deadlineAfter(timeoutMs), since);
+    },
     async waitForSelector(selector) {
       for (;;) {
         try {
@@ -33,9 +125,9 @@
       call('save', name, { html: await page.content(), url: page.url() });
     },
     async save(name, response) {
-      const { encoded, type, request, url, status } = response;
+      const { encoded, type, request, post, url, status } = response;
       if (status < 200 || status >= 300) throw Error(`HTTP ${status}`);
-      call('save', name, { encoded, type, request, url });
+      call('save', name, { encoded, type, request, post, url });
     },
   };
   const handler = module[action] ?? module.default?.[action];

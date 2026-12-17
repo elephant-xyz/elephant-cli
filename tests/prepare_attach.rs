@@ -1,44 +1,10 @@
 //! Local WebSocket peers exercise the real browser protocols without requiring a browser.
 mod support;
 use serde_json::{json, Value};
-use std::net::TcpListener;
-use std::thread;
-use support::{entries, zip_of, Ran, Scratch};
-use tungstenite::Message;
-
-fn endpoint(mut reply: impl FnMut(&Value) -> Value + Send + 'static) -> (String, thread::JoinHandle<Vec<Value>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("ws://{}/session/abc", listener.local_addr().unwrap());
-    let calls = thread::spawn(move || {
-        let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
-        let mut calls = vec![];
-        while let Ok(Message::Text(text)) = socket.read() {
-            let request: Value = serde_json::from_str(&text).unwrap();
-            let result = reply(&request);
-            // Navigation events can arrive before the command's reply.
-            for event in result["events"].as_array().into_iter().flatten() {
-                socket.send(Message::Text(event.to_string().into())).unwrap();
-            }
-            let answer = if let Some(reason) = result.as_str() {
-                json!({"id":request["id"],"type":"error","error":"no such frame","message":reason})
-            } else {
-                json!({"id":request["id"],"type":"success","result":result})
-            };
-            calls.push(request);
-            let _ = socket.send(Message::Text(answer.to_string().into()));
-        }
-        calls
-    });
-    (url, calls)
-}
-
-fn fetch(dir: &Scratch, js: &str, flags: &[&str]) -> Ran {
-    zip_of(&[("handler.js", js)], &dir.path("handler.zip"));
-    std::fs::write(dir.path("row.json"), r#"{"request_identifier":"1234"}"#).unwrap();
-    let mut args = vec!["prepare", "fetch", "--prepare-zip", "handler.zip", "--input", "row.json", "--output-zip", "out.zip"];
-    args.extend(flags);
-    dir.run(&args)
-}
+use support::{
+    browser::{endpoint, fetch},
+    entries, zip_of, Scratch,
+};
 
 #[test]
 fn fetch_attaches_to_the_named_cdp_tab_and_leaves_it_open() {
@@ -116,7 +82,9 @@ fn bidi_navigates_in_a_temporary_context_and_disconnects_from_the_session() {
             let value = if expr.contains("outerHTML") { "<p>hello</p>" } else { "https://example.org" };
             json!({"type":"success","realm":"1","result":{"type":"string","value":json!(value).to_string()}})
         }
-        "browsingContext.close" => json!({}),
+        "session.subscribe" => json!({"subscription":"sub"}),
+        "network.addDataCollector" => json!({"collector":"cache"}),
+        "session.unsubscribe" | "network.removeDataCollector" | "browsingContext.close" => json!({}),
         method => panic!("unexpected BiDi command {method}"),
     });
     let dir = Scratch::new();
@@ -211,4 +179,209 @@ fn bidi_reports_a_missing_borrowed_context_without_replacing_it() {
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("tab was closed"), "{}", ran.stderr);
     assert_eq!(calls.join().unwrap().len(), 1);
+}
+
+#[test]
+fn screenshot_saves_the_current_viewport_as_png_on_both_protocols() {
+    for flag in ["--cdp-url", "--bidi-url"] {
+        let (url, calls) = endpoint(move |call| match call["method"].as_str().unwrap() {
+            "Target.attachToTarget" => json!({"sessionId":"sid"}),
+            "Runtime.evaluate" => json!({"result":{"value":"https://example.org/view"}}),
+            "script.evaluate" => json!({"result":{"value":"\"https://example.org/view\""}}),
+            "Page.captureScreenshot" | "browsingContext.captureScreenshot" => {
+                if flag == "--bidi-url" {
+                    assert_eq!(call["params"]["context"], "mine");
+                } else {
+                    assert_eq!(call["sessionId"], "sid");
+                }
+                json!({"data":"iVBORw0KGgo="})
+            }
+            _ => json!({}),
+        });
+        let dir = Scratch::new();
+        let ran = fetch(
+            &dir,
+            r#"export async function fetch({ tools }) {
+            const png = await tools.page.screenshot()
+            if (png.length !== 8 || png[0] !== 137) throw Error('missing PNG bytes')
+            await tools.capture.save('viewport', png)
+        }"#,
+            &[flag, &url, "--target-id", "mine"],
+        );
+        calls.join().unwrap();
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let files = entries(&dir.path("out.zip"));
+        assert_eq!(files["captures/viewport.png"], b"\x89PNG\r\n\x1a\n");
+        let request: Value = serde_json::from_slice(&files["source_http_request.json"]).unwrap();
+        assert_eq!(request["url"], "https://example.org/view");
+    }
+}
+
+#[test]
+fn goto_returns_the_loaded_document_even_with_iframes_and_redirects() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"loaderId":"first","frameId":"main","events":[
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"first"}}},
+            {"method":"Network.responseReceived","params":{"frameId":"main","type":"Document","loaderId":"final","requestId":"r","response":{
+                "status":201,"url":"https://example.org/landing","headers":{"Content-Type":"application/json","X-Test":"ok"}
+            }}},
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"final"}}},
+            {"method":"Network.responseReceived","params":{"frameId":"child","type":"Document","loaderId":"child","response":{"status":404}}},
+            {"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"main","loaderId":"final"}}
+        ]}),
+        "Network.getResponseBody" => {
+            assert_eq!(call["params"]["requestId"], "r");
+            json!({"body":"{\"id\":123}","base64Encoded":false})
+        }
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = fetch(
+        &dir,
+        r#"export async function fetch({tools}) {
+        const r = await tools.page.goto('https://example.org')
+        if (r.status !== 201 || r.headers['x-test'] !== 'ok' || r.json().id !== 123 ||
+            r.url !== 'https://example.org/landing') throw Error('wrong response')
+        await tools.capture.save('landing', r)
+    }"#,
+        &["--cdp-url", &url, "--target-id", "mine"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(entries(&dir.path("out.zip"))["captures/landing.json"], br#"{"id":123}"#);
+}
+
+#[test]
+fn navigation_timeout_leaves_time_to_recover_in_the_handler() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"loaderId":"pending","frameId":"main"}),
+        "Runtime.evaluate" => json!({"result":{"value":"https://example.org/timeout"}}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = fetch(
+        &dir,
+        r#"export async function fetch({tools}) {
+        try { await tools.page.goto('https://example.org', {timeoutMs: 150}) }
+        catch (err) {
+            if (!/timed out/i.test(err.message)) throw err
+            await tools.capture.html('timeout')
+        }
+    }"#,
+        &["--cdp-url", &url, "--target-id", "mine", "--timeout-ms", "1600"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+}
+
+#[test]
+fn bidi_returns_the_navigation_response_and_releases_only_its_own_subscription_and_collector() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "session.subscribe" => json!({"subscription":"sub"}),
+        "network.addDataCollector" => json!({"collector":"ours"}),
+        "browsingContext.navigate" => json!({"navigation":"n","url":"https://example.org/image","events":[
+            {"method":"network.responseCompleted","params":{"navigation":"n","context":"mine","request":{"request":"req"},"response":{
+                "url":"https://example.org/image","status":200,"headers":[{"name":"Content-Type","value":{"type":"string","value":"image/png"}}]
+            }}},
+            {"method":"network.responseCompleted","params":{"navigation":"other","context":"other","response":{"status":404}}}
+        ]}),
+        "network.getData" => {
+            assert_eq!(call["params"]["request"], "req");
+            json!({"bytes":{"type":"base64","value":"iVBORw=="}})
+        }
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = fetch(
+        &dir,
+        r#"export async function fetch({tools}) {
+        const r = await tools.page.goto('https://example.org/image')
+        await tools.capture.save('image', r)
+    }"#,
+        &["--bidi-url", &url, "--target-id", "mine"],
+    );
+    let calls = calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(entries(&dir.path("out.zip"))["captures/image.png"], b"\x89PNG");
+    assert!(calls.iter().any(|c| c["method"] == "session.unsubscribe" && c["params"]["subscriptions"] == json!(["sub"])));
+    assert!(calls.iter().any(|c| c["method"] == "network.removeDataCollector" && c["params"]["collector"] == "ours"));
+}
+
+#[test]
+fn page_fetch_accepts_a_download_larger_than_one_default_protocol_frame() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Runtime.evaluate" => json!({"result":{"value":{
+            "url":"https://example.org/document","status":200,"headers":{},"encoded":"AAAA".repeat(4 << 20)
+        }}}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "return [{bytes: (await page.fetch('/document')).body.length}]",
+        &["--cdp-url", &url, "--target-id", "mine"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(dir.text("rows.jsonl").trim(), r#"{"bytes":12582912}"#);
+}
+
+#[test]
+fn older_bidi_sessions_can_still_use_the_dom_when_response_collection_is_unavailable() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "session.subscribe" => json!({"subscription":"sub"}),
+        "network.addDataCollector" => json!("unknown command"),
+        "browsingContext.navigate" => json!({"navigation":"n","url":"https://example.org/","events":[
+            {"method":"network.responseCompleted","params":{"navigation":"n","context":"mine","response":{
+                "url":"https://example.org/","status":200,"headers":[]
+            }}}
+        ]}),
+        "script.evaluate" => json!({"result":{"value":"\"https://example.org/\""}}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        r#"
+        const r = await page.goto('https://example.org/')
+        try { r.text() } catch (e) {
+          if (!e.message.includes('network.addDataCollector')) throw e
+          return [{status:r.status, url:page.url()}]
+        }
+        throw Error('missing body appeared readable')
+    "#,
+        &["--bidi-url", &url, "--target-id", "mine"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(dir.text("rows.jsonl").trim(), r#"{"status":200,"url":"https://example.org/"}"#);
+}
+
+#[test]
+fn navigation_body_retrieval_is_part_of_the_navigation_timeout() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"loaderId":"L","frameId":"main","events":[
+            {"method":"Network.responseReceived","params":{"type":"Document","frameId":"main","loaderId":"L","requestId":"R",
+                "response":{"status":200,"url":"https://example.org/"}}},
+            {"method":"Page.lifecycleEvent","params":{"frameId":"main","loaderId":"L","name":"load"}}
+        ]}),
+        "Network.getResponseBody" => {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            json!({"body":"late"})
+        }
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "await page.goto('https://example.org/', { timeoutMs: 200 }); return [];",
+        &["--cdp-url", &url, "--target-id", "mine", "--json"],
+    );
+    calls.join().unwrap();
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.json()["error"].as_str().unwrap().contains("timed out"));
 }

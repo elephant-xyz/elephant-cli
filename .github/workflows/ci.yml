@@ -78,6 +78,10 @@ jobs:
           pdftoppm -v
           echo "ELEPHANT_OCR_REQUIRED=1" >> "$GITHUB_ENV"
 
+      - name: Enable local Chrome workflow tests
+        if: runner.os == 'Linux' && !matrix.target
+        run: echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+
       - name: Run the tests
         run: cargo test --locked
 

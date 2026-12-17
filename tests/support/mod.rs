@@ -3,6 +3,7 @@
 //! crate's own CAR code so a test never checks the code against itself.
 #![allow(dead_code)]
 
+pub mod browser;
 pub mod county;
 pub mod http;
 
