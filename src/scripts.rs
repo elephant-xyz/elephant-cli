@@ -8,6 +8,9 @@
 //!
 //! County and data group folders use `_` for spaces (`San_Diego`, `Property_Improvement`); the flags match
 //! either spelling and any case.
+//!
+//! `ELEPHANT_CLI_CONFIGURATIONS`, set to a local checkout of cli-configurations, replaces the built-in scripts
+//! with that checkout's when the CLI runs, so a script can be tried before it is merged and built in.
 
 use crate::Fail;
 use serde_json::{json, Value};
@@ -34,7 +37,7 @@ pub struct Found {
     path: String,
     sha256: String,
     /// The script's `handler.js`.
-    bytes: &'static [u8],
+    bytes: Vec<u8>,
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -46,11 +49,48 @@ fn same(flag: &str, folder: &str) -> bool {
     flag.trim().replace(' ', "_").eq_ignore_ascii_case(folder)
 }
 
+/// Scripts by their path in the repository (`states/.../handler.js`).
+type Files = Vec<(String, Vec<u8>)>;
+
+/// Every non-empty `handler.js` under `dir`'s `states/`, by its path from `dir`.
+fn local(root: &Path, dir: &Path) -> Result<Files, Fail> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(local(root, &path)?);
+            continue;
+        }
+        let bytes = std::fs::read(&path)?;
+        if path.file_name().is_some_and(|name| name == "handler.js") && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            found.push((relative, bytes));
+        }
+    }
+    Ok(found)
+}
+
+/// The scripts to choose from, and the repository and commit they come from: a local checkout named by
+/// `ELEPHANT_CLI_CONFIGURATIONS`, or the scripts built in.
+fn available() -> Result<(Files, (String, String)), Fail> {
+    match std::env::var("ELEPHANT_CLI_CONFIGURATIONS") {
+        Ok(dir) if !dir.is_empty() => {
+            let root = Path::new(&dir);
+            Ok((local(root, &root.join("states"))?, (dir.clone(), "local".to_string())))
+        }
+        _ => Ok((
+            FILES.iter().map(|(path, bytes)| (path.to_string(), bytes.to_vec())).collect(),
+            (REPOSITORY.to_string(), COMMIT.to_string()),
+        )),
+    }
+}
+
 /// The `step` (prepare or transform) script that `name` names. A level that names no built-in folder is
 /// refused with the folders built in there.
 pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
-    // every built-in script's folders, as [state, county, data group, source, step]
-    let scripts: Vec<Vec<&str>> = FILES
+    let (files, origin) = available()?;
+    // every script's folders, as [state, county, data group, source, step]
+    let scripts: Vec<Vec<&str>> = files
         .iter()
         .filter_map(|(path, _)| path.strip_prefix("states/")?.strip_suffix("/handler.js"))
         .map(|rest| rest.split('/').collect::<Vec<_>>())
@@ -69,14 +109,17 @@ pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
                 true => String::new(),
                 false => format!(" in {}", folders.join("/")),
             };
-            return Err(format!("no built-in {label} \"{flag}\"{place}; built in: {}", known.join(", ")).into());
+            let listed = match known.is_empty() {
+                true => "none".to_string(),
+                false => known.join(", "),
+            };
+            return Err(format!("no built-in {label} \"{flag}\"{place}; built in: {listed}").into());
         };
         folders.push((*folder).to_string());
     }
     let base = format!("states/{}", folders.join("/"));
     let path = format!("{base}/{step}/handler.js");
-    let built = |path: &str| FILES.iter().find(|(file, _)| *file == path).map(|(_, bytes)| *bytes);
-    let Some(bytes) = built(&path) else {
+    let Some((_, bytes)) = files.iter().find(|(file, _)| *file == path) else {
         let steps: Vec<&str> =
             scripts.iter().filter(|parts| parts[..4].join("/") == folders.join("/")).map(|parts| parts[4]).collect();
         return Err(format!("{base} has no {step} script; it has: {}", steps.join(", ")).into());
@@ -85,10 +128,10 @@ pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
     Ok(Found {
         folders: [state, county, group, source],
         step: step.to_string(),
-        origin: (REPOSITORY.to_string(), COMMIT.to_string()),
+        origin,
         sha256: sha(bytes),
         path,
-        bytes,
+        bytes: bytes.clone(),
     })
 }
 
@@ -127,7 +170,7 @@ impl Found {
         let path = dir.join("script.zip");
         let mut writer = zip::ZipWriter::new(std::fs::File::create(&path)?);
         writer.start_file("handler.js", zip::write::SimpleFileOptions::default())?;
-        writer.write_all(self.bytes)?;
+        writer.write_all(&self.bytes)?;
         writer.finish()?;
         Ok(path)
     }
@@ -139,7 +182,6 @@ mod tests {
 
     #[test]
     fn every_built_in_script_is_found_by_its_folders() {
-        assert!(!FILES.is_empty(), "no scripts were built in");
         for (path, _) in FILES.iter().filter(|(path, _)| path.ends_with("/handler.js")) {
             let parts: Vec<&str> = path.trim_start_matches("states/").split('/').collect();
             let name = Name { state: parts[0], county: parts[1], group: parts[2], source: parts[3] };

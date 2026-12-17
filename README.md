@@ -977,12 +977,13 @@ elephant-cli validate sales.zip
 elephant-cli hash sales.zip --output-car sales.car
 ```
 
-- **What is built in.** Whatever the pinned cli-configurations commit holds; an unknown name lists it. At `a4c6855` that is County, Tax, Sales History, Property Improvement and Mortgage for AZ (Pima, Pinal), CA (Los Angeles, Riverside, Sacramento, San Bernardino, San Diego), CO (El Paso) and FL (Lake, Orange, Osceola, Pasco, Pinellas, Polk, Volusia).
+- **What is built in.** What is merged on cli-configurations `main` at the pinned commit; an unknown name lists it.
 - **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no built-in folder exits `2` and lists the folders built in at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
 - **Parameters.** `--params` goes to the script as given: parcel IDs, and operator approvals such as `{"disclaimerApproved": true}`, which you pass yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
 - **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit`, `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
-- **Where the scripts come from.** `cli-configurations.commit` names the commit to build in. While building, `build.rs` fetches it with `git` (once per commit, so the first build needs the network) and embeds every non-empty `handler.js` under `states/`. To build from a local checkout instead, set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations`.
-- **Updating.** Merge the change in cli-configurations, put its commit in `cli-configurations.commit`, and release the CLI.
+- **Where the scripts come from.** `cli-configurations.commit` names the commit to build in. While building, `build.rs` fetches it with `git` (once per commit, so the first build needs the network) and embeds every non-empty `handler.js` under `states/`.
+- **Updating.** Merge the script in cli-configurations. Within 15 minutes the *Repin cli-configurations* workflow opens (or updates) a pull request here that moves `cli-configurations.commit` to the new `main`, and runs CI on it; merging it and releasing puts the script in the CLI. cli-configurations can also send a `cli-configurations-merged` repository dispatch to skip the wait.
+- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch). At build time it replaces the pinned commit; at run time it replaces the built-in scripts, so no rebuild is needed. The JSON `script` then reports that path and the commit `local`.
 
 ## Publish a County
 

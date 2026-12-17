@@ -1,16 +1,23 @@
-//! `--state --county --data-group --source`: prepare and transform run the script built into the binary from
-//! elephant-xyz/cli-configurations (the commit `cli-configurations.commit` names) at
-//! states/<STATE>/<County>/<Data_group>/<source>/<step>/, so no workflow or handler ZIP is passed.
+//! `--state --county --data-group --source`: prepare and transform run the script at
+//! states/<STATE>/<County>/<Data_group>/<source>/<step>/ of elephant-xyz/cli-configurations, so no workflow or
+//! handler ZIP is passed.
 //!
-//! These use Osceola's appraiser scripts: `list` turns the parcel IDs given in `--params` into rows without
-//! the network, and `transform` reads a parcel record, here with a made-up address and parcel ID.
+//! What is built in follows the merged repository, so these run against tests/fixtures/cli-configurations
+//! through `ELEPHANT_CLI_CONFIGURATIONS`. They use Osceola's appraiser scripts: `list` turns the parcel IDs
+//! given in `--params` into rows without the network, and `transform` reads a parcel record, here with a
+//! made-up address and parcel ID.
 
 mod support;
 
 use serde_json::{json, Value};
 use support::{entries, zip_of, Scratch};
 
-const COMMIT: &str = include_str!("../cli-configurations.commit");
+const LOCAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cli-configurations");
+
+/// Run the CLI with the test scripts in place of the built-in ones.
+fn run(scratch: &Scratch, args: &[&str]) -> support::Ran {
+    scratch.run_with(args, &[("ELEPHANT_CLI_CONFIGURATIONS", LOCAL)])
+}
 
 const COUNTY: [&str; 8] =
     ["--state", "FL", "--county", "Osceola", "--data-group", "County", "--source", "search.property-appraiser.org"];
@@ -39,7 +46,7 @@ fn parcel_input(scratch: &Scratch) {
 fn transform(scratch: &Scratch, name: &[&str], output: &str) -> support::Ran {
     let mut args = vec!["transform", "--input-zip", "prepared.zip", "--output-zip", output, "--json"];
     args.extend(name);
-    scratch.run(&args)
+    run(scratch, &args)
 }
 
 /// `prepare <operation>` with the four flags and the rest of the arguments.
@@ -54,7 +61,7 @@ fn prepare(scratch: &Scratch, operation: &str, name: &[&str], params: Option<Val
         std::fs::write(scratch.path("params.json"), params.to_string()).unwrap();
         args.extend(["--params", "params.json"]);
     }
-    scratch.run(&args)
+    run(scratch, &args)
 }
 
 #[test]
@@ -71,14 +78,14 @@ fn transforms_with_the_script_built_in_at_its_folder() {
         (&script["state"], &script["county"], &script["data_group"], &script["source"], &script["step"]),
         (&json!("FL"), &json!("Osceola"), &json!("County"), &json!("search.property-appraiser.org"), &json!("transform"))
     );
-    assert_eq!((&script["path"], &script["commit"]), (&json!(COUNTY_TRANSFORM), &json!(COMMIT.trim())));
-    assert_eq!(script["repository"], json!("elephant-xyz/cli-configurations"));
+    assert_eq!((&script["path"], &script["commit"]), (&json!(COUNTY_TRANSFORM), &json!("local")));
+    assert_eq!(script["repository"], json!(LOCAL));
     assert_eq!(script["sha256"].as_str().map(str::len), Some(64));
     let files = entries(&scratch.path("out.zip"));
     let (_, bytes) = files.iter().find(|(name, _)| name.ends_with("/property.json")).expect("no property.json");
     let property: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!((&property["parcel_identifier"], &property["property_type"]), (&json!(PARCEL), &json!("SingleFamily")));
-    let checked = scratch.run(&["validate", "out.zip"]);
+    let checked = run(&scratch, &["validate", "out.zip"]);
     assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, checked.stderr);
 }
 
@@ -104,7 +111,7 @@ fn lists_with_the_workflow_built_in_at_its_folder() {
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
     let report = ran.json();
     assert_eq!((&report["script"]["path"], &report["script"]["step"]), (&json!(COUNTY_PREPARE), &json!("prepare")));
-    assert_eq!(report["script"]["commit"], json!(COMMIT.trim()));
+    assert_eq!(report["script"]["commit"], json!("local"));
     let rows: Vec<Value> = std::fs::read_to_string(scratch.path("rows.jsonl"))
         .unwrap()
         .lines()
@@ -131,12 +138,7 @@ fn refuses_a_name_no_folder_matches_and_lists_the_built_in_ones() {
     let name = ["--state", "FL", "--county", "Harris", "--data-group", "County", "--source", "x.example.gov"];
     let ran = transform(&scratch, &name, "out.zip");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(
-        ran.stderr
-            .contains("no built-in county \"Harris\" in FL; built in: Lake, Orange, Osceola, Pasco, Pinellas, Polk, Volusia"),
-        "{}",
-        ran.stderr
-    );
+    assert!(ran.stderr.contains("no built-in county \"Harris\" in FL; built in: Osceola, Pasco"), "{}", ran.stderr);
     let name = ["--state", "FL", "--county", "Osceola", "--data-group", "County", "--source", "property-appraiser.org"];
     let ran = transform(&scratch, &name, "out.zip");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
@@ -151,9 +153,7 @@ fn refuses_a_name_no_folder_matches_and_lists_the_built_in_ones() {
     let ran = prepare(&scratch, "list", &name, None);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(
-        ran.stderr.contains(
-            "no built-in data group \"HOA\" in FL/Osceola; built in: County, Mortgage, Property_Improvement, Sales_History, Tax"
-        ),
+        ran.stderr.contains("no built-in data group \"HOA\" in FL/Osceola; built in: County, Sales_History"),
         "{}",
         ran.stderr
     );
@@ -185,4 +185,42 @@ fn refuses_a_named_script_with_a_script_argument() {
     let ran = prepare(&scratch, "list", &name, None);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(ran.stderr.contains("--state") && ran.stderr.contains("--prepare-zip"), "{}", ran.stderr);
+}
+
+#[test]
+fn skips_an_empty_placeholder() {
+    let scratch = Scratch::new();
+    let name = ["--state", "TX", "--county", "Duval", "--data-group", "County", "--source", "services9.arcgis.com"];
+    let ran = prepare(&scratch, "list", &name, None);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("no built-in state \"TX\"; built in: FL"), "{}", ran.stderr);
+}
+
+#[test]
+fn says_when_nothing_is_built_in_at_a_level() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.path("empty/states")).unwrap();
+    let ran = scratch.run_with(
+        &[
+            "prepare",
+            "list",
+            "--state",
+            "FL",
+            "--county",
+            "Osceola",
+            "--data-group",
+            "County",
+            "--source",
+            "x.example.gov",
+            "--from",
+            "2026-01-02",
+            "--to",
+            "2026-01-02",
+            "--output-jsonl",
+            "rows.jsonl",
+        ],
+        &[("ELEPHANT_CLI_CONFIGURATIONS", scratch.path("empty").to_str().unwrap())],
+    );
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("no built-in state \"FL\"; built in: none"), "{}", ran.stderr);
 }
