@@ -1,3 +1,13 @@
+# [2.6.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.5.0...v2.6.0) (2026-12-17)
+
+### Features
+
+* **Prepare Workflows** ([#315](https://github.com/elephant-xyz/elephant-cli/pull/315)). `prepare list` and `prepare fetch` can fill and submit a live form, download files with the tab’s cookies and take PNG screenshots. `page.goto` returns the document response and accepts a timeout. With CDP, workflows can also inspect WebSocket text frames and wait for a matching message.
+
+### Upgrade notes
+
+* Browser captures require an HTTP or HTTPS source URL. Send large identifiers as strings in JSON POSTs. Both HTTP and browser requests reject numbers outside JavaScript’s safe integer range so the Capture Manifest records the correct identifier.
+
 # [2.5.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.4.0...v2.5.0) (2026-12-17)
 
 ### BREAKING CHANGES
