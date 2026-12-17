@@ -389,6 +389,7 @@ fn walk<'a>(
             if !data.is_object() || crate::canonical::link(data).is_some() {
                 return Err(format!("{path} must resolve to an object"));
             }
+            crate::archive::require_link(data).map_err(|error| format!("{path}: {error}"))?;
         } else if data.is_null() && options(schema).any(|option| option["type"] == "null") {
             return Ok(Value::Null);
         } else if crate::canonical::link(data).is_none() {

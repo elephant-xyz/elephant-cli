@@ -13,6 +13,7 @@ use crate::property::Property;
 use crate::report::Row;
 use crate::schemas::Schemas;
 use crate::split;
+use crate::{archive, canonical};
 use cid::Cid;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -84,7 +85,30 @@ pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, String>
 
 /// Validate one property. `Err` means it could not be checked at all.
 pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, String> {
-    let Scan { names, parsed, roots } = scan(property, shared)?;
+    let Scan { names, mut parsed, roots } = scan(property, shared)?;
+    // The lexicon checks the published link. Resolve local archive paths without writing back.
+    let archives = |name: &str, value: &mut Value| {
+        let mut rows = Vec::new();
+        let mut resolved = None;
+        for doc in archive::documents(value).filter(|doc| archive::individual(doc)) {
+            let Some(pointer) = canonical::link(&doc["content"]) else { continue };
+            let folder = name.rfind('/').map_or("", |at| &name[..=at]);
+            let checked = archive::local(property, pointer, folder).and_then(|(cid, bytes)| {
+                if archive::individual(value) {
+                    resolved = Some(cid);
+                }
+                archive::check(archive::member(doc)?, &bytes)
+            });
+            if let Err(message) = checked {
+                rows.push(Row { file: property.path(name), path: "/content".into(), message, ..Row::default() });
+            }
+        }
+        if let Some(cid) = resolved {
+            value["content"]["/"] = Value::String(cid);
+        }
+        rows
+    };
+    let mut rows: Vec<_> = parsed.iter_mut().flat_map(|(name, value)| archives(name, value)).collect();
     // A part of a split root (see `split`) is a file of the property, by pointer or by CID.
     let part = |pointer: &str| -> Option<(&String, &Value)> {
         let name = pointer.strip_prefix("./").unwrap_or(pointer);
@@ -111,15 +135,12 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
     for (_, value, _) in &roots {
         let links = value["relationships"].as_object().into_iter().flat_map(|links| links.values());
         let listed = links.flat_map(|link| link.as_array().map_or(std::slice::from_ref(link), Vec::as_slice));
-        for name in listed.filter_map(target) {
-            let Some((name, relation)) = parsed.get_key_value(name) else {
-                continue;
-            };
+        let local = |value: &Value| part(canonical::link(value)?);
+        for (name, relation) in listed.filter_map(local) {
             used.insert(name.as_str());
-            used.extend([&relation["from"], &relation["to"]].into_iter().filter_map(target));
+            used.extend([&relation["from"], &relation["to"]].into_iter().filter_map(local).map(|(file, _)| file.as_str()));
         }
     }
-    let mut rows = Vec::new();
     for name in &names {
         let relation =
             parsed.get(name.as_str()).is_some_and(|value| target(&value["from"]).is_some() && target(&value["to"]).is_some());
@@ -138,22 +159,34 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
 
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         // A file of the property is already parsed: a target many relationships link to is not read again for each.
-        let parsed_file =
-            Cid::try_from(pointer).is_err().then(|| parsed.get(pointer.strip_prefix("./").unwrap_or(pointer))).flatten();
-        if let Some(value) = parsed_file {
+        let cid = Cid::try_from(pointer).ok();
+        let name = match cid {
+            Some(_) => Cow::Owned(format!("{pointer}.json")),
+            None => Cow::Borrowed(pointer.strip_prefix("./").unwrap_or(pointer)),
+        };
+        if let Some(value) = parsed.get(name.as_ref()) {
+            if cid.is_some_and(|cid| canonical::cid(value) != cid) {
+                return Err(format!("{name} does not match its CID"));
+            }
             return Ok(Cow::Borrowed(value));
         }
-        let bytes = match Cid::try_from(pointer) {
-            Ok(_) => shared.lock().expect("shared state").schemas.fetch(pointer)?,
-            Err(_) if pointer.starts_with("./") => property
+        let bytes = match cid {
+            Some(_) => shared.lock().expect("shared state").schemas.fetch(pointer)?,
+            None if pointer.starts_with("./") => property
                 .read(pointer)
                 .ok_or_else(|| format!("Failed to resolve pointer - not a valid CID or accessible file path: {pointer}"))?
                 .into_owned(),
-            Err(_) => return Err(format!("Invalid IPLD link: {pointer}")),
+            None => return Err(format!("Invalid IPLD link: {pointer}")),
         };
-        Ok(Cow::Owned(
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
-        ))
+        let mut value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        // Nested ZIP files are read on demand, outside the top-level scan.
+        if cid.is_none() {
+            if let Some(error) = archives(&name, &mut value).into_iter().next() {
+                return Err(format!("{name}: {}", error.message));
+            }
+        }
+        Ok(Cow::Owned(value))
     };
     let mut packing: Vec<Row> = splitting
         .into_iter()

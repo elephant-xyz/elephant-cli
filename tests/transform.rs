@@ -198,6 +198,54 @@ fn refuses_option_combinations_that_make_no_sense() {
     }
 }
 
+/// A source archive contains exactly one file, independent of the capture path.
+fn assert_member(bytes: &[u8], name: &str, value: &str) {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let mut members = archive.entries().unwrap();
+    let mut document = members.next().unwrap().unwrap();
+    assert_eq!(document.path().unwrap().to_str(), Some(name));
+    assert_eq!(std::io::read_to_string(&mut document).unwrap(), value);
+    assert!(members.next().is_none());
+}
+
+fn embed(scratch: &Scratch) -> support::Ran {
+    zip_of(&[("handler.js", "export async function handler() {}")], &scratch.path("handler.zip"));
+    scratch.run(&[
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ])
+}
+
+#[test]
+fn stages_a_distinct_archive_for_each_capture_even_when_their_stems_collide() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let manifest = json!({"sourceUrl":"https://assessor.example.com/property", "captures":[
+        {"name":"tax-detail", "path":"one.json"},
+        {"name":"tax_detail", "path":"two.json"}
+    ]});
+    zip_of(&[("captures.json", &manifest.to_string()), ("one.json", "1"), ("two.json", "2")], &scratch.path("input.zip"));
+    let ran = embed(&scratch);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let files = entries(&scratch.path("out.zip"));
+    for (stem, name, value) in
+        [("source_document_tax_detail", "tax-detail", "1"), ("source_document_tax_detail_2", "tax_detail", "2")]
+    {
+        let doc: serde_json::Value = serde_json::from_slice(&files[&format!("data/{stem}.json")]).unwrap();
+        assert_eq!(doc["name"], name);
+        assert_eq!(doc["content_encoding"], "tar.gz");
+        assert_eq!(doc["content"], json!({"/":format!("./{stem}.tar.gz")}));
+        let bytes = &files[&format!("data/{stem}.tar.gz")];
+        assert_member(bytes, "document.json", value);
+    }
+}
+
 #[test]
 fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
     let scratch = Scratch::new();
@@ -230,7 +278,8 @@ fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
     assert_eq!(doc["name"], "property-detail");
     assert_eq!(doc["scope"], "individual");
     assert_eq!(doc["content_type"], "text/html");
-    assert_eq!(doc["content_encoding"], "identity");
+    assert_eq!(doc["content_encoding"], "tar.gz");
+    assert_eq!(doc["content"], json!({"/":"./source_document_property_detail.tar.gz"}));
 
     // Validate the transformed ZIP against the updated lexicon schema cache
     let validated = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
@@ -238,9 +287,9 @@ fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
 }
 
 #[test]
-fn links_each_capture_and_all_its_parts_to_their_own_request() {
+fn links_each_capture_once_to_its_own_request_even_for_a_large_pdf() {
     let scratch = Scratch::new();
-    scratch.copy("lexicon-pdf-source-document", "schemas");
+    scratch.lexicon_source_document();
     scratch.copy("transform/v2/input", "input");
     let detail = json!({"method":"GET", "url":"https://assessor.example.com/property"});
     let deed = json!({"method":"POST", "url":"https://recorder.example.com/deed",
@@ -272,8 +321,9 @@ fn links_each_capture_and_all_its_parts_to_their_own_request() {
         serde_json::from_slice(&files[&link["/"].as_str().unwrap().replacen("./", "data/", 1)]).unwrap()
     };
     let county = files
-        .values()
-        .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+        .iter()
+        .filter(|(name, _)| name.ends_with(".json"))
+        .map(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
         .find(|doc| doc["label"] == "County")
         .unwrap();
     let links = county["relationships"]["source_http_request_has_source_document"].as_array().unwrap();
@@ -283,10 +333,68 @@ fn links_each_capture_and_all_its_parts_to_their_own_request() {
         actual.push((load(&edge["to"])["name"].as_str().unwrap().to_owned(), load(&edge["from"])));
     }
     actual.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(
-        actual,
-        [("deed#part-1-of-2".into(), deed.clone()), ("deed#part-2-of-2".into(), deed), ("property-detail".into(), detail)]
-    );
+    assert_eq!(actual, [("deed".into(), deed), ("property-detail".into(), detail)]);
     let checked = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
     assert_eq!(checked.code, 0, "{}", scratch.text("errors.csv"));
+}
+
+#[test]
+fn archives_each_capture_format_with_a_fixed_member_name() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let sources = [
+        ("deed.pdf", "document.pdf"),
+        ("receipt.json", "receipt.json"),
+        ("parcel-detail.json", "document.json"),
+        ("detail.htm", "document.html"),
+        ("rows.csv", "document.csv"),
+        ("rows.tsv", "document.tsv"),
+        ("records.xml", "document.xml"),
+        ("notes.txt", "document.txt"),
+    ];
+    let mut input: Vec<_> = sources.iter().map(|(name, _)| (*name, *name)).collect();
+    let captures: Vec<_> = sources.iter().map(|(name, _)| json!({"name":name,"path":name})).collect();
+    let manifest = json!({"sourceUrl":"https://example.com","captures":captures}).to_string();
+    input.push(("captures.json", &manifest));
+    zip_of(&input, &scratch.path("input.zip"));
+    let run = || {
+        let ran = embed(&scratch);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        entries(&scratch.path("out.zip"))
+    };
+    let files = run();
+    assert_eq!(files, run());
+    for (name, member) in sources {
+        let path = format!("data/source_document_{}.tar.gz", name.replace(['.', '-'], "_"));
+        let bytes = files.get(&path).unwrap_or_else(|| panic!("missing {path}"));
+        assert_member(bytes, member, name);
+    }
+}
+
+#[test]
+fn an_empty_capture_produces_no_archive_or_output_zip() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let manifest = r#"{"captures":[{"name":"empty.txt","path":"empty.txt"}]}"#;
+    zip_of(&[("empty.txt", ""), ("captures.json", manifest)], &scratch.path("input.zip"));
+    let ran = embed(&scratch);
+    assert_eq!(ran.code, 2);
+    assert!(ran.stderr.contains("empty.txt") && ran.stderr.contains("is empty"), "{}", ran.stderr);
+    assert!(!scratch.path("out.zip").exists());
+}
+
+#[test]
+fn rejects_inline_sources_written_directly_by_a_handler() {
+    let scratch = Scratch::new();
+    let ran = handle(
+        &scratch,
+        r#"
+        export async function handler({writeJson}) {
+            await writeJson('detail', {scope:'individual',name:'detail',content_type:'text/html',
+                                        content_encoding:'identity',content:'<p>Old format</p>'});
+        }"#,
+    );
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("tar.gz"), "{}", ran.stderr);
+    assert!(!scratch.path("out.zip").exists());
 }

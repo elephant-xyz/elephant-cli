@@ -34,6 +34,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 ureq = { version = "3", features = ["cookies"] }
 url = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 parquet = { version = "60", default-features = false, features = ["zstd", "json"] }

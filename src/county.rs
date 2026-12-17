@@ -163,6 +163,22 @@ fn links(value: &Value, into: &mut Vec<Cid>) {
     }
 }
 
+/// Follow both metadata links and the chunk links of an archived source.
+fn children(cid: &Cid, bytes: &[u8], into: &mut Vec<Cid>) -> Result<Option<Value>, String> {
+    into.clear();
+    match cid.codec() {
+        RAW => (),
+        crate::unixfs::DAG_PB => into.extend(crate::unixfs::links(bytes)?),
+        DAG_JSON => {
+            let value = serde_json::from_slice(bytes).map_err(|_| "block is not dag-json")?;
+            links(&value, into);
+            return Ok(Some(value));
+        }
+        codec => return Err(format!("unsupported codec 0x{codec:x}")),
+    }
+    Ok(None)
+}
+
 struct Entry {
     /// The property CID, or a standalone group's own root CID (`group_cid`).
     property: Cid,
@@ -180,34 +196,12 @@ struct Checked {
     rows: Vec<Row>,
     validated: u64,
     /// Distinct `archive_ipfs_url` values seen in `scope: "archive"` `source_document` entities.
-    archives: Vec<String>,
+    archives: HashSet<String>,
+    /// UnixFS roots and the member names their source documents require.
+    sources: Vec<(Cid, &'static str)>,
 }
 
-/// Record any `archive_ipfs_url` carried by a `source_document` with `scope: "archive"`,
-/// whether stored as a standalone linked block or inside a packed data group's `entities`.
-fn collect_archive_uris(value: &Value, into: &mut HashSet<String>) {
-    let Some(fields) = value.as_object() else {
-        return;
-    };
-    if fields.get("scope").and_then(Value::as_str) == Some("archive") {
-        if let Some(uri) = fields.get("archive_ipfs_url").and_then(Value::as_str).filter(|uri| !uri.is_empty()) {
-            into.insert(uri.to_string());
-        }
-    }
-    if let Some(entities) = fields.get("entities").and_then(Value::as_object) {
-        for entity in entities.values() {
-            if entity.get("scope").and_then(Value::as_str) == Some("archive") {
-                if let Some(uri) = entity.get("archive_ipfs_url").and_then(Value::as_str).filter(|uri| !uri.is_empty()) {
-                    into.insert(uri.to_string());
-                }
-            }
-        }
-    }
-}
-
-/// Check one shard entry on its own: follow every link below it, then
-/// validate its data groups. Touches no shared state, so entries are checked
-/// on several threads; decoded blocks live only as long as the entry.
+/// Check one shard entry and collect its source links for the whole shard to verify.
 fn property(
     groups: &HashMap<String, Arc<Group>>,
     view: &View,
@@ -241,24 +235,20 @@ fn property(
         };
         seen.insert(cid);
         found.reached.push(cid);
-        if cid.codec() == RAW {
-            continue;
+        match children(&cid, bytes, &mut below) {
+            Ok(value) => {
+                stack.extend(below.iter().map(|to| (*to, cid)));
+                if let Some(value) = value {
+                    if packed_only
+                        && (bytes.len() > packed::LIMIT || !crate::cids::dag_json(&value) || packed::extra_links(&value))
+                    {
+                        found.flagged.push((cid, "packed record must be DAG-JSON up to 2 MiB without extra links".to_string()));
+                    }
+                    values.insert(cid, value);
+                }
+            }
+            Err(message) => found.flagged.push((cid, message)),
         }
-        if cid.codec() != DAG_JSON {
-            found.flagged.push((cid, format!("unsupported codec 0x{:x}", cid.codec())));
-            continue;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-            found.flagged.push((cid, "block is not dag-json".to_string()));
-            continue;
-        };
-        below.clear();
-        links(&value, &mut below);
-        if packed_only && (bytes.len() > packed::LIMIT || !below.is_empty() || !crate::cids::dag_json(&value)) {
-            found.flagged.push((cid, "packed record must be DAG-JSON up to 2 MiB without extra links".to_string()));
-        }
-        stack.extend(below.iter().map(|to| (*to, cid)));
-        values.insert(cid, value);
     }
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         let Ok(cid) = Cid::try_from(pointer) else {
@@ -272,9 +262,11 @@ fn property(
         let (Found::Near(bytes) | Found::Far(bytes)) = view.find(&cid) else {
             return Err(format!("block {pointer} is not in the car"));
         };
-        Ok(Cow::Owned(
-            serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned())),
-        ))
+        let value = serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
+        if crate::archive::individual(&value) {
+            return Err(format!("individual source {cid} must be a dag-json block"));
+        }
+        Ok(Cow::Owned(value))
     };
     // Once per listing: an index that names a shard twice holds its properties twice.
     for entry in entry.into_iter().flat_map(|entry| std::iter::repeat_n(entry, times)) {
@@ -317,11 +309,22 @@ fn property(
         }
         found.rows.extend(lexicon::filter(rows));
     }
-    let mut local_archives = HashSet::new();
-    for value in values.values() {
-        collect_archive_uris(value, &mut local_archives);
+    for cid in &found.reached {
+        let Some(value) = values.get(cid) else { continue };
+        for doc in crate::archive::documents(value) {
+            if doc["scope"] == "archive" {
+                if let Some(uri) = doc["archive_ipfs_url"].as_str().filter(|uri| !uri.is_empty()) {
+                    found.archives.insert(uri.to_string());
+                }
+            } else if crate::archive::individual(doc) {
+                let Some(root) = link(&doc["content"]) else { continue };
+                match crate::archive::member(doc) {
+                    Ok(member) => found.sources.push((root, member)),
+                    Err(message) => found.flagged.push((*cid, message)),
+                }
+            }
+        }
     }
-    found.archives.extend(local_archives);
     found
 }
 
@@ -421,24 +424,12 @@ impl Check<'_> {
                 continue;
             }
             self.reach(cid, seen);
-            if cid.codec() == RAW {
-                continue;
+            if let Found::Near(bytes) | Found::Far(bytes) = view.find(&cid) {
+                match children(&cid, bytes, &mut found) {
+                    Ok(_) => stack.extend(found.iter().map(|to| (*to, cid))),
+                    Err(message) => self.flag(&cid, message)?,
+                }
             }
-            if cid.codec() != DAG_JSON {
-                self.flag(&cid, format!("unsupported codec 0x{:x}", cid.codec()))?;
-                continue;
-            }
-            let bytes = match view.find(&cid) {
-                Found::Near(bytes) | Found::Far(bytes) => Some(bytes),
-                Found::Absent => None,
-            };
-            let Some(value) = bytes.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()) else {
-                self.flag(&cid, "block is not dag-json".to_string())?;
-                continue;
-            };
-            found.clear();
-            links(&value, &mut found);
-            stack.extend(found.iter().map(|to| (*to, cid)));
         }
         Ok(())
     }
@@ -548,6 +539,7 @@ impl Check<'_> {
         let checked = crate::spread(&work, threads, |(item, entry)| {
             property(groups, view, cid, item, *entry, times, self.schema.is_some())
         });
+        let mut sources = Vec::new();
         let mut seen = HashSet::new();
         for found in checked {
             for (to, from) in found.dangling {
@@ -565,9 +557,24 @@ impl Check<'_> {
             }
             self.groups += found.validated;
             self.archives.extend(found.archives);
+            sources.extend(found.sources);
             for row in found.rows {
                 self.write(LEXICON, row)?;
             }
+        }
+        // Check each expectation once. A CID gets one finding, so keep the same first
+        // error regardless of worker order or whether the metadata was packed.
+        sources.sort_unstable();
+        sources.dedup();
+        let errors = crate::spread(&sources, threads, |(root, member)| {
+            let file = crate::unixfs::read(root, |key| match view.find(key) {
+                Found::Near(bytes) | Found::Far(bytes) => Some(bytes),
+                Found::Absent => None,
+            });
+            file.and_then(|bytes| crate::archive::check(member, &bytes)).err().map(|message| (*root, message))
+        });
+        for (root, message) in errors.into_iter().flatten() {
+            self.flag(&root, message)?;
         }
         // The shard block itself and any link it holds outside its entries.
         if items.is_some() {

@@ -5,8 +5,7 @@ use crate::cids::{self, order};
 use cid::Cid;
 use serde_json::Value;
 
-/// The target of a link as the sort sees it, and as a packed data group may
-/// not hold one: an object holding only `"/"` with a string.
+/// The target of an IPLD link, an object holding only `"/"` with a string.
 pub fn link(value: &Value) -> Option<&str> {
     value.as_object().filter(|fields| fields.len() == 1)?.get("/")?.as_str()
 }

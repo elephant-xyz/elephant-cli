@@ -10,6 +10,7 @@
 //! - Nothing prompts, nothing needs a terminal.
 
 mod acquire;
+mod archive;
 mod attached;
 mod browser;
 mod canonical;
@@ -144,13 +145,13 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
     #[arg(long, value_name = "PATH")]
     input_zip: PathBuf,
-    /// ZIP to write, holding data/*.json
+    /// ZIP to write, holding data/*.json and any data/*.tar.gz source archives
     #[arg(long, value_name = "PATH", default_value = "transformed-data.zip")]
     output_zip: PathBuf,
     /// Transform v2 handler package
@@ -162,7 +163,7 @@ struct Transform {
     /// Label of the data group a handler package builds
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
-    /// Embed each source capture as a source_document entity (gzip+base64 when > 4 KiB)
+    /// Stage one tar.gz per capture (1 byte to 255 MiB) beside its individual source_document
     /// and auto-link source_http_request_has_source_document (requires --transform-zip)
     #[arg(long)]
     embed_captures: bool,
@@ -170,7 +171,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Environment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gatewayUrl"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gatewayUrl"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -191,14 +192,16 @@ struct Upload {
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
     /// Split CAR uploads larger than this byte count (for example, 2g) into chunk CARs
-    /// (pin-roots=false, retried on transient failures) before pinning the single root CAR
+    /// (pin-roots=false, retried on transient failures). Check the block count when an unpinned
+    /// chunk returns only statistics. Pin and verify the final root CAR.
+    /// Filebase requires whole CARs, so omit this option there
     #[arg(long, value_name = "BYTES")]
     chunk_bytes: Option<String>,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "Standalone data groups have null property_cid and no row in the properties table.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "Standalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
@@ -224,16 +227,16 @@ struct ExportTables {
     /// Five-digit county FIPS code for a new Atlas page
     #[arg(long, value_name = "CODE")]
     fips: Option<String>,
-    /// Decode gzip+base64 individual source_document rows to UTF-8 (identity) in Parquet for
-    /// better cross-row ZSTD compression and direct SQL querying. PDF rows stay gzip+base64; their
-    /// bytes are written to source_documents/<property_cid>/<name>.pdf, parts joined into one file
+    /// Decode tar.gz text sources to UTF-8 (identity) in Parquet.
+    /// Replace invalid UTF-8 in the table only. PDF rows keep their content. Write each PDF once
+    /// to source_documents/<property or group CID>/<name>.pdf. Number colliding filenames, ignoring case.
     #[arg(long)]
     decode_source_documents: bool,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. Groups that exceed the limit or contain extra links\nfail and are omitted from the outputs. validate and export-tables can also read older linked archives.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -244,14 +247,14 @@ struct Hash {
     /// CSV listing each data group's CID
     #[arg(short = 'c', long, value_name = "PATH", default_value = "hash-results.csv")]
     output_csv: PathBuf,
-    /// County CAR for one data-group schema, with a DataGroupIndex v2 root
+    /// County CAR for one data-group schema, with UnixFS source blocks and a DataGroupIndex v2 root
     #[arg(long, value_name = "PATH")]
     output_car: Option<PathBuf>,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)

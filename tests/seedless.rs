@@ -1,6 +1,6 @@
 //! Data groups without a Seed are listed individually by their own root CIDs.
 //!
-//! The schema cache is `tests/fixtures/lexicon-mortgage`: the live lexicon after lexicon PR 236,
+//! The schema cache is `tests/fixtures/lexicon-mortgage`: the Mortgage snapshot with linked sources,
 //! whose Mortgage group requires only `source_http_request_has_source_document`.
 
 mod support;
@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use support::{read_car, Scratch};
 
 /// The Mortgage group schema of `lexicon-mortgage`.
-const MORTGAGE: &str = "bafkreibtzseceeapegbz2amjltnp5paitkk4jrarl73yzxyl7bnz7skujq";
+const MORTGAGE: &str = "bafkreicfnr3o4jb4knjoq7beynndxoy3r433zayqrom5buvweezvwdfgia";
 
 fn scratch() -> Scratch {
     let scratch = Scratch::new();
@@ -295,6 +295,140 @@ fn county_handler_accepts_each_missing_record_independently() {
     assert_eq!(exported.code, 0, "{}", exported.stderr);
     assert_eq!(exported.json()["tables"]["properties"]["rows"], 0);
     assert_eq!(exported.json()["tables"]["source_document"]["rows"], 1);
+}
+
+/// Link an actual archive to a standalone Mortgage group independently of the handler.
+fn archived_loan(member: &str) -> Scratch {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let doc = json!({"name":"receipt","scope":"individual","content_type":"application/json",
+        "content_encoding":"tar.gz","content":{"/":"./source.tar.gz"}});
+    std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut archive = tar::Builder::new(gz);
+    let mut header = tar::Header::new_ustar();
+    header.set_size(2);
+    archive.append_data(&mut header, member, &b"{}"[..]).unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    std::fs::write(scratch.path("loan/source.tar.gz"), bytes).unwrap();
+    scratch
+}
+
+#[test]
+fn resolves_an_archive_beside_a_nested_source_document() {
+    let scratch = archived_loan("receipt.json");
+    let loan = scratch.path("loan");
+    std::fs::create_dir(loan.join("nested")).unwrap();
+    for name in ["source_document.json", "source.tar.gz"] {
+        std::fs::rename(loan.join(name), loan.join("nested").join(name)).unwrap();
+    }
+    let relation = json!({"from":{"/":"./source_http_request.json"},"to":{"/":"./nested/source_document.json"}});
+    std::fs::write(loan.join("relationship_source_http_request_has_source_document.json"), relation.to_string()).unwrap();
+    support::zip_dir(&loan, &scratch.path("loan.zip"));
+    let hashed = scratch.run(&["hash", "loan.zip", "--output-car", "loan.car"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    for file in ["loan.car", "loan.zip"] {
+        let checked = scratch.run(&["validate", file, "--output-csv", "issues.csv"]);
+        assert_eq!(checked.code, 0, "{file}: {}", scratch.text("issues.csv"));
+    }
+}
+
+#[test]
+fn validates_the_archive_member_before_hashing() {
+    let scratch = archived_loan("wrong.json");
+    let checked = scratch.run(&["validate", "loan", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{} {}", checked.stdout, checked.stderr);
+    let issues = scratch.rows("issues.csv");
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0][4].contains("receipt.json"), "{issues:?}");
+}
+
+#[test]
+fn rejects_a_misnamed_source_even_when_the_archive_hash_matches() {
+    let scratch = archived_loan("document.json");
+    let hashed = scratch.run(&["hash", "loan", "--output-car", "loan.car"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{} {}", checked.stdout, checked.stderr);
+    assert!(scratch.text("issues.csv").contains("receipt.json"), "{}", scratch.text("issues.csv"));
+}
+
+#[test]
+fn validates_hashed_sources_offline_and_checks_their_cids() {
+    let scratch = archived_loan("receipt.json");
+    let hashed = scratch.run(&["hash", "loan", "--output-zip", "hashed.zip"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let validate = |path: &str| scratch.run(&["validate", path, "--output-csv", "issues.csv"]);
+    let checked = validate("hashed.zip");
+    assert_eq!(checked.code, 0, "{} {}", checked.stdout, scratch.text("issues.csv"));
+    std::fs::create_dir(scratch.path("bad")).unwrap();
+    for (name, mut bytes) in support::entries(&scratch.path("hashed.zip")) {
+        if name.ends_with(".tar.gz") {
+            bytes.push(0);
+        }
+        std::fs::write(scratch.path("bad").join(name.rsplit('/').next().unwrap()), bytes).unwrap();
+    }
+    let checked = validate("bad");
+    assert_eq!(checked.code, 1, "{}", checked.stdout);
+    assert!(scratch.text("issues.csv").contains("archive has CID"), "{}", scratch.text("issues.csv"));
+}
+
+#[test]
+fn a_shared_archive_must_match_every_documents_expected_filename() {
+    let scratch = archived_loan("receipt.json");
+    std::fs::create_dir(scratch.path("batch")).unwrap();
+    for (file, name) in [("a.zip", "receipt"), ("b.zip", "parcel"), ("c.zip", "receipt.json")] {
+        let mut doc: Value = serde_json::from_str(&scratch.text("loan/source_document.json")).unwrap();
+        doc["name"] = json!(name);
+        std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
+        support::zip_dir(&scratch.path("loan"), &scratch.path("batch").join(file));
+    }
+    let hash = scratch.run(&["hash", "batch", "--output-zip", "hashed", "--output-car", "county.car"]);
+    assert_eq!(hash.code, 0, "{}", hash.stderr);
+    let checked = scratch.run(&["validate", "county.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{}", checked.stdout);
+    assert!(scratch.text("issues.csv").contains("document.json"), "{}", scratch.text("issues.csv"));
+}
+
+#[test]
+fn reports_bad_archives_in_stable_order() {
+    let scratch = archived_loan("wrong.json");
+    let mut root: Value = serde_json::from_str(&scratch.text("loan/mortgage.json")).unwrap();
+    let links = root["relationships"]["source_http_request_has_source_document"].as_array_mut().unwrap();
+    for n in 0..5 {
+        let archive = format!("bad{n}.tar.gz");
+        std::fs::write(scratch.path(&format!("loan/{archive}")), [n]).unwrap();
+        let doc = json!({"name":format!("source{n}"),"scope":"individual","content_type":"text/html",
+            "content_encoding":"tar.gz","content":{"/":format!("./{archive}")}});
+        std::fs::write(scratch.path(&format!("loan/doc{n}.json")), doc.to_string()).unwrap();
+        let rel = json!({"from":{"/":"./source_http_request.json"},"to":{"/":format!("./doc{n}.json")}});
+        std::fs::write(scratch.path(&format!("loan/link{n}.json")), rel.to_string()).unwrap();
+        links.push(json!({"/":format!("./link{n}.json")}));
+    }
+    std::fs::write(scratch.path("loan/mortgage.json"), root.to_string()).unwrap();
+    let hash = scratch.run(&["hash", "loan", "--output-car", "loan.car"]);
+    assert_eq!(hash.code, 0, "{}", hash.stderr);
+    let findings = || {
+        let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
+        assert_eq!(checked.code, 1, "{}", checked.stdout);
+        let issues = scratch.rows("issues.csv");
+        assert_eq!(issues.len(), 6, "{issues:?}");
+        issues.into_iter().map(|row| (row[2].clone(), row[4].clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(findings(), findings());
+}
+
+#[test]
+fn preserves_individual_scope_in_a_request_body() {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let request = json!({"method":"POST","url":"https://example.com/search",
+        "headers":{"content-type":"application/json"},"json":{"scope":"individual","content_type":"x", (MORTGAGE):{"scope":"individual"}}});
+    std::fs::write(scratch.path("loan/source_http_request.json"), request.to_string()).unwrap();
+    let hashed = scratch.run(&["hash", "loan", "--output-car", "loan.car"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 0, "{}", scratch.text("issues.csv"));
 }
 
 #[test]
