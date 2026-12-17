@@ -65,10 +65,12 @@ struct Cli {
     /// Print one JSON document describing the result on stdout instead of text
     #[arg(long, global = true)]
     json: bool,
-    /// Directory holding lexicon schemas, one <cid>.json per schema [default: ~/.elephant-cli/schema-cache]
-    #[arg(long, global = true, value_name = "DIR", env = "ELEPHANT_SCHEMA_CACHE_DIR")]
+    /// Shared Lexicon manifest and schemas [default: ~/.elephant-cli/schema-cache]
+    /// ELEPHANT_SCHEMA_REFRESH_MINUTES sets minutes between online checks (default 15, 0 checks every run).
+    /// On transient errors, warn and reuse a copy verified within 24 hours, retrying after one minute.
+    #[arg(long, global = true, verbatim_doc_comment, value_name = "DIR", env = "ELEPHANT_SCHEMA_CACHE_DIR")]
     schema_cache: Option<PathBuf>,
-    /// Fetch no schemas (one missing from the cache is an error) and keep transform handlers off the network
+    /// Read only cached schemas and manifest regardless of age, and keep transform handlers off the network
     #[arg(long, global = true, env = "ELEPHANT_OFFLINE", value_parser = clap::builder::BoolishValueParser::new())]
     offline: bool,
     #[command(subcommand)]

@@ -50,6 +50,7 @@ impl Scratch {
             .args(args)
             .current_dir(&self.0)
             .env("ELEPHANT_SCHEMA_CACHE_DIR", self.path("schemas"))
+            .env_remove("ELEPHANT_SCHEMA_REFRESH_MINUTES")
             .env("ELEPHANT_OFFLINE", "1")
             .env("NO_COLOR", "1")
             .envs(env.iter().copied())

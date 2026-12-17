@@ -2,24 +2,43 @@
 //! in front of the network.
 //!
 //! - `ELEPHANT_SCHEMA_MANIFEST_URL` replaces the manifest URL (a local file path works too).
+//! - `ELEPHANT_SCHEMA_REFRESH_MINUTES` sets the online manifest check interval.
 //! - `ELEPHANT_IPFS_GATEWAYS` replaces the gateway list (comma-separated origins).
 //! - Offline, both come from the cache directory only.
+
+mod manifest;
 
 use cid::Cid;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MANIFEST: &str = "https://lexicon.elephant.xyz/api/manifest";
 const GATEWAYS: [&str; 3] = ["https://ipfs.filebase.io", "https://gateway.pinata.cloud", "https://trustless-gateway.link"];
 
+/// The source recorded in Parquet metadata, even when the CAR already names every schema by CID.
+pub fn manifest_url() -> String {
+    std::env::var("ELEPHANT_SCHEMA_MANIFEST_URL").ok().filter(|url| !url.is_empty()).unwrap_or_else(|| MANIFEST.to_string())
+}
+
+/// Publish complete files only. Other processes can read the cache without locking.
+fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |error| format!("cannot write {}: {error}", path.display());
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+    temp.write_all(bytes).map_err(failed)?;
+    temp.persist(path).map_err(|error| failed(error.error))?;
+    Ok(())
+}
+
 pub struct Schemas {
     dir: PathBuf,
     offline: bool,
     known: HashMap<String, Value>,
-    manifest: Option<Value>,
+    manifest: Option<Result<Value, String>>,
 }
 
 fn http(url: &str, accept: &str, seconds: u64) -> Result<Vec<u8>, String> {
@@ -92,39 +111,20 @@ impl Schemas {
         }
         if !file.exists() {
             let _ = std::fs::create_dir_all(&self.dir);
-            let _ = std::fs::write(&file, schema.to_string());
+            let _ = store(&file, &bytes);
         }
         self.known.insert(cid.to_string(), schema.clone());
         Ok(schema)
     }
 
-    /// The lexicon manifest: `{"<name>": {"ipfsCid": "...", "type": "dataGroup" | "class" | "relationship"}}`.
-    /// Fetched once per run and kept as `manifest.json` in the cache directory, which is what `--offline` reads.
-    /// A fetch that fails is a failure: an older copy would check the data against an older lexicon unseen.
-    fn manifest(&mut self) -> Result<&Value, String> {
-        if self.manifest.is_none() {
-            let kept = self.dir.join("manifest.json");
-            let url = std::env::var("ELEPHANT_SCHEMA_MANIFEST_URL").unwrap_or_else(|_| MANIFEST.to_string());
-            let bytes = match (self.offline, url.starts_with("http://") || url.starts_with("https://")) {
-                (true, _) => std::fs::read(&kept).map_err(|_| format!("--offline is set; no copy in {}", kept.display())),
-                (false, true) => http(&url, "application/json", 30),
-                (false, false) => std::fs::read(&url).map_err(|error| format!("{url}: {error}")),
-            };
-            let manifest: Value = bytes
-                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
-                .map_err(|reason| format!("Failed to load schema manifest from Elephant Network ({reason})"))?;
-            if !self.offline {
-                let _ = std::fs::create_dir_all(&self.dir);
-                let _ = std::fs::write(&kept, manifest.to_string());
-            }
-            self.manifest = Some(manifest);
-        }
-        Ok(self.manifest.as_ref().expect("just loaded"))
-    }
-
     /// The schema CID of the data group a root file's `label` names, if the manifest has one.
     pub fn group(&mut self, label: &str) -> Result<Option<String>, String> {
-        let manifest = self.manifest()?;
+        // Share a single outcome across the batch, even during a cold outage.
+        let manifest = self
+            .manifest
+            .get_or_insert_with(|| manifest::load(&self.dir, self.offline))
+            .as_ref()
+            .map_err(|reason| format!("Failed to load schema manifest from Elephant Network ({reason})"))?;
         let spellings = [label.to_string(), label.replace(' ', "_"), label.replace('_', " ")];
         let Some(entry) = spellings.iter().find_map(|name| manifest.get(name)) else {
             return Ok(None);
