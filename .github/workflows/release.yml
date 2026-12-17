@@ -1,54 +1,85 @@
 name: Release
 
-# A release of version 2 is a tag on main:
-#   git tag v2.0.0-alpha.1 && git push origin v2.0.0-alpha.1
-# The tag must equal the version in Cargo.toml. Tags of 1.x (`v1.*`) are cut
-# from the v1 branch and do not start this one.
+# Tag a version on main. Build owns compilation and testing for that commit.
 on:
   push:
     tags: ['v2.*']
   workflow_dispatch:
     inputs:
       dry-run:
-        description: 'Build the binaries but publish nothing'
+        description: 'Check the selected commit’s Build artifacts without publishing'
         type: boolean
         default: true
 
-permissions:
-  contents: read
-
 jobs:
-  binaries:
-    uses: ./.github/workflows/binaries.yml
-
   publish:
-    name: Publish
-    needs: binaries
-    if: github.event_name == 'push'
+    name: Release from Build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 65
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version
+        if: github.event_name == 'push'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -Fxq "version = \"$version\"" Cargo.toml
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Wait for Build on main
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..120}; do
+            run=$(gh run list --workflow build.yml --branch main --event push --commit "$GITHUB_SHA" \
+              --limit 1 --json databaseId,status,conclusion --jq '.[0] | [.databaseId, .status, .conclusion] | @tsv')
+            read -r id state result <<< "$run"
+            if [[ "$state" == completed ]]; then
+              if [[ "$result" != success ]]; then
+                echo "::error::Build $id ended with $result. Fix or rerun Build before retrying Release."
+                exit 1
+              fi
+              echo "id=$id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ -z "$id" && "$attempt" -ge 5 ]]; then
+              echo "::error::No Build run on main for $GITHUB_SHA."
+              exit 1
+            fi
+            echo "Waiting for Build ${id:-to start} on $GITHUB_SHA ($state)"
+            sleep 30
+          done
+          echo "::error::Build for $GITHUB_SHA did not finish within an hour."
+          exit 1
+
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.id }}
+          pattern: elephant-cli-*
           path: dist
           merge-multiple: true
 
-      - name: Check that the tag is the version
+      - name: Require every target and generate checksums
+        working-directory: dist
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          grep -q "^version = \"$version\"$" Cargo.toml
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          sha256sum elephant-cli-aarch64-apple-darwin.tar.gz \
+            elephant-cli-{aarch64,x86_64}-unknown-linux-{gnu,musl}.tar.gz > SHA256SUMS
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 5
 
       - name: Create the GitHub release
-        run: |
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
-          prerelease=""
-          case "$VERSION" in *-*) prerelease=--prerelease ;; esac
-          # a stable release becomes "Latest"; GitHub never gives that to a pre-release
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" \
-            --generate-notes $prerelease
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$VERSION" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" \
+            --verify-tag --generate-notes $prerelease
