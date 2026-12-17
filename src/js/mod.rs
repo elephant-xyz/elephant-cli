@@ -30,7 +30,7 @@ pub struct Sandbox {
     /// What `process.cwd()` returns and relative paths resolve against; inside `root`.
     pub cwd: PathBuf,
     pub timeout: Duration,
-    /// Whether `http`, `https` and `fetch` may send requests.
+    /// Whether `http` and `https` may send requests.
     pub network: bool,
 }
 

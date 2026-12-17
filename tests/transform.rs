@@ -26,16 +26,6 @@ fn text(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<&str, String> {
 }
 
 #[test]
-fn rejects_the_removed_scripts_zip_option() {
-    let scratch = Scratch::new();
-    pack("transform/seed/input", &scratch.path("seed.zip"));
-    let ran = scratch.run(&["transform", "--input-zip", "seed.zip", "--scripts-zip", "scripts.zip"]);
-    assert_eq!(ran.code, 2);
-    assert!(ran.stderr.contains("unexpected argument '--scripts-zip'"), "{}", ran.stderr);
-    assert!(!scratch.path("transformed-data.zip").exists());
-}
-
-#[test]
 fn turns_a_seed_row_into_the_seed_records() {
     let scratch = Scratch::new();
     scratch.lexicon_v2();
@@ -192,6 +182,7 @@ fn refuses_option_combinations_that_make_no_sense() {
     let scratch = Scratch::new();
     pack("transform/seed/input", &scratch.path("seed.zip"));
     for (args, reason) in [
+        (vec!["--input-zip", "seed.zip", "--scripts-zip", "seed.zip"], "--scripts-zip"),
         (vec!["--input-zip", "seed.zip", "--transform-version", "2"], "--transform-zip is required for transform v2"),
         (vec!["--input-zip", "seed.zip", "--transform-version", "1"], "--transform-version 1 is not supported"),
         (vec!["--input-zip", "missing.zip"], "input-zip not found: missing.zip"),
@@ -203,6 +194,7 @@ fn refuses_option_combinations_that_make_no_sense() {
         let ran = scratch.run(&all);
         assert_eq!(ran.code, 2, "{all:?}");
         assert!(ran.stderr.contains(reason), "{all:?}: {}", ran.stderr);
+        assert!(!scratch.path("transformed-data.zip").exists(), "{all:?}");
     }
 }
 

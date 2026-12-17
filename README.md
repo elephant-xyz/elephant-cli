@@ -495,7 +495,7 @@ elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
 ```
 
-When a script fails, the reason on stderr names the script, its exit code, and the last lines it printed. What a handler logs goes to stderr.
+The CLI sends handler logs to stderr. On failure, it reports the reason and up to 60 lines from the end of the handler’s stderr. A timeout reports the time limit instead.
 
 #### Reading scanned documents (OCR)
 

@@ -147,12 +147,6 @@ fn seed(input: &Path, data: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
     save(&data.join("address_has_parcel.json"), &json!({ "from": link("address.json"), "to": link("parcel.json") }))
 }
 
-/// The last lines of what a handler printed.
-fn tail(text: &str) -> String {
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    lines[lines.len().saturating_sub(60)..].join("\n")
-}
-
 /// What a Transform v2 handler is given, built around `call` into the CLI.
 const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
@@ -385,9 +379,11 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
             return Err(format!("Transform v2 timed out after {timeout}ms").into());
         }
         // the error's own line first, then whatever the handler printed
-        let reason =
-            failed.stderr.trim_end().rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
-        return Err(format!("{}\n--- stderr (tail) ---\n{}", reason.trim_start_matches("Error: "), tail(&failed.stderr)).into());
+        let stderr = failed.stderr.trim_end();
+        let reason = stderr.rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
+        let lines: Vec<_> = stderr.lines().collect();
+        let tail = lines[lines.len().saturating_sub(60)..].join("\n");
+        return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
     }
     if relations.is_empty() && staged_captures.is_none() {
         return Ok(());
