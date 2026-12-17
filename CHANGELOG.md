@@ -1,3 +1,12 @@
+# [2.7.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.6.0...v2.7.0) (2026-12-17)
+
+### BREAKING CHANGES
+
+* **Transform handlers** ([#320](https://github.com/elephant-xyz/elephant-cli/pull/320)). `transform` no longer accepts `--scripts-zip`. Port the five scripts to a handler that exports a `handler` function. Put `handler.js` at the root of a ZIP and pass it with `--transform-zip`. Read named captures with `readCapture` and write entities and relationships with `writeJson` and `writeRelationship`. Omitting the package still selects Seed mode and requires `seed.csv`.
+* **Individual source documents** ([#316](https://github.com/elephant-xyz/elephant-cli/pull/316)). Each document must link to a single-file `tar.gz` archive. Inline sources and multipart PDFs are rejected even under older schemas. Reassemble split PDFs and rerun `transform --embed-captures` on the original captures with an updated Lexicon manifest, then validate and hash again. Expect new document and group CIDs.
+* **Packed data groups** ([#318](https://github.com/elephant-xyz/elephant-cli/pull/318)). Remove `--linked` from your commands. `hash` now packs every non-Seed group into a block of at most 2 MiB. A packing failure omits that group and returns exit code 1. Check the exit code before publishing partial results.
+* **One schema per CAR** ([#319](https://github.com/elephant-xyz/elephant-cli/pull/319)). Split mixed inputs by schema before running `hash --output-car`. New CARs use `DataGroupIndex` v2 and omit the Seed. ZIP and CSV outputs retain optional Seed metadata. Upgrade readers before publishing new CARs. `validate` and `export-tables` still read `CountyIndex` v1 archives subject to the individual source requirement above.
+
 # [2.6.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.5.0...v2.6.0) (2026-12-17)
 
 ### Features
