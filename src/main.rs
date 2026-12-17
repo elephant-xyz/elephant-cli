@@ -146,7 +146,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip\n  elephant-cli transform --state FL --county Hillsborough --data-group Mortgage --source publicaccess.hillsclerk.com \\\n    --input-zip prepared.zip --embed-captures --output-zip mortgage.zip\n\nWith --state, --county, --data-group and --source, the handler bundled into the binary at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs; a name that matches no bundled folder lists those bundled there."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county, --data-group and --source, the handler built in from\nelephant-xyz/cli-configurations at states/<STATE>/<County>/<Data_group>/<source>/transform runs; a name that matches no\nbuilt-in folder lists those built in there."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -161,10 +161,10 @@ struct Transform {
     /// Run the bundled handler for this state (such as TX), with --county, --data-group and --source
     #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"], conflicts_with_all = ["transform_zip", "transform_version"])]
     state: Option<String>,
-    /// County of the bundled handler (such as Bexar), with --state
+    /// County of the built-in handler (such as Osceola), with --state
     #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
-    /// Source host of the bundled handler (such as aca-prod.accela.com), with --state
+    /// Source host of the built-in handler (such as search.property-appraiser.org), with --state
     #[arg(long, value_name = "HOST", requires = "state")]
     source: Option<String>,
     /// Accepted for compatibility: `2` with --transform-zip

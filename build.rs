@@ -1,10 +1,15 @@
-//! List the county scripts in `assets/county-scripts` for the binary to embed (src/scripts.rs), and on
-//! macOS compile `src/mac-ocr.swift`, the Apple Vision and LiveText reader behind `ocr()`, so the
-//! binary can embed it (src/ocr.rs). Rust on macOS already needs Xcode's command-line tools for its
-//! linker; they include `swiftc`.
+//! Fetch the county scripts from elephant-xyz/cli-configurations at the commit `cli-configurations.commit`
+//! names, for the binary to embed (src/scripts.rs), and on macOS compile `src/mac-ocr.swift`, the Apple
+//! Vision and LiveText reader behind `ocr()`, so the binary can embed it (src/ocr.rs). Rust on macOS
+//! already needs Xcode's command-line tools for its linker; they include `swiftc`.
+//!
+//! The scripts are fetched with `git` while building, so a build needs the network, once per commit.
+//! `ELEPHANT_CLI_CONFIGURATIONS` names a local checkout to build from instead.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const REPOSITORY: &str = "elephant-xyz/cli-configurations";
 
 /// Every file under `dir`, sorted, as paths relative to `root`.
 fn files(root: &Path, dir: &Path) -> std::collections::BTreeSet<String> {
@@ -18,18 +23,54 @@ fn files(root: &Path, dir: &Path) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// `county_scripts.rs`: the lock and each bundled file, `include_bytes!` by its path under the folder.
+fn git(dir: &Path, args: &[&str]) {
+    let ran = Command::new("git").arg("-C").arg(dir).args(args).status();
+    match ran {
+        Ok(status) if status.success() => {}
+        Ok(status) => panic!("git {} failed ({status}) fetching {REPOSITORY}; set ELEPHANT_CLI_CONFIGURATIONS to a local checkout to build offline", args.join(" ")),
+        Err(error) => panic!("building needs git to fetch {REPOSITORY}: {error}"),
+    }
+}
+
+/// `county_scripts.rs`: the repository, the commit and every non-empty `handler.js` under `states/`, `include_bytes!` by its path in the repository.
 fn county_scripts(out: &Path) {
-    println!("cargo:rerun-if-changed=assets/county-scripts");
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default()).join("assets/county-scripts");
-    let entries: Vec<String> = files(&root, &root)
-        .into_iter()
-        .filter(|name| name != "lock.json")
-        .map(|name| format!("    ({name:?}, include_bytes!({:?})),\n", root.join(&name).to_string_lossy()))
-        .collect();
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    println!("cargo:rerun-if-changed=cli-configurations.commit");
+    println!("cargo:rerun-if-env-changed=ELEPHANT_CLI_CONFIGURATIONS");
+    let pin = std::fs::read_to_string(manifest.join("cli-configurations.commit"))
+        .unwrap_or_else(|error| panic!("cannot read cli-configurations.commit: {error}"));
+    let commit = pin.trim();
+    let (root, commit) = match std::env::var("ELEPHANT_CLI_CONFIGURATIONS") {
+        Ok(local) if !local.is_empty() => {
+            println!("cargo:rerun-if-changed={local}/states");
+            (PathBuf::from(local), "local".to_string())
+        }
+        _ => {
+            let root = out.join("cli-configurations");
+            let done = root.join(".fetched");
+            if std::fs::read_to_string(&done).ok().as_deref() != Some(commit) {
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("cannot make {}: {error}", root.display()));
+                git(&root, &["init", "-q"]);
+                git(&root, &["fetch", "-q", "--depth", "1", &format!("https://github.com/{REPOSITORY}.git"), commit]);
+                git(&root, &["checkout", "-q", "FETCH_HEAD"]);
+                std::fs::write(&done, commit).unwrap_or_else(|error| panic!("cannot write {}: {error}", done.display()));
+            }
+            (root, commit.to_string())
+        }
+    };
+    let states = root.join("states");
+    let entries: Vec<String> = match states.is_dir() {
+        true => files(&root, &states),
+        false => Default::default(),
+    }
+    .into_iter()
+    .filter(|name| name.ends_with("/handler.js"))
+    .filter(|name| std::fs::read(root.join(name)).is_ok_and(|bytes| !bytes.iter().all(u8::is_ascii_whitespace)))
+    .map(|name| format!("    ({name:?}, include_bytes!({:?})),\n", root.join(&name).to_string_lossy()))
+    .collect();
     let source = format!(
-        "pub static LOCK: &str = include_str!({:?});\npub static FILES: &[(&str, &[u8])] = &[\n{}];\n",
-        root.join("lock.json").to_string_lossy(),
+        "pub static REPOSITORY: &str = {REPOSITORY:?};\npub static COMMIT: &str = {commit:?};\npub static FILES: &[(&str, &[u8])] = &[\n{}];\n",
         entries.concat()
     );
     std::fs::write(out.join("county_scripts.rs"), source)

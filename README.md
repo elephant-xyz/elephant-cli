@@ -503,8 +503,8 @@ elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
 
 # The handler bundled for a county and data group
-elephant-cli transform --state FL --county Duval --data-group Mortgage --source or.duvalclerk.com \
-  --input-zip prepared.zip --output-zip mortgage.zip
+elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \
+  --input-zip prepared.zip --output-zip county.zip
 ```
 
 The CLI sends handler logs to stderr. On failure, it reports the reason and up to 60 lines from the end of the handler’s stderr. A timeout reports the time limit instead.
@@ -954,37 +954,35 @@ elephant-cli learn-selectors ./mecklenburg-samples --output-json mecklenburg-sel
 
 ## Bundled county scripts
 
-[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take four flags in place of `--prepare-zip` or `--transform-zip`: `--state`, `--county`, `--data-group` and `--source`, one per folder of the script's path in [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations), and run the script bundled into the binary there. No Seed is needed: each script reads only what `prepare` saved.
+[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take four flags in place of `--prepare-zip` or `--transform-zip`: `--state`, `--county`, `--data-group` and `--source`, one per folder of the script's path in [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations). The CLI runs that script, built into the binary from cli-configurations when the CLI is built; nothing is copied into this repository. No Seed is needed.
 
 ```text
 states/<STATE>/<County>/<Data_group>/<source host>/
   prepare/handler.js      list and fetch
-  prepare/params.json     optional default parameters
   transform/handler.js
 ```
 
+Parcel-based scripts (County, Tax, most Sales History and Property Improvement) list the parcels you give in `--params`, keeping the sales or permits dated inside `--from`/`--to`. Recorder scripts (most Mortgage) list a day's recordings from the dates alone.
+
 ```bash
-elephant-cli prepare list  --state TX --county Bexar --data-group Property_Improvement --source aca-prod.accela.com \
-  --from 2026-12-14 --to 2026-12-14 --output-jsonl rows.jsonl
+echo '{"parcel_ids":["252529429000010200"]}' > parcels.json
+elephant-cli prepare list  --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
+  --from 2000-01-01 --to 2026-12-16 --params parcels.json --output-jsonl rows.jsonl
 sed -n '1p' rows.jsonl > row.json
-elephant-cli prepare fetch --state TX --county Bexar --data-group Property_Improvement --source aca-prod.accela.com \
+elephant-cli prepare fetch --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
   --input row.json --output-zip prepared.zip
-elephant-cli transform     --state TX --county Bexar --data-group Property_Improvement --source aca-prod.accela.com \
-  --embed-captures --input-zip prepared.zip --output-zip pi.zip
-elephant-cli validate pi.zip
-elephant-cli hash pi.zip --output-car pi.car
+elephant-cli transform     --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
+  --embed-captures --input-zip prepared.zip --output-zip sales.zip
+elephant-cli validate sales.zip
+elephant-cli hash sales.zip --output-car sales.car
 ```
 
-| Data group | Counties | Source |
-| --- | --- | --- |
-| `Mortgage` | FL: Hillsborough, Duval, Lake, Osceola, Pasco, Polk, Pinellas; GA: Cobb; AZ: Maricopa, Pinal, Pima; CA: San Diego, Sacramento, San Bernardino; NC: Wake, Vance, Sampson, Lee, Hoke, Chatham; TX: Dallas, Tarrant, Bexar, Denton, Collin | each county's recorder |
-| `Property_Improvement` | TX: Bexar | `aca-prod.accela.com` (San Antonio's BuildSA permits) |
-| `County` | NC: Wake | `maps.wakegov.com` (Wake's parcel service) |
-
-- **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no bundled folder exits `2` and lists the folders bundled at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
-- **Parameters.** A `prepare/params.json` gives the workflow's defaults: the Texas and Logan recorders serve five counties each and need to be told which. Your `--params` override them key by key. Operator approvals, such as `{"disclaimerApproved": true}`, are never defaulted: pass them yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
-- **What ran.** Each script is checked against its sha256 before it runs. With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit`, `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
-- **Updating.** Merge the change in cli-configurations, run `python3 scripts/vendor-county-scripts.py <commit>`, commit `assets/county-scripts` (the scripts under the same paths and `lock.json` with each sha256), and release the CLI. Empty `handler.js` placeholders are skipped, and anything that looks like a secret stops the run, since the binary publishes what it bundles.
+- **What is built in.** Whatever the pinned cli-configurations commit holds; an unknown name lists it. At `a4c6855` that is County, Tax, Sales History, Property Improvement and Mortgage for AZ (Pima, Pinal), CA (Los Angeles, Riverside, Sacramento, San Bernardino, San Diego), CO (El Paso) and FL (Lake, Orange, Osceola, Pasco, Pinellas, Polk, Volusia).
+- **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no built-in folder exits `2` and lists the folders built in at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
+- **Parameters.** `--params` goes to the script as given: parcel IDs, and operator approvals such as `{"disclaimerApproved": true}`, which you pass yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
+- **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit`, `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
+- **Where the scripts come from.** `cli-configurations.commit` names the commit to build in. While building, `build.rs` fetches it with `git` (once per commit, so the first build needs the network) and embeds every non-empty `handler.js` under `states/`. To build from a local checkout instead, set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations`.
+- **Updating.** Merge the change in cli-configurations, put its commit in `cli-configurations.commit`, and release the CLI.
 
 ## Publish a County
 

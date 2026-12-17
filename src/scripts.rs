@@ -1,14 +1,13 @@
-//! The county scripts bundled into the binary, which `--state --county --data-group --source` run.
+//! The county scripts built into the binary, which `--state --county --data-group --source` run.
 //!
-//! They are one commit of elephant-xyz/cli-configurations, which keeps every script at
-//! `states/<STATE>/<County>/<Data_group>/<source host>/<step>/handler.js`: `prepare` (list and fetch, with
-//! optional `params.json` defaults) and `transform`. `scripts/vendor-county-scripts.py` copies that tree to
-//! `assets/county-scripts/` with a `lock.json` naming the repository, the commit and each file's sha256;
-//! build.rs embeds them. Each step names its script with the four flags, one per folder, so the CLI picks
-//! nothing itself; each file is checked against its sha256 before it runs.
+//! They come from elephant-xyz/cli-configurations, which keeps every script at
+//! `states/<STATE>/<County>/<Data_group>/<source host>/<step>/handler.js`: `prepare` (list and fetch) and
+//! `transform`. build.rs fetches the commit `cli-configurations.commit`
+//! names and embeds the scripts; nothing is copied into this repository. Each step names its script with
+//! the four flags, one per folder, so the CLI picks nothing itself.
 //!
 //! County and data group folders use `_` for spaces (`San_Diego`, `Property_Improvement`); the flags match
-//! either spelling and any case. A prepare script's `params.json` is passed under the caller's `--params`.
+//! either spelling and any case.
 
 use crate::Fail;
 use serde_json::{json, Value};
@@ -25,7 +24,7 @@ pub struct Name<'a> {
     pub source: &'a str,
 }
 
-/// The script bundled for one state, county, data group, source and step.
+/// The script built in for one state, county, data group, source and step.
 pub struct Found {
     /// The folders as bundled: state, county, data group, source.
     folders: [String; 4],
@@ -34,13 +33,8 @@ pub struct Found {
     origin: (String, String),
     path: String,
     sha256: String,
-    params: Value,
     /// The script's `handler.js`.
     bytes: &'static [u8],
-}
-
-fn lock() -> Result<Value, Fail> {
-    Ok(serde_json::from_str(LOCK).map_err(|error| format!("the bundled lock.json is not JSON: {error}"))?)
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -52,15 +46,13 @@ fn same(flag: &str, folder: &str) -> bool {
     flag.trim().replace(' ', "_").eq_ignore_ascii_case(folder)
 }
 
-/// The `step` (prepare or transform) script that `name` names, checked against its sha256. A level that
-/// names no bundled folder is refused with the folders bundled there.
+/// The `step` (prepare or transform) script that `name` names. A level that names no built-in folder is
+/// refused with the folders built in there.
 pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
-    let lock = lock()?;
-    let files = lock["files"].as_object().ok_or("the bundled lock.json lists no files")?;
-    // every bundled script's folders, as [state, county, data group, source, step]
-    let scripts: Vec<Vec<&str>> = files
-        .keys()
-        .filter_map(|path| path.strip_prefix("states/")?.strip_suffix("/handler.js"))
+    // every built-in script's folders, as [state, county, data group, source, step]
+    let scripts: Vec<Vec<&str>> = FILES
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix("states/")?.strip_suffix("/handler.js"))
         .map(|rest| rest.split('/').collect::<Vec<_>>())
         .filter(|parts| parts.len() == 5)
         .collect();
@@ -77,42 +69,25 @@ pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
                 true => String::new(),
                 false => format!(" in {}", folders.join("/")),
             };
-            return Err(format!("no bundled {label} \"{flag}\"{place}; bundled: {}", known.join(", ")).into());
+            return Err(format!("no built-in {label} \"{flag}\"{place}; built in: {}", known.join(", ")).into());
         };
         folders.push((*folder).to_string());
     }
     let base = format!("states/{}", folders.join("/"));
     let path = format!("{base}/{step}/handler.js");
-    let Some(pinned) = files.get(&path).and_then(Value::as_str) else {
+    let built = |path: &str| FILES.iter().find(|(file, _)| *file == path).map(|(_, bytes)| *bytes);
+    let Some(bytes) = built(&path) else {
         let steps: Vec<&str> =
             scripts.iter().filter(|parts| parts[..4].join("/") == folders.join("/")).map(|parts| parts[4]).collect();
         return Err(format!("{base} has no {step} script; it has: {}", steps.join(", ")).into());
     };
-    let bundled = |path: &str| FILES.iter().find(|(file, _)| *file == path).map(|(_, bytes)| *bytes);
-    let bytes =
-        bundled(&path).ok_or_else(|| format!("{path} is not bundled; run scripts/vendor-county-scripts.py and rebuild"))?;
-    if sha(bytes) != pinned {
-        return Err(format!("the bundled {path} does not match its sha256 in lock.json; rebuild the CLI").into());
-    }
-    let defaults = format!("{base}/{step}/params.json");
-    let params = match bundled(&defaults) {
-        Some(bytes) => {
-            if files.get(&defaults).and_then(Value::as_str) != Some(sha(bytes).as_str()) {
-                return Err(format!("the bundled {defaults} does not match its sha256 in lock.json; rebuild the CLI").into());
-            }
-            serde_json::from_slice(bytes).map_err(|error| format!("the bundled {defaults} is not JSON: {error}"))?
-        }
-        None => json!({}),
-    };
-    let text = |key: &str| lock[key].as_str().unwrap_or_default().to_string();
     let [state, county, group, source] = [0, 1, 2, 3].map(|at| folders[at].clone());
     Ok(Found {
         folders: [state, county, group, source],
         step: step.to_string(),
-        origin: (text("repository"), text("commit")),
+        origin: (REPOSITORY.to_string(), COMMIT.to_string()),
+        sha256: sha(bytes),
         path,
-        sha256: pinned.to_string(),
-        params,
         bytes,
     })
 }
@@ -145,11 +120,6 @@ impl Found {
         self.folders[2].replace('_', " ")
     }
 
-    /// The script's default parameters (its `params.json`), which the caller's `--params` override.
-    pub fn params(&self) -> Value {
-        self.params.clone()
-    }
-
     /// Write the script as the one-file ZIP (`handler.js` at its root) that `--prepare-zip` or
     /// `--transform-zip` would name, in `dir`, and return its path.
     pub fn zip(&self, dir: &Path) -> Result<std::path::PathBuf, Fail> {
@@ -168,9 +138,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_bundled_script_matches_its_sha256() {
-        let lock = lock().unwrap();
-        for path in lock["files"].as_object().unwrap().keys().filter(|path| path.ends_with("/handler.js")) {
+    fn every_built_in_script_is_found_by_its_folders() {
+        assert!(!FILES.is_empty(), "no scripts were built in");
+        for (path, _) in FILES.iter().filter(|(path, _)| path.ends_with("/handler.js")) {
             let parts: Vec<&str> = path.trim_start_matches("states/").split('/').collect();
             let name = Name { state: parts[0], county: parts[1], group: parts[2], source: parts[3] };
             let found = find(&name, parts[4]).unwrap_or_else(|error| panic!("{path}: {error}"));

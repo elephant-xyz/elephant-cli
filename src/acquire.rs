@@ -53,16 +53,16 @@ pub struct Workflow {
     /// Workflow ZIP with handler.js at its root
     #[arg(long, required_unless_present = "state", conflicts_with = "state")]
     prepare_zip: Option<PathBuf>,
-    /// Run the bundled workflow for this state (such as TX), with --county, --data-group and --source
+    /// Run the bundled workflow for this state (such as FL), with --county, --data-group and --source
     #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"])]
     state: Option<String>,
-    /// County of the bundled workflow (such as Bexar), with --state
+    /// County of the bundled workflow (such as Osceola), with --state
     #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
-    /// Data group the bundled workflow prepares (such as Property_Improvement), with --state
+    /// Data group the bundled workflow prepares (such as Sales_History), with --state
     #[arg(long, value_name = "LABEL", requires = "state")]
     data_group: Option<String>,
-    /// Source host of the bundled workflow (such as aca-prod.accela.com), with --state
+    /// Source host of the bundled workflow (such as search.property-appraiser.org), with --state
     #[arg(long, value_name = "HOST", requires = "state")]
     source: Option<String>,
     /// File containing a JSON object of workflow parameters
@@ -210,15 +210,13 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         (None, Some(path)) => path.clone(),
         (None, None) => return Err("one of --prepare-zip or --state is required".into()),
     };
-    let given = match &workflow.params {
+    let params = match &workflow.params {
         Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
-            Ok(Value::Object(value)) => value,
+            Ok(value) if value.is_object() => value,
             _ => return Ok(operation.invalid("--params requires a JSON object")),
         },
-        None => serde_json::Map::new(),
+        None => json!({}),
     };
-    let defaults = bundled.as_ref().map(crate::scripts::Found::params).unwrap_or_else(|| json!({}));
-    let params = Value::Object(defaults.as_object().cloned().unwrap_or_default().into_iter().chain(given).collect());
     let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
 
     let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0)?;
