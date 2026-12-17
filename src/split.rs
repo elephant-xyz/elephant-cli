@@ -1,4 +1,4 @@
-//! Split data-group roots: a linked root too big for one IPFS block keeps its
+//! Reading legacy split data-group roots: a linked root too big for one IPFS block keeps its
 //! longest relationship lists in part blocks instead of in itself.
 //!
 //! ```text
@@ -24,11 +24,11 @@ pub const ROOT_LIMIT: usize = 2 * 1024 * 1024;
 /// The most canonical bytes of a part block, and of a split root where it can be done.
 pub const PART_LIMIT: usize = 1 << 20;
 
-/// A root, split: its CID and canonical bytes, and every part block by CID.
-pub struct Split {
-    pub cid: String,
-    pub bytes: Vec<u8>,
-    pub parts: Vec<(String, Vec<u8>)>,
+/// Only tests need the part bodies to exercise joining. Validation compares the root bytes.
+struct Split {
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    parts: Vec<(String, Vec<u8>)>,
 }
 
 fn block(value: &Value) -> (String, Vec<u8>) {
@@ -55,7 +55,7 @@ pub fn held(relationships: &Value) -> bool {
 /// `None` when it fits, is not a linked root, or is split already. The lists are
 /// cut in their canonical (sorted) order, so each part holds a run of them and
 /// the joined parts give back the root byte for byte.
-pub fn split(bytes: &[u8]) -> Option<Split> {
+fn split(bytes: &[u8]) -> Option<Split> {
     if bytes.len() <= ROOT_LIMIT {
         return None;
     }
@@ -74,6 +74,7 @@ pub fn split(bytes: &[u8]) -> Option<Split> {
         .collect();
     lists.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
     let mut relationships: Map<String, Value> = listed.clone();
+    #[cfg(test)]
     let mut blocks = Vec::new();
     let mut size = size;
     for (key, items, bytes) in lists {
@@ -88,17 +89,19 @@ pub fn split(bytes: &[u8]) -> Option<Split> {
             let length = canonical(item).len();
             let more = length + usize::from(!chunk.is_empty());
             if !chunk.is_empty() && used + more > PART_LIMIT {
-                let (cid, part) = block(&Value::Array(std::mem::take(&mut chunk)));
+                let (cid, _part) = block(&Value::Array(std::mem::take(&mut chunk)));
                 links.push(json!({ "/": cid }));
-                blocks.push((cid, part));
+                #[cfg(test)]
+                blocks.push((cid, _part));
                 used = 2;
             }
             used += length + usize::from(!chunk.is_empty());
             chunk.push(item.clone());
         }
-        let (cid, part) = block(&Value::Array(chunk));
+        let (cid, _part) = block(&Value::Array(chunk));
         links.push(json!({ "/": cid }));
-        blocks.push((cid, part));
+        #[cfg(test)]
+        blocks.push((cid, _part));
         let stand_in = json!({ "parts": links });
         size = size - bytes + canonical(&stand_in).len();
         relationships.insert(key.clone(), stand_in);
@@ -106,8 +109,11 @@ pub fn split(bytes: &[u8]) -> Option<Split> {
     let mut value = root.as_object()?.clone();
     value.insert("relationships".to_string(), Value::Object(relationships));
     let value = Value::Object(value);
-    let (cid, bytes) = block(&value);
-    Some(Split { cid, bytes, parts: blocks })
+    Some(Split {
+        bytes: canonical(&value).into_bytes(),
+        #[cfg(test)]
+        parts: blocks,
+    })
 }
 
 /// A split root joined back into the linked root it stands for, with each part
@@ -156,7 +162,7 @@ pub fn join<'r, 'f>(
     (Cow::Owned(value), findings)
 }
 
-/// Whether `root` is the split `hash` writes for the linked root `joined`: none
+/// Whether `root` is the canonical split for the linked root `joined`: none
 /// when that root is at most `ROOT_LIMIT` bytes, longest lists first otherwise.
 /// Only for roots whose links are CIDs; the finding when it is not.
 pub fn canonical_split(root: &Value, joined: &Value) -> Option<(String, String)> {
@@ -164,7 +170,7 @@ pub fn canonical_split(root: &Value, joined: &Value) -> Option<(String, String)>
     (again != Some(canonical(root).into_bytes())).then(|| {
         (
             "/relationships".to_string(),
-            format!("the parts are not the split hash writes: a root of at most {ROOT_LIMIT} bytes is not split, and a bigger one moves its longest lists first, in parts of at most {PART_LIMIT} bytes"),
+            format!("the parts are not the canonical split: a root of at most {ROOT_LIMIT} bytes is not split, and a bigger one moves its longest lists first, in parts of at most {PART_LIMIT} bytes"),
         )
     })
 }
@@ -248,7 +254,7 @@ mod tests {
         let value = root(&[20_000, 20_000]);
         let first = split(&bytes(&value)).unwrap();
         let again = split(&bytes(&value)).unwrap();
-        assert_eq!(first.cid, again.cid);
+        assert_eq!(first.bytes, again.bytes);
         assert_eq!(first.parts, again.parts);
         let split_root: Value = serde_json::from_slice(&first.bytes).unwrap();
         assert!(is_split(&split_root));
@@ -294,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_the_split_hash_writes() {
+    fn accepts_only_the_canonical_split() {
         let value = root(&[20_000, 20_000]);
         let done = split(&bytes(&value)).unwrap();
         let written: Value = serde_json::from_slice(&done.bytes).unwrap();
@@ -305,7 +311,7 @@ mod tests {
         let mut forged = small.clone();
         forged["relationships"]["k0"] = json!({ "parts": [ { "/": cid } ] });
         assert!(canonical_split(&forged, &small).is_some());
-        // A big root cut another way: one list moved where hash moves both.
+        // A big root cut another way: one list moved where the canonical split moves both.
         let mut other = value.clone();
         let (cid, _) = block(&value["relationships"]["k1"]);
         other["relationships"]["k1"] = json!({ "parts": [ { "/": cid } ] });

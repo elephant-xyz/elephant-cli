@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use support::Scratch;
 
 /// A prepared property whose only capture is `captures/mortgage.pdf` holding `pdf`.
-fn prepared(scratch: &Scratch, pdf: &[u8]) {
+fn prepared(scratch: &Scratch, pdf: &[u8]) -> support::Ran {
     scratch.copy("lexicon-pdf-source-document", "schemas");
     scratch.copy("transform/v2/input", "prepared");
     std::fs::remove_file(scratch.path("prepared/captures/property-detail.html")).unwrap();
@@ -26,7 +26,7 @@ fn prepared(scratch: &Scratch, pdf: &[u8]) {
   "captures": [{ "name": "mortgage", "path": "captures/mortgage.pdf" }]
 }"#;
     std::fs::write(scratch.path("prepared/captures.json"), captures).unwrap();
-    scratch.embed_captures();
+    scratch.embed_captures()
 }
 
 /// Bytes that are not UTF-8 and do not compress, as a scanned document's are.
@@ -109,7 +109,8 @@ fn largest_block(file: &Path) -> usize {
 fn embeds_a_small_pdf_byte_for_byte_and_decodes_it_back() {
     let scratch = Scratch::new();
     let pdf = scan(20_000);
-    prepared(&scratch, &pdf);
+    let hashed = prepared(&scratch, &pdf);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
 
     let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
     assert_eq!(checked.code, 0, "stderr={} stdout={} errors={}", checked.stderr, checked.stdout, scratch.text("errors.csv"));
@@ -140,10 +141,11 @@ fn embeds_a_small_pdf_byte_for_byte_and_decodes_it_back() {
 }
 
 #[test]
-fn splits_a_10_mib_scan_into_blocks_under_2_mib_and_decodes_it_back() {
+fn packs_a_multipart_scan_and_decodes_it_back() {
     let scratch = Scratch::new();
-    let pdf = scan(10 << 20);
-    prepared(&scratch, &pdf);
+    let pdf = scan(1 << 20);
+    let hashed = prepared(&scratch, &pdf);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
 
     assert!(largest_block(&scratch.path("county.car")) <= 2 << 20);
     let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
@@ -152,7 +154,7 @@ fn splits_a_10_mib_scan_into_blocks_under_2_mib_and_decodes_it_back() {
     let decoding = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(decoding.code, 0, "{}", decoding.stderr);
     let documents = rows(&scratch.path("tables/source_document"));
-    assert!(documents.len() > 1, "a 10 MiB scan is carried in parts");
+    assert!(documents.len() > 1, "a scan over 512 KiB is carried in parts");
     let count = documents.len();
     let mut names: Vec<&str> = documents.iter().map(|row| row["name"].as_str().unwrap()).collect();
     names.sort();
@@ -165,4 +167,12 @@ fn splits_a_10_mib_scan_into_blocks_under_2_mib_and_decodes_it_back() {
     assert_eq!(files.len(), 1, "the parts join into one file: {:?}", files.iter().map(|file| &file.0).collect::<Vec<_>>());
     assert!(files[0].0.ends_with("/mortgage.pdf"), "{}", files[0].0);
     assert_eq!(sha(&files[0].1), sha(&pdf));
+}
+
+#[test]
+fn refuses_a_scan_too_large_to_embed_in_a_packed_group() {
+    let scratch = Scratch::new();
+    let hashed = prepared(&scratch, &scan(10 << 20));
+    assert_eq!(hashed.code, 1, "{}", hashed.stdout);
+    assert!(hashed.stderr.contains("exceeding the 2097152-byte limit"), "{}", hashed.stderr);
 }

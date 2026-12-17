@@ -1,4 +1,4 @@
-//! Packed data groups: `hash` writes one block per data group unless `--linked`, and
+//! Packed data groups: `hash` writes one block per eligible data group, and
 //! `validate` and `export-tables` read it as they read the linked layout.
 //!
 //! The vectors under tests/fixtures/packed (and the CIDs below) came from
@@ -17,27 +17,27 @@ const PROPERTY: &str = "baguqeeraslstwpvmi2374m2of5bczxuiq2wkblbbbnwyvxr4fgmpm5d
 const SEED: &str = "bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu";
 const COUNTY: &str = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
 
-/// Input fixture, linked County CID, packed County CID, JSON files in the linked hashed ZIP.
-const VECTORS: [(&str, &str, &str, &str, usize); 2] = [
+/// Input, packed block, linked and packed County CIDs, and a 1.x linked CAR for reader compatibility.
+const VECTORS: [(&str, &str, &str, &str, &str); 2] = [
     (
         "hash/single/property",
         "packed/vector-1/packed.json",
         "baguqeerad7ribhalqwds5cm4l4mpclt7cr4qbuyrv3rxex4n5bwvga4pewja",
         "baguqeera23v62rlo33fvnrvqrdnmuikiya4l7gfqrka2ibejfvtroigtaweq",
-        7,
+        "hash/single/expected/county.car",
     ),
     (
         "packed/vector-2/property",
         "packed/vector-2/packed.json",
         "baguqeerap73zkcd4lmiy2blzhbmh6hwdivicucv7nfi5kqvrh5y2kvg4z5mq",
         "baguqeeratngekt6ads2xrr7m6h5wnub7oikbjjeivydruacc2euzpxmi5uba",
-        11,
+        "packed/vector-2/linked.car",
     ),
 ];
 
-/// Run `hash` on `property` in the scratch directory, with `extra` options; outputs go to `out/`.
-fn hash(scratch: &Scratch, extra: &[&str]) -> support::Ran {
-    let mut args = vec![
+/// Run `hash` on `property` in the scratch directory, writing to `out/`.
+fn hash(scratch: &Scratch) -> support::Ran {
+    scratch.run(&[
         "hash",
         "property",
         "--output-zip",
@@ -46,43 +46,28 @@ fn hash(scratch: &Scratch, extra: &[&str]) -> support::Ran {
         "out/hash.csv",
         "--output-car",
         "out/county.car",
-    ];
-    args.extend(extra);
-    scratch.run(&args)
+    ])
 }
 
 #[test]
 fn packs_a_data_group_into_the_block_the_reference_packer_wrote() {
-    for (input, packed, linked, cid, files) in VECTORS {
+    for (input, packed, _, cid, _) in VECTORS {
         let scratch = Scratch::new();
         scratch.lexicon();
         scratch.copy(input, "property");
         let golden = std::fs::read(fixtures().join(packed)).unwrap();
 
-        let ran = hash(&scratch, &[]);
+        let ran = hash(&scratch);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         // the Seed data group stays linked: its CID is the property CID
         let seed = [PROPERTY, SEED, PROPERTY, "seed.json", ""].map(str::to_string).to_vec();
-        assert_eq!(
-            scratch.rows("out/hash.csv"),
-            [seed.clone(), [PROPERTY, COUNTY, cid, "county.json", ""].map(str::to_string).to_vec()]
-        );
+        assert_eq!(scratch.rows("out/hash.csv"), [seed, [PROPERTY, COUNTY, cid, "county.json", ""].map(str::to_string).to_vec()]);
         let zipped = entries(&scratch.path("out/hashed.zip"));
         assert_eq!(zipped.len(), 5, "{input}: {:?}", zipped.keys());
         assert_eq!(zipped[&format!("{PROPERTY}/{cid}.json")], golden, "{input}");
         assert!(ran.stdout.contains("CAR written: out/county.car (7 blocks, root "), "{}", ran.stdout);
         let car = std::fs::read(scratch.path("out/county.car")).unwrap();
         assert!(car.windows(golden.len()).any(|window| window == golden), "{input}: the packed block is in the CAR");
-
-        // with --linked the layout is the one elephant-cli 1.58.1 wrote
-        let ran = hash(&scratch, &["--linked"]);
-        assert_eq!(ran.code, 0, "{}", ran.stderr);
-        assert_eq!(
-            scratch.rows("out/hash.csv"),
-            [seed, [PROPERTY, COUNTY, linked, "county.json", ""].map(str::to_string).to_vec()]
-        );
-        assert_eq!(entries(&scratch.path("out/hashed.zip")).len(), files, "{input}");
-        assert!(ran.stdout.contains(&format!("CAR written: out/county.car ({} blocks, root ", files + 2)), "{}", ran.stdout);
     }
 }
 
@@ -115,62 +100,63 @@ fn packs_every_property_of_a_directory() {
     assert!(ran.stdout.contains("Properties processed: 2, succeeded: 2, failed: 0"), "{}", ran.stdout);
 }
 
-/// What `hash` wrote packed (the default) and with `--linked`: the CSV and the county CAR.
-fn both(scratch: &Scratch) -> [(String, Vec<u8>); 2] {
-    [&[][..], &["--linked"]].map(|extra| {
-        let ran = hash(scratch, extra);
-        assert_eq!(ran.code, 0, "{}", ran.stderr);
-        (scratch.text("out/hash.csv"), std::fs::read(scratch.path("out/county.car")).unwrap())
-    })
+fn assert_pack_error(scratch: &Scratch, reason: &str) {
+    let ran = hash(scratch);
+    assert_eq!(ran.code, 1, "{}", ran.stdout);
+    assert!(ran.stderr.contains("property: county.json: cannot pack data group"), "{}", ran.stderr);
+    assert!(ran.stderr.contains(reason), "{}", ran.stderr);
+    let rows = scratch.rows("out/hash.csv");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1], SEED);
+    assert_eq!(rows[0][2], rows[0][0]);
+    let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
+    assert!(!blocks.values().any(|root| root["label"] == "County"));
+    assert_eq!(entries(&scratch.path("out/hashed.zip")).len(), 4);
 }
 
 #[test]
-fn leaves_a_data_group_linked_when_an_entity_holds_a_link() {
+fn refuses_a_data_group_when_an_entity_holds_a_link() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy(VECTORS[0].0, "property");
     let property = scratch.text("property/property.json").replacen('{', "{\"parcel\": {\"/\": \"./parcel.json\"},", 1);
     std::fs::write(scratch.path("property/property.json"), property).unwrap();
-    let [packed, linked] = both(&scratch);
-    assert!(packed == linked, "{}\n{}", packed.0, linked.0);
+    assert_pack_error(&scratch, "extra link");
 }
 
 #[test]
-fn leaves_a_data_group_linked_when_a_relationship_holds_another_link() {
+fn refuses_a_data_group_when_a_relationship_holds_another_link() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy(VECTORS[0].0, "property");
     let relation =
         "{\"from\": {\"/\": \"./property.json\"}, \"to\": {\"/\": \"./address.json\"}, \"also\": [{\"/\": \"./parcel.json\"}]}";
     std::fs::write(scratch.path("property/relationship_property_has_address.json"), relation).unwrap();
-    let [packed, linked] = both(&scratch);
-    assert!(packed == linked, "{}\n{}", packed.0, linked.0);
+    assert_pack_error(&scratch, "extra link");
 }
 
 #[test]
-fn packs_a_block_of_exactly_one_mebibyte_and_leaves_a_bigger_one_linked() {
+fn packs_exactly_two_mebibytes_and_rejects_one_byte_more() {
     // vector 1 packs into 858 bytes; `"pad":"...",` adds 9 and the padding
-    for (padding, packed) in [(1_048_576 - 858 - 9, true), (1_048_576 - 858 - 9 + 1, false)] {
+    for (padding, packed) in [(2_097_152 - 858 - 9, true), (2_097_152 - 858 - 9 + 1, false)] {
         let scratch = Scratch::new();
         scratch.lexicon();
         scratch.copy(VECTORS[0].0, "property");
         let pad = format!("{{\"pad\": \"{}\",", "x".repeat(padding));
         std::fs::write(scratch.path("property/property.json"), scratch.text("property/property.json").replacen('{', &pad, 1))
             .unwrap();
-        let ran = hash(&scratch, &[]);
+        if !packed {
+            assert_pack_error(&scratch, "2097153 bytes");
+            continue;
+        }
+        let ran = hash(&scratch);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         let rows = scratch.rows("out/hash.csv");
         assert_eq!(rows[0][2], PROPERTY);
         let zipped = entries(&scratch.path("out/hashed.zip"));
         let root = &zipped[&format!("{PROPERTY}/{}.json", rows[1][2])];
-        assert_eq!(root.starts_with(b"{\"entities\":"), packed, "{padding}");
-        if packed {
-            assert_eq!((root.len(), zipped.len()), (1_048_576, 5));
-            continue;
-        }
-        assert_eq!(zipped.len(), 7);
-        let linked = hash(&scratch, &["--linked"]);
-        assert_eq!((linked.code, scratch.rows("out/hash.csv")), (0, rows));
+        assert!(root.starts_with(b"{\"entities\":"));
+        assert_eq!((root.len(), zipped.len()), (2_097_152, 5));
     }
 }
 
@@ -188,19 +174,14 @@ fn findings(scratch: &Scratch, input: &str) -> (i32, Vec<Vec<String>>) {
 #[test]
 fn validates_a_packed_county_car_like_the_linked_one() {
     // `validate/clean` passes the lexicon; vector 2 has findings in a single relationship and in a list
-    for (input, count) in [("validate/clean", 0), (VECTORS[1].0, 7)] {
+    for (input, linked, count) in [("validate/clean", "packed/clean-linked.car", 0), (VECTORS[1].0, VECTORS[1].4, 7)] {
         let scratch = Scratch::new();
         scratch.lexicon();
         scratch.copy(input, "property");
-        let mut found = Vec::new();
-        for extra in [&[][..], &["--linked"]] {
-            assert_eq!(hash(&scratch, extra).code, 0);
-            found.push(findings(&scratch, "out/county.car"));
-        }
-        assert_eq!(found[0], found[1], "{input}");
-        assert_eq!((found[0].0, found[0].1.len()), (i32::from(count > 0), count), "{input}: {:?}", found[0].1);
-        // the packed archive, the one validated last but one, counts both data groups
-        assert_eq!(hash(&scratch, &[]).code, 0);
+        assert_eq!(hash(&scratch).code, 0);
+        let found = findings(&scratch, "out/county.car");
+        assert_eq!(found, findings(&scratch, fixtures().join(linked).to_str().unwrap()), "{input}");
+        assert_eq!((found.0, found.1.len()), (i32::from(count > 0), count), "{input}: {:?}", found.1);
         let summary = scratch.run(&["--json", "validate", "out/county.car", "--output-csv", "errors.csv"]).json();
         assert_eq!((&summary["blocks"], &summary["properties"], &summary["data_groups"]), (&json!(7), &json!(1), &json!(2)));
         assert_eq!(summary["errors"]["lexicon"], count);
@@ -337,19 +318,18 @@ fn tables(dir: &std::path::Path) -> BTreeMap<String, (Vec<String>, Vec<Value>)> 
 
 #[test]
 fn exports_the_same_tables_from_a_packed_county_car() {
-    for (input, _, linked, packed, _) in VECTORS {
+    for (input, _, linked, packed, archive) in VECTORS {
         let scratch = Scratch::new();
         scratch.lexicon();
         scratch.copy(input, "property");
-        let mut exported = Vec::new();
-        for extra in [&["--linked"][..], &[]] {
-            assert_eq!(hash(&scratch, extra).code, 0);
-            let output = format!("tables{}", extra.len());
-            let ran = scratch.run(&["export-tables", "out/county.car", "--output", &output]);
+        assert_eq!(hash(&scratch).code, 0);
+        let export = |car: &str, output: &str| {
+            let ran = scratch.run(&["export-tables", car, "--output", output]);
             assert_eq!(ran.code, 0, "{input}: {}", ran.stderr);
-            exported.push(tables(&scratch.path(&output)));
-        }
-        let [mut from_linked, mut from_packed] = <[_; 2]>::try_from(exported).unwrap();
+            tables(&scratch.path(output))
+        };
+        let mut from_linked = export(fixtures().join(archive).to_str().unwrap(), "linked");
+        let mut from_packed = export("out/county.car", "packed");
         // the index names each property's data groups: the County root is the one block that differs
         let row = |county: &str| json!({ "property_cid": PROPERTY, SEED: PROPERTY, COUNTY: county });
         assert_eq!(from_linked.remove("properties").unwrap().1, [row(linked)], "{input}");
@@ -364,30 +344,24 @@ fn hashes_a_property_that_holds_a_packed_root_to_the_same_cid() {
     let scratch = Scratch::new();
     scratch.lexicon();
     property(&scratch, &std::fs::read(fixtures().join(VECTORS[0].1)).unwrap());
-    for extra in [&["--linked"][..], &[]] {
-        let mut args = vec!["--json", "hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"];
-        args.extend(extra);
-        let ran = scratch.run(&args);
-        assert_eq!(ran.code, 0, "{}", ran.stderr);
-        let cids: Vec<String> = scratch.rows("out/hash.csv").into_iter().map(|row| row[2].clone()).collect();
-        assert_eq!(cids, [PROPERTY, VECTORS[0].3]);
-        // it is written packed, whoever packed it
-        assert_eq!((&ran.json()["packed"], &ran.json()["not_packed"]), (&json!(1), &json!(0)), "{}", ran.stdout);
-        assert!(ran.stderr.is_empty(), "{}", ran.stderr);
-    }
+    let ran = scratch.run(&["--json", "hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let cids: Vec<String> = scratch.rows("out/hash.csv").into_iter().map(|row| row[2].clone()).collect();
+    assert_eq!(cids, [PROPERTY, VECTORS[0].3]);
+    // it is written packed, whoever packed it
+    assert_eq!((&ran.json()["packed"], &ran.json()["not_packed"]), (&json!(1), &json!(0)), "{}", ran.stdout);
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
 }
 
 #[test]
-fn leaves_a_data_group_linked_when_its_packed_block_would_not_be_dag_json() {
-    // 1.x gives a block with a key every JavaScript object inherits a raw CID, and no reader takes a raw
-    // data-group root; elephant-cli 1.x leaves such a data group linked, so this crate does too
+fn refuses_a_data_group_when_its_packed_block_would_not_be_dag_json() {
+    // A key every JavaScript object inherits would give the packed root a raw CID.
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy(VECTORS[0].0, "property");
     let address = scratch.text("property/address.json").replace("\"folio\"", "\"constructor\": [\"x\"], \"folio\"");
     std::fs::write(scratch.path("property/address.json"), address).unwrap();
-    let [packed, linked] = both(&scratch);
-    assert!(packed == linked, "{}\n{}", packed.0, linked.0);
+    assert_pack_error(&scratch, "not dag-json");
 }
 
 #[test]
@@ -397,26 +371,21 @@ fn says_which_data_groups_it_packed_and_which_it_could_not() {
     scratch.copy(VECTORS[0].0, "property");
     // a second Seed root is no more a candidate than the first
     std::fs::copy(scratch.path("property/seed.json"), scratch.path("property/seed2.json")).unwrap();
-    let run = |extra: &[&str]| {
-        let mut args = vec!["--json", "hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"];
-        args.extend(extra);
-        scratch.run(&args)
-    };
+    let run = || scratch.run(&["--json", "hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"]);
     let counts = |ran: &support::Ran| {
         [ran.json()["packed"].clone(), ran.json()["not_packed"].clone(), ran.json()["not_packed_first"].clone()]
     };
-    let ran = run(&[]);
+    let ran = run();
     assert_eq!(counts(&ran), [json!(1), json!(0), json!([])], "{}", ran.stdout);
     assert!(ran.stderr.is_empty(), "{}", ran.stderr);
-    assert_eq!(counts(&run(&["--linked"])), [json!(0), json!(0), json!([])]);
 
-    // an entity that links a file: the data group stays linked, and the run says so
+    // A rejected group counts as a packing failure and is omitted.
     let property = scratch.text("property/property.json").replacen('{', "{\"parcel\": {\"/\": \"./parcel.json\"},", 1);
     std::fs::write(scratch.path("property/property.json"), property).unwrap();
-    let ran = run(&[]);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let ran = run();
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
     assert_eq!(counts(&ran), [json!(0), json!(1), json!(["property: county.json"])]);
-    assert_eq!(ran.stderr, "warning: 1 data groups could not be packed and stay linked: property: county.json\n");
+    assert_eq!(ran.json()["errors"][0], "property: county.json: cannot pack data group: packed root contains an extra link");
     let ran = scratch.run(&["hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"]);
     assert!(ran.stdout.contains("  Data groups packed:  0\n"), "{}", ran.stdout);
 }
@@ -437,10 +406,10 @@ fn names_the_first_twenty_data_groups_it_could_not_pack() {
     assert_eq!((&summary["packed"], &summary["not_packed"]), (&json!(0), &json!(22)));
     let first: Vec<String> = (0..20).map(|at| format!("p{at:02}: county.json")).collect();
     assert_eq!(summary["not_packed_first"], json!(first));
-    assert_eq!(
-        ran.stderr,
-        format!("warning: 22 data groups could not be packed and stay linked: {}, and 2 more\n", first.join(", "))
-    );
+    assert_eq!(ran.code, 1);
+    assert_eq!(summary["failed"].as_array().unwrap().len(), 22);
+    assert_eq!(summary["errors"].as_array().unwrap().len(), 22);
+    assert!(ran.stderr.contains("p21: county.json: cannot pack"));
 }
 
 #[test]
@@ -452,17 +421,21 @@ fn fails_a_root_that_came_packed_but_still_holds_something_to_resolve() {
     packed["entities"]["baguqeerag55b2l2jd6rdhr7xeyv4bo7skhrry6ng5tj7zm4refxtc6x7numq"]["ipfs_url"] = json!("photo.png");
     property(&scratch, &serde_json::to_vec(&packed).unwrap());
     std::fs::write(scratch.path("property/photo.png"), "not really a picture").unwrap();
-    for extra in [&["--linked"][..], &[]] {
-        let mut args = vec!["--json", "hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"];
-        args.extend(extra);
-        let ran = scratch.run(&args);
-        let summary = ran.json();
-        assert_eq!((ran.code, &summary["data_groups"], &summary["packed"]), (1, &json!(1), &json!(0)), "{}", ran.stdout);
-        assert_eq!(
-            summary["errors"],
-            json!(["property: county.json: Processing error: a packed root has to be final, and this one holds a file pointer or an ipfs_url to resolve"])
-        );
-    }
+    let ran = scratch.run(&["--json", "hash", "property", "--output-zip", "out/hashed.zip", "--output-csv", "out/hash.csv"]);
+    let summary = ran.json();
+    assert_eq!((ran.code, &summary["data_groups"], &summary["packed"]), (1, &json!(1), &json!(0)), "{}", ran.stdout);
+    let reason = "a packed root has to be final, and this one holds a file pointer or an ipfs_url to resolve";
+    assert_eq!(summary["errors"], json!([format!("property: county.json: Processing error: {reason}")]));
+}
+
+#[test]
+fn enforces_the_size_limit_on_already_packed_input() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    let mut packed: Value = serde_json::from_slice(&std::fs::read(fixtures().join(VECTORS[0].1)).unwrap()).unwrap();
+    packed["relationships"]["property_has_address"]["pad"] = json!("x".repeat(2 << 20));
+    property(&scratch, &serde_json::to_vec(&packed).unwrap());
+    assert_pack_error(&scratch, "exceeding the 2097152-byte limit");
 }
 
 #[test]
@@ -473,37 +446,25 @@ fn refuses_a_seed_root_that_came_packed() {
     scratch.copy(VECTORS[0].0, "property");
     let seed = json!({ "entities": {}, "label": "Seed", "relationships": { "address_has_parcel": null } });
     std::fs::write(scratch.path("property/seed.json"), serde_json::to_vec(&seed).unwrap()).unwrap();
-    for extra in [&["--linked"][..], &[]] {
-        let ran = hash(&scratch, extra);
-        assert_eq!(ran.code, 2, "{}", ran.stdout);
-        assert!(ran.stderr.contains("the Seed data group in seed.json is packed"), "{}", ran.stderr);
-        assert!(!scratch.path("out/hash.csv").exists());
-    }
+    let ran = hash(&scratch);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("the Seed data group in seed.json is packed"), "{}", ran.stderr);
+    assert!(!scratch.path("out/hash.csv").exists());
 }
 
 #[test]
-fn refuses_a_packed_root_with_a_raw_cid_where_the_linked_root_has_one_too() {
+fn refuses_a_group_with_a_raw_root() {
     // a relationship key every JavaScript object inherits: the linked root itself is no dag-json block
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy(VECTORS[0].0, "property");
     let county = scratch.text("property/county.json").replace("\"relationships\": {", "\"relationships\": {\"toString\": null,");
     std::fs::write(scratch.path("property/county.json"), county).unwrap();
-    let mut found = Vec::new();
-    for extra in [&["--linked"][..], &[]] {
-        assert_eq!(hash(&scratch, extra).code, 0);
-        assert!(scratch.rows("out/hash.csv")[1][2].starts_with("bafkrei"));
-        // the linked archive also has the blocks nothing reaches any more
-        let (code, rows) = findings(&scratch, "out/county.car");
-        found.push((code, rows.into_iter().filter(|row| row[2] != "orphans").collect::<Vec<_>>()));
-    }
-    assert_eq!(found[1], found[0]);
-    assert_eq!(found[1].1.len(), 1, "{:?}", found[1].1);
-    assert_eq!(found[1].1[0][2..4], ["lexicon", "data-group root is not a dag-json block"]);
+    assert_pack_error(&scratch, "not dag-json");
 }
 
 #[test]
-fn leaves_a_data_group_linked_when_a_block_is_not_filed_under_the_cid_of_its_canonical_json() {
+fn refuses_a_data_group_when_a_block_is_not_filed_under_the_cid_of_its_canonical_json() {
     // canonical JSON drops `__proto__`, but this crate chooses the block's codec before that (1.x after it):
     // the entity has a raw CID that its canonical bytes, read back, would not get
     let scratch = Scratch::new();
@@ -511,6 +472,22 @@ fn leaves_a_data_group_linked_when_a_block_is_not_filed_under_the_cid_of_its_can
     scratch.copy(VECTORS[0].0, "property");
     let address = scratch.text("property/address.json").replacen('{', "{\"__proto__\": {\"constructor\": 1},", 1);
     std::fs::write(scratch.path("property/address.json"), address).unwrap();
-    let [packed, linked] = both(&scratch);
-    assert!(packed == linked, "{}\n{}", packed.0, linked.0);
+    assert_pack_error(&scratch, "canonical JSON");
+}
+
+#[test]
+fn refuses_an_unpacked_standalone_group_without_writing_its_blocks() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy(VECTORS[0].0, "property");
+    std::fs::remove_file(scratch.path("property/seed.json")).unwrap();
+    let property = scratch.text("property/property.json").replacen('{', "{\"parcel\": {\"/\": \"./parcel.json\"},", 1);
+    std::fs::write(scratch.path("property/property.json"), property).unwrap();
+    let ran = hash(&scratch);
+    assert_eq!(ran.code, 1, "{}", ran.stdout);
+    assert!(ran.stderr.contains("county.json: cannot pack"), "{}", ran.stderr);
+    assert!(scratch.rows("out/hash.csv").is_empty());
+    assert!(entries(&scratch.path("out/hashed.zip")).is_empty());
+    let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
+    assert_eq!(blocks.len(), 1);
 }

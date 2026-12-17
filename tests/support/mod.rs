@@ -59,7 +59,7 @@ impl Scratch {
     }
 
     /// Embed the captures in prepared/ and build a CAR for the table export tests.
-    pub fn embed_captures(&self) {
+    pub fn embed_captures(&self) -> Ran {
         self.copy("transform/scripts-mode/input", "prepared");
         zip_dir(&self.path("prepared"), &self.path("prepared.zip"));
         pack("transform/scripts-mode/scripts", &self.path("scripts.zip"));
@@ -74,8 +74,7 @@ impl Scratch {
             "transformed.zip",
         ]);
         assert_eq!(transformed.code, 0, "{}", transformed.stderr);
-        let hashed = self.run(&["hash", "transformed.zip", "--output-car", "county.car"]);
-        assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+        self.run(&["hash", "transformed.zip", "--output-car", "county.car"])
     }
 
     /// The data rows of a CSV the CLI wrote.
