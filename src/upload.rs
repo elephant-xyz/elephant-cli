@@ -148,7 +148,8 @@ fn retryable_error(error: &Fail) -> bool {
     !(text.contains(" failed: 4"))
 }
 
-fn import_car_file(file: &Path, expected_root: &Cid, pin_roots: bool, target: &Target, attempts: usize) -> Result<u64, Fail> {
+fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
+    let pin_roots = unpinned.is_none();
     let call = format!("dag/import?pin-roots={pin_roots}&stats=true");
     let mut attempt = 0;
     let text = loop {
@@ -163,6 +164,14 @@ fn import_car_file(file: &Path, expected_root: &Cid, pin_roots: bool, target: &T
     };
     let answers = lines(&text)?;
     let reported: Vec<&Value> = answers.iter().filter_map(|answer| answer.get("Root")).collect();
+    let count = answers.iter().find_map(|answer| answer["Stats"]["BlockCount"].as_u64());
+    // Kubo reports only statistics for chunks imported with pin-roots=false.
+    if let Some(expected) = unpinned.filter(|_| reported.is_empty()) {
+        if answers.len() != 1 || count != Some(expected as u64) {
+            return Err(format!("dag/import block count mismatch (expected {expected}); response: {text}").into());
+        }
+        return Ok(expected as u64);
+    }
     let [node] = reported[..] else {
         return Err(format!("dag/import returned {} roots, expected one; response: {text}", reported.len()).into());
     };
@@ -170,10 +179,10 @@ fn import_car_file(file: &Path, expected_root: &Cid, pin_roots: bool, target: &T
     if let Some(problem) = node["PinErrorMsg"].as_str().filter(|problem| !problem.is_empty()) {
         return Err(format!("Pinning {named} failed: {problem}").into());
     }
-    if !same(named, expected_root) {
-        return Err(format!("dag/import reported root {named} but the CAR root is {expected_root}").into());
+    if !same(named, root) {
+        return Err(format!("dag/import reported root {named} but the CAR root is {root}").into());
     }
-    Ok(answers.iter().find_map(|answer| answer["Stats"]["BlockCount"].as_u64()).unwrap_or(0))
+    Ok(count.unwrap_or(0))
 }
 
 fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Place)]) -> Result<(), Fail> {
@@ -222,7 +231,7 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
     sources(&archive)?;
     let total_size = std::fs::metadata(file)?.len();
     let (blocks, chunks) = match chunk_bytes.filter(|limit| total_size > *limit) {
-        None => (import_car_file(file, &root, true, target, 1)?, 1),
+        None => (import(file, &root, None, target, 1)?, 1),
         Some(limit) => {
             let scratch = Work::new("upload-chunk")?;
             let chunk_path = scratch.0.join("chunk.car");
@@ -241,7 +250,7 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
                 if !pending.is_empty() && pending_bytes.saturating_add(section) > limit {
                     let chunk_root = pending.last().expect("non-empty chunk").0;
                     write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
-                    total_blocks += import_car_file(&chunk_path, &chunk_root, false, target, 3)?;
+                    total_blocks += import(&chunk_path, &chunk_root, Some(pending.len()), target, 3)?;
                     chunk_count += 1;
                     pending.clear();
                     pending_bytes = 0;
@@ -256,13 +265,13 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
             if !pending.is_empty() && pending_bytes.saturating_add(root_section) > limit {
                 let chunk_root = pending.last().expect("non-empty chunk").0;
                 write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
-                total_blocks += import_car_file(&chunk_path, &chunk_root, false, target, 3)?;
+                total_blocks += import(&chunk_path, &chunk_root, Some(pending.len()), target, 3)?;
                 chunk_count += 1;
                 pending.clear();
             }
             pending.push((root, root_place));
             write_chunk(&chunk_path, &archive, &root, &pending)?;
-            total_blocks += import_car_file(&chunk_path, &root, true, target, 3)?;
+            total_blocks += import(&chunk_path, &root, None, target, 3)?;
             chunk_count += 1;
             (total_blocks, chunk_count)
         }

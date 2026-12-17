@@ -884,7 +884,9 @@ elephant-cli export-tables county.car --output ./county-tables \
 | `--gateway <URL>` | Gateway to read back from. Also `ELEPHANT_CAR_GATEWAY`. | The node's, or Filebase's for its API |
 | `--timeout <SECONDS>` | How long to wait for the gateway to serve what was uploaded. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
-| `--chunk-bytes <BYTES>` | Split CAR uploads larger than this byte count (for example, `2g`) into chunk CARs (`pin-roots=false`, retried on transient failures) before pinning the single root CAR (`pin-roots=true`). Applies to `.car` uploads only. | Off |
+| `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
+
+Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
 
 **Examples**
 
@@ -892,6 +894,7 @@ elephant-cli export-tables county.car --output ./county-tables \
 elephant-cli upload county.car --output-json county-upload.json
 
 export FILEBASE_ACCESS_KEY=... FILEBASE_SECRET_KEY=... FILEBASE_BUCKET=...
+elephant-cli upload county.car --api https://rpc.filebase.io
 elephant-cli upload ./county-tables --api https://rpc.filebase.io --output-json tables-upload.json
 ```
 

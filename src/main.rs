@@ -195,7 +195,9 @@ struct Upload {
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
     /// Split CAR uploads larger than this byte count (for example, 2g) into chunk CARs
-    /// (pin-roots=false, retried on transient failures) before pinning the single root CAR
+    /// (pin-roots=false, retried on transient failures). Check the block count when an unpinned
+    /// chunk returns only statistics. Pin and verify the final root CAR.
+    /// Filebase requires whole CARs, so omit this option there
     #[arg(long, value_name = "BYTES")]
     chunk_bytes: Option<String>,
 }

@@ -312,11 +312,13 @@ fn uploads_a_car_in_chunks_retries_transient_502_and_pins_only_the_root() {
                 stored.insert(cid.to_string(), bytes.clone());
             }
             imports_seen.lock().unwrap().push((request.path.clone(), found.len()));
-            return ok(format!(
-                "{}\n{}\n",
-                json!({ "Root": { "Cid": { "/": root.to_string() }, "PinErrorMsg": "" } }),
-                json!({ "Stats": { "BlockCount": found.len(), "BlockBytesCount": 1 } })
-            ));
+            let stats = json!({ "Stats": { "BlockCount": found.len(), "BlockBytesCount": 1 } });
+            // Kubo reports only statistics when it imports a chunk without pinning.
+            if request.path.contains("pin-roots=false") {
+                return ok(format!("{stats}\n"));
+            }
+            let pinned = json!({ "Root": { "Cid": { "/": root.to_string() }, "PinErrorMsg": "" } });
+            return ok(format!("{pinned}\n{stats}\n"));
         }
         let cid = path.trim_start_matches("/ipfs/");
         match stored.get(cid) {
@@ -352,4 +354,22 @@ fn uploads_a_car_in_chunks_retries_transient_502_and_pins_only_the_root() {
     assert!(calls.last().unwrap().0.contains("pin-roots=true"), "final chunk must pin root");
     let imported_blocks: u64 = calls.iter().map(|(_, n)| *n as u64).sum();
     assert_eq!(summary["blocks"], json!(imported_blocks));
+}
+
+#[test]
+fn rejects_a_short_chunk_import_and_missing_final_root() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    for (limit, expected) in [("1", "block count mismatch (expected 1)"), ("1g", "0 roots, expected one")] {
+        let server = serve(|request| {
+            let (_, found) = blocks(&file(request));
+            let count = if request.path.contains("pin-roots=false") { 0 } else { found.len() };
+            ok(json!({"Stats":{"BlockCount":count}}).to_string())
+        });
+        let run =
+            scratch.run(&["upload", "in/county.car", "--api", &server.url, "--gateway", &server.url, "--chunk-bytes", limit]);
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains(expected), "{}", run.stderr);
+        assert_eq!(server.requests().len(), 1);
+    }
 }
