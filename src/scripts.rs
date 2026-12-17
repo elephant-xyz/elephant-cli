@@ -1,20 +1,21 @@
 //! The county scripts bundled into the binary, which `--county` runs.
 //!
-//! `assets/county-scripts/lock.json` pins, per county and command, the script for each data group:
-//! `prepare` workflows (list/fetch, from elephant-xyz/county-scripts) and `transform` handlers (from
-//! elephant-xyz/Counties-trasform-scripts), plus the transform handlers every county shares (Mortgage,
-//! built from county-scripts). Each has a commit and sha256, and each county its facts (state, name,
-//! FIPS). `scripts/vendor-county-scripts.py` copies the pinned files next to it and build.rs embeds them,
-//! so `--county <slug> --data-group <label>` stands in for `--prepare-zip` or `--transform-zip`. Each file
-//! is checked against its pin before it runs.
+//! They come from one commit of elephant-xyz/county-scripts, which keeps every `prepare` workflow and
+//! `transform` handler under `counties/<county>/<source>/`: one folder per county and per source, named from
+//! the source's URL, whose `source.json` says which data groups it serves and which script each uses.
+//! `scripts/vendor-county-scripts.py` builds that commit and copies its index to
+//! `assets/county-scripts/lock.json` (repository, commit, and per county its facts and sources) and each
+//! script to `assets/county-scripts/<sha256>.js`; build.rs embeds them, so `--county <slug> --data-group
+//! <label>` stands in for `--prepare-zip` or `--transform-zip`. Each file is checked against its sha256
+//! before it runs.
 //!
 //! A prepare workflow can carry default `params`: one Texas script serves five counties and needs to be
 //! told which, and its document types. The CLI passes them, under the caller's `--params`.
 //!
-//! A data group can have several transform scripts, one per source platform (Property Improvement: a
-//! county's permits come from many cities and agencies, each laid out differently). Each lists the URL
-//! prefixes of the sources it reads (`match`), and the one whose prefix the input's `captures.json`
-//! `sourceUrl` starts with runs: `prepare` writes that URL, so nothing names the source on the command line.
+//! A county can have several sources for one data group (a county's permits come from many cities and
+//! agencies, each laid out differently). Each lists the URL prefixes of what it serves (`match`), and the
+//! transform whose prefix the input's `captures.json` `sourceUrl` starts with runs: `prepare` writes that
+//! URL, so nothing names the source on the command line. A county has one prepare source per data group.
 
 use crate::Fail;
 use serde_json::{json, Value};
@@ -29,9 +30,14 @@ pub struct Found {
     pub group: String,
     command: String,
     fips: String,
-    source: Value,
-    /// With several scripts for the data group: the one picked, and the input's sourceUrl it matched.
-    script: Option<(String, String)>,
+    /// The repository and commit the scripts come from.
+    origin: (String, String),
+    /// The source folder (`<host>[_<path>]`) and its `source.json` entry.
+    source: (String, Value),
+    /// The script's entry: `path` in the repository, `sha256`, `params`.
+    script: Value,
+    /// With several sources for the data group: the input's sourceUrl that picked this one.
+    picked: Option<String>,
     /// The script's `handler.js`.
     bytes: &'static [u8],
 }
@@ -44,11 +50,10 @@ fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The data groups a county has a `command` script for: its own, then those every county shares.
-fn groups<'a>(lock: &'a Value, county: &'a Value, command: &str) -> Vec<(&'a String, &'a Value)> {
-    let own = county[command].as_object().into_iter().flatten();
-    let shared = lock["shared"][command].as_object().into_iter().flatten();
-    own.chain(shared).collect()
+/// A county's sources that have a `command` script for `group`, with that script.
+fn sources<'a>(county: &'a Value, command: &str, group: &str) -> Vec<(&'a String, &'a Value, &'a Value)> {
+    let all = county["sources"].as_object().into_iter().flatten();
+    all.filter_map(|(name, source)| source["groups"][group].get(command).map(|script| (name, source, script))).collect()
 }
 
 /// Whether `url` starts with `pattern`, a URL prefix whose host may begin `*.` for any subdomain.
@@ -68,35 +73,33 @@ fn matches(pattern: &str, url: &str) -> bool {
     host_fits && path.starts_with(&prefix)
 }
 
-/// Of a data group's several scripts, the one whose URL prefixes the input's `sourceUrl` starts with.
-fn pick(county: &str, group: &str, scripts: &serde_json::Map<String, Value>, url: Option<&str>) -> Result<(String, Value), Fail> {
-    let listed: Vec<String> = scripts
-        .iter()
-        .map(|(name, pin)| {
-            let prefixes: Vec<&str> = pin["match"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            format!("{name} ({})", prefixes.join(", "))
-        })
-        .collect();
+/// Of a data group's several sources, the one whose URL prefixes the input's `sourceUrl` starts with.
+fn pick<'a>(
+    county: &str,
+    group: &str,
+    found: &[(&'a String, &'a Value, &'a Value)],
+    url: Option<&str>,
+) -> Result<(&'a String, &'a Value, &'a Value), Fail> {
+    let prefixes = |source: &Value| -> Vec<String> {
+        source["match"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let listed: Vec<String> = found.iter().map(|(name, source, _)| format!("{name} ({})", prefixes(source).join(", "))).collect();
     let Some(url) = url else {
         return Err(format!(
-            "captures.json has no sourceUrl: {county} {group} has one script per source platform and picks it by the URL the input was fetched from; scripts: {}",
+            "captures.json has no sourceUrl: {county} {group} has one script per source and picks it by the URL the input was fetched from; sources: {}",
             listed.join("; ")
         )
         .into());
     };
-    let fits: Vec<(&String, &Value)> = scripts
-        .iter()
-        .filter(|(_, pin)| {
-            pin["match"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|pattern| matches(pattern, url))
-        })
-        .collect();
+    let fits: Vec<_> =
+        found.iter().filter(|(_, source, _)| prefixes(source).iter().any(|pattern| matches(pattern, url))).collect();
     match fits.as_slice() {
-        [(name, pin)] => Ok(((*name).clone(), (*pin).clone())),
-        [] => Err(format!("no {county} {group} script matches {url}; scripts: {}", listed.join("; ")).into()),
+        [one] => Ok(**one),
+        [] => Err(format!("no {county} {group} source matches {url}; sources: {}", listed.join("; ")).into()),
         many => {
-            let names: Vec<&str> = many.iter().map(|(name, _)| name.as_str()).collect();
+            let names: Vec<&str> = many.iter().map(|(name, _, _)| name.as_str()).collect();
             Err(format!(
-                "{url} matches more than one {county} {group} script ({}); the lock must give each source to one",
+                "{url} matches more than one {county} {group} source ({}); county-scripts must give each URL to one",
                 names.join(", ")
             )
             .into())
@@ -104,8 +107,8 @@ fn pick(county: &str, group: &str, scripts: &serde_json::Map<String, Value>, url
     }
 }
 
-/// The `command` (prepare or transform) script for `county` and `group`, checked against its pin. `url` is
-/// the input's `captures.json` `sourceUrl`, which picks among a data group's several transform scripts.
+/// The `command` (prepare or transform) script for `county` and `group`, checked against its sha256. `url`
+/// is the input's `captures.json` `sourceUrl`, which picks among a data group's several sources.
 pub fn find(county: &str, command: &str, group: &str, url: Option<&str>) -> Result<Found, Fail> {
     let lock = lock()?;
     let counties = lock["counties"].as_object().ok_or("the bundled lock.json lists no counties")?;
@@ -113,41 +116,51 @@ pub fn find(county: &str, command: &str, group: &str, url: Option<&str>) -> Resu
         let known: Vec<&str> = counties.keys().map(String::as_str).collect();
         return Err(format!("unknown county \"{county}\"; the bundled ones are: {}", known.join(", ")).into());
     };
-    let (folder, source) = match (entry[command].get(group), lock["shared"][command].get(group)) {
-        (Some(source), _) => (format!("{county}/{command}/{group}/"), source.clone()),
-        (None, Some(source)) => (format!("shared/{command}/{group}/"), source.clone()),
-        (None, None) => {
-            let has: Vec<&str> = groups(&lock, entry, command).into_iter().map(|(group, _)| group.as_str()).collect();
+    let found = sources(entry, command, group);
+    let (name, source, script, picked) = match found.as_slice() {
+        [] => {
+            let mut has: Vec<&str> = entry["sources"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .flat_map(|(_, source)| source["groups"].as_object().into_iter().flatten())
+                .filter(|(_, commands)| commands.get(command).is_some())
+                .map(|(group, _)| group.as_str())
+                .collect();
+            has.sort_unstable();
+            has.dedup();
             let has = match has.is_empty() {
                 true => "none".to_string(),
                 false => has.join(", "),
             };
             return Err(format!("{county} has no {command} script for data group \"{group}\"; it has: {has}").into());
         }
-    };
-    let (folder, source, script) = match source["scripts"].as_object() {
-        Some(scripts) => {
-            let (name, pin) = pick(county, group, scripts, url)?;
-            (format!("{folder}{name}/"), pin, Some((name, url.unwrap_or_default().to_string())))
+        [(name, source, script)] => (*name, *source, *script, None),
+        _ => {
+            let (name, source, script) = pick(county, group, &found, url)?;
+            (name, source, script, url.map(str::to_string))
         }
-        None => (folder, source, None),
     };
-    let path = format!("{folder}handler.js");
+    let sha256 = script["sha256"].as_str().unwrap_or_default();
+    let file = format!("{sha256}.js");
     let bytes = FILES
         .iter()
-        .find(|(name, _)| *name == path)
+        .find(|(bundled, _)| *bundled == file)
         .map(|(_, bytes)| *bytes)
-        .ok_or_else(|| format!("{path} is not bundled; run scripts/vendor-county-scripts.py and rebuild"))?;
-    if source["sha256"].as_str() != Some(sha(bytes).as_str()) {
-        return Err(format!("the bundled {path} does not match its pin in lock.json; rebuild the CLI").into());
+        .ok_or_else(|| format!("{file} is not bundled; run scripts/vendor-county-scripts.py and rebuild"))?;
+    if sha(bytes) != sha256 {
+        return Err(format!("the bundled {file} does not match its sha256 in lock.json; rebuild the CLI").into());
     }
+    let text = |key: &str| lock[key].as_str().unwrap_or_default().to_string();
     Ok(Found {
         county: county.to_string(),
         group: group.to_string(),
         command: command.to_string(),
         fips: entry["fips"].as_str().unwrap_or_default().to_string(),
-        source,
-        script,
+        origin: (text("repository"), text("commit")),
+        source: (name.clone(), source.clone()),
+        script: script.clone(),
+        picked,
         bytes,
     })
 }
@@ -159,36 +172,36 @@ impl Found {
             "county": self.county,
             "command": self.command,
             "data_group": self.group,
-            "repository": self.source["repository"],
-            "commit": self.source["commit"],
-            "version": self.source["version"],
-            "path": self.source["path"],
-            "sha256": self.source["sha256"],
+            "source": self.source.0,
+            "source_url": self.source.1["url"],
+            "repository": self.origin.0,
+            "commit": self.origin.1,
+            "path": self.script["path"],
+            "sha256": self.script["sha256"],
         });
-        if let Some((name, url)) = &self.script {
-            described["script"] = json!(name);
-            described["source_url"] = json!(url);
+        if let Some(url) = &self.picked {
+            described["matched_url"] = json!(url);
         }
         described
     }
 
     /// One line for a command's text report.
     pub fn line(&self) -> String {
-        let commit = self.source["commit"].as_str().unwrap_or_default();
+        let commit = &self.origin.1;
         format!(
-            "  Script:         {} {}{} ({} {} {})\n",
+            "  Script:         {} {} {} ({} {} {})\n",
             self.county,
             self.group,
-            self.script.as_ref().map(|(name, _)| format!(" {name}")).unwrap_or_default(),
-            self.source["repository"].as_str().unwrap_or_default(),
-            self.source["path"].as_str().unwrap_or_default(),
+            self.source.0,
+            self.origin.0,
+            self.script["path"].as_str().unwrap_or_default(),
             &commit[..commit.len().min(7)]
         )
     }
 
     /// The workflow parameters this county's script needs, which the caller's `--params` override.
     pub fn params(&self) -> Value {
-        match &self.source["params"] {
+        match &self.script["params"] {
             Value::Object(params) => Value::Object(params.clone()),
             _ => json!({}),
         }
@@ -246,25 +259,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_bundled_county_command_data_group_and_script_matches_its_pin() {
+    fn every_bundled_county_command_data_group_and_source_matches_its_sha256() {
         let lock = lock().unwrap();
         for (county, entry) in lock["counties"].as_object().unwrap() {
-            for command in ["prepare", "transform"] {
-                for (group, pin) in groups(&lock, entry, command) {
-                    let urls: Vec<Option<String>> = match pin["scripts"].as_object() {
-                        Some(scripts) => scripts
-                            .values()
-                            .map(|script| script["match"][0].as_str().map(|url| url.replace("*.", "x.")))
-                            .collect(),
-                        None => vec![None],
-                    };
-                    for url in urls {
-                        find(county, command, group, url.as_deref())
-                            .unwrap_or_else(|error| panic!("{county} {command} {group}: {error}"));
+            for (name, source) in entry["sources"].as_object().unwrap() {
+                for (group, commands) in source["groups"].as_object().unwrap() {
+                    for command in commands.as_object().unwrap().keys() {
+                        let url = source["match"][0].as_str().map(|url| url.replace("*.", "x."));
+                        let found = find(county, command, group, url.as_deref())
+                            .unwrap_or_else(|error| panic!("{county} {name} {command} {group}: {error}"));
+                        assert_eq!(&found.source.0, name);
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn picks_the_source_whose_prefix_the_input_url_starts_with() {
+        let county = json!({"sources": {
+            "a.example.gov": {"match": ["https://a.example.gov/"], "groups": {"Property Improvement": {"transform": {"path": "a"}}}},
+            "b.example.gov_permits": {"match": ["https://b.example.gov/permits/", "https://*.cloud.example/b/"], "groups": {"Property Improvement": {"transform": {"path": "b"}}}},
+        }});
+        let found = sources(&county, "transform", "Property Improvement");
+        let picked = |url: Option<&str>| pick("x-tx", "Property Improvement", &found, url).map(|(name, _, _)| name.clone());
+        assert_eq!(picked(Some("https://b.example.gov/permits/1.csv")).unwrap(), "b.example.gov_permits");
+        assert_eq!(picked(Some("https://city.cloud.example/b/2")).unwrap(), "b.example.gov_permits");
+        assert_eq!(picked(Some("https://a.example.gov/x")).unwrap(), "a.example.gov");
+        let none = picked(Some("https://c.example.gov/")).unwrap_err().to_string();
+        assert!(
+            none.contains("no x-tx Property Improvement source matches https://c.example.gov/")
+                && none.contains("a.example.gov ("),
+            "{none}"
+        );
+        assert!(picked(None).unwrap_err().to_string().contains("captures.json has no sourceUrl"));
     }
 
     #[test]

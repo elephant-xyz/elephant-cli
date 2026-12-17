@@ -10,10 +10,20 @@ use serde_json::{json, Value};
 use support::{entries, zip_of, Scratch};
 
 const LOCK: &str = include_str!("../assets/county-scripts/lock.json");
-const MORTGAGE: &str = include_str!("../assets/county-scripts/shared/transform/Mortgage/handler.js");
 
 fn lock() -> Value {
     serde_json::from_str(LOCK).unwrap()
+}
+
+/// The lock's entry for one county source's `command` script for `group`.
+fn pinned(county: &str, source: &str, group: &str, command: &str) -> Value {
+    lock()["counties"][county]["sources"][source]["groups"][group][command].clone()
+}
+
+/// The bundled bytes of a script the lock pins, as text.
+fn bundled(script: &Value) -> String {
+    let file = format!("assets/county-scripts/{}.js", script["sha256"].as_str().unwrap());
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap()
 }
 
 fn scratch() -> Scratch {
@@ -91,12 +101,13 @@ fn transforms_a_mortgage_with_the_package_bundled_for_the_county() {
     let ran = scratch.run(&args);
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
     let script = &ran.json()["script"];
-    let pinned = &lock()["shared"]["transform"]["Mortgage"];
+    let pinned = pinned("duval-fl", "or.duvalclerk.com", "Mortgage", "transform");
     assert_eq!(
-        (&script["county"], &script["command"], &script["data_group"]),
-        (&json!("duval-fl"), &json!("transform"), &json!("Mortgage"))
+        (&script["county"], &script["command"], &script["data_group"], &script["source"]),
+        (&json!("duval-fl"), &json!("transform"), &json!("Mortgage"), &json!("or.duvalclerk.com"))
     );
-    assert_eq!((&script["commit"], &script["sha256"]), (&pinned["commit"], &pinned["sha256"]));
+    assert_eq!((&script["commit"], &script["sha256"]), (&lock()["commit"], &pinned["sha256"]));
+    assert_eq!(script["path"], json!("shared/mortgage"));
     assert_eq!(loan(&scratch.path("out.zip"))["loan_amount"], json!(325000));
 }
 
@@ -105,7 +116,8 @@ fn writes_what_passing_the_same_package_by_hand_writes() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
     std::fs::create_dir_all(scratch.path("handler")).unwrap();
-    zip_of(&[("handler.js", MORTGAGE)], &scratch.path("mortgage.zip"));
+    let mortgage = bundled(&pinned("duval-fl", "or.duvalclerk.com", "Mortgage", "transform"));
+    zip_of(&[("handler.js", mortgage.as_str())], &scratch.path("mortgage.zip"));
     let bundled = scratch.run(&[
         "transform",
         "--county",
@@ -194,7 +206,8 @@ fn refuses_a_receipt_from_another_county() {
 fn refuses_a_county_with_a_script_argument() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
-    zip_of(&[("handler.js", MORTGAGE)], &scratch.path("mortgage.zip"));
+    let mortgage = bundled(&pinned("duval-fl", "or.duvalclerk.com", "Mortgage", "transform"));
+    zip_of(&[("handler.js", mortgage.as_str())], &scratch.path("mortgage.zip"));
     let ran = scratch.run(&[
         "transform",
         "--county",
@@ -212,37 +225,19 @@ fn refuses_a_county_with_a_script_argument() {
     assert!(ran.stderr.contains("--county") && ran.stderr.contains("--transform-zip"), "{}", ran.stderr);
 }
 
-/// A prepared Property Improvement input in the layout Bexar's permit builds write: the Seed, the published
-/// County property, and BuildSA export rows (made-up numbers), with `sourceUrl` naming where they came from.
-fn permit_input(scratch: &Scratch, source_url: Option<&str>) {
-    let row = |number: &str, kind: &str, date: &str| {
-        json!({ "Record Number": number, "Record Type": kind, "Status": "Issued", "Date": date, "_source": {
-            "file": "Building_2024-01-01_2024-01-31.csv", "sha256": "0".repeat(64), "csv_row": 1, "captured_at": "2026-12-01T00:00:00Z",
-            "request": { "url": "https://aca-prod.accela.com/COSA/Cap/CapHome.aspx?module=Building&TabName=Building",
-                "form": { "txtGSStartDate": "01/01/2024", "txtGSEndDate": "01/31/2024" } } } })
-    };
-    let permits = json!({ "bcad_prop_id": "1", "rows": [
-        row("RES-PMT24-0002", "Re-Roof Permit", "01/15/2024"), row("MEP-PLM24-0001", "Plumbing General Permit", "01/10/2024")] });
-    let property = json!({ "parcel_identifier": "12345", "property_type": "SingleFamily" });
-    let captures = match source_url {
-        Some(url) => json!({ "version": 2, "sourceUrl": url, "captures": [
-            { "name": "property", "path": "captures/property.json" }, { "name": "permits", "path": "captures/permits.json" }] }),
-        None => json!({ "version": 2, "captures": [
-            { "name": "property", "path": "captures/property.json" }, { "name": "permits", "path": "captures/permits.json" }] }),
-    };
-    let (permits, property, captures) = (permits.to_string(), property.to_string(), captures.to_string());
-    let parcel = std::fs::read_to_string(support::fixtures().join("transform/v2/input/parcel.json")).unwrap();
-    let address = std::fs::read_to_string(support::fixtures().join("transform/v2/input/address.json")).unwrap();
-    zip_of(
-        &[
-            ("parcel.json", parcel.as_str()),
-            ("address.json", address.as_str()),
-            ("captures.json", captures.as_str()),
-            ("captures/property.json", property.as_str()),
-            ("captures/permits.json", permits.as_str()),
-        ],
-        &scratch.path("permits.zip"),
+/// A prepared Property Improvement input as BuildSA's prepare workflow writes it, with no Seed: one day's
+/// export (made-up permits and addresses) and the Record Number of the permit to transform.
+fn permit_input(scratch: &Scratch) {
+    let csv = concat!(
+        "\"Date\",\"Record Number\",\"Record Type\",\"Description\",\"Project Name\",\"Address\",\"Expiration Date\",\"Created By\",\"Status\",\"Short Notes\",\n",
+        "\"12/15/2026\",\"MEP-PLM-PMT26-00000001\",\"Plumbing General Permit\",\"\",\"\",\"123 N EXAMPLE ST City of San Antonio, TX 78201\",\"\",\"\",\"Active\",\"\",\n",
+        "\"12/15/2026\",\"RES-ROF-PMT26-00000002\",\"Re-Roof Permit\",\"\",\"\",\"456 SAMPLE DR City of San Antonio, TX 78202\",\"\",\"\",\"Issued\",\"\",\n",
     );
+    let captures = json!({ "version": 2, "request_identifier": "MEP-PLM-PMT26-00000001",
+        "sourceUrl": "https://aca-prod.accela.com/COSA/Export2CSV.ashx?flag=0",
+        "captures": [{ "name": "permits", "path": "captures/permits.csv" }] })
+    .to_string();
+    zip_of(&[("captures.json", captures.as_str()), ("captures/permits.csv", csv)], &scratch.path("permits.zip"));
 }
 
 fn permit_scratch() -> Scratch {
@@ -265,29 +260,31 @@ const PERMITS: [&str; 10] = [
 ];
 
 #[test]
-fn picks_the_permit_script_whose_url_matches_the_inputs_source_url() {
+fn transforms_a_permit_with_the_script_bundled_for_its_source() {
     let scratch = permit_scratch();
-    permit_input(&scratch, Some("https://aca-prod.accela.com/COSA/Cap/CapHome.aspx?module=Building"));
+    permit_input(&scratch);
     let ran = scratch.run(&PERMITS);
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
     let script = &ran.json()["script"];
-    assert_eq!((&script["data_group"], &script["script"]), (&json!("Property Improvement"), &json!("accela")));
-    assert_eq!(script["source_url"], json!("https://aca-prod.accela.com/COSA/Cap/CapHome.aspx?module=Building"));
+    assert_eq!(
+        (&script["data_group"], &script["source"], &script["source_url"]),
+        (&json!("Property Improvement"), &json!("aca-prod.accela.com_COSA"), &json!("https://aca-prod.accela.com/COSA/"))
+    );
     let files = entries(&scratch.path("pi.zip"));
-    let (_, first) =
-        files.iter().find(|(name, _)| name.ends_with("property_improvement_1.json")).expect("no improvement written");
-    assert_eq!(serde_json::from_slice::<Value>(first).unwrap()["permit_number"], json!("MEP-PLM24-0001"));
+    let written = |name: &str| -> Value {
+        let (_, bytes) = files.iter().find(|(file, _)| file.ends_with(name)).unwrap_or_else(|| panic!("no {name}"));
+        serde_json::from_slice(bytes).unwrap()
+    };
+    assert_eq!(written("/property_improvement.json")["permit_number"], json!("MEP-PLM-PMT26-00000001"));
+    assert_eq!(written("/address.json")["postal_code"], json!("78201"));
+    assert!(!files.keys().any(|name| name.ends_with("/parcel.json")), "no Seed is written");
 }
 
 #[test]
-fn writes_what_passing_the_matched_permit_script_by_hand_writes() {
+fn writes_what_passing_the_bundled_permit_script_by_hand_writes() {
     let scratch = permit_scratch();
-    permit_input(&scratch, Some("https://aca-prod.accela.com/COSA/Cap/CapHome.aspx?module=Building"));
-    let script = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/county-scripts/bexar-tx/transform/Property Improvement/accela/handler.js"),
-    )
-    .unwrap();
+    permit_input(&scratch);
+    let script = bundled(&pinned("bexar-tx", "aca-prod.accela.com_COSA", "Property Improvement", "transform"));
     zip_of(&[("handler.js", script.as_str())], &scratch.path("accela.zip"));
     let bundled = scratch.run(&PERMITS[..9]);
     let passed = scratch.run(&[
@@ -303,29 +300,6 @@ fn writes_what_passing_the_matched_permit_script_by_hand_writes() {
     ]);
     assert_eq!((bundled.code, passed.code), (0, 0), "{}\n{}", bundled.stderr, passed.stderr);
     assert_eq!(entries(&scratch.path("pi.zip")), entries(&scratch.path("passed.zip")));
-}
-
-#[test]
-fn refuses_a_permit_input_whose_source_url_no_script_matches() {
-    let scratch = permit_scratch();
-    permit_input(&scratch, Some("https://kirbytx.org/permits"));
-    let ran = scratch.run(&PERMITS);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("no bexar-tx Property Improvement script matches https://kirbytx.org/permits"), "{}", ran.stderr);
-    assert!(
-        ran.stderr.contains("accela") && ran.stderr.contains("hansen") && ran.stderr.contains("city-permits"),
-        "{}",
-        ran.stderr
-    );
-}
-
-#[test]
-fn refuses_a_permit_input_that_does_not_say_where_it_came_from() {
-    let scratch = permit_scratch();
-    permit_input(&scratch, None);
-    let ran = scratch.run(&PERMITS);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("captures.json has no sourceUrl"), "{}", ran.stderr);
 }
 
 /// `prepare <operation> --county <slug> --data-group <label>` with the rest of the arguments.
@@ -351,9 +325,9 @@ fn prepares_with_the_workflow_bundled_for_the_county_and_its_default_params() {
     assert_ne!(ran.code, 0, "{}", ran.stdout);
     let report = ran.json();
     assert!(report["error"].as_str().unwrap().contains("Logan needs a browser"), "{report}");
-    let pinned = &lock()["counties"]["vance-nc"]["prepare"]["Mortgage"];
+    let pinned = pinned("vance-nc", "www.vancencrod.org", "Mortgage", "prepare");
     assert_eq!((&report["script"]["county"], &report["script"]["command"]), (&json!("vance-nc"), &json!("prepare")));
-    assert_eq!((&report["script"]["commit"], &report["script"]["sha256"]), (&pinned["commit"], &pinned["sha256"]));
+    assert_eq!((&report["script"]["commit"], &report["script"]["sha256"]), (&lock()["commit"], &pinned["sha256"]));
 }
 
 #[test]
@@ -381,7 +355,7 @@ fn fetches_with_the_workflow_bundled_for_the_county() {
         .unwrap();
     let ran = prepare(&scratch, "fetch", "bexar-tx", "Mortgage", None);
     assert_ne!(ran.code, 0, "{}", ran.stdout);
-    assert_eq!(ran.json()["script"]["path"], json!("texas/handler.js"), "{}", ran.stdout);
+    assert_eq!(ran.json()["script"]["path"], json!("shared/texas-publicsearch/prepare.js"), "{}", ran.stdout);
     assert!(!scratch.path("out.zip").exists());
 }
 
@@ -390,7 +364,11 @@ fn refuses_to_prepare_a_data_group_the_county_has_no_workflow_for() {
     let scratch = Scratch::new();
     let ran = prepare(&scratch, "list", "bexar-tx", "County", None);
     assert_eq!(ran.code, 2, "{}", ran.stdout);
-    assert!(ran.stderr.contains("bexar-tx has no prepare script for data group \"County\"; it has: Mortgage"), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("bexar-tx has no prepare script for data group \"County\"; it has: Mortgage, Property Improvement"),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]

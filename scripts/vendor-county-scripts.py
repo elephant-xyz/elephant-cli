@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""Copy the scripts pinned in assets/county-scripts/lock.json into assets/county-scripts/.
+"""Bundle the elephant-cli scripts of elephant-xyz/county-scripts at one commit into assets/county-scripts/.
 
-    python3 scripts/vendor-county-scripts.py
+    python3 scripts/vendor-county-scripts.py [<commit>]
 
 The binary embeds that folder (build.rs), so `--county <slug> --data-group <label>` needs no script
-argument. Run this when a pin changes, then commit the folder: `cargo build` itself never needs Node or the
-network.
+argument. Run this with a new county-scripts commit, then commit the folder: `cargo build` itself never
+needs Node or the network.
 
-- Each county lists, per command (`prepare`, `transform`) and data group, a pinned file: read with
-  `git show <commit>:<path>` (never a working tree) and copied to <slug>/<command>/<group>/handler.js.
-  An empty sha256 (a new pin) is filled in from the commit; a set one must match.
-- A data group with several transform scripts (Property Improvement: one per permit source platform)
-  lists them under `scripts`, each with the URL prefixes it reads (`match`); each is copied to
-  <slug>/transform/<group>/<script>/handler.js.
-- shared.transform.Mortgage: elephant-xyz/county-scripts at its pinned commit, built with
-  `npm ci --ignore-scripts` and `npm run build`; dist/mortgage/handler.js is bundled.
+county-scripts keeps every script under counties/<county>/<source>/ and lists them in source.json files;
+its `npm run build` writes dist/cli/index.json (every county, source, data group and script, with its
+sha256) and each script as dist/cli/<sha256>.js. This clones the repository with `gh` (it is private),
+checks out the commit (by default the one lock.json pins), builds it, checks every file against its
+sha256 and writes:
 
-Repositories are cloned with `gh` (county-scripts is private). Every bundled file is published in the
-public binary, so each is scanned for secrets first; a hit stops the run and writes nothing.
+- assets/county-scripts/lock.json: the repository, the commit and the index;
+- assets/county-scripts/<sha256>.js: each script, once however many counties use it.
+
+Every bundled file is published in the public binary, so each is scanned for secrets first; a hit stops
+the run and writes nothing.
 """
 
 import hashlib
@@ -40,83 +40,49 @@ SECRETS = [
     ("bearer token", re.compile(rb"[Bb]earer\s+[A-Za-z0-9._~+/-]{24,}")),
     ("key or password literal", re.compile(rb"(?i)\b(api[_-]?key|secret|password|passwd|token)\b\s*[:=]\s*['\"][^'\"\s]{12,}['\"]")),
 ]
+ABOUT = (
+    "Written by scripts/vendor-county-scripts.py from dist/cli/index.json of the repository at the commit: "
+    "never edit by hand. Each script is bundled as <sha256>.js."
+)
 
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True).stdout
-
-
-def clone(repository, into):
-    subprocess.run(["gh", "repo", "clone", repository, str(into), "--", "-q", "--filter=blob:none", "--no-checkout"], check=True)
-    return into
-
-
-def scan(name, data):
-    found = [label for label, pattern in SECRETS if pattern.search(data)]
-    if found:
-        sys.exit(f"{name}: looks like it holds a secret ({', '.join(found)}); not bundled")
-
-
-def pinned(repo, name, source):
-    commit = source["commit"]
-    git(repo, "fetch", "-q", "origin", commit)
-    data = git(repo, "show", f"{commit}:{source['path']}")
-    if not source["sha256"]:
-        source["sha256"] = sha(data)  # a new pin: record what the commit holds
-    if sha(data) != source["sha256"]:
-        sys.exit(f"{name}: {source['path']} at {commit} has sha256 {sha(data)}, the lock says {source['sha256']}")
-    return {"handler.js": data}
-
-
-def mortgage(work, source):
-    repo = work / "county-scripts"
-    subprocess.run(["gh", "repo", "clone", source["repository"], str(repo), "--", "-q"], check=True)
-    git(repo, "checkout", "-q", source["commit"])
-    subprocess.run(["npm", "ci", "--ignore-scripts"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["npm", "run", "build"], cwd=repo, check=True, capture_output=True)
-    data = (repo / source["path"]).read_bytes()
-    if source["sha256"] and sha(data) != source["sha256"]:
-        sys.exit(f"Mortgage: {source['path']} built at {source['commit']} has sha256 {sha(data)}, the lock says {source['sha256']}")
-    source["sha256"] = sha(data)
-    return {"handler.js": data}
+def run(*args, cwd=None):
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True).stdout
 
 
 def main():
-    if len(sys.argv) != 1:
-        sys.exit(__doc__)
     lock = json.loads(LOCK.read_text())
-    with tempfile.TemporaryDirectory() as temp:
-        work = Path(temp)
-        bundle = {}
-        repos = {}
-        for slug, county in sorted(lock["counties"].items()):
-            for command in ("prepare", "transform"):
-                for group, pin in county.get(command, {}).items():
-                    # a group with several scripts (one per source platform) keeps each in its own folder
-                    for folder, source in pin["scripts"].items() if "scripts" in pin else [(None, pin)]:
-                        name = source["repository"]
-                        repo = repos.get(name) or repos.setdefault(name, clone(name, work / f"repo-{len(repos)}"))
-                        path = "/".join(filter(None, [slug, command, group, folder]))
-                        bundle[path] = pinned(repo, path, source)
-        for group, source in lock["shared"]["transform"].items():
-            bundle[f"shared/transform/{group}"] = mortgage(work, source)
-        for folder, files in bundle.items():
-            for name, data in files.items():
-                scan(f"{folder}/{name}", data)
-        for entry in ASSETS.iterdir():
-            if entry.is_dir():
-                shutil.rmtree(entry)
-        for folder, files in bundle.items():
-            for name, data in files.items():
-                target = ASSETS / folder / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-    LOCK.write_text(json.dumps(lock, indent=2) + "\n")
-    print(f"bundled {len(bundle)} scripts")
+    repository = lock.get("repository", "elephant-xyz/county-scripts")
+    commit = sys.argv[1] if len(sys.argv) > 1 else lock["commit"]
+    with tempfile.TemporaryDirectory() as work:
+        repo = Path(work) / "county-scripts"
+        run("gh", "repo", "clone", repository, str(repo), "--", "-q")
+        run("git", "checkout", "-q", commit, cwd=repo)
+        commit = run("git", "rev-parse", "HEAD", cwd=repo).decode().strip()
+        run("npm", "ci", "--ignore-scripts", cwd=repo)
+        run("npm", "run", "build", cwd=repo)
+        built = repo / "dist" / "cli"
+        index = json.loads((built / "index.json").read_text())
+        files = {}
+        for slug, county in index["counties"].items():
+            for name, source in county["sources"].items():
+                for group, commands in source["groups"].items():
+                    for command, script in commands.items():
+                        data = (built / f"{script['sha256']}.js").read_bytes()
+                        if hashlib.sha256(data).hexdigest() != script["sha256"]:
+                            sys.exit(f"{slug} {name} {group} {command}: {script['path']} does not match its sha256")
+                        found = [label for label, pattern in SECRETS if pattern.search(data)]
+                        if found:
+                            sys.exit(f"{script['path']}: looks like it holds a secret ({', '.join(found)}); not bundled")
+                        files[script["sha256"]] = data
+    shutil.rmtree(ASSETS)
+    ASSETS.mkdir(parents=True)
+    for sha256, data in files.items():
+        (ASSETS / f"{sha256}.js").write_bytes(data)
+    written = {"_about": ABOUT, "repository": repository, "commit": commit, "counties": index["counties"]}
+    LOCK.write_text(json.dumps(written, indent=2) + "\n")
+    scripts = sum(len(c) for county in index["counties"].values() for s in county["sources"].values() for c in s["groups"].values())
+    print(f"bundled {scripts} scripts of {len(index['counties'])} counties as {len(files)} files, {repository} {commit[:7]}")
 
 
 if __name__ == "__main__":

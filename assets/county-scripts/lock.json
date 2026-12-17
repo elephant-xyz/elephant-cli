@@ -1,518 +1,752 @@
 {
-  "_about": "Scripts bundled into elephant-cli, by county slug, command and data group, each pinned to a commit and sha256. `prepare --county <slug> --data-group <label>` runs the county's prepare workflow (list/fetch) with its `params` as defaults under the caller's --params; `transform --county <slug> --data-group <label>` runs the county's transform handler, or the shared one. A data group with several transform scripts (one per permit source platform) lists them under `scripts`, each with the URL prefixes (`match`, `*.` for any subdomain) of the sources it reads: the CLI picks the one the input's captures.json sourceUrl starts with. Refresh with scripts/vendor-county-scripts.py, then rebuild the CLI.",
+  "_about": "Written by scripts/vendor-county-scripts.py from dist/cli/index.json of the repository at the commit: never edit by hand. Each script is bundled as <sha256>.js.",
+  "repository": "elephant-xyz/county-scripts",
+  "commit": "922274d6595e8a2927db20c6b44b27f335bc90b5",
   "counties": {
     "bexar-tx": {
-      "state": "TX",
       "name": "Bexar",
+      "state": "TX",
       "fips": "48029",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "texas/handler.js",
-          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
-          "params": {
-            "county": "bexar",
-            "docTypes": [
-              "DT",
-              "MORTG",
-              "M MORTG"
-            ]
+      "sources": {
+        "aca-prod.accela.com_COSA": {
+          "url": "https://aca-prod.accela.com/COSA/",
+          "match": [
+            "https://aca-prod.accela.com/COSA/"
+          ],
+          "groups": {
+            "Property Improvement": {
+              "prepare": {
+                "path": "counties/bexar-tx/aca-prod.accela.com_COSA/prepare.js",
+                "sha256": "5a951cb23fc45f8bc9af01ffd7ee7c6de1ea82fe8a375a2d465d81a2d27d0bde"
+              },
+              "transform": {
+                "path": "counties/bexar-tx/aca-prod.accela.com_COSA/transform.js",
+                "sha256": "dc18d6ad0dcea59ac793dd2a3dfb0a3f06af2bc2cf298849165a3ef084abe1ee"
+              }
+            }
           }
-        }
-      },
-      "transform": {
-        "Property Improvement": {
-          "scripts": {
-            "accela": {
-              "repository": "elephant-xyz/Counties-trasform-scripts",
-              "commit": "2e312f3e1ae2d64e4d882b051cf504816a320119",
-              "version": "2e312f3",
-              "kind": "handler",
-              "path": "bexar/transform/converter/tracks/buildsa-permits/transform/handler.js",
-              "sha256": "a281198793af1ffba44783ef77af230c56c31eddacaca1cb6ccc3e73ad4f3b9e",
-              "match": [
-                "https://aca-prod.accela.com/COSA"
-              ]
-            },
-            "hansen": {
-              "repository": "elephant-xyz/Counties-trasform-scripts",
-              "commit": "2e312f3e1ae2d64e4d882b051cf504816a320119",
-              "version": "2e312f3",
-              "kind": "handler",
-              "path": "bexar/transform/converter/vendor/oracle-bexar/sa-permits/transform/handler.js",
-              "sha256": "737330a07c6ee1ae6178d55ec42cf26fea411aab5443cc1b8b794db37cb57e92",
-              "match": [
-                "https://legacypermitdataportal.sanantonio.gov/"
-              ]
-            },
-            "city-permits": {
-              "repository": "elephant-xyz/Counties-trasform-scripts",
-              "commit": "2e312f3e1ae2d64e4d882b051cf504816a320119",
-              "version": "2e312f3",
-              "kind": "handler",
-              "path": "bexar/transform/converter/vendor/oracle-bexar/city-permits/transform/handler.js",
-              "sha256": "8d2dd2f2358f20f7383898d34f1c9eebf63af8f8c410c7f6ff053aaa13773c8d",
-              "match": [
-                "https://*.smartgovcommunity.com/PermittingPublic/",
-                "https://www.leonvalleytexas.gov/sites/default/files/",
-                "https://us.cloudpermit.com/api/command/public-records/",
-                "https://maps.bexar.org/arcgis/rest/services/PW/SWQ_Permits/"
-              ]
+        },
+        "bexar.tx.publicsearch.us": {
+          "url": "https://bexar.tx.publicsearch.us/",
+          "match": [
+            "https://bexar.tx.publicsearch.us/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/texas-publicsearch/prepare.js",
+                "sha256": "d4b3d3f52493f661a997c815bd2e08bdfc5deaf8bf4e4c13de6d5eee0f49e3dc",
+                "params": {
+                  "county": "bexar",
+                  "docTypes": [
+                    "DT",
+                    "MORTG",
+                    "M MORTG"
+                  ]
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
             }
           }
         }
       }
     },
     "chatham-nc": {
-      "state": "NC",
       "name": "Chatham",
+      "state": "NC",
       "fips": "37037",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "logan/handler.js",
-          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
-          "params": {
-            "county": "chatham",
-            "docTypes": [
-              "D-T",
-              "MTG"
-            ],
-            "adaptiveViewerWait": true
+      "sources": {
+        "www.chathamncrod.org": {
+          "url": "https://www.chathamncrod.org/",
+          "match": [
+            "https://www.chathamncrod.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/logan/prepare.js",
+                "sha256": "9d4ce7ef4cb4f9fdcdacd05d778ef49a8abc03b9fbb744857572ce3eb8eee162",
+                "params": {
+                  "county": "chatham",
+                  "docTypes": [
+                    "D-T",
+                    "MTG"
+                  ],
+                  "adaptiveViewerWait": true
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "cobb-ga": {
-      "state": "GA",
       "name": "Cobb",
+      "state": "GA",
       "fips": "13067",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "cobb/handler.js",
-          "sha256": "e0e11bc6467405234744b460a5c62508770cd09408770f8303ef8f8258b2710f"
+      "sources": {
+        "superiorcourtclerk.cobbcounty.gov_LandmarkWeb": {
+          "url": "https://superiorcourtclerk.cobbcounty.gov/LandmarkWeb/",
+          "match": [
+            "https://superiorcourtclerk.cobbcounty.gov/LandmarkWeb/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/cobb-ga/superiorcourtclerk.cobbcounty.gov_LandmarkWeb/prepare.js",
+                "sha256": "c6381bdd40e14fa2b65c277866f1adbfa3a2e965369bf906d9329e092e41fd97"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "collin-tx": {
-      "state": "TX",
       "name": "Collin",
+      "state": "TX",
       "fips": "48085",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "texas/handler.js",
-          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
-          "params": {
-            "county": "collin",
-            "docTypes": [
-              "DT"
-            ]
+      "sources": {
+        "collin.tx.publicsearch.us": {
+          "url": "https://collin.tx.publicsearch.us/",
+          "match": [
+            "https://collin.tx.publicsearch.us/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/texas-publicsearch/prepare.js",
+                "sha256": "d4b3d3f52493f661a997c815bd2e08bdfc5deaf8bf4e4c13de6d5eee0f49e3dc",
+                "params": {
+                  "county": "collin",
+                  "docTypes": [
+                    "DT"
+                  ]
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "dallas-tx": {
-      "state": "TX",
       "name": "Dallas",
+      "state": "TX",
       "fips": "48113",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "texas/handler.js",
-          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
-          "params": {
-            "county": "dallas",
-            "docTypes": [
-              "DT",
-              "CORR DT",
-              "D/T & ASGMT",
-              "MTG",
-              "MDT",
-              "MORTGAGE"
-            ]
+      "sources": {
+        "dallas.tx.publicsearch.us": {
+          "url": "https://dallas.tx.publicsearch.us/",
+          "match": [
+            "https://dallas.tx.publicsearch.us/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/texas-publicsearch/prepare.js",
+                "sha256": "d4b3d3f52493f661a997c815bd2e08bdfc5deaf8bf4e4c13de6d5eee0f49e3dc",
+                "params": {
+                  "county": "dallas",
+                  "docTypes": [
+                    "DT",
+                    "CORR DT",
+                    "D/T & ASGMT",
+                    "MTG",
+                    "MDT",
+                    "MORTGAGE"
+                  ]
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "denton-tx": {
-      "state": "TX",
       "name": "Denton",
+      "state": "TX",
       "fips": "48121",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "texas/handler.js",
-          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
-          "params": {
-            "county": "denton",
-            "docTypes": [
-              "DT",
-              "MTG",
-              "MDT",
-              "ASSUMED MORTGAG",
-              "COLLATERAL MTG",
-              "AMENDED MORTGAG"
-            ]
+      "sources": {
+        "denton.tx.publicsearch.us": {
+          "url": "https://denton.tx.publicsearch.us/",
+          "match": [
+            "https://denton.tx.publicsearch.us/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/texas-publicsearch/prepare.js",
+                "sha256": "d4b3d3f52493f661a997c815bd2e08bdfc5deaf8bf4e4c13de6d5eee0f49e3dc",
+                "params": {
+                  "county": "denton",
+                  "docTypes": [
+                    "DT",
+                    "MTG",
+                    "MDT",
+                    "ASSUMED MORTGAG",
+                    "COLLATERAL MTG",
+                    "AMENDED MORTGAG"
+                  ]
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "duval-fl": {
-      "state": "FL",
       "name": "Duval",
+      "state": "FL",
       "fips": "12031",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "duval/handler.js",
-          "sha256": "4bf2079b2f871170d217995b364a5cfb249070d0f21c7b30ed40a5cc8ebbaf4b"
+      "sources": {
+        "or.duvalclerk.com": {
+          "url": "https://or.duvalclerk.com/",
+          "match": [
+            "https://or.duvalclerk.com/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/duval-fl/or.duvalclerk.com/prepare.js",
+                "sha256": "ab6ed5f62b348aa93c42bff8d14f677a46795b42469dbb09f53aa2d72a5640e3"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "hillsborough-fl": {
-      "state": "FL",
       "name": "Hillsborough",
+      "state": "FL",
       "fips": "12057",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "hillsborough/handler.js",
-          "sha256": "03c00111da9f8276516bc5be24f1eee5406e57622d2b31dff806041b87c883de"
+      "sources": {
+        "publicaccess.hillsclerk.com": {
+          "url": "https://publicaccess.hillsclerk.com/",
+          "match": [
+            "https://publicaccess.hillsclerk.com/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/hillsborough-fl/publicaccess.hillsclerk.com/prepare.js",
+                "sha256": "2c265488610e6047d548adc54c7a669abaf686a4277f6e3ab6a0b9aeeebd0912"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "hoke-nc": {
-      "state": "NC",
       "name": "Hoke",
+      "state": "NC",
       "fips": "37093",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "logan/handler.js",
-          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
-          "params": {
-            "county": "hoke",
-            "docTypes": [
-              "DT",
-              "MTG"
-            ],
-            "adaptiveViewerWait": true
+      "sources": {
+        "www.hokencrod.org": {
+          "url": "https://www.hokencrod.org/",
+          "match": [
+            "https://www.hokencrod.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/logan/prepare.js",
+                "sha256": "9d4ce7ef4cb4f9fdcdacd05d778ef49a8abc03b9fbb744857572ce3eb8eee162",
+                "params": {
+                  "county": "hoke",
+                  "docTypes": [
+                    "DT",
+                    "MTG"
+                  ],
+                  "adaptiveViewerWait": true
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "lake-fl": {
-      "state": "FL",
       "name": "Lake",
+      "state": "FL",
       "fips": "12069",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "lake-fl/handler.js",
-          "sha256": "539f8794addd316d7b0add4177029a8d1edc2c7db0683af27923b1e9e4d64b56"
+      "sources": {
+        "officialrecords.lakecountyclerk.org": {
+          "url": "https://officialrecords.lakecountyclerk.org/",
+          "match": [
+            "https://officialrecords.lakecountyclerk.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/lake-fl/officialrecords.lakecountyclerk.org/prepare.js",
+                "sha256": "11c074987b78a8238a1d29da5f1afceeacda2d5131f59b1f3f4f839306dae59e"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "lee-nc": {
-      "state": "NC",
       "name": "Lee",
+      "state": "NC",
       "fips": "37105",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "logan/handler.js",
-          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
-          "params": {
-            "county": "lee",
-            "docTypes": [
-              "D T",
-              "MTG",
-              "DT&SA",
-              "DT&AS"
-            ],
-            "adaptiveViewerWait": false
+      "sources": {
+        "www.leencrod.org": {
+          "url": "https://www.leencrod.org/",
+          "match": [
+            "https://www.leencrod.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/logan/prepare.js",
+                "sha256": "9d4ce7ef4cb4f9fdcdacd05d778ef49a8abc03b9fbb744857572ce3eb8eee162",
+                "params": {
+                  "county": "lee",
+                  "docTypes": [
+                    "D T",
+                    "MTG",
+                    "DT&SA",
+                    "DT&AS"
+                  ],
+                  "adaptiveViewerWait": false
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "maricopa-az": {
-      "state": "AZ",
       "name": "Maricopa",
+      "state": "AZ",
       "fips": "04013",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "maricopa/handler.js",
-          "sha256": "d963db3fc813e47b01c16967202cf614bb5f721936a34778ac4f4ddceac5f0f1"
+      "sources": {
+        "publicapi.recorder.maricopa.gov": {
+          "url": "https://publicapi.recorder.maricopa.gov/",
+          "match": [
+            "https://publicapi.recorder.maricopa.gov/",
+            "https://legacy.recorder.maricopa.gov/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/maricopa-az/publicapi.recorder.maricopa.gov/prepare.js",
+                "sha256": "d3908614f1dc373bea8f577e96d683a1744775798392a1fac8c587d139b1d00c"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "osceola-fl": {
-      "state": "FL",
       "name": "Osceola",
+      "state": "FL",
       "fips": "12097",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "osceola-fl/handler.js",
-          "sha256": "7bf541e26c789e91d32c3af29a68b1f8618acbc02e1e67e91cd8a80141e3c1b5"
+      "sources": {
+        "officialrecords.osceolaclerk.org": {
+          "url": "https://officialrecords.osceolaclerk.org/",
+          "match": [
+            "https://officialrecords.osceolaclerk.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/osceola-fl/officialrecords.osceolaclerk.org/prepare.js",
+                "sha256": "1718f79f6031e28d7db22806ffab307c1d30e102b421f071ca2af0c33e15416c"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "pasco-fl": {
-      "state": "FL",
       "name": "Pasco",
+      "state": "FL",
       "fips": "12101",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "pasco-fl/handler.js",
-          "sha256": "ab611e7039bf825103065d92c452c2186308d7e4d7524eac5edc1efa205c2dc6"
+      "sources": {
+        "app.pascoclerk.com": {
+          "url": "https://app.pascoclerk.com/",
+          "match": [
+            "https://app.pascoclerk.com/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/pasco-fl/app.pascoclerk.com/prepare.js",
+                "sha256": "df36c0832137a0790cbe126b4eb5952ee880ca456b9e4c0363e99e9aeb05b41a"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "pima-az": {
-      "state": "AZ",
       "name": "Pima",
+      "state": "AZ",
       "fips": "04019",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "pima-az/handler.js",
-          "sha256": "410afeb0974add528e9827e619902165a8b3c4f0c8f868354c1d13cf2cac6567"
+      "sources": {
+        "pimacountyaz-web.tylerhost.net": {
+          "url": "https://pimacountyaz-web.tylerhost.net/",
+          "match": [
+            "https://pimacountyaz-web.tylerhost.net/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/pima-az/pimacountyaz-web.tylerhost.net/prepare.js",
+                "sha256": "db312107189ebee90ce9d6a069cd1db39c3f8197e45c29703055cb8a19c312ed"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "pinal-az": {
-      "state": "AZ",
       "name": "Pinal",
+      "state": "AZ",
       "fips": "04021",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "pinal-az/handler.js",
-          "sha256": "c374878fe53f6a5a7039a069f88a0dca79e14825774cb31f28dce9f4b648c276"
+      "sources": {
+        "acclaim.pinalcountyaz.gov_AcclaimWeb": {
+          "url": "https://acclaim.pinalcountyaz.gov/AcclaimWeb/",
+          "match": [
+            "https://acclaim.pinalcountyaz.gov/AcclaimWeb/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/pinal-az/acclaim.pinalcountyaz.gov_AcclaimWeb/prepare.js",
+                "sha256": "c992cc985bba088fec306046f9dd0f39095387b8c013d2cae9db09ae280d3c51"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "pinellas-fl": {
-      "state": "FL",
       "name": "Pinellas",
+      "state": "FL",
       "fips": "12103",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "pinellas-fl/handler.js",
-          "sha256": "5b05a125c5c18504909e1ddc92ea797749211bbe7fd8a184ef3f265ba497a32f"
+      "sources": {
+        "officialrecords.mypinellasclerk.gov": {
+          "url": "https://officialrecords.mypinellasclerk.gov/",
+          "match": [
+            "https://officialrecords.mypinellasclerk.gov/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/pinellas-fl/officialrecords.mypinellasclerk.gov/prepare.js",
+                "sha256": "c8a0c751660ec6e5923122cb4f06af3da2a2610f48aa5e028781909e05ba2bf5"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "polk-fl": {
-      "state": "FL",
       "name": "Polk",
+      "state": "FL",
       "fips": "12105",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "polk-fl/handler.js",
-          "sha256": "d5eb0a145896a4f7e8e7949a99c7ecaa1b86ce5df85459e7a90a9d785d5c74a9"
+      "sources": {
+        "apps.polkcountyclerk.net_browserviewor": {
+          "url": "https://apps.polkcountyclerk.net/browserviewor/",
+          "match": [
+            "https://apps.polkcountyclerk.net/browserviewor/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/polk-fl/apps.polkcountyclerk.net_browserviewor/prepare.js",
+                "sha256": "e0d8aa6d5801838a41cac83bee3e26424f96e76d70ddb9deb53c199e7b1a2616"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "sacramento-ca": {
-      "state": "CA",
       "name": "Sacramento",
+      "state": "CA",
       "fips": "06067",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "sacramento-ca/handler.js",
-          "sha256": "885dfe7b33c353826f862a42fb89acca4c5c42306cb193f873f046059aa46714"
+      "sources": {
+        "recordersdocumentindex.saccounty.gov": {
+          "url": "https://recordersdocumentindex.saccounty.gov/",
+          "match": [
+            "https://recordersdocumentindex.saccounty.gov/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/sacramento-ca/recordersdocumentindex.saccounty.gov/prepare.js",
+                "sha256": "6431551b6f489fbed8287207baaf8498e66abb28d95cd0e173be69b32591cd08"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "sampson-nc": {
-      "state": "NC",
       "name": "Sampson",
+      "state": "NC",
       "fips": "37163",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "logan/handler.js",
-          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
-          "params": {
-            "county": "sampson",
-            "docTypes": [
-              "DEED TRUST"
-            ],
-            "adaptiveViewerWait": false
+      "sources": {
+        "www.sampsonrod.org": {
+          "url": "https://www.sampsonrod.org/",
+          "match": [
+            "https://www.sampsonrod.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/logan/prepare.js",
+                "sha256": "9d4ce7ef4cb4f9fdcdacd05d778ef49a8abc03b9fbb744857572ce3eb8eee162",
+                "params": {
+                  "county": "sampson",
+                  "docTypes": [
+                    "DEED TRUST"
+                  ],
+                  "adaptiveViewerWait": false
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "san-bernardino-ca": {
-      "state": "CA",
       "name": "San Bernardino",
+      "state": "CA",
       "fips": "06071",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "san-bernardino-ca/handler.js",
-          "sha256": "05ca9562e404c7248c42e7ac4d54e4b622c9a511d723e15dc40064ce07b1cdd2"
+      "sources": {
+        "arcselfservice.sbcounty.gov": {
+          "url": "https://arcselfservice.sbcounty.gov/",
+          "match": [
+            "https://arcselfservice.sbcounty.gov/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/san-bernardino-ca/arcselfservice.sbcounty.gov/prepare.js",
+                "sha256": "944e14eb932b2a4c0209b35e9335dcb48925ac29631beee1f755abd2390dc833"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "san-diego-ca": {
-      "state": "CA",
       "name": "San Diego",
+      "state": "CA",
       "fips": "06073",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "san-diego-ca/handler.js",
-          "sha256": "0ef22bb15d23b59019bce57516207d502966497dfad98b5f06bff4212013f527"
+      "sources": {
+        "arcc-acclaim.sdcounty.ca.gov": {
+          "url": "https://arcc-acclaim.sdcounty.ca.gov/",
+          "match": [
+            "https://arcc-acclaim.sdcounty.ca.gov/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/san-diego-ca/arcc-acclaim.sdcounty.ca.gov/prepare.js",
+                "sha256": "faf518aab47afc32958015d9b27b465fea61872638385b4642274ecd4cb84f7b"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
       }
     },
     "tarrant-tx": {
-      "state": "TX",
       "name": "Tarrant",
+      "state": "TX",
       "fips": "48439",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "texas/handler.js",
-          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
-          "params": {
-            "county": "tarrant",
-            "docTypes": [
-              "DT",
-              "MDT"
-            ]
+      "sources": {
+        "tarrant.tx.publicsearch.us": {
+          "url": "https://tarrant.tx.publicsearch.us/",
+          "match": [
+            "https://tarrant.tx.publicsearch.us/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/texas-publicsearch/prepare.js",
+                "sha256": "d4b3d3f52493f661a997c815bd2e08bdfc5deaf8bf4e4c13de6d5eee0f49e3dc",
+                "params": {
+                  "county": "tarrant",
+                  "docTypes": [
+                    "DT",
+                    "MDT"
+                  ]
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "vance-nc": {
-      "state": "NC",
       "name": "Vance",
+      "state": "NC",
       "fips": "37181",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "logan/handler.js",
-          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
-          "params": {
-            "county": "vance",
-            "docTypes": [
-              "D-T",
-              "MTG"
-            ],
-            "adaptiveViewerWait": false
+      "sources": {
+        "www.vancencrod.org": {
+          "url": "https://www.vancencrod.org/",
+          "match": [
+            "https://www.vancencrod.org/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "shared/logan/prepare.js",
+                "sha256": "9d4ce7ef4cb4f9fdcdacd05d778ef49a8abc03b9fbb744857572ce3eb8eee162",
+                "params": {
+                  "county": "vance",
+                  "docTypes": [
+                    "D-T",
+                    "MTG"
+                  ],
+                  "adaptiveViewerWait": false
+                }
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
           }
         }
       }
     },
     "wake-nc": {
-      "state": "NC",
       "name": "Wake",
+      "state": "NC",
       "fips": "37183",
-      "prepare": {
-        "Mortgage": {
-          "repository": "elephant-xyz/county-scripts",
-          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
-          "version": "ed8e3aa",
-          "kind": "workflow",
-          "path": "wake/handler.js",
-          "sha256": "6f1a0f775a8479e74e846f64ea712c77488a8a661c25014f6d9012d5649d5753"
+      "sources": {
+        "maps.wakegov.com_arcgis_rest_services_Property_Parcels_MapServer": {
+          "url": "https://maps.wakegov.com/arcgis/rest/services/Property/Parcels/MapServer/",
+          "match": [
+            "https://maps.wakegov.com/arcgis/rest/services/Property/Parcels/MapServer/"
+          ],
+          "groups": {
+            "County": {
+              "prepare": {
+                "path": "counties/wake-nc/maps.wakegov.com_arcgis_rest_services_Property_Parcels_MapServer/prepare.js",
+                "sha256": "d900c612b1e15538ce95f4c694db82c42ca8988177d1370dbfe9f64f8cb2c5bf"
+              },
+              "transform": {
+                "path": "counties/wake-nc/maps.wakegov.com_arcgis_rest_services_Property_Parcels_MapServer/transform.js",
+                "sha256": "ba408c5753af53b2e58910279bee1ea82c4fcd132b5b888dfe50a13fdc4c642e"
+              }
+            }
+          }
+        },
+        "rodrecords.wake.gov": {
+          "url": "https://rodrecords.wake.gov/",
+          "match": [
+            "https://rodrecords.wake.gov/"
+          ],
+          "groups": {
+            "Mortgage": {
+              "prepare": {
+                "path": "counties/wake-nc/rodrecords.wake.gov/prepare.js",
+                "sha256": "54ba59a0499905d314b4b68e0555829fc1e2d81b438117268ee1615bffea1b89"
+              },
+              "transform": {
+                "path": "shared/mortgage",
+                "sha256": "c39e6a242d73fe30f81e5a1ff6d92f6b1dbdb41d2ae6bb9872b8e63d20a52d1c"
+              }
+            }
+          }
         }
-      }
-    }
-  },
-  "shared": {
-    "transform": {
-      "Mortgage": {
-        "repository": "elephant-xyz/county-scripts",
-        "commit": "9fee3de1733294f7838aaf9859597a03750671d7",
-        "version": "mortgage-1",
-        "kind": "handler",
-        "build": "npm ci --ignore-scripts && npm run build",
-        "path": "dist/mortgage/handler.js",
-        "sha256": "904fa5a83ad709214e107642aa5af34ffbf7844a6d2989bde70aaaad6bcc4714"
       }
     }
   }

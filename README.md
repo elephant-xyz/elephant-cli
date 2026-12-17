@@ -950,54 +950,46 @@ elephant-cli learn-selectors ./mecklenburg-samples --output-json mecklenburg-sel
 
 ## Bundled county scripts
 
-[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take `--county <slug> --data-group <label>` in place of `--prepare-zip` or `--transform-zip`, and run the script bundled into the binary for that county and data group. An unknown county, or one with no script for the command and data group, exits `2` and lists what is bundled.
+[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take `--county <slug> --data-group <label>` in place of `--prepare-zip` or `--transform-zip`, and run the script bundled into the binary for that county and data group. No Seed is needed: each script reads only what `prepare` saved. An unknown county, or one with no script for the command and data group, exits `2` and lists what is bundled.
 
-**What is bundled.** `assets/county-scripts/lock.json` pins every script by commit and sha256. `scripts/vendor-county-scripts.py` copies the pinned files next to it, where the build embeds them.
+**Where the scripts come from.** Every script lives in [elephant-xyz/county-scripts](https://github.com/elephant-xyz/county-scripts), one folder per county and source: `counties/<county>/<source>/`, where `<source>` is the source's URL without `https://`, each `/` as `_`. The folder's `source.json` says which data groups the source serves and which `prepare` and `transform` script each uses; code several counties share lives in `shared/`. That repository's `npm run build` writes an index of them all, and `scripts/vendor-county-scripts.py` bundles one commit of it: `assets/county-scripts/lock.json` holds the repository, the commit and the index, and each script is stored once as `assets/county-scripts/<sha256>.js`.
 
-| Command | Data group | Source | Counties |
-| --- | --- | --- | --- |
-| `prepare` | `Mortgage` | [elephant-xyz/county-scripts](https://github.com/elephant-xyz/county-scripts): each county's recorder workflow (`list` and `fetch`) | 25: Hillsborough, Duval, Lake, Osceola, Pasco, Polk and Pinellas (FL); Cobb (GA); Maricopa, Pinal and Pima (AZ); San Diego, Sacramento and San Bernardino (CA); Wake, Vance, Sampson, Lee, Hoke and Chatham (NC); Dallas, Tarrant, Bexar, Denton and Collin (TX) |
-| `transform` | `Mortgage` | [elephant-xyz/county-scripts](https://github.com/elephant-xyz/county-scripts) `mortgage/`: one package for every county, built with `npm run build` | All bundled counties |
-| `transform` | `Property Improvement` | [elephant-xyz/Counties-trasform-scripts](https://github.com/elephant-xyz/Counties-trasform-scripts): one script per permit source platform | Bexar: `accela` (San Antonio BuildSA), `hansen` (San Antonio's legacy permit portal) and `city-permits` (SmartGov, CloudPermit, Leon Valley's monthly reports and the county's stormwater permits) |
+| Data group | Counties | Source (`prepare` and `transform`) |
+| --- | --- | --- |
+| `Mortgage` | 25: Hillsborough, Duval, Lake, Osceola, Pasco, Polk and Pinellas (FL); Cobb (GA); Maricopa, Pinal and Pima (AZ); San Diego, Sacramento and San Bernardino (CA); Wake, Vance, Sampson, Lee, Hoke and Chatham (NC); Dallas, Tarrant, Bexar, Denton and Collin (TX) | each county's recorder; one Mortgage package (`shared/mortgage`) transforms every county |
+| `Property Improvement` | Bexar | `aca-prod.accela.com_COSA`: San Antonio's BuildSA permits |
+| `County` | Wake | `maps.wakegov.com_arcgis_rest_services_Property_Parcels_MapServer`: Wake's parcel service |
 
-A county is named by its slug, `<county>-<state>` (`duval-fl`, `bexar-tx`). The lock also gives each county's state, name and FIPS code.
-
-**Workflow parameters.** One Texas workflow serves five counties, and one Logan Systems workflow serves five North Carolina counties. Each needs to be told the county and its document types. The lock holds these as the county's default `params`, and the CLI passes them. Your `--params` override them key by key. Operator approvals, such as `{"disclaimerApproved": true}` for Duval, Lake and the Logan counties, are never defaulted: pass them yourself after approval.
+A county is named by its slug, `<county>-<state>` (`duval-fl`, `bexar-tx`). The index also gives each county's state, name and FIPS code.
 
 ```bash
-elephant-cli prepare list --county bexar-tx --data-group Mortgage \
-  --from 2026-12-01 --to 2026-12-01 --output-jsonl rows.jsonl --cdp-url "$CDP_WS_URL" --json
+elephant-cli prepare list --county bexar-tx --data-group "Property Improvement" \
+  --from 2026-12-14 --to 2026-12-14 --output-jsonl rows.jsonl --json
 sed -n '1p' rows.jsonl > record.json
-elephant-cli prepare fetch --county bexar-tx --data-group Mortgage \
-  --input record.json --output-zip prepared.zip --cdp-url "$CDP_WS_URL" --json
+elephant-cli prepare fetch --county bexar-tx --data-group "Property Improvement" \
+  --input record.json --output-zip prepared.zip --json
+elephant-cli transform --county bexar-tx --data-group "Property Improvement" --embed-captures \
+  --input-zip prepared.zip --output-zip pi.zip
+elephant-cli validate pi.zip
+elephant-cli hash pi.zip --output-car pi.car
 ```
 
-**Several transform scripts for one data group.** A county's permits come from many cities and agencies, each laid out differently. So Property Improvement has one script per source platform, and each lists the URL prefixes of the sources it reads (`match`; `*.` stands for any subdomain). The CLI runs the script whose prefix the input's `captures.json` `sourceUrl` starts with. `prepare` writes that URL, so nothing names the source on the command line.
+**Workflow parameters.** One Texas workflow serves five counties, and one Logan Systems workflow serves five North Carolina counties. Each needs to be told the county and its document types; `source.json` holds these as the workflow's default `params`, and the CLI passes them. Your `--params` override them key by key. Operator approvals, such as `{"disclaimerApproved": true}`, are never defaulted: pass them yourself after approval. Browser-based recorders also need `--cdp-url`.
 
-```bash
-# captures.json: { "sourceUrl": "https://aca-prod.accela.com/COSA/Cap/CapHome.aspx", ... }
-elephant-cli transform --county bexar-tx --data-group "Property Improvement" --input-zip 1234567.zip --output-zip pi.zip
-# runs bexar-tx Property Improvement accela
-```
-
-These inputs exit `2`, with each script and its prefixes listed. The CLI never guesses.
-- an input with no `sourceUrl`;
-- an input whose URL no script matches;
-- an input whose URL two scripts match.
+**Several sources for one data group.** A county's permits can come from many cities and agencies, each laid out differently, so a county can have several sources with a `transform` for one data group. Each lists the URL prefixes of what it serves (`match`; `*.` stands for any subdomain), and the CLI runs the one whose prefix the input's `captures.json` `sourceUrl` starts with. `prepare` writes that URL, so nothing names the source on the command line. An input with no `sourceUrl`, or one no source or two sources match, exits `2` with the sources listed: the CLI never guesses. A county has one `prepare` source per data group.
 
 **What `--county` does**
 
-- Checks the bundled script against its sha256 in the lock, then runs it as `--prepare-zip` or `--transform-zip` would.
+- Checks the bundled script against its sha256, then runs it as `--prepare-zip` or `--transform-zip` would.
 - Refuses an input whose `captures/receipt.json` gives another county's `fips` (`transform`).
-- With `--json`, names what ran under `script`: `county`, `command`, `data_group`, `repository`, `commit`, `version`, `path` and `sha256`. For a data group with several scripts it also gives `script` (the one picked) and `source_url` (what it matched). A failed `prepare` report names the script too. The text report adds a `Script:` line.
+- With `--json`, names what ran under `script`: `county`, `command`, `data_group`, `source`, `source_url`, `repository`, `commit`, `path` and `sha256` (and `matched_url` when it picked among several sources). A failed `prepare` report names the script too. The text report adds a `Script:` line.
 
-**Updating a script.** Change the pin in `assets/county-scripts/lock.json`; an empty `sha256` is filled in from the commit. Then run `python3 scripts/vendor-county-scripts.py`, commit `assets/county-scripts`, and release the CLI. The vendor script checks every file against its pin, and stops on anything that looks like a secret, since the binary publishes what it bundles.
+**Updating the scripts.** Merge the change in county-scripts, then run `python3 scripts/vendor-county-scripts.py <commit>`, commit `assets/county-scripts`, and release the CLI. The vendor script builds that commit, checks every file against its sha256, and stops on anything that looks like a secret, since the binary publishes what it bundles.
 
 **Not bundled yet**
 
-- The County handlers: they write relationships to the Seed's `parcel`, which `transform` doesn't load.
+- County handlers for other counties, and Bexar's other permit sources (San Antonio's legacy Hansen portal, the smaller cities): none has a `prepare` workflow yet, so the CLI could not run them end to end.
 - Harris's recorder workflow: it signs in, which the CLI can't do.
-- The county prepare workflows save the document only. The Mortgage transform package also reads the `captures/receipt.json` the node writes. So a `prepare --county` result still needs that receipt added before `transform --county … --data-group Mortgage`.
 
 ## Publish a County
 
