@@ -284,7 +284,8 @@ fn only_real_units_are_counted_across_scalar_json_html_and_unsupported_captures(
         r#"
     export async function handler({ map, writeJson, readCaptureBytes }) {
         readCaptureBytes('deed');
-        const area = map('area', [], {entity:'site', class:'lot', field:'lot_area_sqft'});
+        map('rows', 'body', {entity:'site', class:'lot', field:'lot_area_sqft'});
+        const area = Number(map('area', 'body', {entity:'site', class:'lot', field:'lot_area_sqft'}));
         const legal = map('page', '#value', {entity:'property_1', field:'property_legal_description_text'});
         await writeJson('property_1', {parcel_identifier:'123', property_type:'SingleFamily', property_legal_description_text:legal});
         const lot = Object.fromEntries(['lot_type','lot_length_feet','lot_width_feet','landscaping_features','view',
@@ -333,4 +334,57 @@ fn a_real_read_needs_a_written_entity_and_field() {
         assert!(ran.stderr.contains(expected), "{}", ran.stderr);
         assert!(!scratch.path("out.zip").exists());
     }
+}
+
+#[test]
+fn map_and_extraction_agree_even_when_the_manifest_misidentifies_a_page() {
+    let scratch = prepared();
+    let coverage = |county: Value| {
+        county["entities"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|v| v["counts"].is_object())
+            .map(|v| {
+                let name = county["entities"][v["source_document"].as_str().unwrap()]["name"].as_str().unwrap().to_owned();
+                (name, json!([v["counts"], v["paths"], v["labels"]]))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let expected = coverage(embedded(&scratch, MAPPED));
+    for (html, json) in [("page.json", "page.html"), ("detail.aspx", "account")] {
+        let captures = json!({"captures":[{"name":"property-detail","path":html},{"name":"account","path":json}]});
+        std::fs::write(scratch.path("prepared/captures.json"), captures.to_string()).unwrap();
+        std::fs::copy(scratch.path("prepared/captures/property-detail.html"), scratch.path(&format!("prepared/{html}"))).unwrap();
+        std::fs::copy(scratch.path("prepared/captures/account.json"), scratch.path(&format!("prepared/{json}"))).unwrap();
+        assert_eq!(coverage(embedded(&scratch, MAPPED)), expected);
+    }
+}
+
+#[test]
+fn a_deep_document_gets_an_empty_ledger_only_when_no_mapping_would_be_lost() {
+    let scratch = prepared();
+    let deep = format!("<div id='legal'>LOT 1</div><div id='use'>Single Family</div>{}", "<font>x".repeat(130));
+    std::fs::write(scratch.path("prepared/captures/property-detail.html"), deep).unwrap();
+    let direct = transform(&scratch, DIRECT, "direct.zip", true);
+    assert_eq!(direct.code, 0, "{}", direct.stderr);
+    assert!(direct.stderr.contains("source_document_property_detail") && direct.stderr.contains("124"), "{}", direct.stderr);
+    let files = entries(&scratch.path("direct.zip"));
+    let work: Value = serde_json::from_slice(&files["data/work_ledger_2.json"]).unwrap();
+    assert_eq!(work["counts"], json!({"extracted":0,"retained":0,"mapped":0,"mapped_retained":0}));
+    let mapped = transform(&scratch, MAPPED, "mapped.zip", true);
+    assert_eq!(mapped.code, 2, "{}", mapped.stderr);
+    assert!(mapped.stderr.contains("nest deeper"), "{}", mapped.stderr);
+}
+
+#[test]
+fn an_unrepresentable_json_key_does_not_silently_drop_real_reads() {
+    let scratch = prepared();
+    std::fs::write(scratch.path("prepared/captures/account.json"), r#"{"\ud800":1,"zoning":"R-1","lot":{"sqft":5000}}"#).unwrap();
+    let direct = transform(&scratch, DIRECT, "direct.zip", true);
+    assert_eq!(direct.code, 0, "{}", direct.stderr);
+    assert!(direct.stderr.contains("account"), "{}", direct.stderr);
+    let mapped = transform(&scratch, MAPPED, "mapped.zip", true);
+    assert_eq!(mapped.code, 2, "{}", mapped.stderr);
+    assert!(mapped.stderr.contains("account"), "{}", mapped.stderr);
 }

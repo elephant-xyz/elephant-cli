@@ -172,29 +172,23 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   };
   const writeRelationship = async (relationship) => void call('writeRelationship', relationship);
   // Count units even when a handler bypasses map or leaves a document unread.
-  const jsonCaptures = new Set();
   if (input.capture_documents) {
     const units = builtin('units');
     for (const index of input.captures.captures.keys()) {
-      const source = call('source', index);
-      if (!source) continue;
-      const [mime, text] = source;
-      if (mime === 'text/html') {
-        call('extracted', index, units.within(builtin('cheerio').load(text).root()));
-        continue;
+      const text = call('source', index);
+      if (text === null) continue;
+      try {
+        call('extracted', index, units.page(text).units.map(unit => unit.path));
+      } catch (error) {
+        call('extracted', index, null, error.message);
       }
-      let json;
-      try { json = JSON.parse(text); }
-      catch { console.warn('No source units for invalid JSON capture ' + input.captures.captures[index].name); continue; }
-      jsonCaptures.add(input.captures.captures[index].name);
-      call('extracted', index, units.withinJson(json, []));
     }
   }
   const pages = new Map();
   const page = (name) => {
     if (!pages.has(name)) {
       const text = call('readCapture', name);
-      pages.set(name, jsonCaptures.has(name) || /^\s*[[{]/.test(text) ? { json: JSON.parse(text) } : { $: builtin('cheerio').load(text) });
+      pages.set(name, /^\s*[[{]/.test(text) ? { json: JSON.parse(text) } : { $: builtin('cheerio').load(text) });
     }
     return pages.get(name);
   };
@@ -256,7 +250,7 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
     const found = page(capture);
     const record = (paths) => call('mapped', capture, entity, field, target.class || entity.replace(/(_\d+)+$/, ''), paths);
     if (Array.isArray(selector)) {
-      if (!('json' in found)) throw new TypeError(`map: capture ${capture} is HTML; select in it with a CSS selector`);
+      if (!found.json) throw new TypeError(`map: capture ${capture} is HTML; select in it with a CSS selector`);
       if (input.capture_documents) record(builtin('units').withinJson(found.json, selector));
       return selector.reduce((node, step) => (own(node, step) ? node[step] : undefined), found.json);
     }
@@ -298,6 +292,7 @@ fn relationship(
 #[derive(Default)]
 struct Coverage {
     units: BTreeSet<String>,
+    error: Option<String>,
     strip: BTreeMap<String, BTreeSet<String>>,
     reads: BTreeMap<(String, String, String), BTreeSet<String>>,
 }
@@ -311,7 +306,8 @@ fn write_ledgers(
 ) -> Result<(), Fail> {
     let property = Property::open(data)?;
     let mut targets = BTreeMap::new();
-    for (at, (document, Coverage { units, mut strip, reads })) in ledgers.into_iter().enumerate() {
+    for (at, (document, Coverage { units, error, mut strip, reads })) in ledgers.into_iter().enumerate() {
+        let automatic = strip.is_empty() && reads.is_empty();
         let extracted = match strip.remove("extracted") {
             Some(paths) => {
                 if let Some(path) = paths.difference(&units).next() {
@@ -341,10 +337,14 @@ fn write_ledgers(
         }
         let cid = crate::hash::entity_cid(&property, &document)?;
         let named = |error: String| format!("The work ledger of {document}: {error}");
-        let value = ledger::encode(&held, &cid).map_err(named)?;
-        if ledger::decode(&value).map_err(named)? != held {
-            return Err(format!("The work ledger of {document} did not round trip").into());
-        }
+        let value = match error.map_or_else(|| ledger::checked(&held, &cid), Err) {
+            Ok(value) => value,
+            Err(error) if automatic => {
+                eprintln!("Writing an empty work ledger for {document}: {error}");
+                ledger::checked(&ledger::Decoded::default(), &cid).map_err(named)?
+            }
+            Err(error) => return Err(named(error).into()),
+        };
         let mut claim = |name: String| {
             if !written.insert(name.clone()) {
                 return Err(format!("Reserved output name: {name}"));
@@ -439,17 +439,25 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                     staged_captures.as_ref().and_then(|staged| staged.stems.get(index)).ok_or("unknown capture index")?;
                 let held = ledgers.entry(document.clone()).or_default();
                 if name == "extracted" {
+                    if let Some(reason) = arguments[2].as_str() {
+                        held.error = Some(reason.to_owned());
+                        return Ok(Value::Null);
+                    }
                     held.units = serde_json::from_value(arguments[1].take()).map_err(|error| error.to_string())?;
                     return Ok(Value::Null);
                 }
                 let entry = &captures["captures"][index];
                 let path = entry["path"].as_str().ok_or("missing capture path")?;
                 let mime = capture::content_type(entry["type"].as_str(), path);
-                if !matches!(mime, "text/html" | "application/json") {
+                if !matches!(mime, "text/html" | "application/json" | "text/plain") {
                     return Ok(Value::Null);
                 }
                 let bytes = capture::read(&input, path)?;
-                Ok(json!([mime, String::from_utf8_lossy(&bytes)]))
+                let text = String::from_utf8_lossy(&bytes);
+                if mime == "text/plain" && !text.trim_start().starts_with(['<', '[', '{']) {
+                    return Ok(Value::Null);
+                }
+                Ok(json!(text))
             }
             "mapped" => {
                 let (capture, entity, field, class) = (text(0), text(1), text(2), text(3));
@@ -459,7 +467,10 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                     .ok_or_else(|| format!("Unknown capture: {capture}"))?;
                 let held = ledgers.entry(document.clone()).or_default();
                 let mut paths: Vec<String> = serde_json::from_value(arguments[4].take()).map_err(|error| error.to_string())?;
-                paths.retain(|path| held.units.contains(path));
+                // A CSS read can return text even for a CSV. Only credit real units, before applying the strip.
+                if held.error.is_none() {
+                    paths.retain(|path| held.units.contains(path));
+                }
                 if !paths.is_empty() {
                     held.reads.entry((class, entity, field)).or_default().extend(paths);
                 }

@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 
 const VERSION: u64 = 1;
 /// Objects and shape references a reader follows down from `paths`: the deepest that still parses as JSON (serde_json
-/// reads 128 levels) inside a packed data group. `transform` reads each ledger back, so a deeper one fails the parcel.
+/// reads 128 levels) inside a packed data group.
 const MAX_DEPTH: usize = 124;
 /// Steps in one path: building the tree recurses once per step.
 const MAX_STEPS: usize = 1024;
@@ -196,7 +196,7 @@ fn intern(root: Packed) -> Result<(Value, Vec<Value>), String> {
 }
 
 /// The ledger of one source document (`document`, its CID): its mappings and its extracted and retained units.
-pub fn encode(Decoded { maps, extracted, retained }: &Decoded, document: &str) -> Result<Value, String> {
+fn encode(Decoded { maps, extracted, retained }: &Decoded, document: &str) -> Result<Value, String> {
     if let Some(path) = retained.difference(extracted).next() {
         return Err(format!("the retained source unit {path} was not extracted"));
     }
@@ -301,7 +301,7 @@ fn unpack(
 }
 
 /// Read back a ledger `encode` wrote. The caller compares the result with what it encoded.
-pub fn decode(ledger: &Value) -> Result<Decoded, String> {
+fn decode(ledger: &Value) -> Result<Decoded, String> {
     let mut status = BTreeMap::new();
     unpack(&ledger["paths"], &ledger["shapes"], "", 0, &mut status)?;
     let names: Vec<&String> = status.keys().collect();
@@ -323,6 +323,15 @@ pub fn decode(ledger: &Value) -> Result<Decoded, String> {
     };
     let (extracted, retained) = (pick(Option::is_some), pick(|terminal| *terminal == Some(1)));
     Ok(Decoded { maps, extracted, retained })
+}
+
+/// Never publish a ledger whose paths and field columns cannot be read back.
+pub fn checked(held: &Decoded, document: &str) -> Result<Value, String> {
+    let value = encode(held, document)?;
+    if decode(&value)? != *held {
+        return Err("ledger did not round trip".into());
+    }
+    Ok(value)
 }
 
 /// The encoder held to the reference encoder (`columns.py`) on its reference cases from 10e78383.

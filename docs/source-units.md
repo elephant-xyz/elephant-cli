@@ -71,7 +71,12 @@ The selector set is the JSON file it writes: `{ "kind", "samples", "threshold", 
 ## Work ledgers
 
 `transform --embed-captures` lists the units of each HTML and JSON capture and keeps all of them by default.
-The capture type or file extension determines the extractor. A CSS `map` reads only text, so content
+For HTML and JSON captures, the same content check as `map` and `units` chooses the parser. After leading
+whitespace, `{` or `[` starts JSON. Other input, including a bare scalar, is read as HTML. A capture
+classified as plain text (including an unknown extension) is considered only if it starts with `<`, `{`
+or `[` after whitespace. Other formats such as PDF, CSV and XML have no extractor.
+
+A CSS `map` reads only text, so content
 attributes count toward extraction but do not get credit for a text read. For JSON, use an array of keys
 and zero-based indices. Selecting an object or array maps the whole subtree.
 

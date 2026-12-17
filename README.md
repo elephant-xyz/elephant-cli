@@ -588,8 +588,12 @@ Each ledger counts distinct [source-unit paths](docs/source-units.md) within its
 | `mapped_retained` | Mapped paths that were retained |
 
 Divide `mapped_retained` by `retained` for coverage when `retained` is positive. Direct reads alone leave
-both mapping counts at zero. PDFs and other formats without a unit extractor get an empty ledger, as
-does malformed JSON, which also produces a warning. With zero retained units, coverage is undefined.
+both mapping counts at zero. PDFs and other formats without a unit extractor get an empty ledger.
+With zero retained units, coverage is undefined.
+
+If extraction or encoding fails (for example, malformed JSON or a path tree over 124 levels deep),
+a document without mappings or strip records gets an empty ledger and a warning on stderr.
+The transform fails if it would lose mappings or strip records.
 
 The ledger's `labels` group sorted entity CIDs and field columns by class. A field cell holds a path ID,
 several IDs, or null for an entity with no mapping to that field. IDs start at zero in UTF-8 byte order
