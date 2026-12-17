@@ -28,7 +28,7 @@
   - [upload](#upload)
   - [units](#units)
   - [learn-selectors](#learn-selectors)
-  - [scripts](#scripts)
+- [Bundled county scripts](#bundled-county-scripts)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
 - [Migrating from 1.x](#migrating-from-1x)
@@ -230,7 +230,7 @@ Both commands accept these options.
 | Option | Description |
 | --- | --- |
 | `--prepare-zip <PATH>` | A ZIP with a self-contained `handler.js` at its root. Required unless `--county` is given. |
-| `--county <SLUG>` | Run the workflow [bundled](#scripts) for this county and `--data-group`, with the county's default parameters under `--params`. Conflicts with `--prepare-zip`. |
+| `--county <SLUG>` | Run the workflow [bundled](#bundled-county-scripts) for this county and `--data-group`, with the county's default parameters under `--params`. Conflicts with `--prepare-zip`. |
 | `--data-group <LABEL>` | With `--county`: the data group the bundled workflow prepares, such as `Mortgage`. |
 | `--params <PATH>` | JSON object passed to the workflow. Defaults to `{}`. |
 | `--cdp-url <WS_URL>` | Attach to the browser-level Chrome DevTools Protocol WebSocket. |
@@ -485,7 +485,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required. | None |
 | `--output-zip <PATH>` | ZIP to write. | `transformed-data.zip` |
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
-| `--county <SLUG>` | Run the handler [bundled](#scripts) for this county and `--data-group`, in place of `--transform-zip`. | None |
+| `--county <SLUG>` | Run the handler [bundled](#bundled-county-scripts) for this county and `--data-group`, in place of `--transform-zip`. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip` or `--county`. | `County` |
 | `--embed-captures` | Write one [source archive](#embedding-source-captures) and one individual `source_document` per capture. Link each document to its source request. Requires `--transform-zip` or `--county`. | Off |
@@ -948,11 +948,9 @@ A page strips a unit only when it has a learned part's path with that part's val
 elephant-cli learn-selectors ./mecklenburg-samples --output-json mecklenburg-selectors.json
 ```
 
-### scripts
+## Bundled county scripts
 
-**Purpose:** list the county scripts bundled into the binary. With them, [`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take `--county <slug> --data-group <label>` in place of `--prepare-zip` or `--transform-zip`.
-
-**Required inputs:** none.
+[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take `--county <slug> --data-group <label>` in place of `--prepare-zip` or `--transform-zip`, and run the script bundled into the binary for that county and data group. An unknown county, or one with no script for the command and data group, exits `2` and lists what is bundled.
 
 **What is bundled.** `assets/county-scripts/lock.json` pins every script by commit and sha256. `scripts/vendor-county-scripts.py` copies the pinned files next to it, where the build embeds them.
 
@@ -992,18 +990,6 @@ These inputs exit `2`, with each script and its prefixes listed. The CLI never g
 - Checks the bundled script against its sha256 in the lock, then runs it as `--prepare-zip` or `--transform-zip` would.
 - Refuses an input whose `captures/receipt.json` gives another county's `fips` (`transform`).
 - With `--json`, names what ran under `script`: `county`, `command`, `data_group`, `repository`, `commit`, `version`, `path` and `sha256`. For a data group with several scripts it also gives `script` (the one picked) and `source_url` (what it matched). A failed `prepare` report names the script too. The text report adds a `Script:` line.
-- An unknown county, or one with no script for the command and data group, exits `2` and lists what is bundled.
-
-**Outputs:** each bundled county with its state, FIPS and, per command (`prepare`, `transform`) and data group, the script's repository, commit and path. For a data group with several scripts, they are listed under `scripts`, each with its `match` prefixes.
-
-**Options:** `--json` only.
-
-**Example**
-
-```bash
-elephant-cli scripts
-elephant-cli scripts --json | jq '.counties[] | select(.county == "bexar-tx")'
-```
 
 **Updating a script.** Change the pin in `assets/county-scripts/lock.json`; an empty `sha256` is filled in from the commit. Then run `python3 scripts/vendor-county-scripts.py`, commit `assets/county-scripts`, and release the CLI. The vendor script checks every file against its pin, and stops on anything that looks like a secret, since the binary publishes what it bundles.
 

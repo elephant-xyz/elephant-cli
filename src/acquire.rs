@@ -53,7 +53,7 @@ pub struct Workflow {
     /// Workflow ZIP with handler.js at its root
     #[arg(long, required_unless_present = "county", conflicts_with = "county")]
     prepare_zip: Option<PathBuf>,
-    /// Run the workflow bundled for this county (a slug such as bexar-tx; see `elephant-cli scripts`) and --data-group
+    /// Run the workflow bundled for this county (a slug such as bexar-tx) and --data-group
     #[arg(long, value_name = "SLUG", requires = "data_group")]
     county: Option<String>,
     /// Label of the data group the bundled workflow prepares (with --county)

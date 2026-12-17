@@ -1,4 +1,4 @@
-//! The county scripts bundled into the binary, and `scripts`, which lists them.
+//! The county scripts bundled into the binary, which `--county` runs.
 //!
 //! `assets/county-scripts/lock.json` pins, per county and command, the script for each data group:
 //! `prepare` workflows (list/fetch, from elephant-xyz/county-scripts) and `transform` handlers (from
@@ -239,63 +239,6 @@ pub fn in_zip(file: &Path, name: &str) -> Result<Option<Vec<u8>>, Fail> {
     let mut bytes = Vec::new();
     entry.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
-}
-
-/// `scripts`: every bundled county, its facts, and its script for each command and data group.
-pub fn list() -> Result<(Value, String), Fail> {
-    let lock = lock()?;
-    let counties = lock["counties"].as_object().ok_or("the bundled lock.json lists no counties")?;
-    let describe = |pin: &Value| match pin["scripts"].as_object() {
-        Some(scripts) => {
-            let each: serde_json::Map<String, Value> = scripts
-                .iter()
-                .map(|(name, pin)| {
-                    let described = json!({ "repository": pin["repository"], "commit": pin["commit"], "path": pin["path"], "match": pin["match"] });
-                    (name.clone(), described)
-                })
-                .collect();
-            json!({ "scripts": each })
-        }
-        None => json!({ "repository": pin["repository"], "commit": pin["commit"], "path": pin["path"] }),
-    };
-    let listed: Vec<Value> = counties
-        .iter()
-        .map(|(slug, county)| {
-            let mut described =
-                json!({ "county": slug, "state": county["state"], "name": county["name"], "fips": county["fips"] });
-            for command in ["prepare", "transform"] {
-                let pins: serde_json::Map<String, Value> =
-                    groups(&lock, county, command).into_iter().map(|(group, pin)| (group.clone(), describe(pin))).collect();
-                described[command] = Value::Object(pins);
-            }
-            described
-        })
-        .collect();
-    let text: String = listed
-        .iter()
-        .map(|county| {
-            let named = |command: &str| -> String {
-                let names: Vec<String> = county[command]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(group, pin)| match pin["scripts"].as_object() {
-                        Some(scripts) => format!("{group} ({})", scripts.keys().cloned().collect::<Vec<_>>().join(", ")),
-                        None => group.clone(),
-                    })
-                    .collect();
-                names.join(", ")
-            };
-            format!(
-                "{:<18} {:<5} prepare: {:<10} transform: {}\n",
-                county["county"].as_str().unwrap_or_default(),
-                county["fips"].as_str().unwrap_or_default(),
-                named("prepare"),
-                named("transform")
-            )
-        })
-        .collect();
-    Ok((json!({ "command": "scripts", "counties": listed }), format!("Bundled county scripts\n{text}")))
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! `--county <slug> --data-group <label>`: prepare and transform run the county script bundled into the
-//! binary (assets/county-scripts), so no workflow or handler ZIP is passed. `scripts` lists what is bundled.
+//! binary (assets/county-scripts), so no workflow or handler ZIP is passed.
 //!
 //! The Mortgage input is text the node has OCR'd already (`pages`), with made-up people and places from
 //! county-scripts' own tests, so no OCR engine is needed.
@@ -70,27 +70,6 @@ fn loan(output: &std::path::Path) -> Value {
     let files = entries(output);
     let (_, bytes) = files.iter().find(|(name, _)| name.ends_with("loan_1.json")).expect("no loan_1.json written");
     serde_json::from_slice(bytes).unwrap()
-}
-
-#[test]
-fn lists_the_bundled_counties_and_their_scripts_per_command() {
-    let scratch = scratch();
-    let ran = scratch.run(&["scripts", "--json"]);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let listed = ran.json();
-    let county =
-        |slug: &str| listed["counties"].as_array().unwrap().iter().find(|county| county["county"] == slug).unwrap().clone();
-    let bexar = county("bexar-tx");
-    assert_eq!((&bexar["state"], &bexar["fips"]), (&json!("TX"), &json!("48029")));
-    assert_eq!(bexar["prepare"]["Mortgage"]["path"], json!("texas/handler.js"));
-    assert_eq!(bexar["prepare"]["Mortgage"]["commit"], lock()["counties"]["bexar-tx"]["prepare"]["Mortgage"]["commit"]);
-    assert_eq!(bexar["transform"]["Mortgage"]["path"], json!("dist/mortgage/handler.js"));
-    assert_eq!(
-        bexar["transform"]["Property Improvement"]["scripts"]["accela"]["match"],
-        json!(["https://aca-prod.accela.com/COSA"])
-    );
-    assert_eq!(county("duval-fl")["prepare"]["Mortgage"]["path"], json!("duval/handler.js"));
-    assert_eq!(listed["counties"].as_array().unwrap().len(), lock()["counties"].as_object().unwrap().len());
 }
 
 #[test]
