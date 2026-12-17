@@ -17,6 +17,11 @@
     get: url => http.request({ url }),
     request: async spec => response(call('http', spec)),
   };
+  // Validate before JSON serialization can drop a missing search filter.
+  function fieldValue(name, value) {
+    if (typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return String(value);
+    throw Error(`Invalid field value for ${name}`);
+  }
   // Runs in the page so changes and native submission see the same live form.
   function edit(selector, { value, fields, submitter }) {
     function editable(control, name) {
@@ -37,7 +42,7 @@
         throw Error(`No available option for ${name}`);
       }
       // Reject silently cleared dates, clamped ranges and other changed filters.
-      const expected = control.matches('textarea') ? String(value).replace(/\r\n?/g, '\n') : String(value);
+      const expected = control.matches('textarea') ? value.replace(/\r\n?/g, '\n') : value;
       if (control.value !== expected) throw Error(`Invalid value for ${name}`);
     }
     const target = document.querySelector(selector);
@@ -54,10 +59,9 @@
       if (control?.name !== name) throw Error(`Missing form field: ${name}`);
       return control;
     }
-    const entries = Object.entries(fields);
-    for (const [name, value] of entries) fill(field(name), name, value);
+    for (const [name, value] of fields) fill(field(name), name, value);
     // A change handler for one field can reset another.
-    for (const [name, value] of entries) verify(field(name), name, value);
+    for (const [name, value] of fields) verify(field(name), name, value);
     const button = submitter === undefined ? null : document.querySelector(submitter);
     if (submitter !== undefined && !button?.matches(':enabled')) throw Error(`Unavailable submitter: ${submitter}`);
     HTMLFormElement.prototype.requestSubmit.call(target, button);
@@ -130,8 +134,12 @@
       return Object.assign(Buffer.from(encoded, 'base64'), { encoded, url, type: 'image/png', status: 200 });
     },
     click: async selector => page.evaluate(s => document.querySelector(s).click(), selector),
-    fill: (selector, value) => page.evaluate(edit, selector, { value }),
-    submitForm: (selector, { fields = {}, submitter } = {}) => page.evaluate(edit, selector, { fields, submitter }),
+    fill: async (selector, value) => evaluate(edit, selector, { value: fieldValue(selector, value) }),
+    async submitForm(selector, { fields = {}, submitter } = {}) {
+      if (Object.prototype.toString.call(fields) !== '[object Object]') throw Error('Expected named form fields');
+      const entries = Object.entries(fields).map(([name, value]) => [name, fieldValue(name, value)]);
+      return evaluate(edit, selector, { fields: entries, submitter });
+    },
     websocketFrames: async ({ since = 0 } = {}) => call('frames', since),
     async waitForWebSocketFrame(predicate, { since = 0, timeoutMs = 60000 } = {}) {
       if (typeof predicate !== 'function') throw Error('Expected a WebSocket frame predicate');

@@ -169,3 +169,31 @@ fn a_change_handler_cannot_silently_reset_a_requested_filter() {
         json!({"submitted":false}),
     );
 }
+
+#[test]
+fn a_missing_identifier_cannot_be_serialized_away_before_submission() {
+    check(
+        r#"
+        await page.evaluate(() => {
+            document.body.innerHTML = '<form><input name=parcel value=old></form>'
+            window.submitted = false
+            document.addEventListener('submit', e => { e.preventDefault(); window.submitted = true })
+        })
+        const input = {}
+        for (const value of [input.request_identifier, null, NaN, {}, []]) {
+            for (const action of [
+                () => page.submitForm('form', { fields: { parcel: value } }),
+                () => page.fill('input', value),
+            ]) {
+                try { await action() } catch (e) {
+                    if (!e.message.includes('value')) throw e
+                    continue
+                }
+                throw Error('Expected an invalid field value error')
+            }
+        }
+        return [await page.evaluate(() => ({submitted: window.submitted, parcel: document.querySelector('input').value}))]
+    "#,
+        json!({"submitted":false,"parcel":"old"}),
+    );
+}

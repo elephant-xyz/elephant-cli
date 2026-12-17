@@ -221,6 +221,24 @@ fn an_unreadable_rate_limit_body_cannot_hide_the_retry_delay() {
 }
 
 #[test]
+fn a_pending_timer_cannot_replace_a_rate_limit_with_a_timeout() {
+    let site = http::serve(|_| http::Reply { status: 429, headers: vec![("Retry-After".into(), "80".into())], body: vec![] });
+    let dir = Scratch::new();
+    let handler = r#"export async function fetch({input, tools}) {
+        try { await tools.http.get(input.url) } catch {
+            await new Promise(resolve => setTimeout(resolve, 2000))
+        }
+    }"#;
+    zip_of(&[("handler.js", handler)], &dir.path("flow.zip"));
+    std::fs::write(dir.path("row.json"), json!({"url":site.url}).to_string()).unwrap();
+    let ran = fetch(&dir, "row.json", &["--timeout-ms", "500"]);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(ran.json()["error_kind"], "rate_limited");
+    assert_eq!(ran.json()["retry_after_seconds"], 80);
+    assert!(!dir.path("out.zip").exists());
+}
+
+#[test]
 fn a_timeout_keeps_the_previous_zip() {
     let dir = Scratch::new();
     zip_of(

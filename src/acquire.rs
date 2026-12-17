@@ -359,7 +359,7 @@ impl Workflow {
             Err(failure) => {
                 let (logs, error) = failure.stderr.split_at(failure.log_bytes);
                 eprint!("{}{logs}", failure.stdout);
-                if failure.timed_out {
+                if failure.timed_out && limited.is_none() {
                     return Err(timeout().into());
                 }
                 let message = if error.is_empty() {
