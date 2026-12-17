@@ -143,17 +143,15 @@ impl Work<'_> {
 fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result<Hashed, String> {
     let found = scan(property, shared)?;
     let seed = shared.lock().expect("shared state").schemas.group("Seed")?;
-    let seeded = |cid: &String| cid == SEED || Some(cid) == seed.as_ref();
+    let seeded = |cid: &str| cid == SEED || Some(cid) == seed.as_deref();
     let position = found.roots.iter().position(|(_, cid)| seeded(cid));
     // A damaged Seed must not silently change the identity of every other group.
     if position.is_none() {
         for name in &found.names {
             let stem = name.strip_suffix(".json").unwrap_or(name);
-            let damaged = match found.parsed.get(name) {
-                Some(value) => value["label"] == "Seed",
-                None => stem.eq_ignore_ascii_case("seed") || stem == SEED || Some(stem) == seed.as_deref(),
-            };
-            if damaged {
+            if seeded(stem)
+                || found.parsed.get(name).map_or_else(|| stem.eq_ignore_ascii_case("seed"), |value| value["label"] == "Seed")
+            {
                 return Err(format!("Cannot read the Seed data group in {name}"));
             }
         }

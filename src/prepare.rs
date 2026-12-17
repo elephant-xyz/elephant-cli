@@ -451,6 +451,9 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         .filter(|_| standalone)
         .and_then(Value::as_object_mut)
         .and_then(|fields| fields.remove("request_identifier"));
+    if supplied.as_ref().is_some_and(|id| !id.is_null() && !id.is_string()) {
+        return Err("request_identifier in source_http_request.json must be text".into());
+    }
     let request = source_doc
         .iter()
         .chain([&seed["source_http_request"], &address["source_http_request"]])

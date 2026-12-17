@@ -192,7 +192,7 @@ input.zip ─prepare──▶ prepared.zip ──transform──▶ transformed.
 
 **Required inputs**
 
-- A ZIP containing `source_http_request.json`. A request such as `{"method":"GET","url":"https://example.com/records"}` is enough. Include `request_identifier` when a flow template uses it.
+- A ZIP containing `source_http_request.json`. A request such as `{"method":"GET","url":"https://example.com/records"}` is enough. Supply `request_identifier` as a string when a flow template uses it.
 - The ZIP can also supply the request inside `parcel.json`, `property_seed.json`, `address.json` or `unnormalized_address.json`. A standalone request takes priority. Parcel and address records are optional.
 - Or `--input-csv`: a CSV with a `request_identifier` column, together with `--multi-request-flow-file`.
 - `--output-zip`.

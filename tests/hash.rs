@@ -110,11 +110,8 @@ fn a_damaged_seed_does_not_turn_a_property_into_standalone_groups() {
     scratch.lexicon();
     scratch.copy("hash/single/property", "property");
     std::fs::remove_file(scratch.path("property/seed.json")).unwrap();
-    for (name, content) in [
-        ("seed.json", "{"),
-        ("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu.json", "{"),
-        ("broken.json", r#"{"label":"Seed"}"#),
-    ] {
+    let schema = "bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu.json";
+    for (name, content) in [("seed.json", "{"), (schema, "{"), (schema, "{}"), ("broken.json", r#"{"label":"Seed"}"#)] {
         let file = scratch.path("property").join(name);
         std::fs::write(&file, content).unwrap();
         let ran = scratch.run(&["hash", "property", "--output-car", "county.car"]);

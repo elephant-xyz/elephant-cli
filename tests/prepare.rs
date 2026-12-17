@@ -270,6 +270,18 @@ fn prepares_a_parcel_without_an_address_and_uses_the_identifier() {
 }
 
 #[test]
+fn rejects_a_non_text_identifier_before_sending_the_request() {
+    let scratch = Scratch::new();
+    let site = site();
+    let request = json!({"url":site.url, "method":"GET", "request_identifier":42});
+    zip_of(&[("source_http_request.json", &request.to_string())], &scratch.path("request.zip"));
+    let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("request_identifier in source_http_request.json must be text"), "{}", ran.stderr);
+    assert!(site.requests().is_empty());
+}
+
+#[test]
 fn fills_request_templates_only_with_real_identifiers() {
     let scratch = Scratch::new();
     let site = site();
