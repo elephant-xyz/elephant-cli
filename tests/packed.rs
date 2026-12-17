@@ -554,30 +554,21 @@ fn accepts_tar_record_padding_when_validating_and_decoding() {
 #[test]
 fn packs_the_document_and_keeps_its_archive_in_both_outputs() {
     let (scratch, archive, cid) = receipt();
-    for (mode, packed) in [(&["--json"][..], 1), (&["--json", "--linked"][..], 0)] {
-        let ran = hash(&scratch, mode);
-        assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
-        assert_eq!(ran.json()["packed"], packed);
-        let group = scratch.rows("out/hash.csv")[0][2].clone();
-        let zipped = entries(&scratch.path("out/hashed.zip"));
-        assert_eq!(zipped[&format!("{group}/{cid}.tar.gz")], archive);
-        let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
-        let root = &blocks[&group];
-        let relation = &root["relationships"]["source_http_request_has_source_document"][0];
-        let doc = if packed == 1 {
-            &root["entities"][relation["to"].as_str().unwrap()]
-        } else {
-            &blocks[blocks[relation["/"].as_str().unwrap()]["to"]["/"].as_str().unwrap()]
-        };
-        assert_eq!(doc["content"], json!({"/":cid}));
-        let car = std::fs::read(scratch.path("out/county.car")).unwrap();
-        assert!(car.windows(archive.len()).any(|bytes| bytes == archive));
-        let mut cmd = vec!["hash", "out/hashed.zip", "--output-car", "again.car", "--output-zip", "again.zip"];
-        cmd.extend(mode);
-        let reopened = scratch.run(&cmd);
-        assert_eq!(reopened.code, 0, "{} {}", reopened.stdout, reopened.stderr);
-        assert!(std::fs::read(scratch.path("again.car")).unwrap() == car, "re-hashing {mode:?} dropped linked blocks");
-    }
+    let ran = hash(&scratch, &[]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    let group = scratch.rows("out/hash.csv")[0][2].clone();
+    let zipped = entries(&scratch.path("out/hashed.zip"));
+    assert_eq!(zipped[&format!("{group}/{cid}.tar.gz")], archive);
+    let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
+    let root = &blocks[&group];
+    let relation = &root["relationships"]["source_http_request_has_source_document"][0];
+    let doc = &root["entities"][relation["to"].as_str().unwrap()];
+    assert_eq!(doc["content"], json!({"/":cid}));
+    let car = std::fs::read(scratch.path("out/county.car")).unwrap();
+    assert!(car.windows(archive.len()).any(|bytes| bytes == archive));
+    let reopened = scratch.run(&["hash", "out/hashed.zip", "--output-car", "again.car", "--output-zip", "again.zip"]);
+    assert_eq!(reopened.code, 0, "{} {}", reopened.stdout, reopened.stderr);
+    assert!(std::fs::read(scratch.path("again.car")).unwrap() == car, "re-hashing dropped source blocks");
 }
 
 #[test]

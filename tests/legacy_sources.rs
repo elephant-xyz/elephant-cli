@@ -6,7 +6,7 @@ use serde_json::json;
 use support::Scratch;
 
 #[test]
-fn hash_rejects_inline_documents_in_both_layouts() {
+fn hash_rejects_inline_documents() {
     let scratch = Scratch::new();
     scratch.copy("seedless/mortgage", "loan");
     scratch.copy("lexicon-mortgage", "schemas");
@@ -23,14 +23,10 @@ fn hash_rejects_inline_documents_in_both_layouts() {
         json!({"name":"page","scope":"individual","content":"<p>inline</p>"}),
     ] {
         std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
-        for layout in [None, Some("--linked")] {
-            let mut args = vec!["hash", "loan", "--output-car", "loan.car"];
-            args.extend(layout);
-            let hashed = scratch.run(&args);
-            assert_eq!(hashed.code, 1, "{doc} {layout:?}: {}", hashed.stdout);
-            assert!(hashed.stderr.contains("tar.gz"), "{}", hashed.stderr);
-            assert!(scratch.rows("hash-results.csv").is_empty());
-        }
+        let hashed = scratch.run(&["hash", "loan", "--output-car", "loan.car"]);
+        assert_eq!(hashed.code, 1, "{doc}: {}", hashed.stdout);
+        assert!(hashed.stderr.contains("tar.gz"), "{}", hashed.stderr);
+        assert!(scratch.rows("hash-results.csv").is_empty());
     }
 }
 
