@@ -18,6 +18,7 @@
     - [Attach a browser](#attach-a-browser)
     - [Legacy ZIP and CSV usage](#legacy-zip-and-csv-usage)
   - [transform](#transform)
+    - [Embedding source captures](#embedding-source-captures)
   - [validate](#validate)
   - [hash](#hash)
     - [Packed data groups](#packed-data-groups)
@@ -446,7 +447,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
-| `--embed-captures` | Stage each source capture (`captures.json` entries in `--transform-zip` mode, or raw HTML/JSON/CSV/TSV/XML/text files in `--scripts-zip` mode) as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise; a PDF is always `gzip` + base64 of its raw bytes, in parts past 512 KiB, see [Embedding PDF captures](#embedding-pdf-captures)), expose stems via `input.capture_documents` in handler mode, and auto-link `source_http_request_has_source_document` (plus `property_has_source_http_request` in scripts mode). Refused in seed mode. | Off |
+| `--embed-captures` | Write one [source archive](#embedding-source-captures) and one individual `source_document` per capture. Link each document to its source request. Available with `--transform-zip` or `--scripts-zip`. | Off |
 
 **Examples**
 
@@ -526,30 +527,39 @@ export async function handler({ input, map, writeJson, writeRelationship }) {
   from the root of a JSON capture (the value is what is there, `undefined` when a key is missing).
 - `{ entity, field }` identifies the output entity and the lexicon field the value fills.
 
-#### Embedding PDF captures
+#### Embedding source captures
 
-With `transform --embed-captures`, a capture whose `type` is `pdf` or whose path ends in `.pdf` becomes a `source_document` with
-`content_type: "application/pdf"`, as lexicon PR 236 defines it. Its raw bytes are gzipped
-(deterministic, as for text) and base64-encoded; they are never read as text, so the bytes
-come back exactly.
+Use `transform --embed-captures` to keep the original source bytes with the data. With
+`--transform-zip`, the CLI reads the captures listed in `captures.json` and gives the handler
+each document's entity stem through `input.capture_documents`. With `--scripts-zip`, it can
+also use raw HTML, JSON, CSV, TSV, XML, text and PDF files. The CLI adds
+`source_http_request_has_source_document` relationships and, in scripts mode, links the
+property to its request when available.
 
-A PDF over 512 KiB is carried in parts, so no block passes the 2 MiB IPFS limit and the PDF
-needs no pin of its own: each part is a `source_document` named `<name>#part-<n>-of-<count>`
-holding the gzip of the next 512 KiB of the file, and every part is linked from the capture's
-`source_http_request`. `input.capture_documents` names the first part.
+Each capture gets one `source_document` and one adjacent `.tar.gz` file, even for a small
+text file or a multi-page PDF. The document keeps the capture name and original MIME type.
+For example, the transformed ZIP can contain this record and `source_document_mortgage.tar.gz`.
 
 ```json
 {
-  "name": "mortgage#part-1-of-21",
+  "name": "mortgage",
   "scope": "individual",
   "content_type": "application/pdf",
-  "content_encoding": "gzip",
-  "content": "H4sIAAAAAAAA/+y9..."
+  "content_encoding": "tar.gz",
+  "content": {"/": "./source_document_mortgage.tar.gz"}
 }
 ```
 
-`export-tables --decode-source-documents` writes each PDF back to
-`source_documents/<property_cid>/<name>.pdf` in its output directory, its parts joined in order.
+Each archive contains just one regular file. A PDF extracts as `document.pdf`. JSON named
+`receipt` or `receipt.json` extracts as `receipt.json`. Other captures extract as
+`document.json`, `document.html`, `document.csv`, `document.tsv`, `document.xml` or
+`document.txt`. The CLI fixes the filename, permissions, ownership and timestamps, so the
+same bytes under the same member name give the same archive. A gateway may download it
+under its CID. Save it with a `.tar.gz` suffix and extract it to get the named file.
+
+Captures must be nonempty and at most 255 MiB each. The CLI limits the compressed file to
+256 MiB. Use a lexicon manifest that supports `tar.gz` for new captures. Existing inline
+sources and shared county archives (`scope` set to `archive`) remain readable.
 
 ### validate
 
@@ -562,6 +572,7 @@ holding the gzip of the next 512 KiB of the file, and every part is linked from 
 **What is checked for a ZIP or directory**
 
 - Every data-group root (a JSON file holding exactly `label` and `relationships`) validates against the schema the lexicon manifest gives its label, following `{"/": "./file.json"}` links to relationship and entity files.
+- For each embedded capture, the CLI checks the local archive and its single expected filename. It computes the UnixFS CID for schema validation in memory. A hashed ZIP supplies CID-named files for offline validation.
 - Every JSON file is reached by a data group. A file that is not is reported as unused.
 - A [packed](#packed-data-groups) data-group root (it also holds `entities`) is checked as the linked root it stands for, with the same findings and paths. Four more findings are about the packing itself: `entities` is not an object, an entity key is not the CID of its value, a `from` or `to` names no key of `entities`, and an entity no relationship names.
 
@@ -573,6 +584,8 @@ schema requires `source_http_request_has_source_document`, supply at least one l
 from an HTTP request to its captured source document.
 
 **What is checked for a county CAR**
+
+For each linked source archive, the CLI follows the UnixFS links, verifies the archive CID and checks the gzip stream and tar member as it does for a local file.
 
 - **integrity:** every block's bytes hash to its CID.
 - **root:** exactly one root, a `CountyIndex` version 1 with a numeric `properties` count and a `shards` array of links.
@@ -617,15 +630,16 @@ elephant-cli --json validate county.car | jq .errors
 
 **What happens**
 
-- Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. A link to anything else fails the data group.
+- Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. The `content` link of an individual `tar.gz` source becomes the UnixFS CID of its archive. Links to other file types fail the data group.
+- Both layouts include the source bytes in the CAR. Archives up to 256 KiB use one raw block. Larger archives use 256 KiB raw chunks under a balanced dag-pb tree. The document links to the file root. Uploading the county CAR covers the sources too.
 - JSON is canonicalised (RFC 8785, with arrays of links sorted) and given a CIDv1: dag-json, sha2-256.
-- A data group is written packed, as one block instead of one per file: see [Packed data groups](#packed-data-groups). `--linked` writes one block per file.
+- By default the CLI packs the JSON metadata of a data group into one block. See [Packed data groups](#packed-data-groups). `--linked` writes one block per JSON file.
 - A linked root over 2 MiB keeps its longest relationship lists in part blocks: see [Split data-group roots](#split-data-group-roots). Every root up to 2 MiB is written as before.
-- Bytes and CIDs are identical to those of elephant-cli 1.x: with `--linked` to every 1.x release, packed to the 1.x releases that pack.
+- For inputs supported by elephant-cli 1.x, bytes and CIDs are identical to those of 1.x: with `--linked` to every 1.x release, packed to the 1.x releases that pack.
 
 **Outputs**
 
-- `--output-zip` writes one ZIP per input. Blocks and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, the ZIP holds the CID-named blocks and images at its top level.
+- `--output-zip` writes one ZIP per input. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: the county CAR. The blocks of each entry, a shard block after every 5000 entries, and the `CountyIndex` last, as the root.
 - stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
@@ -640,7 +654,7 @@ elephant-cli --json validate county.car | jq .errors
 | `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. | `hashed-data.zip` |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
-| `--linked` | Write one block per file instead of one packed block per data group. | Off |
+| `--linked` | Write one block per JSON file. Source archives use the same UnixFS layout in either mode. | Off |
 
 **Examples**
 
@@ -655,7 +669,7 @@ elephant-cli hash ./county-outputs --linked \
 
 #### Packed data groups
 
-With `--linked` a data group is written linked: a block for its root, one for every relationship file and one for every entity file. A county CAR of a large county then holds tens of millions of blocks. By default a data group is packed into one block:
+With `--linked` a data group is written linked: a block for its root, one for every relationship file and one for every entity file. A county CAR of a large county then holds tens of millions of blocks. By default the group’s JSON metadata fits in one packed block when it meets the conditions below. Its source archives stay outside that block.
 
 ```json
 {
@@ -682,7 +696,7 @@ A data group stays linked, exactly as with `--linked`, when any of these holds:
 - Its label is `Seed`: the CID of the Seed root is the property CID.
 - A value under `relationships` is not `null`, a link or a list of links.
 - A relationship is not an object whose `from` and `to` link JSON files of the property, or it holds another link.
-- An entity holds a link.
+- An entity holds a link other than the `content` link of an individual `tar.gz` source. That link stays in the packed block so IPFS can reach the archive.
 - The packed block would be larger than 1,048,576 bytes.
 
 A data group also stays linked when its packed block would not be dag-json (a key such as `constructor` in an entity), or when one of its blocks does not have the CID of its canonical JSON, which a `__proto__` key can cause. A root that is already packed in the input is written as it is, with or without the option; it has to be final (no file pointer or `ipfs_url` left to resolve), and it cannot be the Seed.
@@ -783,7 +797,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
-| `--decode-source-documents` | Decode `gzip`+base64 individual `source_document` rows back to plain UTF-8 (`identity`) in Parquet so ZSTD compresses boilerplate across rows and SQL engines can query HTML directly. A PDF row keeps its `gzip`+base64; its bytes are written to `source_documents/<property_cid>/<name>.pdf` in the output directory, parts joined into one file. | Off |
+| `--decode-source-documents` | Decode individual `tar.gz` and legacy gzip+base64 sources. Text becomes plain UTF-8 (`identity`) in Parquet. PDF rows keep their stored content and the CLI writes the original bytes to `source_documents/<property or standalone group CID>/<name>.pdf`, joining legacy parts and numbering colliding filenames. Without this flag, a `tar.gz` row holds the archive CID as text. | Off |
 
 **Example**
 

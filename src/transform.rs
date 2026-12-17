@@ -305,7 +305,7 @@ fn county(files: &[String]) -> Value {
 
 /// File extensions embedded as `source_document` entities when `--embed-captures`
 /// is passed in scripts mode without a `captures.json` manifest.
-const SCRIPT_CAPTURE_EXTENSIONS: [&str; 8] = ["html", "htm", "json", "ndjson", "csv", "tsv", "xml", "txt"];
+const SCRIPT_CAPTURE_EXTENSIONS: [&str; 9] = ["html", "htm", "json", "ndjson", "csv", "tsv", "xml", "txt", "pdf"];
 
 fn is_script_capture_file(name: &str) -> bool {
     if SEEDS.contains(&name) || matches!(name, "source_http_request.json" | "seed.csv" | "captures.json") {
@@ -325,15 +325,18 @@ fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &
         );
     }
 
-    let mut used: HashSet<String> =
-        names(data).into_iter().filter_map(|name| name.strip_suffix(".json").map(str::to_string)).collect();
-    let mut reserved = used.clone();
-    let mut entities = used.clone();
+    let mut used: HashSet<String> = names(data)
+        .into_iter()
+        .filter_map(|name| {
+            let name = name.to_ascii_lowercase();
+            name.strip_suffix(".json").or_else(|| name.strip_suffix(".tar.gz")).map(str::to_owned)
+        })
+        .collect();
 
     let captures_manifest = if input.join("captures.json").is_file() { Some(load(&input.join("captures.json"))?) } else { None };
 
     let doc_stems: Vec<String> = if let Some(captures) = &captures_manifest {
-        capture::stage_manifest(captures, input, data, &mut reserved, &mut entities)?.stems
+        capture::stage_manifest(captures, input, data, &mut used)?.stems
     } else {
         let capture_files: Vec<String> = names(input).into_iter().filter(|name| is_script_capture_file(name)).collect();
         if capture_files.is_empty() {
@@ -342,11 +345,7 @@ fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &
         let mut stems = Vec::with_capacity(capture_files.len());
         for file in capture_files {
             let bytes = std::fs::read(input.join(&file))?;
-            for doc in capture::encode_individual(&file, None, &file, &bytes).map_err(Fail::from)? {
-                let stem = capture::entity_stem(doc["name"].as_str().unwrap_or(&file), &mut used);
-                save(&data.join(format!("{stem}.json")), &doc)?;
-                stems.push(stem);
-            }
+            stems.push(capture::stage(data, &mut used, &file, capture::content_type(None, &file), &bytes)?);
         }
         stems
     };
@@ -575,12 +574,9 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     std::fs::create_dir_all(&data)?;
     let mut reserved: HashSet<String> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
-    let mut entities: HashSet<String> = HashSet::new();
-    let staged_captures = if embed_captures {
-        Some(capture::stage_manifest(&captures, &input, &data, &mut reserved, &mut entities)?)
-    } else {
-        None
-    };
+    let staged_captures =
+        if embed_captures { Some(capture::stage_manifest(&captures, &input, &data, &mut reserved)?) } else { None };
+    let mut entities = reserved.clone();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut timeout = 120_000u64;
     let mut bridge = |name: &str, arguments: Value| -> Result<Value, String> {

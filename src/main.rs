@@ -10,6 +10,7 @@
 //! - Nothing prompts, nothing needs a terminal.
 
 mod acquire;
+mod archive;
 mod attached;
 mod browser;
 mod canonical;
@@ -164,7 +165,7 @@ struct Transform {
     /// Label of the data group a handler package builds
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
-    /// Embed each source capture as a source_document entity (gzip+base64 when > 4 KiB)
+    /// Stage one tar.gz per capture (1 byte to 255 MiB) beside its individual source_document
     /// and auto-link source_http_request_has_source_document (--transform-zip or --scripts-zip)
     #[arg(long)]
     embed_captures: bool,
@@ -226,16 +227,16 @@ struct ExportTables {
     /// Five-digit county FIPS code for a new Atlas page
     #[arg(long, value_name = "CODE")]
     fips: Option<String>,
-    /// Decode gzip+base64 individual source_document rows to UTF-8 (identity) in Parquet for
-    /// better cross-row ZSTD compression and direct SQL querying. PDF rows stay gzip+base64; their
-    /// bytes are written to source_documents/<property_cid>/<name>.pdf, parts joined into one file
+    /// Decode tar.gz and legacy gzip+base64 sources to UTF-8 (identity) in Parquet.
+    /// PDF rows keep their content. Write PDFs to source_documents/<property or group CID>/<name>.pdf,
+    /// numbering files when names collide
     #[arg(long)]
     decode_source_documents: bool,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. --linked writes every data group as one block\nper file, with the CIDs elephant-cli gave before packing. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. An individual tar.gz source can keep its\ncontent link in a packed group. --linked writes one block per JSON file. Both layouts keep complete archives\nin the ZIP and include their UnixFS blocks in the CAR. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -246,17 +247,17 @@ struct Hash {
     /// CSV listing each data group's CID
     #[arg(short = 'c', long, value_name = "PATH", default_value = "hash-results.csv")]
     output_csv: PathBuf,
-    /// County CAR to write: every JSON block, shard blocks and the county index as root
+    /// County CAR to write with JSON, UnixFS source blocks, shards and the county index as root
     #[arg(long, value_name = "PATH")]
     output_car: Option<PathBuf>,
-    /// Write one block per file, as elephant-cli before packing did, instead of one packed block per data group
+    /// Write one block per JSON file. Source archives use the same UnixFS layout in both modes
     #[arg(long)]
     linked: bool,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. A standalone group must be the only group in its index entry and match group_cid.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. A standalone group must be the only group in its index entry and match group_cid.\nCheck individual tar.gz source links, archive bytes and filenames in local inputs and CARs.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)

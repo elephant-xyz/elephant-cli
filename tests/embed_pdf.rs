@@ -1,22 +1,17 @@
 //! `transform --embed-captures` with a PDF capture, and `export-tables --decode-source-documents`
 //! giving the same bytes back.
-//!
-//! The schema cache is `tests/fixtures/lexicon-pdf-source-document`: the source-document snapshot
-//! with the `source_document` schema of lexicon PR 236 (`application/pdf`, gzip or zstd only).
 
 mod support;
 
-use flate2::read::GzDecoder;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use support::Scratch;
 
 /// A prepared property whose only capture is `captures/mortgage.pdf` holding `pdf`.
 fn prepared(scratch: &Scratch, pdf: &[u8]) {
-    scratch.copy("lexicon-pdf-source-document", "schemas");
+    scratch.lexicon_source_document();
     scratch.copy("transform/v2/input", "prepared");
     std::fs::remove_file(scratch.path("prepared/captures/property-detail.html")).unwrap();
     std::fs::write(scratch.path("prepared/captures/mortgage.pdf"), pdf).unwrap();
@@ -77,32 +72,25 @@ fn decoded(dir: &Path) -> Vec<(String, Vec<u8>)> {
     found
 }
 
-/// The size of the largest block in a CAR (v1: varint header, then varint-framed CID + data).
-fn largest_block(file: &Path) -> usize {
-    let bytes = std::fs::read(file).unwrap();
-    let varint = |at: &mut usize| {
-        let (mut value, mut shift) = (0usize, 0);
-        loop {
-            let byte = bytes[*at];
-            *at += 1;
-            value |= ((byte & 0x7f) as usize) << shift;
-            if byte & 0x80 == 0 {
-                return value;
-            }
-            shift += 7;
-        }
-    };
+/// Check the chunk bound and remove one raw leaf without damaging any other CAR frame.
+fn drop_chunk(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
     let mut at = 0;
-    let header = varint(&mut at);
+    let header = support::unvarint(&bytes, &mut at);
     at += header;
-    let mut largest = 0;
+    let mut chunk = None;
     while at < bytes.len() {
-        let len = varint(&mut at);
-        // a CIDv1 of a sha2-256 multihash is 36 bytes
-        largest = largest.max(len - 36);
+        let start = at;
+        let len = support::unvarint(&bytes, &mut at);
+        let cid = cid::Cid::read_bytes(&bytes[at..at + len]).unwrap();
+        assert!(len - cid.encoded_len() <= 256 << 10);
         at += len;
+        if cid.codec() == support::RAW {
+            chunk = Some(start..at);
+        }
     }
-    largest
+    bytes.drain(chunk.unwrap());
+    std::fs::write(file, bytes).unwrap();
 }
 
 #[test]
@@ -120,18 +108,16 @@ fn embeds_a_small_pdf_byte_for_byte_and_decodes_it_back() {
     assert_eq!(documents.len(), 1, "{documents:?}");
     assert_eq!(documents[0]["name"], "mortgage");
     assert_eq!(documents[0]["content_type"], "application/pdf");
-    assert_eq!(documents[0]["content_encoding"], "gzip");
-    let gz = cid::multibase::Base::Base64Pad.decode(documents[0]["content"].as_str().unwrap()).unwrap();
-    let mut inline = Vec::new();
-    GzDecoder::new(gz.as_slice()).read_to_end(&mut inline).unwrap();
-    assert_eq!(sha(&inline), sha(&pdf));
+    assert_eq!(documents[0]["content_encoding"], "tar.gz");
+    let link = documents[0]["content"].as_str().unwrap();
+    assert_eq!(cid::Cid::try_from(link).unwrap().codec(), support::RAW);
     assert!(!scratch.path("tables-raw/source_documents").exists(), "no decoded files without the flag");
 
     let decoding = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(decoding.code, 0, "{}", decoding.stderr);
-    // The PDF row keeps its gzip+base64 content: Parquet holds text, the file holds the bytes.
+    // Even when decoded, a binary row still points to the original archive.
     let documents = rows(&scratch.path("tables/source_document"));
-    assert_eq!(documents[0]["content_encoding"], "gzip");
+    assert_eq!(documents[0]["content"], link);
     let files = decoded(&scratch.path("tables"));
     assert_eq!(files.len(), 1, "{:?}", files.iter().map(|file| &file.0).collect::<Vec<_>>());
     assert!(files[0].0.ends_with("/mortgage.pdf"), "{}", files[0].0);
@@ -140,29 +126,54 @@ fn embeds_a_small_pdf_byte_for_byte_and_decodes_it_back() {
 }
 
 #[test]
-fn splits_a_10_mib_scan_into_blocks_under_2_mib_and_decodes_it_back() {
+fn splits_a_10_mib_scan_into_unixfs_chunks_and_decodes_one_document() {
     let scratch = Scratch::new();
     let pdf = scan(10 << 20);
     prepared(&scratch, &pdf);
 
-    assert!(largest_block(&scratch.path("county.car")) <= 2 << 20);
     let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
     assert_eq!(checked.code, 0, "stderr={} stdout={} errors={}", checked.stderr, checked.stdout, scratch.text("errors.csv"));
 
     let decoding = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(decoding.code, 0, "{}", decoding.stderr);
     let documents = rows(&scratch.path("tables/source_document"));
-    assert!(documents.len() > 1, "a 10 MiB scan is carried in parts");
-    let count = documents.len();
-    let mut names: Vec<&str> = documents.iter().map(|row| row["name"].as_str().unwrap()).collect();
-    names.sort();
-    let mut expected: Vec<String> = (1..=count).map(|at| format!("mortgage#part-{at}-of-{count}")).collect();
-    expected.sort();
-    assert_eq!(names, expected);
-    assert!(documents.iter().all(|row| row["content_type"] == "application/pdf"));
-
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0]["name"], "mortgage");
+    assert_eq!(documents[0]["content_type"], "application/pdf");
+    assert_eq!(cid::Cid::try_from(documents[0]["content"].as_str().unwrap()).unwrap().codec(), 0x70);
     let files = decoded(&scratch.path("tables"));
-    assert_eq!(files.len(), 1, "the parts join into one file: {:?}", files.iter().map(|file| &file.0).collect::<Vec<_>>());
+    assert_eq!(files.len(), 1, "one UnixFS file: {:?}", files.iter().map(|file| &file.0).collect::<Vec<_>>());
     assert!(files[0].0.ends_with("/mortgage.pdf"), "{}", files[0].0);
     assert_eq!(sha(&files[0].1), sha(&pdf));
+
+    drop_chunk(&scratch.path("county.car"));
+    let checked = scratch.run(&["validate", "county.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 1, "{}", checked.stdout);
+    assert!(scratch.text("errors.csv").contains("missing UnixFS block"), "{}", scratch.text("errors.csv"));
+}
+
+#[test]
+fn preserves_both_pdfs_when_capture_names_give_the_same_export_path() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    scratch.copy("transform/v2/input", "prepared");
+    std::fs::write(
+        scratch.path("prepared/captures.json"),
+        r#"{
+        "version":2, "sourceUrl":"https://county.example.com/deeds",
+        "captures":[{"name":"tax/deed","path":"a.pdf"},{"name":"tax_deed","path":"b.pdf"}]
+    }"#,
+    )
+    .unwrap();
+    let pdfs = [scan(50), scan(80)];
+    std::fs::write(scratch.path("prepared/a.pdf"), &pdfs[0]).unwrap();
+    std::fs::write(scratch.path("prepared/b.pdf"), &pdfs[1]).unwrap();
+    scratch.embed_captures();
+    let decoding = scratch.run(&["export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
+    assert_eq!(decoding.code, 0, "{}", decoding.stderr);
+    let files = decoded(&scratch.path("tables"));
+    assert_eq!(files.len(), 2);
+    for pdf in pdfs {
+        assert!(files.iter().any(|(_, bytes)| bytes == &pdf));
+    }
 }

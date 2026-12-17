@@ -196,12 +196,12 @@ fn refuses_bad_options_before_writing_tables() {
 }
 
 #[test]
-fn decode_source_documents_decodes_gzip_to_utf8_and_improves_parquet_compression() {
+fn decode_source_documents_restores_text_from_the_archive() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
     scratch.copy("transform/v2/input", "prepared");
 
-    // Large repetitive HTML (> 4 KiB) so transform --embed-captures writes content_encoding: "gzip".
+    // Repeated HTML can be compressed across rows once decoded.
     let big_html = format!(
         "<!doctype html><html><body><div id=\"legal\">LOT 1 BLOCK 2</div><div id=\"use\">Single Family</div>{}</body></html>",
         "<section class=\"row\"><span>Tax Record</span><span>2026</span></section>".repeat(160)
@@ -209,12 +209,13 @@ fn decode_source_documents_decodes_gzip_to_utf8_and_improves_parquet_compression
     std::fs::write(scratch.path("prepared/captures/property-detail.html"), &big_html).unwrap();
     scratch.embed_captures();
 
-    // Default export keeps gzip+base64 verbatim.
+    // Default export keeps the archive CID.
     let raw_export = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables-raw"]);
     assert_eq!(raw_export.code, 0, "{}", raw_export.stderr);
     let (_, raw_rows) = table(&scratch.path("tables-raw/source_document"));
     assert_eq!(raw_rows.len(), 1);
-    assert_eq!(raw_rows[0]["content_encoding"], "gzip");
+    assert_eq!(raw_rows[0]["content_encoding"], "tar.gz");
+    assert!(cid::Cid::try_from(raw_rows[0]["content"].as_str().unwrap()).is_ok());
 
     // --decode-source-documents decodes to plain UTF-8 ("identity") and records metadata.
     let dec_export =

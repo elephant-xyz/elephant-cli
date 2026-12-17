@@ -109,7 +109,7 @@ impl Scratch {
         self.copy("lexicon-source-class", "schemas");
     }
 
-    /// Fill the schema cache with the source_document + work + source_http_request lexicon snapshot.
+    /// Fill the schema cache with the linked source_document lexicon snapshot.
     pub fn lexicon_source_document(&self) {
         self.copy("lexicon-source-document", "schemas");
     }
@@ -284,7 +284,7 @@ pub fn write_car(file: &Path, root: &Cid, blocks: &[Block]) {
     std::fs::write(file, out).unwrap();
 }
 
-fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
+pub fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
     let mut value = 0;
     let mut shift = 0;
     loop {

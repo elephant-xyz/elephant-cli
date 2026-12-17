@@ -1,6 +1,6 @@
 //! Data groups without a Seed are listed individually by their own root CIDs.
 //!
-//! The schema cache is `tests/fixtures/lexicon-mortgage`: the live lexicon after lexicon PR 236,
+//! The schema cache is `tests/fixtures/lexicon-mortgage`: the Mortgage snapshot with linked sources,
 //! whose Mortgage group requires only `source_http_request_has_source_document`.
 
 mod support;
@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use support::{read_car, Scratch};
 
 /// The Mortgage group schema of `lexicon-mortgage`.
-const MORTGAGE: &str = "bafkreibtzseceeapegbz2amjltnp5paitkk4jrarl73yzxyl7bnz7skujq";
+const MORTGAGE: &str = "bafkreifis4kkmpkaucdad43umbadwi5uo5sbxb33tgw7kmxi7f56zimoga";
 
 fn scratch() -> Scratch {
     let scratch = Scratch::new();
@@ -308,4 +308,63 @@ fn county_handler_accepts_each_missing_record_independently() {
     assert_eq!(exported.code, 0, "{}", exported.stderr);
     assert_eq!(exported.json()["tables"]["properties"]["rows"], 0);
     assert_eq!(exported.json()["tables"]["source_document"]["rows"], 1);
+}
+
+/// Link an actual archive to a standalone Mortgage group independently of the handler.
+fn archived_loan(member: &str) -> Scratch {
+    let scratch = scratch();
+    scratch.copy("seedless/mortgage", "loan");
+    let doc = json!({"name":"receipt","scope":"individual","content_type":"application/json",
+        "content_encoding":"tar.gz","content":{"/":"./source.tar.gz"}});
+    std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut archive = tar::Builder::new(gz);
+    let mut header = tar::Header::new_ustar();
+    header.set_size(2);
+    archive.append_data(&mut header, member, &b"{}"[..]).unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    std::fs::write(scratch.path("loan/source.tar.gz"), bytes).unwrap();
+    scratch
+}
+
+#[test]
+fn validates_the_archive_member_before_hashing() {
+    let scratch = archived_loan("wrong.json");
+    let checked = scratch.run(&["validate", "loan", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{} {}", checked.stdout, checked.stderr);
+    assert!(scratch.text("issues.csv").contains("receipt.json"), "{}", scratch.text("issues.csv"));
+}
+
+#[test]
+fn rejects_a_misnamed_source_even_when_the_archive_hash_matches() {
+    let scratch = archived_loan("document.json");
+    for mode in [&[][..], &["--linked"][..]] {
+        let hashed = scratch.run(&[&["hash", "loan", "--output-car", "loan.car"][..], mode].concat());
+        assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+        let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
+        assert_eq!(checked.code, 1, "{} {}", checked.stdout, checked.stderr);
+        assert!(scratch.text("issues.csv").contains("receipt.json"), "{}", scratch.text("issues.csv"));
+    }
+}
+
+#[test]
+fn validates_hashed_sources_offline_and_checks_their_cids() {
+    let scratch = archived_loan("receipt.json");
+    for (layout, mode) in [("linked", &["--linked"][..]), ("packed", &[][..])] {
+        let hashed = scratch.run(&[&["hash", "loan", "--output-zip", "hashed.zip"][..], mode].concat());
+        assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+        let validate = |path: &str| scratch.run(&["validate", path, "--output-csv", "issues.csv"]);
+        let checked = validate("hashed.zip");
+        assert_eq!(checked.code, 0, "{layout} {} {}", checked.stdout, scratch.text("issues.csv"));
+        std::fs::create_dir(scratch.path(layout)).unwrap();
+        for (name, mut bytes) in support::entries(&scratch.path("hashed.zip")) {
+            if name.ends_with(".tar.gz") {
+                bytes.push(0);
+            }
+            std::fs::write(scratch.path(layout).join(name.rsplit('/').next().unwrap()), bytes).unwrap();
+        }
+        let checked = validate(layout);
+        assert_eq!(checked.code, 1, "{layout} {}", checked.stdout);
+        assert!(scratch.text("issues.csv").contains("archive has CID"), "{}", scratch.text("issues.csv"));
+    }
 }

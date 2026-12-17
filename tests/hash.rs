@@ -202,3 +202,14 @@ fn reports_a_batch_as_a_batch_when_every_property_fails() {
     let ran = scratch.run(&["--json", "hash", "county", "--output-zip", "hashed", "--output-csv", "hash.csv"]);
     assert_eq!(ran.json()["kind"], "batch");
 }
+
+#[test]
+fn rehashing_a_legacy_zip_keeps_elephant_cli_1s_existing_cid_links() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    let input = fixtures().join("hash/single/expected/hashed.zip");
+    let run = scratch.run(&["--json", "hash", input.to_str().unwrap(), "--linked", "--output-car", "again.car"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    // 1.58.1 copies the two roots without walking their already-resolved links.
+    assert_eq!(run.json()["car"]["blocks"], 4);
+}

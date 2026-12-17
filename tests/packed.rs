@@ -514,3 +514,87 @@ fn leaves_a_data_group_linked_when_a_block_is_not_filed_under_the_cid_of_its_can
     let [packed, linked] = both(&scratch);
     assert!(packed == linked, "{}\n{}", packed.0, linked.0);
 }
+
+fn receipt() -> (Scratch, Vec<u8>, &'static str) {
+    // A one-file receipt.json tar.gz, and its CID from Kubo's ipfs add --cid-version=1.
+    let encoded = "H4sIAAAAAAACE+3PMQrCQBQE0D2K7AFkDVHB20jYQlETkk0l3t3VRrBXBN9r5jPN8Mfc5cNQlsepv4QPSdWmbZ9ZvWdKzfp1P/pVarYpLFL4gnkq+7HOh/90jfX/Mk9xF7v+PJxyyfEWAAAAAAAAAAAA+HV3IR7+PgAoAAA=";
+    let archive = cid::multibase::Base::Base64Pad.decode(encoded).unwrap();
+    let cid = "bafkreidtitd4urtcv6xeykmfuslyhwrzg4taaii6ndc7lgdgzsnsb2hyve";
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let property = scratch.path("property");
+    std::fs::create_dir(&property).unwrap();
+    let doc = json!({"name":"receipt","scope":"individual","content_type":"application/json","content_encoding":"tar.gz","content":{"/":"./payload.tar.gz"}});
+    std::fs::write(property.join("payload.tar.gz"), &archive).unwrap();
+    std::fs::write(property.join("doc.json"), doc.to_string()).unwrap();
+    std::fs::write(property.join("request.json"), r#"{"url":"https://example.org","method":"GET"}"#).unwrap();
+    std::fs::write(property.join("link.json"), r#"{"from":{"/":"./request.json"},"to":{"/":"./doc.json"}}"#).unwrap();
+    std::fs::write(
+        property.join("county.json"),
+        r#"{"label":"County","relationships":{"source_http_request_has_source_document":[{"/":"./link.json"}]}}"#,
+    )
+    .unwrap();
+
+    (scratch, archive, cid)
+}
+
+#[test]
+fn packs_the_document_and_keeps_its_archive_in_both_outputs() {
+    let (scratch, archive, cid) = receipt();
+    for (mode, packed) in [(&["--json"][..], 1), (&["--json", "--linked"][..], 0)] {
+        let ran = hash(&scratch, mode);
+        assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["packed"], packed);
+        let group = scratch.rows("out/hash.csv")[0][2].clone();
+        let zipped = entries(&scratch.path("out/hashed.zip"));
+        assert_eq!(zipped[&format!("{group}/{cid}.tar.gz")], archive);
+        let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
+        let root = &blocks[&group];
+        let relation = &root["relationships"]["source_http_request_has_source_document"][0];
+        let doc = if packed == 1 {
+            &root["entities"][relation["to"].as_str().unwrap()]
+        } else {
+            &blocks[blocks[relation["/"].as_str().unwrap()]["to"]["/"].as_str().unwrap()]
+        };
+        assert_eq!(doc["content"], json!({"/":cid}));
+        let car = std::fs::read(scratch.path("out/county.car")).unwrap();
+        assert!(car.windows(archive.len()).any(|bytes| bytes == archive));
+        let mut cmd = vec!["hash", "out/hashed.zip", "--output-car", "again.car", "--output-zip", "again.zip"];
+        cmd.extend(mode);
+        let reopened = scratch.run(&cmd);
+        assert_eq!(reopened.code, 0, "{} {}", reopened.stdout, reopened.stderr);
+        assert!(std::fs::read(scratch.path("again.car")).unwrap() == car, "re-hashing {mode:?} dropped linked blocks");
+    }
+}
+
+#[test]
+fn stores_a_shared_source_archive_once_per_shard() {
+    let (scratch, archive, _) = receipt();
+    let property = scratch.path("property");
+    let county = scratch.path("county");
+    std::fs::create_dir(&county).unwrap();
+    for name in ["first.zip", "second.zip"] {
+        zip_dir(&property, &county.join(name));
+    }
+    let run = scratch.run(&["--json", "hash", "county", "--output-car", "county.car"]);
+    assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
+    assert_eq!(run.json()["properties"], 2);
+    let car = std::fs::read(scratch.path("county.car")).unwrap();
+    assert_eq!(car.windows(archive.len()).filter(|b| *b == archive).count(), 1);
+}
+
+#[test]
+fn rejects_a_document_without_its_source_archive() {
+    let (scratch, _, _) = receipt();
+    std::fs::remove_file(scratch.path("property/payload.tar.gz")).unwrap();
+    let run = hash(&scratch, &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("payload.tar.gz"), "{}", run.stderr);
+
+    let mut doc: Value = serde_json::from_str(&scratch.text("property/doc.json")).unwrap();
+    doc.as_object_mut().unwrap().remove("content");
+    std::fs::write(scratch.path("property/doc.json"), doc.to_string()).unwrap();
+    let run = hash(&scratch, &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("content"), "{}", run.stderr);
+}

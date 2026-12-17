@@ -413,55 +413,66 @@ struct Export<'a> {
     repeated: HashMap<Cid, bool>,
     /// The relationship blocks and entities of the packed data group being exported.
     inline: HashMap<Cid, Value>,
-    /// Decode gzip+base64 individual `source_document` rows to UTF-8 (`identity`) in Parquet.
+    /// Decode individual `source_document` rows to UTF-8 (`identity`) in Parquet.
     decode_source_documents: bool,
     /// The decoded PDFs being written: the file -> its part count and the parts written so far.
     sources: BTreeMap<PathBuf, (usize, Vec<usize>)>,
 }
 
-/// Write the gzip+base64 bytes of an individual PDF `source_document` under
-/// `<output>/source_documents/<property>/`: a whole PDF as `<name>.pdf`, a part as
-/// `<name>.pdf.part-<n>` until `join_sources` puts the parts together.
+/// Decode text into its row and write PDFs to disk, including legacy inline gzip parts.
 fn extract_source(
     output: &Path,
     property: &str,
     cid: &Cid,
-    block: &Map<String, Value>,
+    block: &mut Map<String, Value>,
     sources: &mut BTreeMap<PathBuf, (usize, Vec<usize>)>,
+    view: &ShardView<'_>,
 ) -> Result<(), Fail> {
     let field = |key: &str| block.get(key).and_then(Value::as_str);
-    if field("scope") != Some("individual")
-        || field("content_type") != Some(capture::PDF)
-        || field("content_encoding") != Some("gzip")
-    {
+    if field("scope") != Some("individual") {
         return Ok(());
     }
-    let (Some(name), Some(encoded)) = (field("name"), field("content")) else {
-        return Ok(());
+    let (Some(name), Some(mime)) = (field("name"), field("content_type")) else { return Ok(()) };
+    let (raw, (base, at, count)) = match field("content_encoding") {
+        Some("tar.gz") => {
+            let root =
+                block.get("content").and_then(link).ok_or_else(|| format!("source_document {cid}: missing archive link"))?;
+            let bytes = unixfs::read(&root, |key| view.bytes(key))?;
+            let mut raw = Vec::new();
+            crate::archive::decode(name, mime, &bytes, &mut raw).map_err(|error| format!("source_document {cid}: {error}"))?;
+            (raw, (name, 1, 1))
+        }
+        Some("gzip") => {
+            let Some(encoded) = field("content") else { return Ok(()) };
+            (inline_source(cid, encoded)?, capture::part(name))
+        }
+        _ => return Ok(()),
     };
-    let gz =
-        Base::Base64Pad.decode(encoded).map_err(|error| format!("source_document {cid}: invalid base64 content: {error}"))?;
-    let mut raw = Vec::new();
-    GzDecoder::new(gz.as_slice())
-        .take(MAX_DECODED_SOURCE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|error| format!("source_document {cid}: invalid gzip content: {error}"))?;
-    if raw.len() as u64 > MAX_DECODED_SOURCE_BYTES {
-        return Err(format!("source_document {cid}: decoded content exceeds {MAX_DECODED_SOURCE_BYTES}-byte safety cap").into());
+    if mime != capture::PDF {
+        let text =
+            String::from_utf8(raw).map_err(|error| format!("source_document {cid}: decoded content is not UTF-8: {error}"))?;
+        block.insert("content".into(), Value::String(text));
+        block.insert("content_encoding".into(), Value::String("identity".into()));
+        return Ok(());
     }
-    let (base, at, count) = capture::part(name);
     // A capture name is free text: keep it to a safe file name inside the property's directory.
     let safe: String =
         base.chars().map(|letter| if letter.is_ascii_alphanumeric() || "._-".contains(letter) { letter } else { '_' }).collect();
     let safe = safe.trim_start_matches('.');
     let stem = if safe.is_empty() { "document" } else { safe };
-    let file = match stem.to_ascii_lowercase().ends_with(".pdf") {
-        true => stem.to_string(),
-        false => format!("{stem}.pdf"),
-    };
+    let (stem, extension) =
+        if stem.to_ascii_lowercase().ends_with(".pdf") { stem.split_at(stem.len() - 4) } else { (stem, ".pdf") };
     let dir = output.join("source_documents").join(property);
     std::fs::create_dir_all(&dir)?;
-    let target = dir.join(file);
+    let mut target = dir.join(format!("{stem}{extension}"));
+    // Different capture names can become the same path after sanitizing.
+    if count == 1 {
+        let mut suffix = 2;
+        while sources.contains_key(&target) {
+            target = dir.join(format!("{stem}-{suffix}{extension}"));
+            suffix += 1;
+        }
+    }
     let entry = sources.entry(target.clone()).or_insert((count, Vec::new()));
     if entry.0 != count {
         return Err(format!("source_document {cid}: {name} says {count} parts, another part of {base} said {}", entry.0).into());
@@ -503,22 +514,7 @@ fn join_sources(sources: &BTreeMap<PathBuf, (usize, Vec<usize>)>) -> Result<(), 
     Ok(())
 }
 
-/// Decode a gzip+base64 individual `source_document` entity in place into raw UTF-8 (`identity`)
-/// so Parquet ZSTD compresses repeated site boilerplate across rows and DuckDB can query it directly.
-fn decode_source_document(cid: &Cid, block: &mut Map<String, Value>) -> Result<(), Fail> {
-    if block.get("scope").and_then(Value::as_str) != Some("individual") {
-        return Ok(());
-    }
-    if block.get("content_encoding").and_then(Value::as_str) != Some("gzip") {
-        return Ok(());
-    }
-    // A PDF is bytes, not text: its row keeps the gzip+base64 and `extract_source` writes the file.
-    if block.get("content_type").and_then(Value::as_str) == Some(capture::PDF) {
-        return Ok(());
-    }
-    let Some(encoded) = block.get("content").and_then(Value::as_str) else {
-        return Ok(());
-    };
+fn inline_source(cid: &Cid, encoded: &str) -> Result<Vec<u8>, Fail> {
     let gz =
         Base::Base64Pad.decode(encoded).map_err(|error| format!("source_document {cid}: invalid base64 content: {error}"))?;
     let mut raw = Vec::new();
@@ -529,10 +525,7 @@ fn decode_source_document(cid: &Cid, block: &mut Map<String, Value>) -> Result<(
     if raw.len() as u64 > MAX_DECODED_SOURCE_BYTES {
         return Err(format!("source_document {cid}: decoded content exceeds {MAX_DECODED_SOURCE_BYTES}-byte safety cap").into());
     }
-    let text = String::from_utf8(raw).map_err(|error| format!("source_document {cid}: decoded content is not UTF-8: {error}"))?;
-    block.insert("content".to_string(), Value::String(text));
-    block.insert("content_encoding".to_string(), Value::String("identity".to_string()));
-    Ok(())
+    Ok(raw)
 }
 
 /// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
@@ -680,13 +673,10 @@ impl Export<'_> {
         }
         let mut block = self.block(view, cid)?;
         if extract {
-            extract_source(self.output, property, cid, &block, &mut self.sources)?;
+            extract_source(self.output, property, cid, &mut block, &mut self.sources, view)?;
             if !self.claim(*cid) {
                 return Ok(());
             }
-        }
-        if self.decode_source_documents && table.name == "source_document" {
-            decode_source_document(cid, &mut block)?;
         }
         let name = cid.to_string();
         let mut values = Vec::with_capacity(table.columns.len());

@@ -163,6 +163,22 @@ fn links(value: &Value, into: &mut Vec<Cid>) {
     }
 }
 
+/// Follow both metadata links and the chunk links of an archived source.
+fn children(cid: &Cid, bytes: &[u8], into: &mut Vec<Cid>) -> Result<Option<Value>, String> {
+    into.clear();
+    match cid.codec() {
+        RAW => (),
+        crate::unixfs::DAG_PB => into.extend(crate::unixfs::links(bytes)?),
+        DAG_JSON => {
+            let value = serde_json::from_slice(bytes).map_err(|_| "block is not dag-json")?;
+            links(&value, into);
+            return Ok(Some(value));
+        }
+        codec => return Err(format!("unsupported codec 0x{codec:x}")),
+    }
+    Ok(None)
+}
+
 struct Entry {
     /// The property CID, or a standalone group's own root CID (`group_cid`).
     property: Cid,
@@ -181,28 +197,6 @@ struct Checked {
     validated: u64,
     /// Distinct `archive_ipfs_url` values seen in `scope: "archive"` `source_document` entities.
     archives: Vec<String>,
-}
-
-/// Record any `archive_ipfs_url` carried by a `source_document` with `scope: "archive"`,
-/// whether stored as a standalone linked block or inside a packed data group's `entities`.
-fn collect_archive_uris(value: &Value, into: &mut HashSet<String>) {
-    let Some(fields) = value.as_object() else {
-        return;
-    };
-    if fields.get("scope").and_then(Value::as_str) == Some("archive") {
-        if let Some(uri) = fields.get("archive_ipfs_url").and_then(Value::as_str).filter(|uri| !uri.is_empty()) {
-            into.insert(uri.to_string());
-        }
-    }
-    if let Some(entities) = fields.get("entities").and_then(Value::as_object) {
-        for entity in entities.values() {
-            if entity.get("scope").and_then(Value::as_str) == Some("archive") {
-                if let Some(uri) = entity.get("archive_ipfs_url").and_then(Value::as_str).filter(|uri| !uri.is_empty()) {
-                    into.insert(uri.to_string());
-                }
-            }
-        }
-    }
 }
 
 /// Check one shard entry on its own: follow every link below it, then
@@ -240,21 +234,15 @@ fn property(
         };
         seen.insert(cid);
         found.reached.push(cid);
-        if cid.codec() == RAW {
-            continue;
+        match children(&cid, bytes, &mut below) {
+            Ok(value) => {
+                stack.extend(below.iter().map(|to| (*to, cid)));
+                if let Some(value) = value {
+                    values.insert(cid, value);
+                }
+            }
+            Err(message) => found.flagged.push((cid, message)),
         }
-        if cid.codec() != DAG_JSON {
-            found.flagged.push((cid, format!("unsupported codec 0x{:x}", cid.codec())));
-            continue;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-            found.flagged.push((cid, "block is not dag-json".to_string()));
-            continue;
-        };
-        below.clear();
-        links(&value, &mut below);
-        stack.extend(below.iter().map(|to| (*to, cid)));
-        values.insert(cid, value);
     }
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         let Ok(cid) = Cid::try_from(pointer) else {
@@ -309,11 +297,27 @@ fn property(
         }
         found.rows.extend(lexicon::filter(rows));
     }
-    let mut local_archives = HashSet::new();
-    for value in values.values() {
-        collect_archive_uris(value, &mut local_archives);
+    for (cid, value) in &values {
+        for doc in crate::archive::documents(value) {
+            if doc["scope"] == "archive" {
+                if let Some(uri) = doc["archive_ipfs_url"].as_str().filter(|uri| !uri.is_empty()) {
+                    found.archives.push(uri.to_string());
+                }
+            } else if crate::archive::individual(doc) {
+                let Some(root) = link(&doc["content"]) else {
+                    found.flagged.push((*cid, "tar.gz content must link to a UnixFS file".into()));
+                    continue;
+                };
+                let file = crate::unixfs::read(&root, |key| match view.find(key) {
+                    Found::Near(bytes) | Found::Far(bytes) => Some(bytes),
+                    Found::Absent => None,
+                });
+                if let Err(message) = file.and_then(|bytes| crate::archive::check(doc, &bytes)) {
+                    found.flagged.push((root, message));
+                }
+            }
+        }
     }
-    found.archives.extend(local_archives);
     found
 }
 
@@ -412,24 +416,12 @@ impl Check<'_> {
                 continue;
             }
             self.reach(cid, seen);
-            if cid.codec() == RAW {
-                continue;
+            if let Found::Near(bytes) | Found::Far(bytes) = view.find(&cid) {
+                match children(&cid, bytes, &mut found) {
+                    Ok(_) => stack.extend(found.iter().map(|to| (*to, cid))),
+                    Err(message) => self.flag(&cid, message)?,
+                }
             }
-            if cid.codec() != DAG_JSON {
-                self.flag(&cid, format!("unsupported codec 0x{:x}", cid.codec()))?;
-                continue;
-            }
-            let bytes = match view.find(&cid) {
-                Found::Near(bytes) | Found::Far(bytes) => Some(bytes),
-                Found::Absent => None,
-            };
-            let Some(value) = bytes.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()) else {
-                self.flag(&cid, "block is not dag-json".to_string())?;
-                continue;
-            };
-            found.clear();
-            links(&value, &mut found);
-            stack.extend(found.iter().map(|to| (*to, cid)));
         }
         Ok(())
     }

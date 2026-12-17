@@ -33,10 +33,18 @@ fn linked(value: &Value) -> bool {
     }
 }
 
+/// Only the archive link on an individual source document may leave a packed root.
+fn packable(entity: &Value) -> bool {
+    if crate::archive::individual(entity) && link(&entity["content"]).is_some() {
+        return entity.as_object().is_some_and(|fields| fields.iter().all(|(key, v)| key == "content" || !linked(v)));
+    }
+    !linked(entity)
+}
+
 /// Pack the data group whose linked root is the block `root` of `blocks`:
 /// the CID and the canonical bytes of the packed block. `None` when the data
 /// group has to stay linked: it is the Seed, it holds something other than
-/// relationships linking two link-free entities of `blocks`, it is too big,
+/// relationships linking two packable entities of `blocks`, it is too big,
 /// its packed block would not be dag-json, or one of its blocks does not have
 /// the CID of its canonical JSON.
 pub fn pack(root: &str, blocks: &BTreeMap<String, Vec<u8>>) -> Option<(String, Vec<u8>)> {
@@ -55,7 +63,7 @@ pub fn pack(root: &str, blocks: &BTreeMap<String, Vec<u8>>) -> Option<(String, V
             let side = relation.as_object_mut()?.get_mut(end)?;
             let cid = link(side)?.to_string();
             if !entities.contains_key(&cid) {
-                entities.insert(cid.clone(), read(&cid).filter(|entity| !linked(entity))?);
+                entities.insert(cid.clone(), read(&cid).filter(packable)?);
             }
             *side = Value::String(cid);
         }
