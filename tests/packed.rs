@@ -65,7 +65,7 @@ fn packs_a_data_group_into_the_block_the_reference_packer_wrote() {
         let zipped = entries(&scratch.path("out/hashed.zip"));
         assert_eq!(zipped.len(), 5, "{input}: {:?}", zipped.keys());
         assert_eq!(zipped[&format!("{PROPERTY}/{cid}.json")], golden, "{input}");
-        assert!(ran.stdout.contains("CAR written: out/county.car (7 blocks, root "), "{}", ran.stdout);
+        assert!(ran.stdout.contains("CAR written: out/county.car (3 blocks, root "), "{}", ran.stdout);
         let car = std::fs::read(scratch.path("out/county.car")).unwrap();
         assert!(car.windows(golden.len()).any(|window| window == golden), "{input}: the packed block is in the CAR");
     }
@@ -95,8 +95,8 @@ fn packs_every_property_of_a_directory() {
         assert_eq!(zipped.len(), 5, "{name}");
         assert_eq!(zipped[&format!("{PROPERTY}/{}.json", vector.3)], std::fs::read(fixtures().join(vector.1)).unwrap());
     }
-    // five blocks per property, the shard and the index
-    assert!(ran.stdout.contains("CAR written: out/county.car (12 blocks, root "), "{}", ran.stdout);
+    // one block per record, the shard and the index
+    assert!(ran.stdout.contains("CAR written: out/county.car (4 blocks, root "), "{}", ran.stdout);
     assert!(ran.stdout.contains("Properties processed: 2, succeeded: 2, failed: 0"), "{}", ran.stdout);
 }
 
@@ -109,8 +109,7 @@ fn assert_pack_error(scratch: &Scratch, reason: &str) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][1], SEED);
     assert_eq!(rows[0][2], rows[0][0]);
-    let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
-    assert!(!blocks.values().any(|root| root["label"] == "County"));
+    assert!(!scratch.path("out/county.car").exists());
     assert_eq!(entries(&scratch.path("out/hashed.zip")).len(), 4);
 }
 
@@ -180,10 +179,18 @@ fn validates_a_packed_county_car_like_the_linked_one() {
         scratch.copy(input, "property");
         assert_eq!(hash(&scratch).code, 0);
         let found = findings(&scratch, "out/county.car");
-        assert_eq!(found, findings(&scratch, fixtures().join(linked).to_str().unwrap()), "{input}");
+        let issues = |mut rows: Vec<Vec<String>>| {
+            for row in &mut rows {
+                row.remove(0);
+            }
+            rows
+        };
+        let legacy = findings(&scratch, fixtures().join(linked).to_str().unwrap());
+        assert_eq!(found.0, legacy.0);
+        assert_eq!(issues(found.1.clone()), issues(legacy.1), "{input}");
         assert_eq!((found.0, found.1.len()), (i32::from(count > 0), count), "{input}: {:?}", found.1);
         let summary = scratch.run(&["--json", "validate", "out/county.car", "--output-csv", "errors.csv"]).json();
-        assert_eq!((&summary["blocks"], &summary["properties"], &summary["data_groups"]), (&json!(7), &json!(1), &json!(2)));
+        assert_eq!((&summary["blocks"], &summary["properties"], &summary["data_groups"]), (&json!(3), &json!(1), &json!(1)));
         assert_eq!(summary["errors"]["lexicon"], count);
     }
 }
@@ -318,7 +325,7 @@ fn tables(dir: &std::path::Path) -> BTreeMap<String, (Vec<String>, Vec<Value>)> 
 
 #[test]
 fn exports_the_same_tables_from_a_packed_county_car() {
-    for (input, _, linked, packed, archive) in VECTORS {
+    for (input, _, linked, _, archive) in VECTORS {
         let scratch = Scratch::new();
         scratch.lexicon();
         scratch.copy(input, "property");
@@ -329,11 +336,19 @@ fn exports_the_same_tables_from_a_packed_county_car() {
             tables(&scratch.path(output))
         };
         let mut from_linked = export(fixtures().join(archive).to_str().unwrap(), "linked");
-        let mut from_packed = export("out/county.car", "packed");
+        let from_packed = export("out/county.car", "packed");
         // the index names each property's data groups: the County root is the one block that differs
         let row = |county: &str| json!({ "property_cid": PROPERTY, SEED: PROPERTY, COUNTY: county });
         assert_eq!(from_linked.remove("properties").unwrap().1, [row(linked)], "{input}");
-        assert_eq!(from_packed.remove("properties").unwrap().1, [row(packed)], "{input}");
+        assert!(!from_packed.contains_key("properties"));
+        // Strip only legacy Seed rows and ownership. Entity and relationship CIDs must match.
+        for (_, rows) in from_linked.values_mut() {
+            rows.retain(|row| row["data_group_cid"] != SEED);
+            for row in rows {
+                row["property_cid"] = Value::Null;
+            }
+        }
+        from_linked.retain(|_, (_, rows)| !rows.is_empty());
         assert!(from_linked.contains_key("property_has_address") && from_linked.contains_key("property"), "{input}");
         assert_eq!(from_packed, from_linked, "{input}");
     }
@@ -488,6 +503,5 @@ fn refuses_an_unpacked_standalone_group_without_writing_its_blocks() {
     assert!(ran.stderr.contains("county.json: cannot pack"), "{}", ran.stderr);
     assert!(scratch.rows("out/hash.csv").is_empty());
     assert!(entries(&scratch.path("out/hashed.zip")).is_empty());
-    let (_, blocks) = support::read_car(&scratch.path("out/county.car"));
-    assert_eq!(blocks.len(), 1);
+    assert!(!scratch.path("out/county.car").exists());
 }

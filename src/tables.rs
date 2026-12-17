@@ -725,12 +725,13 @@ impl Entry {
 }
 
 struct Head {
+    schema: Option<String>,
     root: Cid,
     shards: Vec<Cid>,
     declared: Value,
 }
 
-/// Find and validate the CountyIndex root block without indexing the whole CAR.
+/// Find and validate the archive root block without indexing the whole CAR.
 fn read_head(car: &Car) -> Result<Head, Fail> {
     let [root] = car.roots[..] else {
         let listed: Vec<String> = car.roots.iter().map(Cid::to_string).collect();
@@ -751,6 +752,10 @@ fn read_head(car: &Car) -> Result<Head, Fail> {
     };
     let head: Value =
         serde_json::from_slice(car.bytes(place)).map_err(|_| format!("root: root block is not dag-json ({root})"))?;
+    if head["label"] == "DataGroupIndex" {
+        let index = car::Index::read(&head).map_err(|e| format!("root: {e} ({root})"))?;
+        return Ok(Head { root, schema: Some(index.schema), shards: index.shards, declared: index.count.into() });
+    }
     let shards: Option<Vec<Cid>> = head["shards"].as_array().and_then(|shards| shards.iter().map(link).collect());
     let shape = [
         (head["label"] == "CountyIndex", "label must be \"CountyIndex\""),
@@ -761,11 +766,11 @@ fn read_head(car: &Car) -> Result<Head, Fail> {
     if let Some((_, message)) = shape.iter().find(|(ok, _)| !ok) {
         return Err(format!("root: {message} ({root})").into());
     }
-    Ok(Head { root, shards: shards.unwrap_or_default(), declared: head["properties"].clone() })
+    Ok(Head { root, schema: None, shards: shards.unwrap_or_default(), declared: head["properties"].clone() })
 }
 
 /// Parse one shard block and verify its property & data-group links exist in `view`.
-fn parse_shard(shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<Entry>, Fail> {
+fn parse_shard(head: &Head, shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<Entry>, Fail> {
     let present = |to: &Cid, from: &Cid| -> Result<(), Fail> {
         match view.contains(to) {
             true => Ok(()),
@@ -773,6 +778,16 @@ fn parse_shard(shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<En
         }
     };
     let body: Value = serde_json::from_slice(view.car.bytes(place)).unwrap_or(Value::Null);
+    if let Some(schema) = &head.schema {
+        return car::Index::groups(&body)
+            .map_err(|e| format!("index: {e} ({shard})"))?
+            .into_iter()
+            .map(|data| {
+                present(&data, shard)?;
+                Ok(Entry { property: data.to_string(), seeded: false, groups: vec![(schema.clone(), data)] })
+            })
+            .collect();
+    }
     let Some(listed) = body["properties"].as_array() else {
         return Err(format!("index: shard must decode to {{\"properties\": [...]}} ({shard})").into());
     };
@@ -1041,7 +1056,7 @@ pub fn export(
         let mut bloom = Bloom::new(car.size());
         let mut local_seen: HashSet<Cid> = HashSet::new();
         walk_shards(&car, &head, &fallback, |shard, place, view| {
-            let shard_entries = parse_shard(shard, place, view)?;
+            let shard_entries = parse_shard(&head, shard, place, view)?;
             total_properties += shard_entries.len() as u64;
             for entry in &shard_entries {
                 local_seen.clear();
@@ -1056,9 +1071,12 @@ pub fn export(
         })?;
     }
     if head.declared.as_f64() != Some(total_properties as f64) {
-        return Err(
-            format!("index: index declares {} properties but shards hold {total_properties} ({root})", head.declared).into()
-        );
+        return Err(format!(
+            "index: index declares {} {} but shards hold {total_properties} ({root})",
+            head.declared,
+            if head.schema.is_some() { "groups" } else { "properties" }
+        )
+        .into());
     }
 
     // The Atlas page is checked before anything is written.
@@ -1117,7 +1135,7 @@ pub fn export(
 
     // Pass 2: stream shard by shard, exporting every table with exact deduplication.
     walk_shards(&car, &head, &fallback, |shard, place, view| {
-        let shard_entries = parse_shard(shard, place, view)?;
+        let shard_entries = parse_shard(&head, shard, place, view)?;
         for entry in &shard_entries {
             export.local_seen.clear();
             // Standalone groups have no row in `properties`.
@@ -1133,6 +1151,9 @@ pub fn export(
                 export.inline.clear();
                 // A packed root is exported as the linked root it stands for.
                 let root = match packed::unpack(Value::Object(export.block(view, data)?)) {
+                    Err(_) if head.schema.is_some() => {
+                        return Err(format!("DataGroupIndex requires a packed data group ({data})").into())
+                    }
                     Err(root) => root,
                     Ok(unpacked) => {
                         let held = unpacked.blocks.into_iter();
@@ -1353,7 +1374,7 @@ mod tests {
         let fallback = OnceLock::new();
         let mut visited = Vec::new();
         walk_shards(&car, &head, &fallback, |shard, place, view| {
-            let entries = parse_shard(shard, place, view)?;
+            let entries = parse_shard(&head, shard, place, view)?;
             visited.push((*shard, entries.len()));
             Ok(())
         })
@@ -1376,7 +1397,7 @@ mod tests {
         let fallback2 = OnceLock::new();
         let mut visited2 = Vec::new();
         walk_shards(&car2, &head2, &fallback2, |shard, place, view| {
-            let entries = parse_shard(shard, place, view)?;
+            let entries = parse_shard(&head, shard, place, view)?;
             visited2.push((*shard, entries.len()));
             Ok(())
         })

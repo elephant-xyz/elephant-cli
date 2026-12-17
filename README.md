@@ -618,8 +618,8 @@ from an HTTP request to its captured source document.
 **What is checked for a county CAR**
 
 - **integrity:** every block's bytes hash to its CID.
-- **root:** exactly one root, a `CountyIndex` version 1 with a numeric `properties` count and a `shards` array of links.
-- **index:** every shard decodes, the entries add up to `properties`, and every `property_cid`, `group_cid` and `data_groups` link is in the file. An entry holds `property_cid` or `group_cid`, never both; a `group_cid` entry lists exactly one data group whose root matches `group_cid`. For such an entry, a finding's `property_cid` column holds the group CID.
+- **root:** a single `DataGroupIndex` version 2 declares one schema CID, a positive record count and links to the shards. Legacy `CountyIndex` version 1 archives remain readable.
+- **index:** every shard contains links to packed records. Their total must match `count`. The findings CSV identifies a record by its group CID in the historical `property_cid` column. Legacy shards still use `properties` with `property_cid` or `group_cid` and a `data_groups` map.
 - **graph:** every link below the root is in the file.
 - **lexicon:** every data-group root listed in a shard validates against the schema it is keyed by, with links resolved from the CAR. A [packed](#packed-data-groups) root is checked as for a property, its four packing findings included.
 - **orphans:** every block is reachable from the root.
@@ -662,14 +662,14 @@ elephant-cli --json validate county.car | jq .errors
 
 - Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. A link to anything else fails the data group.
 - JSON is canonicalised (RFC 8785, with arrays of links sorted) and given a CIDv1: dag-json, sha2-256.
-- `hash` writes each non-Seed group as one [packed block](#packed-data-groups). The optional Seed keeps its original linked root and property CID.
+- `hash` writes each non-Seed group as one [packed block](#packed-data-groups). An optional Seed keeps its original property CID in ZIP and CSV output only.
 - Packed bytes and CIDs match the 1.x releases that pack. Rehashing a previously linked group changes its root CID.
 
 **Outputs**
 
 - `--output-zip` writes one ZIP per input. Blocks and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, the ZIP holds the CID-named blocks and images at its top level.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
-- `--output-car`: the county CAR. The blocks of each entry, a shard block after every 5000 entries, and the `CountyIndex` last, as the root.
+- `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing.
 - stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
 - The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
@@ -741,10 +741,19 @@ Older archives can contain linked roots over 2 MiB whose longest relationship li
 
 Any data group can exist on its own. For example, a County group can hold a source document and its request, or a Mortgage group can link a loan to the address it secures with `loan_has_address`. The lexicon schema for the group still applies.
 
-- Without a Seed, each root gets its own county index entry, even when several roots in the same folder share a schema. The entry has `{"data_groups": {"<schema CID>": {"/": "<root CID>"}}, "group_cid": {"/": "<root CID>"}}`.
-- With a Seed, the groups in that input share one entry keyed by `property_cid`. Put independent groups in a separate input from a Seed to keep them independent.
-- One county CAR can hold both kinds of entries. Its `properties` count includes every entry. The batch report counts input ZIPs and directories.
-- [`export-tables`](#export-tables) leaves `property_cid` null for standalone groups. Older validators that allow only Mortgage groups under `group_cid` need an update before they can accept other standalone groups.
+Each CAR holds one or more independent records of one schema, including multiple records from the same input. For example, publish County and Mortgage separately. Identical canonical address entities have the same CID in both groups. Their respective `property_has_address` and `loan_has_address` rows point to that CID.
+
+The root declares the schema once as a string. The shards and records are DAG-JSON links.
+
+```json
+{"count":2,"label":"DataGroupIndex","schema":"<schema CID>","shards":[{"/":"<shard CID>"}],"version":2}
+```
+
+```json
+{"groups":[{"/":"<record CID 1>"},{"/":"<record CID 2>"}]}
+```
+
+An optional Seed is omitted from the CAR. A Seed alone cannot produce an archive. A mixed-schema run fails without replacing the destination CAR. The ZIP and CSV can still contain multiple schemas. The batch report counts input ZIPs and directories. [Exported tables](#export-tables) keep the existing columns with a null `property_cid`.
 
 ```bash
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip group.zip
@@ -785,13 +794,13 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 **Required inputs**
 
-- A county CAR written by `hash --output-car`, with linked or [packed](#packed-data-groups) data groups: the tables are the same, but for the data-group CIDs in `properties`.
+- A validated county CAR from `hash --output-car` or a legacy archive with linked, packed or split data groups.
 - `--output`.
 - For a new Atlas page: `--atlas-page` with `--county`, `--state` and `--fips`.
 
 **Outputs**
 
-- `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` from the index. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
+- `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` for legacy property entries. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
 - A [standalone data group](#standalone-data-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
 - `<output>/tables.car`: one dag-json block, the `CountyTables` document, recording every part by CID, rows and bytes. Part CIDs are UnixFS CIDs as `ipfs add --cid-version 1 --raw-leaves` computes them.
 - `--output-json`: the summary (`output`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`), under the names 1.x gave them.

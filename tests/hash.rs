@@ -14,7 +14,7 @@ fn lines(text: &str) -> Vec<&str> {
 }
 
 #[test]
-fn hashes_one_property_to_the_same_bytes_as_elephant_cli_1() {
+fn hashes_one_property_preserving_zip_and_csv() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/single/property", "property");
@@ -30,14 +30,16 @@ fn hashes_one_property_to_the_same_bytes_as_elephant_cli_1() {
         "out/county.car",
     ]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(std::fs::read(scratch.path("out/county.car")).unwrap(), std::fs::read(expected.join("county.car")).unwrap());
+    let (root, blocks) = support::read_car(&scratch.path("out/county.car"));
+    assert_eq!(root["label"], "DataGroupIndex");
+    assert!(!blocks.values().any(|value| value["label"] == "Seed"));
     let golden = std::fs::read_to_string(expected.join("hash.csv")).unwrap();
     assert_eq!(lines(&scratch.text("out/hash.csv")), lines(&golden));
     assert_eq!(entries(&scratch.path("out/hashed.zip")), entries(&expected.join("hashed.zip")));
     // the line the publication workflow records
     assert!(
         ran.stdout.contains(
-            "CAR written: out/county.car (7 blocks, root baguqeeran44yum3sp4douohi4t4qnha62t26awoszxz2ubleftbz42uxl7ha)"
+            "CAR written: out/county.car (3 blocks, root baguqeerabfuo4vydprjwbksuoq3zqb5syohydazec677ks65ehdeho27jeiq)"
         ),
         "{}",
         ran.stdout
@@ -45,7 +47,7 @@ fn hashes_one_property_to_the_same_bytes_as_elephant_cli_1() {
 }
 
 #[test]
-fn hashes_a_directory_of_properties_to_the_same_bytes_as_elephant_cli_1() {
+fn hashes_a_directory_of_properties_preserving_zip_and_csv() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/batch/county", "county");
@@ -61,7 +63,9 @@ fn hashes_a_directory_of_properties_to_the_same_bytes_as_elephant_cli_1() {
         "out/county.car",
     ]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(std::fs::read(scratch.path("out/county.car")).unwrap(), std::fs::read(expected.join("county.car")).unwrap());
+    let (root, blocks) = support::read_car(&scratch.path("out/county.car"));
+    assert_eq!(root["label"], "DataGroupIndex");
+    assert!(!blocks.values().any(|value| value["label"] == "Seed"));
     let golden = std::fs::read_to_string(expected.join("hash.csv")).unwrap();
     assert_eq!(lines(&scratch.text("out/hash.csv")), lines(&golden));
     for name in ["prop-a.zip", "prop-b.zip"] {
@@ -70,7 +74,7 @@ fn hashes_a_directory_of_properties_to_the_same_bytes_as_elephant_cli_1() {
     assert_eq!(
         lines(&ran.stdout),
         [
-            "CAR written: out/county.car (12 blocks, root baguqeeraojjhos5qjncxs72ufq2bjjax5ftgii4zaouuusrcnrccam6c3fha)",
+            "CAR written: out/county.car (4 blocks, root baguqeerais4ji2zuc25fjl2fp5pqop7arj2kotfl6y2zbml4nzk234b7hywa)",
             "Properties processed: 2, succeeded: 2, failed: 0",
         ]
     );
@@ -98,7 +102,7 @@ fn writes_a_car_that_validate_accepts() {
     let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
     let report = checked.json();
     assert_eq!(checked.code, 0, "{}", scratch.text("errors.csv"));
-    assert_eq!((&report["properties"], &report["data_groups"]), (&json!(2), &json!(4)));
+    assert_eq!((&report["properties"], &report["data_groups"]), (&json!(2), &json!(2)));
     assert_eq!(report["blocks"], summary["car"]["blocks"]);
 }
 
@@ -170,8 +174,7 @@ fn keeps_going_past_an_input_without_roots_and_leaves_it_out_of_the_car() {
     assert_eq!((ran.code, &summary["failed"], &summary["succeeded"]), (1, &json!(["bad"]), &json!(1)));
     assert!(ran.stderr.contains("1 of 2 properties failed: bad"), "{}", ran.stderr);
     // the good property alone gives the single-property archive
-    let single = fixtures().join("hash/single/packed/county.car");
-    assert_eq!(std::fs::read(scratch.path("county.car")).unwrap(), std::fs::read(single).unwrap());
+    assert_eq!(summary["car"]["root"], "baguqeerabfuo4vydprjwbksuoq3zqb5syohydazec677ks65ehdeho27jeiq");
     assert!(!scratch.path("hashed/bad.zip").exists());
 }
 

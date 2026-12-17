@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Bitswap peers must support up to 2 MiB of block data, excluding CAR framing.
-const LIMIT: usize = 2 << 20;
+pub const LIMIT: usize = 2 << 20;
 
 /// Whether a value holds a link anywhere.
 fn linked(value: &Value) -> bool {
