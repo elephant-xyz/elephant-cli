@@ -579,6 +579,8 @@ needs no pin of its own: each part is a `source_document` named `<name>#part-<n>
 holding the gzip of the next 512 KiB of the file, and every part is linked from the capture's
 `source_http_request`. `input.capture_documents` names the first part.
 
+The [packed group limit](#packed-data-groups) applies to all embedded parts together. If the group exceeds 2 MiB after encoding, `hash` fails for that group.
+
 ```json
 {
   "name": "mortgage#part-1-of-21",
@@ -660,9 +662,8 @@ elephant-cli --json validate county.car | jq .errors
 
 - Links `{"/": "./file.json"}` are replaced by `{"/": "<cid>"}`, deepest first. A link to an image becomes the raw CID of its bytes; an `ipfs_url` naming an image becomes `ipfs://<cid>`. A link to anything else fails the data group.
 - JSON is canonicalised (RFC 8785, with arrays of links sorted) and given a CIDv1: dag-json, sha2-256.
-- A data group is written packed, as one block instead of one per file: see [Packed data groups](#packed-data-groups). `--linked` writes one block per file.
-- A linked root over 2 MiB keeps its longest relationship lists in part blocks: see [Split data-group roots](#split-data-group-roots). Every root up to 2 MiB is written as before.
-- Bytes and CIDs are identical to those of elephant-cli 1.x: with `--linked` to every 1.x release, packed to the 1.x releases that pack.
+- `hash` writes each non-Seed group as one [packed block](#packed-data-groups). The optional Seed keeps its original linked root and property CID.
+- Packed bytes and CIDs match the 1.x releases that pack. Rehashing a previously linked group changes its root CID.
 
 **Outputs**
 
@@ -670,7 +671,7 @@ elephant-cli --json validate county.car | jq .errors
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: the county CAR. The blocks of each entry, a shard block after every 5000 entries, and the `CountyIndex` last, as the root.
 - stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
-- Unless `--linked`: the `--json` document counts the data groups written packed under `packed` and those that had to stay linked under `not_packed`, Seed data groups left out, and names the first 20 of them under `not_packed_first` (`<property>: <file>`); stderr warns about them.
+- The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 
 **Options**
@@ -681,28 +682,24 @@ elephant-cli --json validate county.car | jq .errors
 | `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. | `hashed-data.zip` |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
-| `--linked` | Write one block per file instead of one packed block per data group. | Off |
 
 **Examples**
 
 ```bash
 elephant-cli hash ./county-outputs \
   --output-zip ./county-hashed --output-csv county-hash.csv --output-car county.car
-
-# One block per file, with the CIDs of elephant-cli before packing
-elephant-cli hash ./county-outputs --linked \
-  --output-zip ./county-hashed --output-csv county-hash.csv --output-car county.car
 ```
 
 #### Packed data groups
 
-With `--linked` a data group is written linked: a block for its root, one for every relationship file and one for every entity file. A county CAR of a large county then holds tens of millions of blocks. By default a data group is packed into one block:
+Each packed block holds the relationships and their entities together. For example, a County group can contain both an address and a tax record.
 
 ```json
 {
   "entities": {
     "<property CID>": { "parcel_identifier": "10-20-30-40" },
-    "<address CID>": { "county_name": "Lee" }
+    "<address CID>": { "county_name": "Lee" },
+    "<tax CID>": { "tax_year": 2025 }
   },
   "label": "County",
   "relationships": {
@@ -715,24 +712,16 @@ With `--linked` a data group is written linked: a block for its root, one for ev
 - `entities` holds every entity a relationship names, under the CID the entity has in the linked layout, with its JSON unchanged.
 - A relationship is its linked block with `from` and `to` as plain CID strings, not `{"/": ...}` links: the entity is not a block of its own. A list of relationships keeps the order of the linked root, which is by the CID of the linked relationship block.
 - The bytes are the same canonical JSON and the CID is computed as for every other block (dag-json, sha2-256). Unpacking the block gives back the linked root, with the CID it has in the linked layout.
-- The CSV's `dataCid`, the hashed ZIP (`<property CID>/<packed CID>.json`) and the county CAR carry that one block in place of the data group's root, relationship and entity blocks. A block a linked data group still links to stays.
+- The CSV's `dataCid`, the hashed ZIP (`<property CID>/<packed CID>.json`) and the county CAR carry that one block in place of the data group's root, relationship and entity blocks. The ZIP and CAR also keep the blocks the optional Seed needs.
 - [`validate`](#validate) and [`export-tables`](#export-tables) read both layouts, also mixed in one CAR, with the same findings and the same tables. [`upload`](#upload) does not look inside a CAR.
 
-A data group stays linked, exactly as with `--linked`, when any of these holds:
+Packing fails if the group exceeds 2,097,152 canonical bytes ([2 MiB](https://specs.ipfs.tech/bitswap-protocol/#block-sizes)), contains an extra link, or cannot be represented as dag-json. Each relationship must link two local JSON entities through `from` and `to`. Each block must match the CID of its canonical JSON.
 
-- Its label is `Seed`: the CID of the Seed root is the property CID.
-- A value under `relationships` is not `null`, a link or a list of links.
-- A relationship is not an object whose `from` and `to` link JSON files of the property, or it holds another link.
-- An entity holds a link.
-- The packed block would be larger than 1,048,576 bytes.
-
-A data group also stays linked when its packed block would not be dag-json (a key such as `constructor` in an entity), or when one of its blocks does not have the CID of its canonical JSON, which a `__proto__` key can cause. A root that is already packed in the input is written as it is, with or without the option; it has to be final (no file pointer or `ipfs_url` left to resolve), and it cannot be the Seed.
-
-With `--linked` the output is byte for byte what elephant-cli wrote before packing. A packed data group has another CID than the linked one: hash a county data group that is already published with `--linked` to keep its CIDs.
+An already packed root must be final, with no remaining file pointers or `ipfs_url` values to resolve. The same size limit applies. A Seed cannot be supplied packed.
 
 #### Split data-group roots
 
-A linked root lists every relationship of its data group, about 70 bytes each. Past about 30,000 relationships (a parcel with a long sales and deed history) it passes 2 MiB (2,097,152 bytes), the largest block Kubo's `dag/import` and bitswap peers take. Such a root, and only such a root, is split, with or without `--linked`:
+Older archives can contain linked roots over 2 MiB whose longest relationship lists were moved to separate blocks. `validate` and `export-tables` still read these roots automatically. For example, a split County root can reference parts of its sales history.
 
 ```json
 {
@@ -746,9 +735,7 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 
 - A part is a dag-json block holding a list of links to relationship blocks: `[{"/": "<relationship CID>"}, ...]`.
 - The longest lists move to parts first, until the root is at most 1,048,576 bytes. A list keeps its canonical order: its first part holds its first links, and each part is at most 1,048,576 bytes.
-- Joining the parts in order gives back the linked root byte for byte. [`validate`](#validate) checks a split root as that linked root, against the same schema, and [`export-tables`](#export-tables) exports the same tables. A part that is missing, is not a list of links or is listed twice is a finding, and so is a split other than the one `hash` writes (a root of at most 2 MiB that has parts, or lists moved in another order), so a data group has one CID.
-- A root up to 2 MiB is never split, so its bytes and CID are those of earlier releases. A Seed root is never split. `hash` preserves the CIDs of an already split root.
-- Readers that walk a root themselves have to join the parts; elephant-cli releases before this one report a split root as invalid.
+- Joining the parts in order restores the original linked root. `validate` reports missing, malformed or repeated parts and checks the canonical split. `export-tables` joins the parts before exporting.
 
 #### Standalone data groups
 
@@ -956,7 +943,7 @@ elephant-cli upload ./$county-$group-tables --output-json $county-$group-tables-
 
 Each command stops the sequence with a non-zero exit code when its step fails, so the block can run under `set -e`.
 
-`hash` publishes each data group as one block per property; see [Packed data groups](#packed-data-groups). A root over 2 MiB is [split](#split-data-group-roots). Everything that reads the archive has to know both layouts. Atlas CI validates with a pinned release of elephant-cli 2: point it at a release that has this change before publishing a packed county. `validate` needs no option for either layout.
+`hash` writes [packed data groups](#packed-data-groups). `validate` also reads older linked and [split roots](#split-data-group-roots) without any extra options.
 
 ## Environment Variables
 

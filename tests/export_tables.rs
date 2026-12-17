@@ -207,7 +207,8 @@ fn decode_source_documents_decodes_gzip_to_utf8_and_improves_parquet_compression
         "<section class=\"row\"><span>Tax Record</span><span>2026</span></section>".repeat(160)
     );
     std::fs::write(scratch.path("prepared/captures/property-detail.html"), &big_html).unwrap();
-    scratch.embed_captures();
+    let hashed = scratch.embed_captures();
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
 
     // Default export keeps gzip+base64 verbatim.
     let raw_export = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables-raw"]);

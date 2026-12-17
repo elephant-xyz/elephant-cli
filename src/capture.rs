@@ -4,13 +4,13 @@
 //! deterministic `source_document` lexicon entities (`scope: "individual"`):
 //! small text payloads (`<= 4096` UTF-8 bytes) stay plain UTF-8 (`identity`), while
 //! larger payloads are compressed with deterministic gzip (`mtime = 0`,
-//! `os = 255`, level 6) and encoded as standard base64 so packed data groups
-//! stay well under the 1 MiB packed block ceiling with zero extra IPFS blocks.
+//! `os = 255`, level 6) and encoded as standard base64. The entire packed group,
+//! including every embedded capture, must fit in 2 MiB.
 //!
 //! A PDF is binary: its raw bytes are always gzipped, never read as text. One over
 //! `PART_BYTES` is carried in parts, each its own `source_document` named
 //! `<name>#part-<n>-of-<count>` holding the gzip of the next `PART_BYTES` of the file,
-//! so every block stays under the 2 MiB IPFS limit and the PDF needs no pin of its own.
+//! and all parts are included in the same packed block.
 
 use crate::canonical::stringify;
 use cid::multibase::Base;
@@ -25,7 +25,7 @@ pub const INLINE_GZIP_THRESHOLD: usize = 4096;
 const GZIP_LEVEL: u32 = 6;
 const MAX_STEM_LEN: usize = 128;
 /// Raw bytes of a PDF carried by one `source_document`: a scan barely compresses, so its gzip
-/// in base64 is about 700 KiB, inside a 1 MiB packed block with room for the rest.
+/// in base64 is about 700 KiB per part.
 pub const PART_BYTES: usize = 512 * 1024;
 /// The MIME type carried as raw bytes rather than text.
 pub const PDF: &str = "application/pdf";

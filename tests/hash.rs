@@ -1,8 +1,8 @@
 //! `elephant-cli hash`: turn property outputs into content-addressed blocks,
 //! a CSV of data-group CIDs, hashed ZIPs and a county CAR.
 //!
-//! Expected outputs under tests/fixtures/hash/*/expected were written by
-//! elephant-cli 1.58.1 from the same inputs.
+//! Expected outputs under tests/fixtures/hash/*/packed came from the 1.x CLI
+//! with the fixture manifest. The older expected/ archives are linked.
 
 mod support;
 
@@ -18,11 +18,10 @@ fn hashes_one_property_to_the_same_bytes_as_elephant_cli_1() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/single/property", "property");
-    let expected = fixtures().join("hash/single/expected");
+    let expected = fixtures().join("hash/single/packed");
     let ran = scratch.run(&[
         "hash",
         "property",
-        "--linked",
         "--output-zip",
         "out/hashed.zip",
         "--output-csv",
@@ -38,7 +37,7 @@ fn hashes_one_property_to_the_same_bytes_as_elephant_cli_1() {
     // the line the publication workflow records
     assert!(
         ran.stdout.contains(
-            "CAR written: out/county.car (9 blocks, root baguqeeravrfftlcbyywadhwayvslzxzsbko7zekvxll2izwcxqggykouhtlq)"
+            "CAR written: out/county.car (7 blocks, root baguqeeran44yum3sp4douohi4t4qnha62t26awoszxz2ubleftbz42uxl7ha)"
         ),
         "{}",
         ran.stdout
@@ -50,11 +49,10 @@ fn hashes_a_directory_of_properties_to_the_same_bytes_as_elephant_cli_1() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/batch/county", "county");
-    let expected = fixtures().join("hash/batch/expected");
+    let expected = fixtures().join("hash/batch/packed");
     let ran = scratch.run(&[
         "hash",
         "county",
-        "--linked",
         "--output-zip",
         "out/hashed",
         "--output-csv",
@@ -72,7 +70,7 @@ fn hashes_a_directory_of_properties_to_the_same_bytes_as_elephant_cli_1() {
     assert_eq!(
         lines(&ran.stdout),
         [
-            "CAR written: out/county.car (20 blocks, root baguqeeralqy4yywn4wf3ovrbb5j2ozhtucwb2mojvtjzupepafzezenwn6oq)",
+            "CAR written: out/county.car (12 blocks, root baguqeeraojjhos5qjncxs72ufq2bjjax5ftgii4zaouuusrcnrccam6c3fha)",
             "Properties processed: 2, succeeded: 2, failed: 0",
         ]
     );
@@ -161,7 +159,6 @@ fn keeps_going_past_an_input_without_roots_and_leaves_it_out_of_the_car() {
         "--json",
         "hash",
         "county",
-        "--linked",
         "--output-zip",
         "hashed",
         "--output-csv",
@@ -173,7 +170,7 @@ fn keeps_going_past_an_input_without_roots_and_leaves_it_out_of_the_car() {
     assert_eq!((ran.code, &summary["failed"], &summary["succeeded"]), (1, &json!(["bad"]), &json!(1)));
     assert!(ran.stderr.contains("1 of 2 properties failed: bad"), "{}", ran.stderr);
     // the good property alone gives the single-property archive
-    let single = fixtures().join("hash/single/expected/county.car");
+    let single = fixtures().join("hash/single/packed/county.car");
     assert_eq!(std::fs::read(scratch.path("county.car")).unwrap(), std::fs::read(single).unwrap());
     assert!(!scratch.path("hashed/bad.zip").exists());
 }
@@ -201,4 +198,18 @@ fn reports_a_batch_as_a_batch_when_every_property_fails() {
     assert_eq!(ran.stdout, "Properties processed: 1, succeeded: 0, failed: 1\n");
     let ran = scratch.run(&["--json", "hash", "county", "--output-zip", "hashed", "--output-csv", "hash.csv"]);
     assert_eq!(ran.json()["kind"], "batch");
+}
+
+#[test]
+fn rejects_the_linked_option_before_writing_outputs() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    let ran = scratch.run(&["hash", "property", "--linked", "--output-car", "county.car"]);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("--linked"), "{}", ran.stderr);
+    assert!(!scratch.path("county.car").exists());
+    assert!(!scratch.path("hashed-data.zip").exists());
+    assert!(!scratch.path("hash-results.csv").exists());
+    assert!(!scratch.run(&["hash", "--help"]).stdout.contains("--linked"));
 }

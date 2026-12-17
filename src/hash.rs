@@ -5,8 +5,8 @@
 //! Bytes and CIDs are those elephant-cli 1.x produced: links
 //! `{"/": "./file.json"}` become `{"/": "<cid>"}` depth first, JSON is
 //! canonicalised (see `canonical`), and the CAR holds each property's blocks
-//! right before the shard block that lists it. Unless `--linked`, a data group
-//! becomes one block (see `packed`); 1.58.1 and older wrote the linked layout only.
+//! right before the shard block that lists it. Each eligible data group
+//! becomes one block (see `packed`).
 
 use crate::canonical::canonical;
 use crate::car;
@@ -27,7 +27,7 @@ const SEED: &str = "bafkreif7ywbjxu3s6jfi6ginvmsufeux3cd5eujuivg2y7tmqt2qk4rsoe"
 const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
 /// Properties per shard block of the county index.
 const SHARD: usize = 5000;
-/// Data groups left linked that a run names; a county may have one per property.
+/// Packing failures that a run names; a county may have one per property.
 const NAMED: usize = 20;
 
 fn image(name: &str) -> bool {
@@ -50,7 +50,7 @@ struct Hashed {
     errors: Vec<(String, String)>,
     /// Data groups written packed.
     packed: usize,
-    /// Roots that could not be packed and stay linked, by file name; a Seed is not one of them.
+    /// Roots that could not be packed, by file name; a Seed is not one of them.
     left: Vec<String>,
 }
 
@@ -138,9 +138,8 @@ impl Work<'_> {
     }
 }
 
-/// Hash one property. `Err` means nothing could be hashed. With `packed`,
-/// every data group but the Seed becomes one block where `packed::pack` allows it.
-fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result<Hashed, String> {
+/// Hash one property. `Err` means nothing could be hashed. Pack every eligible non-Seed group.
+fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, String> {
     let found = scan(property, shared)?;
     let seed = shared.lock().expect("shared state").schemas.group("Seed")?;
     let seeded = |cid: &str| cid == SEED || Some(cid) == seed.as_deref();
@@ -187,34 +186,27 @@ fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result
                 continue;
             }
         };
-        let cid = work.block(&resolved);
-        // A root too big for one IPFS block keeps its longest lists in part blocks (see `split`);
-        // every root that fits keeps its bytes. A Seed root's CID is the property CID: it is never split.
-        let split = (!seeded(group)).then(|| work.blocks.get(&cid).and_then(|bytes| crate::split::split(bytes))).flatten();
-        let cid = match split {
-            Some(done) => {
-                work.blocks.remove(&cid);
-                work.blocks.extend(done.parts);
-                work.blocks.insert(done.cid.clone(), done.bytes);
-                done.cid
-            }
-            None => cid,
-        };
-        // A Seed root's CID is the property CID: it is never packed.
-        let candidate = packed && !ready && !seeded(group);
-        let cid = match candidate.then(|| crate::packed::pack(&cid, &work.blocks)).flatten() {
-            Some((cid, bytes)) => {
-                work.blocks = BTreeMap::from([(cid.clone(), bytes)]);
-                hashed.packed += 1;
-                cid
-            }
-            None => {
-                hashed.packed += usize::from(ready);
-                if candidate {
+        // The optional Seed root identifies the property. Every other group must pack.
+        let cid = if seeded(group) {
+            work.block(&resolved)
+        } else {
+            let packed = if ready {
+                crate::packed::encode(&resolved)
+            } else {
+                let root = work.block(&resolved);
+                crate::packed::pack(&root, &work.blocks)
+            };
+            let (cid, bytes) = match packed {
+                Ok(block) => block,
+                Err(reason) => {
                     hashed.left.push(name.clone());
+                    hashed.errors.push((name.clone(), format!("cannot pack data group: {reason}")));
+                    continue;
                 }
-                cid
-            }
+            };
+            work.blocks = BTreeMap::from([(cid.clone(), bytes)]);
+            hashed.packed += 1;
+            cid
         };
         let group = (group.clone(), cid.clone(), name.clone());
         if let Some(entry) = &mut owner {
@@ -253,8 +245,7 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
     if let Some(parent) = file.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| failed(&error))?;
     }
-    // Built in memory and written once: the writer seeks back over every entry it finishes, and a data group of
-    // tens of thousands of linked blocks is that many entries.
+    // Build in memory and write once because the writer seeks back over every entry it finishes.
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
     let options = zip::write::SimpleFileOptions::default()
@@ -373,7 +364,7 @@ pub struct Outcome {
     pub car: Option<(u64, String)>,
     /// Data groups written packed.
     pub packed: usize,
-    /// Data groups that could not be packed and stay linked, and `<property>: <file>` for the first `NAMED` of them.
+    /// Data groups that could not be packed, and `<property>: <file>` for the first `NAMED` of them.
     pub left: usize,
     pub first: Vec<String>,
 }
@@ -386,7 +377,6 @@ pub fn run(
     output_car: Option<&Path>,
     shared: &Mutex<Shared>,
     threads: usize,
-    packed: bool,
 ) -> Result<Outcome, Fail> {
     let children = crate::property::children(input);
     let single = children.is_empty();
@@ -409,7 +399,7 @@ pub fn run(
     };
     let work = |(from, to): &(PathBuf, PathBuf)| -> Result<Hashed, String> {
         let opened = Property::open(from)?;
-        let hashed = property(&opened, shared, packed)?;
+        let hashed = property(&opened, shared)?;
         zip(to, &opened, &hashed)?;
         Ok(hashed)
     };
