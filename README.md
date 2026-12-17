@@ -482,11 +482,11 @@ Turn prepared captures into lexicon data-group files, or build a Seed data group
 | Mode | Options | What happens |
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json`, `source_http_request.json`, `address_has_parcel.json` and the Seed data-group root. |
-| Handler | `--transform-zip` or the [county script flags](#county-scripts) | `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
+| Handler | `--transform-zip` or the [county script flags](#county-scripts) | `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (raw bytes) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
 
 **Where the JavaScript runs.** Handlers run on embedded QuickJS. The CLI provides a subset of Node's APIs.
 
-- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, `ocr` (see [Reading scanned documents](#reading-scanned-documents-ocr)), and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
+- Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, [`ocr`](#reading-scanned-documents-ocr) (Apple silicon Macs only), and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
 - Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex, and `Buffer.from(text, 'base64')`), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
 - File access is confined to the temporary workspace. Relative paths start in the unpacked handler package. Use `readCapture` or `readCaptureBytes` to read named captures.
@@ -531,7 +531,9 @@ The CLI sends handler logs to stderr. On failure, it reports the reason and up t
 
 #### Reading scanned documents (OCR)
 
-A handler turns a scanned PDF or an image into text in one call:
+**OCR requires macOS on Apple silicon** (`aarch64-apple-darwin`). The binary includes the reader. On Linux (including AWS Lambda), Intel Macs and other targets, calling `ocr()` throws an error. Handlers can still use `readCaptureBytes()` on every platform.
+
+A `transform` handler can read a scanned PDF or image in one call.
 
 ```js
 export async function handler({ readCaptureBytes, ocr, writeJson }) {
@@ -543,24 +545,17 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 
 - `readCaptureBytes(name)` returns the capture's bytes exactly as they are on disk, as a `Buffer`. `readCapture(name)` returns text, which breaks a PDF.
 - `ocr(bytes)` returns the text of each page, in page order; a blank page is an empty string. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
-- `ocr(bytes, { engines: true })` returns each page's text per engine instead: `{ vision, livetext }` on macOS, `{ tesseract }` elsewhere. This is the page shape the mortgage package's `record()` reads.
-- `ocr(bytes, { pages: n })` reads only the first `n` pages (1 to 1000), or every page of a shorter document: a long PDF then costs what its first pages cost. Tesseract still reads every frame of a multi-page image. The mortgage package reads its first 4 pages this way. It combines with `engines`.
-- Limits: a document may have at most 1000 pages, unless `pages` asks for fewer. `ocr` stops at the handler's time limit (`config.timeoutMs`), killing the programs it started.
-- Both are handler arguments in `transform`.
+- `ocr(bytes, { engines: true })` returns each page's text as `{ vision, livetext }` or `{ vision }` if LiveText is unavailable for any page. This is the page shape the mortgage package's `record()` reads.
+- `ocr(bytes, { pages: n })` reads only the first `n` pages (1 to 1000), or every page of a shorter document: a long PDF then costs what its first pages cost. The mortgage package reads its first 4 pages this way. It combines with `engines`.
+- Limits: a document may have at most 1000 pages, unless `pages` asks for fewer. The CLI stops the reader at the handler's time limit (`config.timeoutMs`).
 - Each document logs its page count, the seconds it took and the engines to stderr: `ocr: 10 pages in 15.80s (vision, livetext)`.
 
-**The engines.** One per platform:
-
-| Platform | Engine | Needs |
-| --- | --- | --- |
-| macOS (the mining node) | Apple Vision, and LiveText when it works. The reader is the mining node's (elephant-xyz/mining-node#7), and a page's text is in the reading order of the mortgage package's `orderPage`. | Nothing: the reader is built into the binary. |
-| Linux (CI, AWS Lambda) | [Tesseract](https://github.com/tesseract-ocr/tesseract), with poppler's `pdfinfo` and `pdftoppm` for PDFs. | `sudo apt-get install tesseract-ocr poppler-utils` |
+The reader uses Apple Vision and, when available, LiveText. It follows the mining node's reader (elephant-xyz/mining-node#7) and the reading order of the mortgage package's `orderPage`.
 
 - LiveText is a private Apple API, so a macOS update can break it. When it fails on any page of a document, that document's pages carry Vision's text alone.
 - A page is rendered at 300 dpi, or smaller so that its long side is at most 3300 pixels, a few pages at a time.
 - Vision reads each page in two halves, top and bottom, that overlap by a few lines; each line is read once, from the half that holds it whole. On a whole page Vision can merge or leave out a block of dense text that it reads exactly in a smaller crop: on the standard 3010 mortgage form it often loses paragraph (E), with the loan amount and the maturity date. Reading two halves costs about a third more Vision time than one whole page. An image under 1000 pixels tall is read whole.
-- `ELEPHANT_OCR_ENGINE=tesseract` reads with Tesseract on macOS too (after `brew install tesseract poppler`), to compare the two. `apple` asks for the Apple engine, which only macOS has.
-- Building elephant-cli on macOS compiles the reader with `swiftc`, which comes with the Xcode command-line tools that Rust on macOS already needs.
+- Building elephant-cli for Apple silicon Macs compiles the reader with `swiftc`, which comes with the Xcode command-line tools that Rust on macOS already needs.
 
 **Example.** [`examples/ocr`](examples/ocr) holds a handler that reads a two-page scanned mortgage and takes its parcel number out with a regex. `input.zip` and `handler.zip` are its `input/` and `handler/` zipped. From the repository root:
 
@@ -1110,7 +1105,6 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `transform`, `validate`, `hash`, `export-tables` | Lexicon manifest URL or local file path. Defaults to `https://lexicon.elephant.xyz/api/manifest`. Table export records it in Parquet metadata. |
 | `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
-| `ELEPHANT_OCR_ENGINE` | `transform` | The engine `ocr()` reads with: `apple` (macOS only, the default there) or `tesseract` (the default elsewhere). See [Reading scanned documents](#reading-scanned-documents-ocr). |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |

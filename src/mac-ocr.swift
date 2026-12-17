@@ -1,4 +1,4 @@
-// The macOS reader behind `ocr(bytes)`: Apple Vision, and LiveText when it works. macOS only.
+// The macOS reader behind `ocr(bytes)`: Apple Vision, and LiveText when it works. Apple silicon Macs only.
 //
 // Adapted from the mining node's helper (elephant-xyz/mining-node#7, src/mac-ocr.swift) so that
 // `ocr()` reads documents the way the node did and the mortgage package's rules see the same text.
@@ -7,7 +7,7 @@
 // Usage:
 //   mac-ocr --count <file>
 //     Prints the number of pages: a PDF's pages, an image's frames (a TIFF may hold several).
-//   mac-ocr --pages 1,2,3 [--engines vision,livetext] <file>
+//   mac-ocr --pages 1,2,3 <file>
 //     Prints {"pages":[{"vision":"...","livetext":"..."}],"livetext":true|false}, one entry per
 //     page asked for, each engine's text in reading order: words grouped into rows by their
 //     vertical centre, rows read top to bottom and each left to right (the package's orderPage).
@@ -231,7 +231,6 @@ func livetext(_ image: CGImage) -> [Box]? {
 
 var count = false
 var pages: [Int] = []
-var engines: Set<String> = ["vision", "livetext"]
 var files: [URL] = []
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let arg = args.next() {
@@ -241,15 +240,12 @@ while let arg = args.next() {
   case "--pages":
     guard let value = args.next() else { fail("--pages needs a value") }
     pages = value.split(separator: ",").compactMap { Int($0) }
-  case "--engines":
-    guard let value = args.next() else { fail("--engines needs a value") }
-    engines = Set(value.split(separator: ",").map(String.init))
   default:
     files.append(URL(fileURLWithPath: arg))
   }
 }
 guard files.count == 1, let file = files.first else {
-  fail("usage: mac-ocr --count <file> | mac-ocr --pages 1,2 [--engines vision,livetext] <file>")
+  fail("usage: mac-ocr --count <file> | mac-ocr --pages 1,2 <file>")
 }
 let isPDF = (try? FileHandle(forReadingFrom: file).read(upToCount: 5)) == "%PDF-".data(using: .ascii)
 
@@ -286,30 +282,22 @@ final class Slots<T> {
 }
 let visionPages = Slots<[Box]>(read.count)
 let visionDone = DispatchGroup()
-if engines.contains("vision") {
-  for (i, image) in read.enumerated() {
-    DispatchQueue.global(qos: .userInitiated).async(group: visionDone) {
-      visionPages[i] = vision(image)
-    }
+for (i, image) in read.enumerated() {
+  DispatchQueue.global(qos: .userInitiated).async(group: visionDone) {
+    visionPages[i] = vision(image)
   }
 }
-var liveOK = engines.contains("livetext")
-var livePages: [[Box]?] = Array(repeating: nil, count: read.count)
-if liveOK {
-  for (i, image) in read.enumerated() {
-    guard let boxes = livetext(image) else {
-      liveOK = false
-      break
-    }
-    livePages[i] = boxes
-  }
+var livePages: [[Box]] = []
+for image in read {
+  guard let boxes = livetext(image) else { break }
+  livePages.append(boxes)
 }
+let liveOK = livePages.count == read.count
 visionDone.wait()
 var result: [[String: String]] = []
 for i in read.indices {
-  var page: [String: String] = [:]
-  if engines.contains("vision") { page["vision"] = order(visionPages[i] ?? []) }
-  if liveOK, let boxes = livePages[i] { page["livetext"] = order(boxes) }
+  var page = ["vision": order(visionPages[i] ?? [])]
+  if liveOK { page["livetext"] = order(livePages[i]) }
   result.append(page)
 }
 let json = try JSONSerialization.data(withJSONObject: ["pages": result, "livetext": liveOK])
