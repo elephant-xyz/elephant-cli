@@ -36,6 +36,7 @@ mod tables;
 mod transform;
 mod units;
 mod unixfs;
+mod update;
 mod upload;
 mod validate;
 
@@ -92,6 +93,8 @@ enum Command {
     Units(Units),
     /// Learn a county's selector set: the parts that appear identically on its sample pages
     LearnSelectors(LearnSelectors),
+    /// Update this executable to the latest stable v2 release from GitHub
+    Update(Update),
 }
 
 #[derive(Args)]
@@ -305,6 +308,21 @@ struct LearnSelectors {
     /// Selector set to write, for `units --selectors`
     #[arg(long, value_name = "PATH")]
     output_json: PathBuf,
+}
+
+#[derive(Args)]
+#[command(
+    after_help = "With no options, verify the platform archive against SHA256SUMS and replace this executable only if a newer release exists.
+The installation directory must be writable.
+
+Examples:
+  elephant-cli update --check
+  elephant-cli update"
+)]
+struct Update {
+    /// Report the installed and latest versions without downloading or installing the binary
+    #[arg(long)]
+    check: bool,
 }
 
 /// What a command produced: the JSON document, the text report, and whether the input passed.
@@ -779,6 +797,7 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
         Command::Prepare(args) => prepare(args),
         Command::Units(args) => units_cmd(args),
         Command::LearnSelectors(args) => learn_selectors(args),
+        Command::Update(args) => update::run(args.check).map_err(|error| format!("Update failed: {error}").into()),
     }
 }
 
@@ -842,7 +861,8 @@ fn piped(cli: &Cli) -> bool {
         | Command::Transform(_)
         | Command::Prepare(_)
         | Command::Units(_)
-        | Command::LearnSelectors(_) => false,
+        | Command::LearnSelectors(_)
+        | Command::Update(_) => false,
     }
 }
 
@@ -851,6 +871,7 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
     let name = match &cli.command {
         Command::Prepare(_) => "prepare",
         Command::Upload(_) => "upload",
+        Command::Update(_) => "update",
         Command::Validate(_)
         | Command::Hash(_)
         | Command::ExportTables(_)

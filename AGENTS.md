@@ -4,7 +4,7 @@
 
 - Version 2 of elephant-cli, developed on `main` with its own releases (tags `v2.*`); 1.x (TypeScript) lives on the `v1` branch. Pull requests for this code go to `main`.
 - One Rust crate that builds one binary, `elephant-cli`. There is no npm package: the binary is distributed through GitHub releases and `cargo install`.
-- Eight commands: six in workflow order, `prepare`, `transform`, `validate`, `hash`, `export-tables`, `upload`, then two that read captured pages for the strip and mapping stories: `units`, `learn-selectors`. `README.md` documents them in that order; keep it that way.
+- Nine commands: six in workflow order, `prepare`, `transform`, `validate`, `hash`, `export-tables`, `upload`, then `units` and `learn-selectors` for captured pages, and finally `update` for the CLI itself. `README.md` documents them in that order; keep it that way.
 - `CONTEXT.md` defines the domain terms. Use them in code, tests and docs.
 
 ## Commands
@@ -19,7 +19,7 @@
 
 - `src/main.rs`: the clap definitions, the exit codes and what each command prints. Every command module returns a `Done { json, text, passed }`.
 - `prepare` uses `acquire.rs` and `prepare.js` for list and fetch, `attached.rs` for CDP and BiDi, `prepare.rs` and `flow.rs` for legacy flows, and `browser.rs` for shared browser transport.
-- Other command modules include `transform.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs` and `upload.rs`. `units.rs` holds `units` and `learn-selectors`. `scripts.rs` holds the scripts bundled for `--county`.
+- Other command modules include `transform.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs` and `upload.rs`. `units.rs` holds `units` and `learn-selectors`. `scripts.rs` holds the scripts bundled for `--county`. `update.rs` installs stable v2 releases.
 - Shared code: `lexicon.rs` and `schemas.rs` (manifest, schema cache, validation), `property.rs` (a property directory or ZIP), `archive.rs` (write and verify an individual source archive), `ledger.rs` (encode and check work ledgers), `packed.rs` (pack and unpack a packed data group), `split.rs` (split and join a data-group root over 2 MiB), `car.rs`, `cids.rs`, `canonical.rs`, `unixfs.rs`, `report.rs`, `js/` (the QuickJS runtime and its Node shim `js/node.js`), `ocr.rs` (`ocr(bytes)` for scripts: Apple Vision and LiveText on macOS through `mac-ocr.swift`, which `build.rs` compiles and the binary embeds; Tesseract and poppler, run as programs, elsewhere).
 - `assets/`: JavaScript embedded in the binary (`cheerio.js`; `units.js`, the source-unit paths of `docs/source-units.md`, also `require('units')` for scripts). `scripts/bundle-cheerio.sh` rebuilds the cheerio bundle. `county-scripts/`: the county scripts `--county` runs, which `build.rs` embeds.
 - `.github/workflows`: `ci.yml` (pull requests), `build.yml` (binaries of every commit on `main`, as pre-release `build-<commit>`), `release.yml` (a `v2.*` tag: GitHub release, "Latest" unless it is a pre-release), `binaries.yml` (the Build matrix whose artifacts Release reuses).

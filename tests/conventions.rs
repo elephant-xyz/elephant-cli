@@ -53,6 +53,8 @@ fn refuses_json_and_csv_both_on_stdout() {
 fn refuses_schema_options_on_commands_that_read_no_schemas() {
     let scratch = prepared();
     for args in [
+        vec!["update", "--offline"],
+        vec!["--schema-cache", "schemas", "update", "--check"],
         vec!["--offline", "upload", "county.car"],
         vec!["upload", "county.car", "--schema-cache", "schemas"],
         vec!["prepare", "seed.zip", "--output-zip", "out.zip", "--offline"],
@@ -79,7 +81,7 @@ fn exposes_only_the_supported_commands() {
         .collect();
     assert_eq!(
         commands,
-        ["prepare", "transform", "validate", "hash", "export-tables", "upload", "units", "learn-selectors", "help"]
+        ["prepare", "transform", "validate", "hash", "export-tables", "upload", "units", "learn-selectors", "update", "help"]
     );
 
     let removed = scratch.run(&["package", "--help"]);
