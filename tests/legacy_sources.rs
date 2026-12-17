@@ -10,19 +10,24 @@ fn hash_rejects_inline_documents_in_both_layouts() {
     let scratch = Scratch::new();
     scratch.copy("seedless/mortgage", "loan");
     scratch.copy("lexicon-mortgage", "schemas");
-    for (name, mime, encoding, body) in [
-        ("page", "text/html", "identity", "<p>Legacy</p>"),
-        ("deed#part-1-of-2", "application/pdf", "gzip", "H4sIAAAAAAACE1MNcHHTNdQz4VL9/w8Ak49aJAwAAAA="),
-        ("index", "application/json", "zstd", "KLUv/SACEQAAe30="),
-        ("page", "text/html", "tar.gz", "page.tar.gz"),
+    let source = |name, mime, encoding, content| {
+        json!({
+            "name": name, "scope": "individual", "content_type": mime, "content_encoding": encoding, "content": content
+        })
+    };
+    for doc in [
+        source("page", "text/html", "identity", "<p>Legacy</p>"),
+        source("deed#part-1-of-2", "application/pdf", "gzip", "H4sIAAAAAAACE1MNcHHTNdQz4VL9/w8Ak49aJAwAAAA="),
+        source("index", "application/json", "zstd", "KLUv/SACEQAAe30="),
+        source("page", "text/html", "tar.gz", "page.tar.gz"),
+        json!({"name":"page","scope":"individual","content":"<p>inline</p>"}),
     ] {
-        let doc = json!({"name":name,"scope":"individual","content_type":mime,"content_encoding":encoding,"content":body});
         std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
         for layout in [None, Some("--linked")] {
             let mut args = vec!["hash", "loan", "--output-car", "loan.car"];
             args.extend(layout);
             let hashed = scratch.run(&args);
-            assert_eq!(hashed.code, 1, "{encoding} {layout:?}: {}", hashed.stdout);
+            assert_eq!(hashed.code, 1, "{doc} {layout:?}: {}", hashed.stdout);
             assert!(hashed.stderr.contains("tar.gz"), "{}", hashed.stderr);
             assert!(scratch.rows("hash-results.csv").is_empty());
         }

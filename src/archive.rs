@@ -42,7 +42,7 @@ pub fn encode(name: &str, mime: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn individual(value: &Value) -> bool {
-    value["scope"] == "individual" && (value.get("content_type").is_some() || value.get("content_encoding").is_some())
+    value["scope"] == "individual"
 }
 
 /// Enforce the source format even when an older schema would accept inline bytes.

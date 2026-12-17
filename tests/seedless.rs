@@ -332,7 +332,9 @@ fn validates_the_archive_member_before_hashing() {
     let scratch = archived_loan("wrong.json");
     let checked = scratch.run(&["validate", "loan", "--output-csv", "issues.csv"]);
     assert_eq!(checked.code, 1, "{} {}", checked.stdout, checked.stderr);
-    assert!(scratch.text("issues.csv").contains("receipt.json"), "{}", scratch.text("issues.csv"));
+    let issues = scratch.rows("issues.csv");
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0][4].contains("receipt.json"), "{issues:?}");
 }
 
 #[test]
@@ -420,7 +422,7 @@ fn preserves_individual_scope_in_a_request_body() {
     let scratch = scratch();
     scratch.copy("seedless/mortgage", "loan");
     let request = json!({"method":"POST","url":"https://example.com/search",
-        "headers":{"content-type":"application/json"},"json":{"scope":"individual"}});
+        "headers":{"content-type":"application/json"},"json":{"scope":"individual","content_type":"x", (MORTGAGE):{"scope":"individual"}}});
     std::fs::write(scratch.path("loan/source_http_request.json"), request.to_string()).unwrap();
     let hashed = scratch.run(&["hash", "loan", "--output-car", "loan.car"]);
     assert_eq!(hashed.code, 0, "{}", hashed.stderr);

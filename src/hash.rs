@@ -71,6 +71,14 @@ struct Work<'a> {
     done: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
+enum Field {
+    Document,
+    Entities,
+    IpfsUrl,
+    Other,
+}
+
 impl Work<'_> {
     /// The CID a pointer to a file resolves to; a JSON file becomes a block.
     fn file(&mut self, pointer: &str, folder: &str) -> Result<String, String> {
@@ -97,7 +105,7 @@ impl Work<'_> {
         };
         self.open.push(name.clone());
         let folder = name.rsplit_once('/').map_or(String::new(), |(folder, _)| format!("{folder}/"));
-        let resolved = self.resolve(&value, None, &folder)?;
+        let resolved = self.resolve(&value, Field::Document, &folder)?;
         self.open.pop();
         let cid = self.block(&resolved);
         self.done.insert(name, cid.clone());
@@ -112,9 +120,9 @@ impl Work<'_> {
     }
 
     /// Replace file pointers by CIDs, and `ipfs_url` values by `ipfs://` URIs.
-    fn resolve(&mut self, value: &Value, field: Option<&str>, folder: &str) -> Result<Value, String> {
+    fn resolve(&mut self, value: &Value, field: Field, folder: &str) -> Result<Value, String> {
         match value {
-            Value::String(text) if field == Some("ipfs_url") => Ok(Value::String(match text {
+            Value::String(text) if matches!(field, Field::IpfsUrl) => Ok(Value::String(match text {
                 text if text.starts_with("ipfs://") => text.clone(),
                 text if cids::parses(text) => format!("ipfs://{text}"),
                 text if image(text) => format!("ipfs://{}", self.file(text, folder)?),
@@ -141,7 +149,10 @@ impl Work<'_> {
                     return Ok(Value::Object(link));
                 }
                 let mut resolved = Map::with_capacity(fields.len());
-                let document = archive::pointer(value)?;
+                let document = match field {
+                    Field::Document => archive::pointer(value)?,
+                    _ => None,
+                };
                 if let Some(pointer) = document {
                     let (cid, bytes) = archive::local(self.property, pointer, folder)?;
                     self.archives.entry(cid.clone()).or_insert_with(|| bytes.into_owned());
@@ -149,7 +160,13 @@ impl Work<'_> {
                 }
                 for (key, inner) in fields {
                     if document.is_none() || key != "content" {
-                        resolved.insert(key.clone(), self.resolve(inner, Some(key), folder)?);
+                        let next = match (field, key.as_str()) {
+                            (Field::Document, "entities") => Field::Entities,
+                            (Field::Entities, _) => Field::Document,
+                            (_, "ipfs_url") => Field::IpfsUrl,
+                            _ => Field::Other,
+                        };
+                        resolved.insert(key.clone(), self.resolve(inner, next, folder)?);
                     }
                 }
                 Ok(Value::Object(resolved))
@@ -207,7 +224,7 @@ fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result
             open: vec![name.clone()],
             done: HashMap::new(),
         };
-        let resolved = work.resolve(value, None, "").and_then(|resolved| match ready && resolved != *value {
+        let resolved = work.resolve(value, Field::Document, "").and_then(|resolved| match ready && resolved != *value {
             true => Err("a packed root has to be final, and this one holds a file pointer or an ipfs_url to resolve".to_string()),
             false => Ok(resolved),
         });

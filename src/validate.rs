@@ -93,11 +93,10 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         for doc in archive::documents(value).filter(|doc| archive::individual(doc)) {
             let Some(pointer) = canonical::link(&doc["content"]) else { continue };
             let checked = archive::local(property, pointer, "").and_then(|(cid, bytes)| {
-                archive::check(archive::member(doc)?, &bytes)?;
                 if archive::individual(value) {
                     resolved = Some(cid);
                 }
-                Ok(())
+                archive::check(archive::member(doc)?, &bytes)
             });
             if let Err(message) = checked {
                 rows.push(Row { file: property.path(name), path: "/content".into(), message, ..Row::default() });

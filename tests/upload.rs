@@ -118,7 +118,7 @@ fn refuses_inline_sources_and_unresolved_links_before_sending_anything() {
     let server = node(Fault::None);
     // The linked document occurs after the first chunk boundary.
     support::legacy_car(&scratch);
-    let doc = json!({"scope":"individual","name":"page","content_type":"text/html","content_encoding":"gzip","content":"H4sI"});
+    let doc = json!({"scope":"individual","name":"page","content":"<p>inline</p>"});
     let group = support::node(&json!({"label":"County","entities":{support::node(&doc).cid.to_string():doc}}));
     support::write_car(&scratch.path("packed.car"), &group.cid, std::slice::from_ref(&group));
     let local = support::text(
