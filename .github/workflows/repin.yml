@@ -1,0 +1,73 @@
+# Keep cli-configurations.commit on what is merged in elephant-xyz/cli-configurations: when its main moves,
+# open (or update) one pull request that repins it, and run CI on that branch. The county scripts the CLI
+# builds in change only when that pull request is merged.
+name: Repin cli-configurations
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  # cli-configurations can call this on each merge (event type cli-configurations-merged) to skip the wait
+  repository_dispatch:
+    types: [cli-configurations-merged]
+  workflow_dispatch:
+
+concurrency:
+  group: repin-cli-configurations
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  repin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: repin/cli-configurations
+      REPOSITORY: elephant-xyz/cli-configurations
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Compare the pin with cli-configurations main
+        id: compare
+        run: |
+          latest=$(git ls-remote "https://github.com/$REPOSITORY.git" refs/heads/main | cut -f1)
+          current=$(tr -d '[:space:]' < cli-configurations.commit)
+          test -n "$latest" || { echo "cannot read $REPOSITORY main"; exit 1; }
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          if [ "$latest" = "$current" ]; then echo "pinned to main already ($current)"; fi
+      - name: Open or update the repin pull request
+        if: steps.compare.outputs.latest != steps.compare.outputs.current
+        env:
+          LATEST: ${{ steps.compare.outputs.latest }}
+          CURRENT: ${{ steps.compare.outputs.current }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          echo "$LATEST" > cli-configurations.commit
+          git commit -qam "chore: repin cli-configurations to ${LATEST:0:7}"
+          git push --force origin "$BRANCH"
+          {
+            echo "cli-configurations \`main\` moved from \`${CURRENT:0:7}\` to \`${LATEST:0:7}\`. Merging this builds the new scripts into the CLI."
+            echo
+            echo "| Commit | Change |"
+            echo "| --- | --- |"
+            gh api "repos/$REPOSITORY/compare/$CURRENT...$LATEST" \
+              --jq '.commits[] | "| [`\(.sha[:7])`](\(.html_url)) | \(.commit.message | split("\n")[0]) |"' \
+              || echo "| | [compare](https://github.com/$REPOSITORY/compare/$CURRENT...$LATEST) |"
+          } > body.md
+          title="chore: repin cli-configurations to ${LATEST:0:7}"
+          number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body-file body.md
+          else
+            gh pr create --base main --head "$BRANCH" --title "$title" --body-file body.md
+          fi
+          # a pull request opened with the workflow token starts no workflows, so start CI on it here
+          gh workflow run ci.yml --ref "$BRANCH"
