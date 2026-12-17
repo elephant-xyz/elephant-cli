@@ -28,6 +28,7 @@
   - [upload](#upload)
   - [units](#units)
   - [learn-selectors](#learn-selectors)
+- [Bundled county scripts](#bundled-county-scripts)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
 - [Migrating from 1.x](#migrating-from-1x)
@@ -228,7 +229,11 @@ Both commands accept these options.
 
 | Option | Description |
 | --- | --- |
-| `--prepare-zip <PATH>` | Required. A ZIP with a self-contained `handler.js` at its root. |
+| `--prepare-zip <PATH>` | A ZIP with a self-contained `handler.js` at its root. Required unless `--state` is given. |
+| `--state <STATE>` | Run the workflow [bundled](#bundled-county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/prepare`, with its `params.json` under `--params`. Needs `--county`, `--data-group` and `--source`. Conflicts with `--prepare-zip`. |
+| `--county <COUNTY>` | With `--state`: the county folder, such as `Bexar`. |
+| `--data-group <LABEL>` | With `--state`: the data group folder, such as `Property_Improvement` (spaces work too). |
+| `--source <HOST>` | With `--state`: the source folder, the host the scripts read from, such as `aca-prod.accela.com`. |
 | `--params <PATH>` | JSON object passed to the workflow. Defaults to `{}`. |
 | `--cdp-url <WS_URL>` | Attach to the browser-level Chrome DevTools Protocol WebSocket. |
 | `--bidi-url <WS_URL>` | Attach to an existing WebDriver BiDi session WebSocket. |
@@ -482,9 +487,11 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required. | None |
 | `--output-zip <PATH>` | ZIP to write. | `transformed-data.zip` |
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
+| `--state <STATE>` | Run the handler [bundled](#bundled-county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/transform`, in place of `--transform-zip`. Needs `--county`, `--data-group` and `--source`. | None |
+| `--county <COUNTY>`, `--source <HOST>` | With `--state`: the county and source folders. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
-| `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
-| `--embed-captures` | Write one [source archive](#embedding-source-captures) and one individual `source_document` per capture. Link each document to its source request. Requires `--transform-zip`. | Off |
+| `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip` or `--state`. | `County` |
+| `--embed-captures` | Write one [source archive](#embedding-source-captures) and one individual `source_document` per capture. Link each document to its source request. Requires `--transform-zip` or `--state`. | Off |
 
 **Examples**
 
@@ -494,6 +501,10 @@ elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 
 # A handler package
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
+
+# The handler bundled for a county and data group
+elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \
+  --input-zip prepared.zip --output-zip county.zip
 ```
 
 The CLI sends handler logs to stderr. On failure, it reports the reason and up to 60 lines from the end of the handler’s stderr. A timeout reports the time limit instead.
@@ -940,6 +951,39 @@ A page strips a unit only when it has a learned part's path with that part's val
 ```bash
 elephant-cli learn-selectors ./mecklenburg-samples --output-json mecklenburg-selectors.json
 ```
+
+## Bundled county scripts
+
+[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take four flags in place of `--prepare-zip` or `--transform-zip`: `--state`, `--county`, `--data-group` and `--source`, one per folder of the script's path in [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations). The CLI runs that script, built into the binary from cli-configurations when the CLI is built; nothing is copied into this repository. No Seed is needed.
+
+```text
+states/<STATE>/<County>/<Data_group>/<source host>/
+  prepare/handler.js      list and fetch
+  transform/handler.js
+```
+
+Parcel-based scripts (County, Tax, most Sales History and Property Improvement) list the parcels you give in `--params`, keeping the sales or permits dated inside `--from`/`--to`. Recorder scripts (most Mortgage) list a day's recordings from the dates alone.
+
+```bash
+echo '{"parcel_ids":["252529429000010200"]}' > parcels.json
+elephant-cli prepare list  --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
+  --from 2000-01-01 --to 2026-12-16 --params parcels.json --output-jsonl rows.jsonl
+sed -n '1p' rows.jsonl > row.json
+elephant-cli prepare fetch --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
+  --input row.json --output-zip prepared.zip
+elephant-cli transform     --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
+  --embed-captures --input-zip prepared.zip --output-zip sales.zip
+elephant-cli validate sales.zip
+elephant-cli hash sales.zip --output-car sales.car
+```
+
+- **What is built in.** What is merged on cli-configurations `main` at the pinned commit; an unknown name lists it.
+- **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no built-in folder exits `2` and lists the folders built in at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
+- **Parameters.** `--params` goes to the script as given: parcel IDs, and operator approvals such as `{"disclaimerApproved": true}`, which you pass yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
+- **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit`, `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
+- **Where the scripts come from.** `cli-configurations.commit` names the commit to build in. While building, `build.rs` fetches it with `git` (once per commit, so the first build needs the network) and embeds every non-empty `handler.js` under `states/`.
+- **Updating.** Merge the script in cli-configurations. Within 15 minutes the *Repin cli-configurations* workflow opens (or updates) a pull request here that moves `cli-configurations.commit` to the new `main`, and runs CI on it; merging it and releasing puts the script in the CLI. cli-configurations can also send a `cli-configurations-merged` repository dispatch to skip the wait.
+- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch). At build time it replaces the pinned commit; at run time it replaces the built-in scripts, so no rebuild is needed. The JSON `script` then reports that path and the commit `local`.
 
 ## Publish a County
 
