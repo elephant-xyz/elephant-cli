@@ -11,12 +11,15 @@ _Avoid_: Legacy seed file, property seed when referring to the v2 structure
 **Standalone Data Group**:
 A data group without a Seed. Its own root CID is its `group_cid`. A Seed groups the data in an input under one `property_cid`, the Seed root CID. A Mortgage group linked to an address with `loan_has_address` is one example of a standalone data group.
 
+**Prepare Workflow**:
+A ZIP with a root `handler.js` that lists records by date or fetches named captures for one record. It uses HTTP and can optionally drive an attached browser.
+
 **Capture Manifest**:
-The `captures.json` file produced by Browser Flow v2 that names captured source pages and their relative HTML paths.
+The `captures.json` file produced by a Prepare Workflow or Browser Flow v2. It lists capture names, relative paths, types and, when available, each capture's source request.
 _Avoid_: Input manifest, HTML list
 
 **Capture**:
-A named source HTML artifact under `captures/` that a transform handler can read.
+A named source file under `captures/` that a transform handler can read, such as HTML, JSON or a PDF.
 _Avoid_: Page, response file
 
 **Transform v2 Handler Package**:

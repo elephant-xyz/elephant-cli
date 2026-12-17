@@ -373,7 +373,7 @@ const PAGE: &str = r#"(async (module, call) => {
 })"#;
 
 /// A capture name: `property-detail`, `tax-2024`.
-fn kebab(name: &str) -> bool {
+pub fn kebab(name: &str) -> bool {
     let part = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
     name.split('-').all(part)
 }

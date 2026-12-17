@@ -43,6 +43,7 @@ pub struct Browser {
     child: Option<Child>,
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     session: String,
+    deadline: Option<Instant>,
     sent: u64,
     /// Events received while waiting for something else, oldest first.
     events: Vec<Value>,
@@ -53,6 +54,27 @@ pub struct Browser {
 const MISSING: &str = "the obscura browser was not found. Install it from https://github.com/h4ckf0r0day/obscura/releases and put `obscura` on PATH, name it with --browser or OBSCURA_BIN, or attach to a running browser with --cdp-url";
 
 impl Browser {
+    fn new(socket: WebSocket<MaybeTlsStream<TcpStream>>, child: Option<Child>, deadline: Option<Instant>) -> Self {
+        Self { child, socket, deadline, session: String::new(), sent: 0, events: Vec::new(), navigations: 0 }
+    }
+
+    /// Connect to the caller's existing endpoint. Bound DNS, TCP and the WebSocket handshake together.
+    pub fn connect(endpoint: &str, deadline: Instant) -> Result<Self, Fail> {
+        if !endpoint.starts_with("ws://") {
+            return Err("browser attachment needs a ws:// endpoint".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let endpoint = endpoint.to_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(tungstenite::client::connect_with_config(endpoint, None, 0).map(|(socket, _)| socket));
+        });
+        let socket = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| "browser connection timed out")?
+            .map_err(|_| "cannot connect to browser endpoint")?;
+        Ok(Self::new(socket, None, Some(deadline)))
+    }
+
     pub fn start(launch: &Launch) -> Result<Browser, Fail> {
         let (child, endpoint) = match &launch.endpoint {
             Some(endpoint) => (None, endpoint.clone()),
@@ -101,11 +123,10 @@ impl Browser {
                 return Err(error.into());
             }
         };
-        let mut browser = Browser { child, socket, session: String::new(), sent: 0, events: Vec::new(), navigations: 0 };
+        let mut browser = Self::new(socket, child, None);
         let target = browser.call("Target.createTarget", json!({ "url": "about:blank" }))?;
-        let attached = browser.call("Target.attachToTarget", json!({ "targetId": target["targetId"], "flatten": true }))?;
-        browser.session = attached["sessionId"].as_str().ok_or("the browser gave no session")?.to_string();
-        for domain in ["Page.enable", "Runtime.enable", "Network.enable"] {
+        browser.attach(target["targetId"].as_str().ok_or("missing CDP target")?)?;
+        for domain in ["Runtime.enable", "Network.enable"] {
             browser.call(domain, json!({}))?;
         }
         Ok(browser)
@@ -156,24 +177,72 @@ impl Browser {
         if !self.session.is_empty() {
             command["sessionId"] = json!(self.session);
         }
+        let until = self.deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(120));
+        if let MaybeTlsStream::Plain(stream) = self.socket.get_mut() {
+            stream.set_write_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
+        }
         self.socket.send(Message::Text(command.to_string().into()))?;
-        let until = Instant::now() + Duration::from_secs(120);
         loop {
-            let Some(message) = self.read(until.saturating_duration_since(Instant::now()))? else {
-                if Instant::now() >= until {
-                    return Err(format!("the browser did not answer {method} within 120 seconds").into());
-                }
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                return Err(format!("browser timed out waiting for {method}").into());
+            };
+            let Some(message) = self.read(left)? else {
                 continue;
             };
             if message["id"].as_u64() != Some(id) {
-                self.note(message);
+                // Only navigation load notifications matter to a borrowed session.
+                if self.deadline.is_none() || message["method"] == "Page.lifecycleEvent" {
+                    self.note(message);
+                }
                 continue;
             }
             if let Some(problem) = message.get("error") {
-                return Err(format!("{method} failed: {}", problem["message"].as_str().unwrap_or("unknown error")).into());
+                return Err(format!(
+                    "{method} failed: {}",
+                    problem["message"].as_str().or(message["message"].as_str()).unwrap_or("unknown error")
+                )
+                .into());
             }
             return Ok(message["result"].clone());
         }
+    }
+
+    /// Attach commands to one existing CDP target on the browser socket.
+    pub fn attach(&mut self, target: &str) -> Result<(), Fail> {
+        let reply = self.call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }))?;
+        self.session = reply["sessionId"].as_str().ok_or("the browser gave no CDP session")?.to_owned();
+        self.call("Page.enable", json!({}))?;
+        Ok(())
+    }
+
+    pub fn close_target(&mut self, target: &str) -> Result<Value, Fail> {
+        self.session.clear();
+        self.call("Target.closeTarget", json!({"targetId":target}))
+    }
+
+    /// Wait for the new document's actual load event. A target reused from
+    /// an earlier fetch can still report its old document as ready.
+    pub fn navigate(&mut self, url: &str) -> Result<(), Fail> {
+        self.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))?;
+        self.events.clear();
+        let answer = self.call("Page.navigate", json!({ "url": url }))?;
+        if let Some(reason) = answer["errorText"].as_str() {
+            return Err(format!("navigation failed: {reason}").into());
+        }
+        let Some(loader) = answer["loaderId"].as_str() else {
+            return Ok(()); // same-document navigation
+        };
+        let until = self.deadline.ok_or("missing navigation deadline")?;
+        while !self.events.iter().any(|event| {
+            event["method"] == "Page.lifecycleEvent" && event["params"]["name"] == "load" && event["params"]["loaderId"] == loader
+        }) {
+            self.events.clear();
+            let left = until.checked_duration_since(Instant::now()).ok_or("browser timed out waiting for page load")?;
+            if let Some(event) = self.read(left)? {
+                self.note(event);
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate an expression in the page and return its JSON value; a promise is awaited.

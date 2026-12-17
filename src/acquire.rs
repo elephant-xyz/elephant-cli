@@ -1,0 +1,430 @@
+//! Run a prepare workflow once and publish its result only after the handler succeeds.
+use crate::{
+    capture, flow, js, prepare,
+    property::{load, Work},
+    Done, Fail,
+};
+use cid::multibase::Base;
+use clap::{Args, Subcommand};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ureq::RequestExt;
+
+#[derive(Subcommand)]
+pub enum Operation {
+    /// List records in an inclusive calendar date range
+    #[command(
+        after_help = "elephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json"
+    )]
+    List {
+        #[command(flatten)]
+        workflow: Workflow,
+        /// First date to list (inclusive)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: String,
+        /// Last date to list (inclusive)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        to: String,
+        /// One JSON object per line for prepare fetch, with an optional text request_identifier
+        #[arg(long)]
+        output_jsonl: PathBuf,
+    },
+    /// Fetch one JSON record or request ZIP and save its named captures
+    #[command(
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json"
+    )]
+    Fetch {
+        #[command(flatten)]
+        workflow: Workflow,
+        /// One JSON record or a ZIP with source_http_request.json and optional parcel and address records
+        #[arg(long)]
+        input: PathBuf,
+        /// Prepared ZIP to pass to transform
+        #[arg(long)]
+        output_zip: PathBuf,
+    },
+}
+
+#[derive(Args)]
+pub struct Workflow {
+    /// Workflow ZIP with handler.js at its root
+    #[arg(long)]
+    prepare_zip: PathBuf,
+    /// File containing a JSON object of workflow parameters
+    #[arg(long, value_name = "PATH")]
+    params: Option<PathBuf>,
+    /// Attach to the browser-level Chrome DevTools Protocol WebSocket (ws://)
+    #[arg(long, conflicts_with = "bidi_url", group = "endpoint")]
+    cdp_url: Option<String>,
+    /// Attach to a WebDriver BiDi session WebSocket (ws://)
+    #[arg(long, group = "endpoint")]
+    bidi_url: Option<String>,
+    /// Use this existing tab or browsing context and leave it open
+    #[arg(long, requires = "endpoint")]
+    target_id: Option<String>,
+    /// Total workflow deadline in milliseconds
+    #[arg(long, default_value_t = 300_000, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_ms: u64,
+}
+
+#[derive(Debug)]
+struct RateLimit(Option<String>);
+impl std::fmt::Display for RateLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HTTP 429 Too Many Requests")
+    }
+}
+impl std::error::Error for RateLimit {}
+
+impl Operation {
+    pub fn failure(&self, error: &Fail) -> Value {
+        let mut report = self.report();
+        report["error"] = json!(error.to_string());
+        report["error_kind"] = json!("workflow_failed");
+        if error.is::<crate::browser::Timeout>() {
+            report["error_kind"] = json!("timeout");
+        }
+        if let Some(RateLimit(delay)) = error.downcast_ref::<RateLimit>() {
+            report["error_kind"] = json!("rate_limited");
+            report["http_status"] = json!(429);
+            if let Some(raw) = delay {
+                match raw.parse::<u64>() {
+                    Ok(seconds) => report["retry_after_seconds"] = json!(seconds),
+                    Err(_) => report["retry_after"] = json!(raw),
+                }
+            }
+        }
+        report
+    }
+
+    fn report(&self) -> Value {
+        let (action, input) = match self {
+            Self::Fetch { input, .. } => ("fetch", json!(input)),
+            Self::List { from, to, .. } => ("list", json!({"from":from,"to":to})),
+        };
+        json!({"command":"prepare","operation":action,"input":input})
+    }
+
+    fn invalid(&self, message: &str) -> Done {
+        let mut json = self.report();
+        json["error_kind"] = json!("invalid_input");
+        json["error"] = json!(message);
+        Done { json, text: format!("Prepare failed: {message}\n"), passed: false }
+    }
+}
+
+/// Reject ambiguous paths and bound both the archive and its expanded contents
+/// before handing a workflow any files or carrying input files into the result.
+fn unpack(file: &Path, into: &Path) -> Result<(), Fail> {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let metadata =
+        file.symlink_metadata().map_err(|e| std::io::Error::new(e.kind(), format!("Cannot read {}: {e}", file.display())))?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err("Expected a regular ZIP file of at most 64 MiB".into());
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(file)?)?;
+    if zip.has_duplicate_names() || zip.len() > 256 {
+        return Err("Expected at most 256 unique ZIP entries".into());
+    }
+    let mut remaining = LIMIT;
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index)?;
+        let name = entry.enclosed_name().filter(|_| !entry.is_symlink()).ok_or("Unsafe ZIP entry")?;
+        if entry.is_dir() {
+            continue;
+        }
+        let path = into.join(name);
+        std::fs::create_dir_all(path.parent().ok_or("Missing ZIP entry name")?)?;
+        let mut out = std::fs::File::create_new(path)?;
+        let written = std::io::copy(&mut entry.take(remaining + 1), &mut out)?;
+        remaining = remaining.checked_sub(written).ok_or("Expanded ZIP exceeds 64 MiB")?;
+    }
+    Ok(())
+}
+
+/// Every list row must be usable as a single fetch input.
+fn valid_row(row: &Value) -> bool {
+    row.is_object() && matches!(row["request_identifier"], Value::Null | Value::String(_))
+}
+
+pub fn run(operation: &Operation) -> Result<Done, Fail> {
+    let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
+    let prepared = Work::new("prepared")?;
+    let (workflow, action, record, output) = match operation {
+        Operation::Fetch { workflow, input, output_zip } => {
+            let record = if input.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+                match unpack(input, &prepared.0).and_then(|_| record(&prepared.0)) {
+                    Ok(record) => record,
+                    Err(error) if error.is::<std::io::Error>() => return Err(error),
+                    Err(error) => return Ok(operation.invalid(&error.to_string())),
+                }
+            } else {
+                match serde_json::from_slice::<Value>(&read(input)?) {
+                    Ok(item) if valid_row(&item) => item,
+                    Ok(item) if item.is_object() => return Ok(operation.invalid("request_identifier must be text")),
+                    _ => return Ok(operation.invalid("--input requires one JSON object or a request ZIP")),
+                }
+            };
+            (workflow, "fetch", record, output_zip)
+        }
+        Operation::List { workflow, from, to, output_jsonl } => {
+            let valid =
+                |date: &str| date.len() == 10 && date.parse::<chrono::NaiveDate>().is_ok_and(|day| day.to_string() == date);
+            if !valid(from) || !valid(to) || from > to {
+                return Ok(operation.invalid("Expected an inclusive YYYY-MM-DD range with --from no later than --to"));
+            }
+            (workflow, "list", json!({"from":from,"to":to}), output_jsonl)
+        }
+    };
+    let params = match &workflow.params {
+        Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
+            Ok(value) if value.is_object() => value,
+            _ => return Ok(operation.invalid("--params requires a JSON object")),
+        },
+        None => json!({}),
+    };
+    let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
+
+    let mut result = workflow.execute(action, &record, &params, deadline, &prepared.0)?;
+    let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut out = tempfile::NamedTempFile::new_in(parent)?;
+    let mut report = operation.report();
+    let text = match operation {
+        Operation::List { .. } => {
+            let rows = result["rows"].take();
+            let rows = rows.as_array().ok_or("list must return an array of records")?;
+            let mut writer = std::io::BufWriter::new(&mut out);
+            for row in rows {
+                if !valid_row(row) {
+                    return Err("Each list row must be an object with an optional text request_identifier".into());
+                }
+                serde_json::to_writer(&mut writer, row)?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+            for key in ["portal_total", "listed_count", "truncated", "gaps"] {
+                report[key] = result[key].take();
+            }
+            report["count"] = json!(rows.len());
+            report["output_jsonl"] = json!(output);
+            format!("Listed {} records: {}\n", rows.len(), output.display())
+        }
+        Operation::Fetch { .. } => {
+            report["files"] = json!(prepare::write_zip(&prepared.0, &mut out)?);
+            report["output_zip"] = json!(output);
+            format!("Prepared ZIP: {}\n", output.display())
+        }
+    };
+    if Instant::now() >= deadline {
+        return Err(crate::browser::Timeout(format!("Workflow timed out after {}ms", workflow.timeout_ms)).into());
+    }
+    out.persist(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
+    Ok(Done { json: report, text, passed: true })
+}
+
+impl Workflow {
+    fn execute(&self, action: &str, record: &Value, params: &Value, deadline: Instant, prepared: &Path) -> Result<Value, Fail> {
+        let mut result = None;
+        let timeout = || crate::browser::Timeout(format!("Workflow timed out after {}ms", self.timeout_ms));
+        let work = Work::new("workflow")?;
+        let entry = work.0.join("handler.js");
+        unpack(&self.prepare_zip, &work.0)?;
+        if !entry.is_file() {
+            return Err("--prepare-zip needs handler.js at its root".into());
+        }
+        let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
+        let mut captures = Vec::new();
+        let mut source_url = None;
+        let mut page = if self.cdp_url.is_some() || self.bidi_url.is_some() {
+            Some(
+                crate::attached::Page::connect(
+                    self.cdp_url.as_deref(),
+                    self.bidi_url.as_deref(),
+                    self.target_id.as_deref(),
+                    deadline,
+                )
+                .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?,
+            )
+        } else {
+            None
+        };
+        let mut limited = None;
+        let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
+            if limited.is_some() {
+                return Err("HTTP 429 Too Many Requests".into());
+            }
+            match method {
+                "context" => Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some()})),
+                "goto" | "evaluate" => {
+                    let tab = page.as_mut().ok_or("Browser attachment required")?;
+                    let text = args[0].as_str().ok_or("Expected a string")?;
+                    if method == "goto" {
+                        return tab.goto(text).map(|_| Value::Null).map_err(|e| e.to_string());
+                    }
+                    tab.evaluate(text).map_err(|e| e.to_string())
+                }
+                "http" => {
+                    let reply = request(&agent, &args[0], deadline).map_err(|e| e.to_string())?;
+                    if reply["status"] == 429 {
+                        let error = RateLimit(reply["headers"]["retry-after"].as_str().map(str::to_owned));
+                        let message = error.to_string();
+                        limited = Some(error);
+                        return Err(message);
+                    }
+                    Ok(reply)
+                }
+                "finish" => {
+                    result = args.as_array_mut().and_then(|args| args.pop());
+                    Ok(Value::Null)
+                }
+                "save" => {
+                    let name = args[0].as_str().unwrap_or_default();
+                    if !flow::kebab(name) || captures.iter().any(|entry: &Value| entry["name"] == name) {
+                        return Err(format!("Invalid or duplicate capture name: {name}"));
+                    }
+                    let reply = &args[1];
+                    let kind = match reply["type"].as_str() {
+                        Some("application/json") => "json",
+                        Some("application/pdf") => "pdf",
+                        Some("text/html") | None => "html",
+                        Some("text/csv") => "csv",
+                        Some("text/tab-separated-values") => "tsv",
+                        Some("application/xml" | "text/xml") => "xml",
+                        Some("image/png") => "png",
+                        Some("text/plain") => "txt",
+                        _ => "bin",
+                    };
+                    let path = format!("captures/{name}.{kind}");
+                    let bytes = if let Some(html) = reply["html"].as_str() {
+                        html.as_bytes().to_vec()
+                    } else {
+                        Base::Base64Pad
+                            .decode(reply["encoded"].as_str().ok_or("Missing capture bytes")?)
+                            .map_err(|e| e.to_string())?
+                    };
+                    let url = reply["url"].as_str().ok_or("Missing capture URL")?;
+                    let request = match reply.get("request") {
+                        Some(request) => request.clone(),
+                        None => capture::source_request_from_url(url)?,
+                    };
+                    std::fs::create_dir_all(prepared.join("captures")).map_err(|e| e.to_string())?;
+                    std::fs::File::create_new(prepared.join(&path))
+                        .and_then(|mut file| file.write_all(&bytes))
+                        .map_err(|e| format!("{path}: {e}"))?;
+                    source_url.get_or_insert_with(|| url.to_owned());
+                    captures.push(json!({"name":name,"path":path,"type":kind,"request":request}));
+                    Ok(Value::Null)
+                }
+                _ => Err(format!("Unknown workflow call {method}")),
+            }
+        };
+        let sandbox = js::Sandbox {
+            root: work.0.clone(),
+            cwd: work.0.clone(),
+            timeout: deadline.saturating_duration_since(Instant::now()),
+            network: false,
+        };
+        let ran = js::run(js::Start::Call { file: &entry, entry: include_str!("prepare.js") }, &sandbox, Some(&mut bridge));
+        let outcome = match ran {
+            Ok(out) => {
+                eprint!("{}{}", out.stdout, out.stderr);
+                Ok(())
+            }
+            Err(failure) => {
+                let (logs, error) = failure.stderr.split_at(failure.log_bytes);
+                eprint!("{}{logs}", failure.stdout);
+                if failure.timed_out {
+                    return Err(timeout().into());
+                }
+                let message = if error.is_empty() {
+                    format!("Workflow exited with code {}", failure.code)
+                } else {
+                    error.trim_end().replace(&format!("{}/", work.0.display()), "")
+                };
+                Err(message)
+            }
+        };
+        if let Some(error) = limited {
+            return Err(error.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout().into());
+        }
+        outcome?;
+        let result = result.ok_or("Workflow exited before completing")?;
+        if action == "fetch" {
+            let source = source_url.as_deref().ok_or("fetch must save at least one capture")?;
+            let source_file = prepared.join("source_http_request.json");
+            if captures.len() == 1 && !source_file.exists() && !prepared.join("captures.json").exists() {
+                std::fs::write(source_file, crate::canonical::pretty(&captures[0]["request"]))?;
+            }
+            prepare::append(prepared, record["request_identifier"].as_str(), Some(source), captures)?;
+        }
+        Ok(result)
+    }
+}
+
+fn record(dir: &Path) -> Result<Value, Fail> {
+    let mut input = prepare::record(dir, true)?;
+    let property = dir.join("property.json");
+    input["property"] = if property.is_file() { load(&property)? } else { Value::Null };
+    let request = &input["source_http_request"];
+    input["url"] = if request.is_null() { Value::Null } else { json!(prepare::address(request)?.as_str()) };
+    Ok(input)
+}
+
+fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
+    let url = prepare::address(spec)?;
+    let method = spec["method"].as_str().unwrap_or("GET");
+    if !matches!(method, "GET" | "POST") {
+        return Err("Expected a GET or POST request".into());
+    }
+    let mut builder = ureq::http::Request::builder().method(method).uri(url.as_str());
+    let mut source = capture::source_request_from_url(url.as_str())?;
+    let mut mime = None;
+    if let Some(headers) = spec["headers"].as_object() {
+        for (name, value) in headers {
+            let text = value.as_str().ok_or("Expected string HTTP headers")?;
+            if name.eq_ignore_ascii_case("content-type") {
+                mime = Some(text);
+            }
+            builder = builder.header(name, text);
+        }
+    }
+    let body = match (spec.get("json"), spec.get("body")) {
+        (Some(_), Some(_)) => return Err("Pass either json or body".into()),
+        (Some(json), None) => json.to_string(),
+        (None, Some(body)) => body.as_str().ok_or("Expected a string body")?.to_owned(),
+        _ => String::new(),
+    };
+    if method == "POST" {
+        let kind =
+            mime.unwrap_or(if spec.get("json").is_some() { "application/json" } else { "application/x-www-form-urlencoded" });
+        if mime.is_none() {
+            builder = builder.header("content-type", kind);
+        }
+        source["method"] = json!("POST");
+        source["headers"] = json!({"content-type":kind.split(';').next()});
+        if let Some(json) = spec.get("json") {
+            source["json"] = json.clone();
+        } else {
+            source["body"] = json!(body);
+        }
+    } else if !body.is_empty() {
+        return Err("GET cannot have a body".into());
+    }
+    let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
+    let mut response = builder.body(body)?.with_agent(agent).configure().timeout_global(Some(left)).run()?;
+    let status = response.status().as_u16();
+    let headers: serde_json::Map<_, _> =
+        response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
+    let kind = response.body().mime_type().unwrap_or("application/octet-stream").to_string();
+    let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec()?;
+    Ok(
+        json!({"status":status,"headers":headers,"type":kind,"encoded":Base::Base64Pad.encode(bytes),"request":source,"url":url.as_str()}),
+    )
+}
