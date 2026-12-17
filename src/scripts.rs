@@ -1,23 +1,36 @@
-//! The county scripts built into the binary, which `--state --county --data-group --source` run.
+//! The county scripts `--state --county --data-group --source` run, read from elephant-xyz/cli-configurations
+//! when the CLI runs, so a script merged there reaches the next run with no new build.
 //!
-//! They come from elephant-xyz/cli-configurations, which keeps every script at
-//! `states/<STATE>/<County>/<Data_group>/<source host>/<step>/handler.js`: `prepare` (list and fetch) and
-//! `transform`. build.rs fetches the commit `cli-configurations.commit`
-//! names and embeds the scripts; nothing is copied into this repository. Each step names its script with
-//! the four flags, one per folder, so the CLI picks nothing itself.
+//! The repository keeps every script at `states/<STATE>/<County>/<Data_group>/<source host>/<step>/handler.js`:
+//! `prepare` (list and fetch) and `transform`. Each step names its script with the four flags, one per folder,
+//! so the CLI picks nothing itself. County and data group folders use `_` for spaces (`San_Diego`,
+//! `Property_Improvement`); the flags match either spelling and any case.
 //!
-//! County and data group folders use `_` for spaces (`San_Diego`, `Property_Improvement`); the flags match
-//! either spelling and any case.
-//!
-//! `ELEPHANT_CLI_CONFIGURATIONS`, set to a local checkout of cli-configurations, replaces the built-in scripts
-//! with that checkout's when the CLI runs, so a script can be tried before it is merged and built in.
+//! - Each run asks GitHub which commit `main` (or `ELEPHANT_CLI_CONFIGURATIONS_REF`, a branch, tag or commit)
+//!   points to, and downloads that commit's archive once into `~/.elephant-cli/cli-configurations/<commit>/`.
+//!   `GITHUB_TOKEN`, when set, is sent with both requests (GitHub allows 60 unauthenticated asks an hour).
+//! - Offline, or when GitHub does not answer, the commit the ref named when last asked runs (else the newest
+//!   downloaded), and the run says so.
+//! - `ELEPHANT_CLI_CONFIGURATIONS`, set to a local checkout, runs that checkout's scripts instead, so a script
+//!   can be tried before it is merged.
+//! - `ELEPHANT_GITHUB_URL` replaces both GitHub hosts (api.github.com and codeload.github.com), for tests.
 
 use crate::Fail;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-include!(concat!(env!("OUT_DIR"), "/county_scripts.rs"));
+const REPOSITORY: &str = "elephant-xyz/cli-configurations";
+
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// `--offline` (or `ELEPHANT_OFFLINE`): read the scripts from the download cache only.
+pub fn offline(on: bool) {
+    OFFLINE.store(on, Ordering::Relaxed);
+}
 
 /// The four flags that name a bundled script, one per folder of its path.
 pub struct Name<'a> {
@@ -27,12 +40,12 @@ pub struct Name<'a> {
     pub source: &'a str,
 }
 
-/// The script built in for one state, county, data group, source and step.
+/// The script for one state, county, data group, source and step.
 pub struct Found {
-    /// The folders as bundled: state, county, data group, source.
+    /// The folders as the repository spells them: state, county, data group, source.
     folders: [String; 4],
     step: String,
-    /// The repository and commit the scripts come from.
+    /// The repository and commit the scripts come from (a local checkout's path and `local`).
     origin: (String, String),
     path: String,
     sha256: String,
@@ -52,6 +65,9 @@ fn same(flag: &str, folder: &str) -> bool {
 /// Scripts by their path in the repository (`states/.../handler.js`).
 type Files = Vec<(String, Vec<u8>)>;
 
+/// The scripts, and the repository and commit they come from.
+type Scripts = (Files, (String, String));
+
 /// Every non-empty `handler.js` under `dir`'s `states/`, by its path from `dir`.
 fn local(root: &Path, dir: &Path) -> Result<Files, Fail> {
     let mut found = Vec::new();
@@ -70,23 +86,160 @@ fn local(root: &Path, dir: &Path) -> Result<Files, Fail> {
     Ok(found)
 }
 
-/// The scripts to choose from, and the repository and commit they come from: a local checkout named by
-/// `ELEPHANT_CLI_CONFIGURATIONS`, or the scripts built in.
-fn available() -> Result<(Files, (String, String)), Fail> {
-    match std::env::var("ELEPHANT_CLI_CONFIGURATIONS") {
-        Ok(dir) if !dir.is_empty() => {
-            let root = Path::new(&dir);
-            Ok((local(root, &root.join("states"))?, (dir.clone(), "local".to_string())))
-        }
-        _ => Ok((
-            FILES.iter().map(|(path, bytes)| (path.to_string(), bytes.to_vec())).collect(),
-            (REPOSITORY.to_string(), COMMIT.to_string()),
-        )),
+/// `--offline` or `ELEPHANT_OFFLINE` (as clap reads it: `1`, `true`, `yes`, `on`).
+fn offline_now() -> bool {
+    let named = std::env::var("ELEPHANT_OFFLINE").unwrap_or_default().to_ascii_lowercase();
+    OFFLINE.load(Ordering::Relaxed) || ["1", "true", "yes", "on", "y"].contains(&named.as_str())
+}
+
+/// A GET to GitHub, with `GITHUB_TOKEN` when set; the body, at most 64 MiB.
+fn get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
+    let request = agent.get(url).header("accept", accept).header("user-agent", "elephant-cli");
+    let request = match std::env::var("GITHUB_TOKEN") {
+        Ok(token) if !token.is_empty() => request.header("authorization", format!("Bearer {token}")),
+        _ => request,
+    };
+    let mut response = request.call().map_err(|error| error.to_string())?;
+    response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|error| error.to_string())
+}
+
+/// GitHub's API and archive hosts, or `ELEPHANT_GITHUB_URL` for both.
+fn hosts() -> (String, String) {
+    match std::env::var("ELEPHANT_GITHUB_URL") {
+        Ok(url) if !url.is_empty() => (url.trim_end_matches('/').to_string(), url.trim_end_matches('/').to_string()),
+        _ => ("https://api.github.com".to_string(), "https://codeload.github.com".to_string()),
     }
 }
 
-/// The `step` (prepare or transform) script that `name` names. A level that names no built-in folder is
-/// refused with the folders built in there.
+fn commit_like(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The commit downloaded most recently into `cache`.
+fn newest(cache: &Path) -> Option<String> {
+    std::fs::read_dir(cache)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let when = std::fs::metadata(entry.path().join(".complete")).and_then(|meta| meta.modified()).ok()?;
+            commit_like(&name).then_some((when, name))
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
+/// The commit to run: the one the ref names now; offline, or with GitHub not answering, the commit the ref
+/// named when last asked, else the newest downloaded.
+fn resolve(cache: &Path) -> Result<String, String> {
+    let named = std::env::var("ELEPHANT_CLI_CONFIGURATIONS_REF").ok().filter(|name| !name.is_empty());
+    let named = named.unwrap_or_else(|| "main".to_string());
+    let cached = |commit: &str| cache.join(commit).join(".complete").exists();
+    // what each ref named when last asked: refs/<ref>, with `/` as `%2F`
+    let noted = cache.join("refs").join(named.replace('/', "%2F"));
+    let last = || {
+        let commit = std::fs::read_to_string(&noted).ok()?.trim().to_string();
+        cached(&commit).then_some(commit)
+    };
+    if commit_like(&named) && (cached(&named) || !offline_now()) {
+        return Ok(named.to_ascii_lowercase());
+    }
+    let none =
+        || format!("no cli-configurations downloaded yet into {}: run once online to download {REPOSITORY}", cache.display());
+    if offline_now() {
+        return last().or_else(|| newest(cache)).ok_or_else(none);
+    }
+    let (api, _) = hosts();
+    let asked = get(&format!("{api}/repos/{REPOSITORY}/commits/{named}"), "application/vnd.github.sha")
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+        .map(|text| text.trim().to_ascii_lowercase())
+        .and_then(|text| match commit_like(&text) {
+            true => Ok(text),
+            false => Err(format!("GitHub named no commit for {named}")),
+        });
+    let error = match asked {
+        Ok(commit) => {
+            let _ = std::fs::create_dir_all(cache.join("refs")).and_then(|_| std::fs::write(&noted, &commit));
+            return Ok(commit);
+        }
+        Err(error) => error,
+    };
+    let Some(commit) = last().or_else(|| newest(cache)) else {
+        return Err(format!("cannot ask GitHub which commit {REPOSITORY} {named} is: {error}"));
+    };
+    eprintln!("note: GitHub did not answer ({error}); using cli-configurations {} downloaded earlier", &commit[..7]);
+    Ok(commit)
+}
+
+/// Download `commit`'s archive and keep its `states/**/handler.js` in `cache/<commit>/`, marked complete
+/// only once every script is written. Two runs downloading at once each write their own folder; the first
+/// to finish is kept.
+fn download(cache: &Path, commit: &str) -> Result<(), String> {
+    let (_, archive) = hosts();
+    let bytes = get(&format!("{archive}/{REPOSITORY}/tar.gz/{commit}"), "application/gzip")?;
+    let work = cache.join(format!(".{commit}.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let failed = |error: std::io::Error| format!("cannot unpack {REPOSITORY} {commit}: {error}");
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    for entry in tar.entries().map_err(failed)? {
+        let mut entry = entry.map_err(failed)?;
+        let path = entry.path().map_err(failed)?.to_path_buf();
+        // the archive's top folder is the repository and commit; below it, only normal folder names
+        let parts: Vec<String> = path.components().skip(1).map(|part| part.as_os_str().to_string_lossy().to_string()).collect();
+        let normal = path.components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        let wanted = parts.first().is_some_and(|top| top == "states") && parts.last().is_some_and(|name| name == "handler.js");
+        if !normal || !wanted || !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let target = work.join(parts.join("/"));
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(failed)?;
+        }
+        entry.unpack(&target).map_err(failed)?;
+    }
+    std::fs::create_dir_all(work.join("states")).map_err(failed)?;
+    std::fs::write(work.join(".complete"), commit).map_err(failed)?;
+    let done = cache.join(commit);
+    if std::fs::rename(&work, &done).is_err() && done.join(".complete").exists() {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    match done.join(".complete").exists() {
+        true => Ok(()),
+        false => Err(format!("cannot keep {REPOSITORY} {commit} in {}", done.display())),
+    }
+}
+
+/// The scripts to choose from, and the repository and commit they come from: a local checkout named by
+/// `ELEPHANT_CLI_CONFIGURATIONS`, or cli-configurations at the commit `resolve` picks, downloaded once.
+fn load() -> Result<Scripts, String> {
+    if let Ok(dir) = std::env::var("ELEPHANT_CLI_CONFIGURATIONS") {
+        if !dir.is_empty() {
+            let root = Path::new(&dir);
+            let files = local(root, &root.join("states")).map_err(|error| error.to_string())?;
+            return Ok((files, (dir.clone(), "local".to_string())));
+        }
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let cache = home.join(".elephant-cli").join("cli-configurations");
+    std::fs::create_dir_all(&cache).map_err(|error| format!("cannot make {}: {error}", cache.display()))?;
+    let commit = resolve(&cache)?;
+    if !cache.join(&commit).join(".complete").exists() {
+        download(&cache, &commit)?;
+    }
+    let root = cache.join(&commit);
+    let files = local(&root, &root.join("states")).map_err(|error| error.to_string())?;
+    Ok((files, (REPOSITORY.to_string(), commit)))
+}
+
+/// `load`, once per run: prepare names its script twice (to run it and in its report).
+fn available() -> Result<Scripts, Fail> {
+    static LOADED: OnceLock<Result<Scripts, String>> = OnceLock::new();
+    LOADED.get_or_init(load).clone().map_err(Into::into)
+}
+
+/// The `step` (prepare or transform) script that `name` names. A level that names no folder is refused with
+/// the folders there.
 pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
     let (files, origin) = available()?;
     // every script's folders, as [state, county, data group, source, step]
@@ -113,7 +266,11 @@ pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
                 true => "none".to_string(),
                 false => known.join(", "),
             };
-            return Err(format!("no built-in {label} \"{flag}\"{place}; built in: {listed}").into());
+            let at = match origin.1.as_str() {
+                "local" => origin.0.clone(),
+                commit => format!("{} {}", origin.0, &commit[..commit.len().min(7)]),
+            };
+            return Err(format!("{at} has no {label} \"{flag}\"{place}; it has: {listed}").into());
         };
         folders.push((*folder).to_string());
     }
@@ -181,20 +338,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_built_in_script_is_found_by_its_folders() {
-        for (path, _) in FILES.iter().filter(|(path, _)| path.ends_with("/handler.js")) {
-            let parts: Vec<&str> = path.trim_start_matches("states/").split('/').collect();
-            let name = Name { state: parts[0], county: parts[1], group: parts[2], source: parts[3] };
-            let found = find(&name, parts[4]).unwrap_or_else(|error| panic!("{path}: {error}"));
-            assert_eq!(&found.path, path);
-        }
-    }
-
-    #[test]
     fn matches_a_folder_in_any_case_with_spaces_or_underscores() {
         assert!(same("Property Improvement", "Property_Improvement"));
         assert!(same("san diego", "San_Diego"));
         assert!(same("tx", "TX"));
         assert!(!same("Property", "Property_Improvement"));
+    }
+
+    #[test]
+    fn a_commit_is_forty_hex_digits() {
+        assert!(commit_like("559d88664e18238c455ea4325645d00b4259fc00"));
+        assert!(!commit_like("main"));
+        assert!(!commit_like("559d886"));
     }
 }

@@ -30,7 +30,7 @@
   - [units](#units)
   - [learn-selectors](#learn-selectors)
   - [update](#update)
-- [Bundled county scripts](#bundled-county-scripts)
+- [County scripts](#county-scripts)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
 - [Migrating from 1.x](#migrating-from-1x)
@@ -250,7 +250,7 @@ Both commands accept these options.
 | Option | Description |
 | --- | --- |
 | `--prepare-zip <PATH>` | A ZIP with a self-contained `handler.js` at its root. Required unless `--state` is given. |
-| `--state <STATE>` | Run the workflow [bundled](#bundled-county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/prepare`, with its `params.json` under `--params`. Needs `--county`, `--data-group` and `--source`. Conflicts with `--prepare-zip`. |
+| `--state <STATE>` | Run the cli-configurations [county workflow](#county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/prepare`, with `--params` passed to it. Needs `--county`, `--data-group` and `--source`. Conflicts with `--prepare-zip`. |
 | `--county <COUNTY>` | With `--state`: the county folder, such as `Bexar`. |
 | `--data-group <LABEL>` | With `--state`: the data group folder, such as `Property_Improvement` (spaces work too). |
 | `--source <HOST>` | With `--state`: the source folder, the host the scripts read from, such as `aca-prod.accela.com`. |
@@ -474,7 +474,7 @@ Turn prepared captures into lexicon data-group files, or build a Seed data group
 
 **Required inputs**
 
-- For a handler, pass the prepared ZIP as `--input-zip`. Select a [bundled county script](#bundled-county-scripts) or pass a ZIP with `handler.js` at its root as `--transform-zip`. The prepared ZIP must contain `captures.json` and the files the handler reads. Missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular handler or schema may still need these records.
+- For a handler, pass the prepared ZIP as `--input-zip`. Select a [county script](#county-scripts) or pass a ZIP with `handler.js` at its root as `--transform-zip`. The prepared ZIP must contain `captures.json` and the files the handler reads. Missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular handler or schema may still need these records.
 - For Seed records, pass a ZIP containing `seed.csv` as `--input-zip` and omit `--transform-zip`.
 
 **Modes**
@@ -482,7 +482,7 @@ Turn prepared captures into lexicon data-group files, or build a Seed data group
 | Mode | Options | What happens |
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json`, `source_http_request.json`, `address_has_parcel.json` and the Seed data-group root. |
-| Handler | `--transform-zip` or [bundled county flags](#bundled-county-scripts) | `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
+| Handler | `--transform-zip` or the [county script flags](#county-scripts) | `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
 
 **Where the JavaScript runs.** Handlers run on embedded QuickJS. The CLI provides a subset of Node's APIs.
 
@@ -507,7 +507,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required. | None |
 | `--output-zip <PATH>` | ZIP to write. | `transformed-data.zip` |
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
-| `--state <STATE>` | Run the handler [bundled](#bundled-county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/transform`, in place of `--transform-zip`. Needs `--county`, `--data-group` and `--source`. | None |
+| `--state <STATE>` | Run the cli-configurations [county handler](#county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/transform`, in place of `--transform-zip`. Needs `--county`, `--data-group` and `--source`. | None |
 | `--county <COUNTY>`, `--source <HOST>` | With `--state`: the county and source folders. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip` or `--state`. | `County` |
@@ -522,7 +522,7 @@ elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 # A handler package with source archives and work ledgers
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip
 
-# The handler bundled for a county and data group
+# The cli-configurations handler for a county and data group
 elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \
   --input-zip prepared.zip --output-zip county.zip
 ```
@@ -637,7 +637,7 @@ Existing CARs and uploads stay unchanged.
 
 #### Embedding source captures
 
-Use `transform --embed-captures` with a packaged or [bundled handler](#bundled-county-scripts) to keep the original source bytes
+Use `transform --embed-captures` with a packaged or [county handler](#county-scripts) to keep the original source bytes
 with the data. The CLI reads the captures listed in `captures.json` and gives the handler
 each document's entity stem through `input.capture_documents`. It adds
 `source_http_request_has_source_document` relationships for documents the handler left unlinked.
@@ -1038,9 +1038,9 @@ Installing requires a writable installation directory and a [published binary fo
 
 With `--json`, `input` is the executable path. The report includes `current_version` (before the command), `latest_version`, `update_available` (whether a newer version was found) and `updated` (whether it was installed).
 
-## Bundled county scripts
+## County scripts
 
-[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take four flags in place of `--prepare-zip` or `--transform-zip`: `--state`, `--county`, `--data-group` and `--source`, one per folder of the script's path in [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations). The CLI runs that script, built into the binary from cli-configurations when the CLI is built; nothing is copied into this repository. No Seed is needed.
+[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take four flags in place of `--prepare-zip` or `--transform-zip`: `--state`, `--county`, `--data-group` and `--source`, one per folder of the script's path in [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations). The CLI reads that script from cli-configurations when the command runs, so a script merged there is used by the next run, with no new CLI build or release. Nothing is copied into this repository. No Seed is needed.
 
 ```text
 states/<STATE>/<County>/<Data_group>/<source host>/
@@ -1063,13 +1063,14 @@ elephant-cli validate sales.zip
 elephant-cli hash sales.zip --output-car sales.car
 ```
 
-- **What is built in.** What is merged on cli-configurations `main` at the pinned commit; an unknown name lists it.
-- **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no built-in folder exits `2` and lists the folders built in at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
+- **Which version runs.** Each run asks GitHub which commit cli-configurations `main` points to, and downloads that commit once into `~/.elephant-cli/cli-configurations/<commit>/`; later runs on the same commit read it from there. `ELEPHANT_CLI_CONFIGURATIONS_REF` names another branch, tag or commit, for example to repeat an old run exactly. An unknown name lists what that commit has.
+- **Offline.** With `--offline` (or `ELEPHANT_OFFLINE=1`), or when GitHub does not answer, the commit `main` (or the ref) pointed to when last asked runs, else the newest downloaded, and stderr says which. With nothing downloaded yet, the command exits `2`.
+- **GitHub limits.** GitHub answers 60 unauthenticated asks an hour from one address. Set `GITHUB_TOKEN` (any token; no scopes are needed for this public repository) to raise that; past the limit, the CLI runs the commit `main` pointed to when last asked.
+- **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no folder exits `2` and lists the folders at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
 - **Parameters.** `--params` goes to the script as given: parcel IDs, and operator approvals such as `{"disclaimerApproved": true}`, which you pass yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
-- **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit`, `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
-- **Where the scripts come from.** `cli-configurations.commit` names the commit to build in. While building, `build.rs` fetches it with `git` (once per commit, so the first build needs the network) and embeds every non-empty `handler.js` under `states/`.
-- **Updating.** Merge the script in cli-configurations. Within 15 minutes the *Repin cli-configurations* workflow opens (or updates) a pull request here that moves `cli-configurations.commit` to the new `main`, and runs CI on it; merging it and releasing puts the script in the CLI. cli-configurations can also send a `cli-configurations-merged` repository dispatch to skip the wait.
-- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch). At build time it replaces the pinned commit; at run time it replaces the built-in scripts, so no rebuild is needed. The JSON `script` then reports that path and the commit `local`.
+- **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit` (the full commit that ran), `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
+- **Updating.** Merge the script in cli-configurations. The next run on every machine uses it, so test a cli-configurations pull request end to end before merging it.
+- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch) to run its scripts instead; nothing is downloaded. The JSON `script` then reports that path and the commit `local`.
 
 ## Publish a County
 
