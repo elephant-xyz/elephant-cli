@@ -57,7 +57,7 @@ pub struct Workflow {
     #[arg(long, value_name = "PATH")]
     params: Option<PathBuf>,
     /// Attach to the browser-level Chrome DevTools Protocol WebSocket (ws://)
-    #[arg(long, conflicts_with = "bidi_url", group = "endpoint")]
+    #[arg(long, group = "endpoint")]
     cdp_url: Option<String>,
     /// Attach to a WebDriver BiDi session WebSocket (ws://)
     #[arg(long, group = "endpoint")]

@@ -42,7 +42,7 @@ fn fetch(dir: &Scratch, js: &str, flags: &[&str]) -> Ran {
 
 #[test]
 fn fetch_attaches_to_the_named_cdp_tab_and_leaves_it_open() {
-    let mut navigating = true;
+    let mut navigation_errors = ["Execution context was destroyed.", "Inspected target navigated or closed"].into_iter();
     let (url, calls) = endpoint(move |call| match call["method"].as_str().unwrap() {
         "Target.attachToTarget" => {
             assert_eq!(call["params"]["targetId"], "mine");
@@ -52,8 +52,8 @@ fn fetch_attaches_to_the_named_cdp_tab_and_leaves_it_open() {
             assert_eq!(call["sessionId"], "sid");
             let expr = call["params"]["expression"].as_str().unwrap();
             if expr.contains("querySelector") {
-                if std::mem::take(&mut navigating) {
-                    return json!("Execution context was destroyed.");
+                if let Some(error) = navigation_errors.next() {
+                    return json!(error);
                 }
                 return json!({"result":{"type":"boolean","value":true}});
             }
