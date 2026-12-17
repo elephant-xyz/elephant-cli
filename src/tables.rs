@@ -14,7 +14,7 @@ use crate::capture;
 use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
-use crate::schemas::Schemas;
+use crate::schemas::{manifest_url, Schemas};
 use crate::split;
 use crate::unixfs;
 use crate::Fail;
@@ -33,7 +33,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-const MANIFEST: &str = "https://lexicon.elephant.xyz/api/manifest";
 /// Columns every class table ends with, unless its schema already defines them.
 const EXTRAS: [&str; 3] = ["cid", "property_cid", "data_group_cid"];
 /// Rows held by one writer before it flushes its own row group (keeps small tables from
@@ -1026,10 +1025,9 @@ pub fn export(
     }
 
     std::fs::create_dir_all(output)?;
-    let manifest = std::env::var("ELEPHANT_SCHEMA_MANIFEST_URL").ok().filter(|url| !url.is_empty());
     let mut meta = vec![
         ("elephant.county_root".to_string(), root.to_string()),
-        ("elephant.manifest_url".to_string(), manifest.unwrap_or_else(|| MANIFEST.to_string())),
+        ("elephant.manifest_url".to_string(), manifest_url()),
         ("elephant.part_size_bytes".to_string(), cap.to_string()),
     ];
     if decode_source_documents {

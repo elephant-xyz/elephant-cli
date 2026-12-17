@@ -10,6 +10,7 @@
 - [Installation](#installation)
   - [AWS Lambda](#aws-lambda)
 - [Conventions](#conventions)
+  - [Schema cache](#schema-cache)
 - [Workflow](#workflow)
 - [Commands](#commands)
   - [prepare](#prepare)
@@ -111,7 +112,7 @@ There is no library to import: a function in any language ships the static binar
      ```
 
    - In a container image: `COPY elephant-cli /usr/local/bin/`.
-3. Set `ELEPHANT_SCHEMA_CACHE_DIR=/tmp/schema-cache`. Only `/tmp` is writable on Lambda, and the default cache directory is under the home directory: without the variable every invocation fetches the lexicon again, which takes seconds. To use no network, ship a filled cache directory with the function, name it in the variable and set `ELEPHANT_OFFLINE=1`.
+3. Set `ELEPHANT_SCHEMA_CACHE_DIR=/tmp/schema-cache`. Lambda can write to `/tmp` and reuse the [schema cache](#schema-cache) across invocations in the same execution environment. To use no network, ship a filled cache directory with the function, name it in the variable and set `ELEPHANT_OFFLINE=1`.
 4. Keep inputs and outputs under `/tmp`, and size the function's ephemeral storage for them: a ZIP is unpacked there.
 5. Run the command with `--json` and read the exit code and stdout, as described under [Conventions](#conventions):
 
@@ -171,9 +172,25 @@ elephant-cli --json hash ./county-outputs --output-car county.car | jq -r .car.r
 elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 ```
 
-The lexicon manifest and every schema fetched are kept in the schema cache, so a later run with `--offline` needs no network. Without `--offline` the manifest is fetched on every run, and a fetch that fails stops the command (exit `2`): a copy from an earlier run is never used unasked.
+### Schema cache
 
-`--schema-cache` and `--offline` belong to the commands that read lexicon schemas: `transform`, `validate`, `hash` and `export-tables`. The commands `prepare`, `upload` and `update` reject these options on the command line and ignore their environment variables.
+`transform`, `validate`, `hash` and `export-tables` share the schemas in `--schema-cache`. When a command needs to look up a data-group label, it uses the Lexicon manifest in `manifest.json`. CAR validation and table export already have the schema CIDs in the CAR and skip this lookup.
+
+Processes using the same directory and manifest URL share one check every **15 minutes** by default. To change the interval, set `ELEPHANT_SCHEMA_REFRESH_MINUTES` to a whole number of minutes. Use `0` to check on every run. For example, these commands share a five-minute interval.
+
+```bash
+export ELEPHANT_SCHEMA_REFRESH_MINUTES=5
+elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
+elephant-cli validate transformed.zip --output-csv errors.csv
+```
+
+One process refreshes at a time. `manifest.meta.json` records the last attempt and last successful check in Unix seconds, the ETag when available, and hashes of the URL and manifest bytes. On expiry, the CLI sends the ETag in `If-None-Match`. HTTP `304` verifies the existing copy again. If the CLI cannot lock or write the cache, it warns and still uses a successful response for the current run.
+
+If a check times out or returns a transient error such as HTTP `502`, the CLI warns on stderr and uses the verified copy for up to **24 hours from the last success**. It waits one minute before retrying. The 24-hour limit also applies to longer refresh intervals. A missing, damaged, unverified or over-age copy requires an immediate successful check. Invalid responses and permanent errors fail the lookup.
+
+A local path in `ELEPHANT_SCHEMA_MANIFEST_URL` is read on every online run that needs the manifest. The CLI saves a valid copy for offline use. With `--offline`, the CLI reads only the cache, regardless of age, and needs no write access. Older caches without verification metadata still work offline.
+
+`prepare`, `upload` and `update` reject `--schema-cache` and `--offline` on the command line and ignore their environment variables.
 
 ## Workflow
 
@@ -1081,7 +1098,8 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | --- | --- | --- |
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
-| `ELEPHANT_SCHEMA_MANIFEST_URL` | `validate`, `hash`, `transform` | The lexicon manifest; a URL or a local file path. Default `https://lexicon.elephant.xyz/api/manifest`. |
+| `ELEPHANT_SCHEMA_MANIFEST_URL` | `transform`, `validate`, `hash`, `export-tables` | Lexicon manifest URL or local file path. Defaults to `https://lexicon.elephant.xyz/api/manifest`. Table export records it in Parquet metadata. |
+| `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
 | `ELEPHANT_OCR_ENGINE` | `transform` | The engine `ocr()` reads with: `apple` (macOS only, the default there) or `tesseract` (the default elsewhere). See [Reading scanned documents](#reading-scanned-documents-ocr). |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |

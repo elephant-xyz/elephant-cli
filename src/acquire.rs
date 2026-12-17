@@ -220,20 +220,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
     let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
 
     let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0)?;
-    let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = match output.symlink_metadata() {
-            Ok(meta) => meta.permissions().mode() & 0o666,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o666,
-            Err(e) => return Err(format!("Cannot inspect {}: {e}", output.display()).into()),
-        };
-        builder.permissions(std::fs::Permissions::from_mode(mode));
-    }
-    let mut out = builder.tempfile_in(parent)?;
+    let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     let mut report = operation.report();
     let text = match operation {
         Operation::List { .. } => {
