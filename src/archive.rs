@@ -89,11 +89,12 @@ pub fn decode(file: &str, bytes: &[u8], mut output: impl std::io::Write) -> Resu
     if std::io::copy(&mut entry, &mut output)? != size {
         return Err(format!("incomplete source file {file}").into());
     }
-    // Finish the gzip stream (including its CRC), allowing only zero padding after the file.
+    // Read through the gzip CRC. Tar ends with two zero blocks plus less than
+    // one 10 KiB record of combined file and record padding.
+    let limit = 1024 + 10_240;
     let mut tail = Vec::new();
-    gzip.by_ref().take(10_241).read_to_end(&mut tail)?;
-    if tail.len() > 10_240
-        || tail.len() < 1024
+    gzip.by_ref().take(limit as u64).read_to_end(&mut tail)?;
+    if !(1024..limit).contains(&tail.len())
         || (size as usize + tail.len()) % 512 != 0
         || tail.iter().any(|&b| b != 0)
         || !gzip.into_inner().is_empty()

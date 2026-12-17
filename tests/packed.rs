@@ -516,10 +516,11 @@ fn leaves_a_data_group_linked_when_a_block_is_not_filed_under_the_cid_of_its_can
 }
 
 fn receipt() -> (Scratch, Vec<u8>, &'static str) {
-    // A one-file receipt.json tar.gz, and its CID from Kubo's ipfs add --cid-version=1.
-    let encoded = "H4sIAAAAAAACE+3PMQrCQBQE0D2K7AFkDVHB20jYQlETkk0l3t3VRrBXBN9r5jPN8Mfc5cNQlsepv4QPSdWmbZ9ZvWdKzfp1P/pVarYpLFL4gnkq+7HOh/90jfX/Mk9xF7v+PJxyyfEWAAAAAAAAAAAA+HV3IR7+PgAoAAA=";
+    // Python tarfile pads this 9,216-byte JSON string to two 10 KiB records.
+    // The 10,752 bytes after the file are all zero. Kubo supplied the CID.
+    let encoded = "H4sIAAAAAAACE+3NQQqCUBiF0X8p4gLi9TD3I+FABxZq0PJ71CScJ0jnTD64kzv31364r6dxuU3xI6lom+bdYtOcv7bPfk65vUSVYgePZe3mch//qX4CAAAAAAAAAAAHVQcAAAAAAAAAAAAAh/ICHQib+gBQAAA=";
     let archive = cid::multibase::Base::Base64Pad.decode(encoded).unwrap();
-    let cid = "bafkreidtitd4urtcv6xeykmfuslyhwrzg4taaii6ndc7lgdgzsnsb2hyve";
+    let cid = "bafkreieq2w6f526yxbl4pi2l2e5ibcw6auzhe5dsmdwk7iwvxfvzg736wy";
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
     let property = scratch.path("property");
@@ -536,6 +537,18 @@ fn receipt() -> (Scratch, Vec<u8>, &'static str) {
     .unwrap();
 
     (scratch, archive, cid)
+}
+
+#[test]
+fn accepts_tar_record_padding_when_validating_and_decoding() {
+    let (scratch, _, _) = receipt();
+    let hashed = hash(&scratch, &[]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let checked = scratch.run(&["validate", "out/county.car", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 0, "{}", scratch.text("errors.csv"));
+    let exported = scratch.run(&["export-tables", "out/county.car", "--output", "tables", "--decode-source-documents"]);
+    assert_eq!(exported.code, 0, "{}", exported.stderr);
+    assert_eq!(tables(&scratch.path("tables"))["source_document"].1[0]["content"], format!("\"{}\"", "x".repeat(9214)));
 }
 
 #[test]
