@@ -264,7 +264,7 @@ Save this as `handler.js` and run `zip workflow.zip handler.js`. The CLI runs th
 - A ZIP containing just `source_http_request.json` is enough. The CLI checks that file first, then the request in the parcel, then the address. Use `await tools.http.request(input.source_http_request)` to replay it. A workflow can also build the request from a parcel or address alone. Both ZIP interfaces use the same [record names and identifier priority](#legacy-zip-and-csv-usage). When either record is missing, the CLI moves an identifier from the request file into the manifest and keeps the request separate.
 - `tools.http.get(url)` and `tools.http.request({ url, method, headers, multiValueQueryString, json, body })` support GET and POST. For POST supply either `json` or a string `body`. An `application/json` POST must contain an object or array. The CLI validates it before sending and records it as `json` in the Capture Manifest. Responses expose `status`, `headers`, `body` (bytes), `text()` and `json()`. Cookies persist within one invocation and are separate from browser cookies. Redirects are returned to the workflow. Use `tools.cheerio.load(response.text())` to parse HTML and `tools.logger.info(...)` to log.
 - A fetch must save at least one capture. Use `await tools.capture.save(name, response)` for a successful HTTP response. Names must be unique and use lowercase letters, digits and single hyphens between words. The CLI preserves response bytes. Request URLs, query parameters, POST bodies and input ZIP files can contain sensitive data. Review them before publishing.
-- When you run [transform](#transform) with `--transform-zip` and `--embed-captures`, the CLI links each document to its recorded request unless the handler already linked it. This applies to every part of a large PDF. Use text or PDF captures for embedding. Other binary files can be read with `readCaptureBytes`.
+- When you run [transform](#transform) with `--transform-zip` and `--embed-captures`, the CLI links each document to its recorded request unless the handler already linked it. Use text or PDF captures for embedding. Other binary files can be read with `readCaptureBytes`.
 
 #### Attach a browser
 
@@ -797,7 +797,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
-| `--decode-source-documents` | Decode individual `tar.gz` and legacy gzip+base64 sources. Text becomes plain UTF-8 (`identity`) in Parquet. PDF rows keep their stored content and the CLI writes the original bytes to `source_documents/<property or standalone group CID>/<name>.pdf`, joining legacy parts and numbering colliding filenames. Without this flag, a `tar.gz` row holds the archive CID as text. | Off |
+| `--decode-source-documents` | Decode individual `tar.gz` and legacy gzip+base64 sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, joining legacy parts and numbering colliding filenames. Without this flag, a `tar.gz` row holds the archive CID as text. | Off |
 
 **Example**
 

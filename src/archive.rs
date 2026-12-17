@@ -8,7 +8,7 @@ use std::borrow::Cow;
 pub const MAX_ARCHIVE_BYTES: usize = 256 << 20;
 const MAX_SOURCE_BYTES: usize = 255 << 20;
 
-fn filename(name: &str, mime: &str) -> Result<&'static str, String> {
+pub fn filename(name: &str, mime: &str) -> Result<&'static str, String> {
     Ok(match mime {
         "application/pdf" => "document.pdf",
         "application/json" if matches!(name, "receipt" | "receipt.json") => "receipt.json",
@@ -73,9 +73,8 @@ pub fn local<'a>(property: &'a Property, pointer: &str, folder: &str) -> Result<
 }
 
 /// Read a single regular member without ever extracting a path from an untrusted archive.
-pub fn decode(name: &str, mime: &str, bytes: &[u8], mut output: impl std::io::Write) -> Result<(), crate::Fail> {
+pub fn decode(file: &str, bytes: &[u8], mut output: impl std::io::Write) -> Result<(), crate::Fail> {
     use std::io::Read;
-    let file = filename(name, mime)?;
     let mut gzip = flate2::bufread::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(&mut gzip);
     let mut entries = archive.entries()?.raw(true);
@@ -104,8 +103,12 @@ pub fn decode(name: &str, mime: &str, bytes: &[u8], mut output: impl std::io::Wr
     Ok(())
 }
 
-pub fn check(doc: &Value, bytes: &[u8]) -> Result<(), String> {
+pub fn member(doc: &Value) -> Result<&'static str, String> {
     let name = doc["name"].as_str().ok_or("missing source name")?;
     let mime = doc["content_type"].as_str().ok_or("missing content_type")?;
-    decode(name, mime, bytes, std::io::sink()).map_err(|e| format!("invalid tar.gz source {name}: {e}"))
+    filename(name, mime)
+}
+
+pub fn check(file: &str, bytes: &[u8]) -> Result<(), String> {
+    decode(file, bytes, std::io::sink()).map_err(|e| format!("invalid tar.gz source {file}: {e}"))
 }

@@ -368,3 +368,20 @@ fn validates_hashed_sources_offline_and_checks_their_cids() {
         assert!(scratch.text("issues.csv").contains("archive has CID"), "{}", scratch.text("issues.csv"));
     }
 }
+
+#[test]
+fn a_shared_archive_must_match_every_documents_expected_filename() {
+    let scratch = archived_loan("receipt.json");
+    std::fs::create_dir(scratch.path("batch")).unwrap();
+    for (file, name) in [("a.zip", "receipt"), ("b.zip", "parcel"), ("c.zip", "receipt.json")] {
+        let mut doc: Value = serde_json::from_str(&scratch.text("loan/source_document.json")).unwrap();
+        doc["name"] = json!(name);
+        std::fs::write(scratch.path("loan/source_document.json"), doc.to_string()).unwrap();
+        support::zip_dir(&scratch.path("loan"), &scratch.path("batch").join(file));
+    }
+    let hash = scratch.run(&["hash", "batch", "--output-zip", "hashed", "--output-car", "county.car"]);
+    assert_eq!(hash.code, 0, "{}", hash.stderr);
+    let checked = scratch.run(&["validate", "county.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{}", checked.stdout);
+    assert!(scratch.text("issues.csv").contains("document.json"), "{}", scratch.text("issues.csv"));
+}

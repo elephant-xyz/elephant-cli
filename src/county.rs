@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const CHECKS: [&str; 6] = ["integrity", "root", "index", "graph", "lexicon", "orphans"];
 /// Default ceiling on distinct `archive_ipfs_url` values across a county CAR (`0` disables).
@@ -199,9 +199,7 @@ struct Checked {
     archives: Vec<String>,
 }
 
-/// Check one shard entry on its own: follow every link below it, then
-/// validate its data groups. Touches no shared state, so entries are checked
-/// on several threads; decoded blocks live only as long as the entry.
+/// Check one shard entry. Workers share only the set of source archives to check once per shard.
 fn property(
     groups: &HashMap<String, Arc<Group>>,
     view: &View,
@@ -209,6 +207,7 @@ fn property(
     item: &Value,
     entry: Option<&Entry>,
     times: usize,
+    sources: &Mutex<HashSet<(Cid, &'static str)>>,
 ) -> Checked {
     let mut found = Checked::default();
     let mut seen = HashSet::new();
@@ -308,11 +307,22 @@ fn property(
                     found.flagged.push((*cid, "tar.gz content must link to a UnixFS file".into()));
                     continue;
                 };
+                let member = match crate::archive::member(doc) {
+                    Ok(member) => member,
+                    Err(message) => {
+                        found.flagged.push((*cid, message));
+                        continue;
+                    }
+                };
+                // Different logical names can require the same member. Check every distinct expectation.
+                if !sources.lock().expect("source checks").insert((root, member)) {
+                    continue;
+                }
                 let file = crate::unixfs::read(&root, |key| match view.find(key) {
                     Found::Near(bytes) | Found::Far(bytes) => Some(bytes),
                     Found::Absent => None,
                 });
-                if let Err(message) = file.and_then(|bytes| crate::archive::check(doc, &bytes)) {
+                if let Err(message) = file.and_then(|bytes| crate::archive::check(member, &bytes)) {
                     found.flagged.push((root, message));
                 }
             }
@@ -512,7 +522,8 @@ impl Check<'_> {
         let listed = items.map_or(&[][..], Vec::as_slice);
         // Last entry first: the order of one depth-first walk from the shard block.
         let work: Vec<(&Value, Option<&Entry>)> = listed.iter().zip(entries.iter().map(Option::as_ref)).rev().collect();
-        let checked = crate::spread(&work, threads, |(item, entry)| property(groups, view, cid, item, *entry, times));
+        let sources = Mutex::new(HashSet::new());
+        let checked = crate::spread(&work, threads, |(item, entry)| property(groups, view, cid, item, *entry, times, &sources));
         let mut seen = HashSet::new();
         for found in checked {
             for (to, from) in found.dangling {

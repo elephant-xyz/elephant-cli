@@ -233,3 +233,25 @@ fn decode_source_documents_restores_text_from_the_archive() {
     let kv = reader.metadata().file_metadata().key_value_metadata().unwrap();
     assert!(kv.iter().any(|entry| entry.key == "elephant.decode_source_documents" && entry.value.as_deref() == Some("true")));
 }
+
+#[test]
+fn exports_non_utf8_html_as_text_without_changing_its_archive() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    scratch.copy("transform/v2/input", "prepared");
+    let html = b"<p>caf\xe9</p>";
+    std::fs::write(scratch.path("prepared/captures/property-detail.html"), html).unwrap();
+    scratch.embed_captures();
+
+    let run = scratch.run(&["export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, rows) = table(&scratch.path("tables/source_document"));
+    assert_eq!(rows[0]["content"], "<p>caf\u{fffd}</p>");
+
+    let files = support::entries(&scratch.path("transformed.zip"));
+    let bytes = &files["data/source_document_property_detail.tar.gz"];
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    let mut original = Vec::new();
+    std::io::Read::read_to_end(&mut archive.entries().unwrap().next().unwrap().unwrap(), &mut original).unwrap();
+    assert_eq!(original, html);
+}

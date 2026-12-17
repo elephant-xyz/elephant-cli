@@ -228,8 +228,8 @@ struct ExportTables {
     #[arg(long, value_name = "CODE")]
     fips: Option<String>,
     /// Decode tar.gz and legacy gzip+base64 sources to UTF-8 (identity) in Parquet.
-    /// PDF rows keep their content. Write PDFs to source_documents/<property or group CID>/<name>.pdf,
-    /// numbering files when names collide
+    /// Replace invalid UTF-8 in the table only. PDF rows keep their content. Write each PDF once
+    /// to source_documents/<property or group CID>/<name>.pdf, numbering files when names collide
     #[arg(long)]
     decode_source_documents: bool,
 }

@@ -415,6 +415,8 @@ struct Export<'a> {
     inline: HashMap<Cid, Value>,
     /// Decode individual `source_document` rows to UTF-8 (`identity`) in Parquet.
     decode_source_documents: bool,
+    /// A shared PDF is written once per property, even when several requests point to it.
+    copies: HashSet<(Cid, String)>,
     /// The decoded PDFs being written: the file -> its part count and the parts written so far.
     sources: BTreeMap<PathBuf, (usize, Vec<usize>)>,
 }
@@ -439,7 +441,8 @@ fn extract_source(
                 block.get("content").and_then(link).ok_or_else(|| format!("source_document {cid}: missing archive link"))?;
             let bytes = unixfs::read(&root, |key| view.bytes(key))?;
             let mut raw = Vec::new();
-            crate::archive::decode(name, mime, &bytes, &mut raw).map_err(|error| format!("source_document {cid}: {error}"))?;
+            crate::archive::decode(crate::archive::filename(name, mime)?, &bytes, &mut raw)
+                .map_err(|error| format!("source_document {cid}: {error}"))?;
             (raw, (name, 1, 1))
         }
         Some("gzip") => {
@@ -449,8 +452,7 @@ fn extract_source(
         _ => return Ok(()),
     };
     if mime != capture::PDF {
-        let text =
-            String::from_utf8(raw).map_err(|error| format!("source_document {cid}: decoded content is not UTF-8: {error}"))?;
+        let text = String::from_utf8(raw).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         block.insert("content".into(), Value::String(text));
         block.insert("content_encoding".into(), Value::String("identity".into()));
         return Ok(());
@@ -665,16 +667,21 @@ impl Export<'_> {
     /// Write an entity block as a row of its class table, once.
     fn entity(&mut self, view: &ShardView<'_>, table: &Table, cid: &Cid, entry: &Entry, group: &str) -> Result<(), Fail> {
         let property = entry.property.as_str();
-        // Every property gets its own copy of a decoded PDF, even one whose row another property wrote,
-        // so the block is read before the claim (`block` hands a packed entity out only once).
         let extract = self.decode_source_documents && table.name == "source_document" && !self.local_seen.contains(cid);
-        if !extract && !self.claim(*cid) {
+        let first = self.claim(*cid);
+        if !first && !extract {
             return Ok(());
         }
         let mut block = self.block(view, cid)?;
         if extract {
-            extract_source(self.output, property, cid, &mut block, &mut self.sources, view)?;
-            if !self.claim(*cid) {
+            let pdf = block.get("content_type").and_then(Value::as_str) == Some(capture::PDF);
+            if pdf && self.repeated.contains_key(cid) && !self.copies.insert((*cid, property.to_string())) {
+                return Ok(());
+            }
+            if first || pdf {
+                extract_source(self.output, property, cid, &mut block, &mut self.sources, view)?;
+            }
+            if !first {
                 return Ok(());
             }
         }
@@ -1093,6 +1100,7 @@ pub fn export(
         inline: HashMap::new(),
         decode_source_documents,
         sources: BTreeMap::new(),
+        copies: HashSet::new(),
     };
 
     let properties = Table {
@@ -1155,20 +1163,28 @@ pub fn export(
                     };
                     let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
                     for item in items {
-                        let Some(pointer) = link(item).filter(|pointer| export.claim(*pointer)) else {
+                        let Some(pointer) = link(item) else { continue };
+                        // A shared relationship still delivers its PDF to each property.
+                        let revisit = decode_source_documents
+                            && to_class.name == "source_document"
+                            && !export.local_seen.contains(&pointer);
+                        let first = export.claim(pointer);
+                        if !first && !revisit {
                             continue;
-                        };
+                        }
                         let block = export.block(view, &pointer)?;
                         let ends = (block.get("from").and_then(link), block.get("to").and_then(link));
                         let (Some(from), Some(to)) = ends else {
                             return Err(format!("relationship {pointer} does not link from and to").into());
                         };
-                        let table = Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
-                        let owner = entry.owner().map_or(Cell::Null, |owner| Cell::Text(owner.to_string()));
-                        let ends = [pointer.to_string(), from.to_string(), to.to_string()].map(Cell::Text);
-                        let row = ends.into_iter().chain([owner, Cell::Text(group.clone())]).collect();
-                        export.writer(&table)?.push(row)?;
-                        export.entity(view, from_class, &from, entry, group)?;
+                        if first {
+                            let table = Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
+                            let owner = entry.owner().map_or(Cell::Null, |owner| Cell::Text(owner.to_string()));
+                            let ends = [pointer.to_string(), from.to_string(), to.to_string()].map(Cell::Text);
+                            let row = ends.into_iter().chain([owner, Cell::Text(group.clone())]).collect();
+                            export.writer(&table)?.push(row)?;
+                            export.entity(view, from_class, &from, entry, group)?;
+                        }
                         export.entity(view, to_class, &to, entry, group)?;
                     }
                 }
