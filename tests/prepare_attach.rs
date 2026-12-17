@@ -6,7 +6,7 @@ use std::thread;
 use support::{entries, zip_of, Ran, Scratch};
 use tungstenite::Message;
 
-fn endpoint(reply: impl Fn(&Value) -> Value + Send + 'static) -> (String, thread::JoinHandle<Vec<Value>>) {
+fn endpoint(mut reply: impl FnMut(&Value) -> Value + Send + 'static) -> (String, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/session/abc", listener.local_addr().unwrap());
     let calls = thread::spawn(move || {
@@ -15,6 +15,10 @@ fn endpoint(reply: impl Fn(&Value) -> Value + Send + 'static) -> (String, thread
         while let Ok(Message::Text(text)) = socket.read() {
             let request: Value = serde_json::from_str(&text).unwrap();
             let result = reply(&request);
+            // Navigation events can arrive before the command's reply.
+            for event in result["events"].as_array().into_iter().flatten() {
+                socket.send(Message::Text(event.to_string().into())).unwrap();
+            }
             let answer = if let Some(reason) = result.as_str() {
                 json!({"id":request["id"],"type":"error","error":"no such frame","message":reason})
             } else {
@@ -38,7 +42,8 @@ fn fetch(dir: &Scratch, js: &str, flags: &[&str]) -> Ran {
 
 #[test]
 fn fetch_attaches_to_the_named_cdp_tab_and_leaves_it_open() {
-    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+    let mut navigating = true;
+    let (url, calls) = endpoint(move |call| match call["method"].as_str().unwrap() {
         "Target.attachToTarget" => {
             assert_eq!(call["params"]["targetId"], "mine");
             json!({"sessionId":"sid"})
@@ -46,14 +51,21 @@ fn fetch_attaches_to_the_named_cdp_tab_and_leaves_it_open() {
         "Runtime.evaluate" => {
             assert_eq!(call["sessionId"], "sid");
             let expr = call["params"]["expression"].as_str().unwrap();
+            if expr.contains("querySelector") {
+                if std::mem::take(&mut navigating) {
+                    return json!("Execution context was destroyed.");
+                }
+                return json!({"result":{"type":"boolean","value":true}});
+            }
             let value = if expr.contains("outerHTML") { "<p>abc</p>" } else { "https://example.org/parcel" };
             json!({"result":{"type":"string","value":value}})
         }
         _ => json!({}),
     });
     let dir = Scratch::new();
-    let js = "export async function fetch({ tools }) { await tools.capture.html('property'); }";
-    let ran = fetch(&dir, js, &["--cdp-url", &url, "--target-id", "mine"]);
+    let js =
+        "export async function fetch({ tools }) { await tools.page.waitForSelector('p'); await tools.capture.html('property'); }";
+    let ran = fetch(&dir, js, &["--cdp-url", &url, "--target-id", "mine", "--timeout-ms", "2000"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(entries(&dir.path("out.zip"))["captures/property.html"], b"<p>abc</p>");
     for call in calls.join().unwrap() {
@@ -116,7 +128,13 @@ fn bidi_navigates_in_a_temporary_context_and_disconnects_from_the_session() {
 fn cdp_list_cannot_return_stale_data_while_the_next_page_is_loading() {
     let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
         "Target.attachToTarget" => json!({"sessionId":"sid"}),
-        "Page.navigate" => json!({"loaderId":"pending","frameId":"main"}),
+        "Page.navigate" => json!({"loaderId":"pending","frameId":"main","events":[
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"old"}}},
+            {"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"main","loaderId":"old"}},
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"pending"}}},
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"child","loaderId":"other"}}},
+            {"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"child","loaderId":"other"}}
+        ]}),
         _ => json!({}),
     });
     let dir = Scratch::new();
@@ -145,6 +163,25 @@ fn cdp_list_cannot_return_stale_data_while_the_next_page_is_loading() {
     assert_eq!(ran.json()["error_kind"], "timeout", "{}", ran.stderr);
     assert!(!dir.path("rows.jsonl").exists());
     assert!(calls.join().unwrap().iter().any(|call| call["method"] == "Page.navigate"));
+}
+
+#[test]
+fn cdp_follows_a_redirect_before_the_original_document_loads() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"loaderId":"first","frameId":"main","events":[
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"first"}}},
+            {"method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"second"}}},
+            {"method":"Page.lifecycleEvent","params":{"name":"load","frameId":"main","loaderId":"second"}}
+        ]}),
+        "Runtime.evaluate" => json!({"result":{"value":"https://example.org/redirected"}}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let js = "export async function fetch({tools}) { await tools.page.goto('https://example.org'); await tools.capture.html('page'); }";
+    let ran = fetch(&dir, js, &["--cdp-url", &url, "--target-id", "mine", "--timeout-ms", "1200"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    calls.join().unwrap();
 }
 
 #[test]

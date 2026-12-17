@@ -107,9 +107,11 @@ fn seed_workflow_posts_json_keeps_cookies_and_saves_pdf_bytes() {
                 body: br#"{"ok":true}"#.to_vec(),
             }
         }
-        "/pdf" if r.header("cookie") == Some("ticket=abc") => {
-            http::Reply { status: 200, headers: vec![("Content-Type".into(), "application/pdf".into())], body: pdf.to_vec() }
-        }
+        "/pdf" if r.header("cookie") == Some("ticket=abc") => http::Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body: pdf.to_vec(),
+        },
         _ => http::status(403),
     });
     let dir = Scratch::new();
@@ -126,7 +128,7 @@ fn seed_workflow_posts_json_keeps_cookies_and_saves_pdf_bytes() {
         )],
         &dir.path("flow.zip"),
     );
-    let req = json!({"url":format!("{}/start",site.url),"multiValueQueryString":{"id":["012"]},"method":"POST","headers":{"x-parcel":"012"},"json":{"year":2026}});
+    let req = json!({"url":format!("{}/start",site.url),"multiValueQueryString":{"id":["012"]},"method":"POST","headers":{"x-parcel":"012"},"body":null,"json":{"year":2026}});
     let parcel = r#"{"parcel_identifier":"012"}"#;
     zip_of(
         &[
@@ -176,8 +178,9 @@ fn a_rate_limit_after_a_capture_reports_retry_after_without_publishing() {
     zip_of(
         &[(
             "handler.js",
-            r#"export async function fetch({input,tools:{http,capture}}){
+            r#"export async function fetch({input,tools:{http,capture,logger}}){
         await capture.save('first', await http.get(input.url+'/one'));
+        logger.info('requesting second document');
         await capture.save('second', await http.get(input.url+'/two'));
     }"#,
         )],
@@ -191,6 +194,7 @@ fn a_rate_limit_after_a_capture_reports_retry_after_without_publishing() {
     assert_eq!(report["http_status"], 429);
     assert_eq!(report["retry_after_seconds"], 90);
     assert_eq!(report["input"], "record.json");
+    assert!(ran.stderr.contains("requesting second document"));
     assert_eq!(site.requests().len(), 2);
     assert!(!dir.path("out.zip").exists());
 }
@@ -312,6 +316,68 @@ fn missing_workflow_files_are_identified_in_errors() {
         assert_eq!(ran.code, 2);
         assert!(ran.stderr.contains(missing), "{}", ran.stderr);
     }
+}
+
+#[test]
+fn json_post_body_becomes_a_structured_request_before_sending() {
+    let site = http::serve(|_| http::ok("record"));
+    let dir = Scratch::new();
+    let handler = r#"export async function fetch({input,tools:{http,capture}}) {
+        await capture.save('result', await http.request(input));
+    }"#;
+    zip_of(&[("handler.js", handler)], &dir.path("flow.zip"));
+    let body = r#"{"year": 2026}"#;
+    for data in [body, "invalid", "", "null"] {
+        let request =
+            json!({"url":site.url,"method":"POST","body":data,"headers":{"Content-Type":"Application/JSON; charset=utf-8"}});
+        std::fs::write(dir.path("row.json"), request.to_string()).unwrap();
+        let ran = fetch(&dir, "row.json", &[]);
+        if data != body {
+            assert_eq!(ran.code, 2, "{}", ran.stdout);
+            continue;
+        }
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let manifest: Value = serde_json::from_slice(&entries(&dir.path("out.zip"))["captures.json"]).unwrap();
+        let source = &manifest["captures"][0]["request"];
+        assert_eq!(source["json"], json!({"year":2026}));
+        assert_eq!(source["headers"]["content-type"], "application/json");
+        assert!(source.get("body").is_none());
+    }
+    assert_eq!(site.requests().len(), 1);
+    assert_eq!(site.requests()[0].body, body.as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
+fn listings_respect_the_umask_and_keep_private_outputs_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new();
+    zip_of(&[("handler.js", "export function list() { return [] }")], &dir.path("flow.zip"));
+    let mode = |name| dir.path(name).metadata().unwrap().permissions().mode() & 0o777;
+    let run = || list(&dir, "2026-01-01", "2026-01-01");
+    assert_eq!(run().code, 0);
+    assert_eq!(mode("rows.jsonl"), mode("flow.zip"));
+    std::fs::set_permissions(dir.path("rows.jsonl"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(run().code, 0);
+    assert_eq!(mode("rows.jsonl"), 0o600);
+}
+
+#[test]
+fn a_failed_workflow_keeps_both_log_streams_out_of_the_json_error() {
+    let dir = Scratch::new();
+    let js = r#"export function list({tools}) {
+        tools.logger.info('searching');
+        tools.logger.warn('partial response');
+        throw Error('missing page');
+    }"#;
+    zip_of(&[("handler.js", js)], &dir.path("flow.zip"));
+    let ran = list(&dir, "2026-01-01", "2026-01-01");
+    assert_eq!(ran.code, 2);
+    for text in ["searching", "partial response", "missing page"] {
+        assert_eq!(ran.stderr.matches(text).count(), 1, "{}", ran.stderr);
+    }
+    assert!(ran.json()["error"].as_str().unwrap().contains("missing page"));
+    assert!(!ran.stdout.contains("searching") && !ran.stdout.contains("partial response"));
 }
 
 #[test]

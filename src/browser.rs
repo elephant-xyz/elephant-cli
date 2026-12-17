@@ -190,8 +190,7 @@ impl Browser {
                 continue;
             };
             if message["id"].as_u64() != Some(id) {
-                // Only navigation load notifications matter to a borrowed session.
-                if self.deadline.is_none() || message["method"] == "Page.lifecycleEvent" {
+                if self.deadline.is_none() || method == "Page.navigate" {
                     self.note(message);
                 }
                 continue;
@@ -233,16 +232,32 @@ impl Browser {
             return Ok(()); // same-document navigation
         };
         let until = self.deadline.ok_or("missing navigation deadline")?;
-        while !self.events.iter().any(|event| {
-            event["method"] == "Page.lifecycleEvent" && event["params"]["name"] == "load" && event["params"]["loaderId"] == loader
-        }) {
-            self.events.clear();
+        let mut committed = None;
+        loop {
+            for event in self.events.drain(..) {
+                let params = &event["params"];
+                let frame = &params["frame"];
+                // Ignore old commits until the requested document arrives, then follow
+                // replacements in its frame even if the original never finished loading.
+                if event["method"] == "Page.frameNavigated"
+                    && frame["id"] == answer["frameId"]
+                    && (committed.is_some() || frame["loaderId"] == loader)
+                {
+                    committed = frame["loaderId"].as_str().map(str::to_owned);
+                }
+                if event["method"] == "Page.lifecycleEvent"
+                    && params["name"] == "load"
+                    && params["frameId"] == answer["frameId"]
+                    && params["loaderId"] == committed.as_deref().unwrap_or(loader)
+                {
+                    return Ok(());
+                }
+            }
             let left = until.checked_duration_since(Instant::now()).ok_or("browser timed out waiting for page load")?;
             if let Some(event) = self.read(left)? {
                 self.note(event);
             }
         }
-        Ok(())
     }
 
     /// Evaluate an expression in the page and return its JSON value; a promise is awaited.

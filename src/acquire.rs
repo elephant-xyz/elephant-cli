@@ -63,7 +63,7 @@ pub struct Workflow {
     #[arg(long, group = "endpoint")]
     bidi_url: Option<String>,
     /// Use this existing tab or browsing context and leave it open
-    #[arg(long, requires = "endpoint")]
+    #[arg(long, requires = "endpoint", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     target_id: Option<String>,
     /// Total workflow deadline in milliseconds
     #[arg(long, default_value_t = 300_000, value_parser = clap::value_parser!(u64).range(1..))]
@@ -191,7 +191,18 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
     let mut result = workflow.execute(action, &record, &params, deadline, &prepared.0)?;
     let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let mut out = tempfile::NamedTempFile::new_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match output.symlink_metadata() {
+            Ok(meta) => meta.permissions().mode() & 0o666,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o666,
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", output.display()).into()),
+        };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let mut out = builder.tempfile_in(parent)?;
     let mut report = operation.report();
     let text = match operation {
         Operation::List { .. } => {
@@ -239,19 +250,11 @@ impl Workflow {
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let mut captures = Vec::new();
         let mut source_url = None;
-        let mut page = if self.cdp_url.is_some() || self.bidi_url.is_some() {
-            Some(
-                crate::attached::Page::connect(
-                    self.cdp_url.as_deref(),
-                    self.bidi_url.as_deref(),
-                    self.target_id.as_deref(),
-                    deadline,
-                )
-                .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?,
-            )
-        } else {
-            None
-        };
+        let endpoint = self.cdp_url.as_ref().or(self.bidi_url.as_ref());
+        let mut page = endpoint
+            .map(|url| crate::attached::Page::connect(url, self.bidi_url.is_some(), self.target_id.as_deref(), deadline))
+            .transpose()
+            .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
         let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
             if limited.is_some() {
@@ -395,22 +398,26 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
             builder = builder.header(name, text);
         }
     }
-    let body = match (spec.get("json"), spec.get("body")) {
-        (Some(_), Some(_)) => return Err("Pass either json or body".into()),
-        (Some(json), None) => json.to_string(),
-        (None, Some(body)) => body.as_str().ok_or("Expected a string body")?.to_owned(),
-        _ => String::new(),
+    let body = match (&spec["json"], &spec["body"]) {
+        (Value::Null, Value::Null) => String::new(),
+        (Value::Null, body) => body.as_str().ok_or("Expected a string body")?.to_owned(),
+        (json, Value::Null) => json.to_string(),
+        _ => return Err("Pass either json or body".into()),
     };
     if method == "POST" {
-        let kind =
-            mime.unwrap_or(if spec.get("json").is_some() { "application/json" } else { "application/x-www-form-urlencoded" });
+        let kind = mime.unwrap_or(if spec["json"].is_null() { "application/x-www-form-urlencoded" } else { "application/json" });
         if mime.is_none() {
             builder = builder.header("content-type", kind);
         }
+        let kind = kind.split_once(';').map_or(kind, |(mime, _)| mime).trim().to_ascii_lowercase();
         source["method"] = json!("POST");
-        source["headers"] = json!({"content-type":kind.split(';').next()});
-        if let Some(json) = spec.get("json") {
-            source["json"] = json.clone();
+        source["headers"] = json!({"content-type":kind});
+        if kind == "application/json" {
+            let value: Value = serde_json::from_str(&body).map_err(|e| format!("Invalid JSON POST body: {e}"))?;
+            if !value.is_object() && !value.is_array() {
+                return Err("JSON POST body must be an object or array".into());
+            }
+            source["json"] = value;
         } else {
             source["body"] = json!(body);
         }
@@ -422,8 +429,13 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
     let status = response.status().as_u16();
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
-    let kind = response.body().mime_type().unwrap_or("application/octet-stream").to_string();
     let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec()?;
+    // Some recorders serve PDFs as generic downloads. Preserve binary encoding when embedding.
+    let kind = if bytes.starts_with(b"%PDF-") {
+        capture::PDF
+    } else {
+        response.body().mime_type().unwrap_or("application/octet-stream")
+    };
     Ok(
         json!({"status":status,"headers":headers,"type":kind,"encoded":Base::Base64Pad.encode(bytes),"request":source,"url":url.as_str()}),
     )

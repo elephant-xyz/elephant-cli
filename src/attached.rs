@@ -11,12 +11,8 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn connect(cdp: Option<&str>, bidi: Option<&str>, target: Option<&str>, deadline: Instant) -> Result<Self, Fail> {
-        if target == Some("") {
-            return Err("empty --target-id".into());
-        }
-        let mut browser = Browser::connect(cdp.or(bidi).ok_or("missing browser endpoint")?, deadline)?;
-        let bidi = bidi.is_some();
+    pub fn connect(endpoint: &str, bidi: bool, target: Option<&str>, deadline: Instant) -> Result<Self, Fail> {
+        let mut browser = Browser::connect(endpoint, deadline)?;
         let owned = target.is_none();
         let target = match target {
             Some(id) => id.to_owned(),

@@ -16,7 +16,13 @@
     url: () => call('evaluate', 'location.href'),
     click: async selector => page.evaluate(s => document.querySelector(s).click(), selector),
     async waitForSelector(selector) {
-      while (!await page.evaluate(s => !!document.querySelector(s), selector)) {
+      for (;;) {
+        try {
+          if (await page.evaluate(s => !!document.querySelector(s), selector)) return;
+        } catch (error) {
+          // Navigation can replace the document between polls.
+          if (!/execution context|context with specified id|no such realm/i.test(error.message)) throw error;
+        }
         await new Promise(resolve => setTimeout(resolve, 50));
       }
     },
