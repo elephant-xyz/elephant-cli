@@ -56,10 +56,10 @@ pub struct Workflow {
     /// File containing a JSON object of workflow parameters
     #[arg(long, value_name = "PATH")]
     params: Option<PathBuf>,
-    /// Attach to the browser-level Chrome DevTools Protocol WebSocket (ws://)
+    /// Attach to Chrome DevTools (ws://) for navigation, forms, downloads, PNG screenshots and WebSocket frames
     #[arg(long, group = "endpoint")]
     cdp_url: Option<String>,
-    /// Attach to a WebDriver BiDi session WebSocket (ws://)
+    /// Attach to WebDriver BiDi (ws://) for navigation, forms, downloads and PNG screenshots
     #[arg(long, group = "endpoint")]
     bidi_url: Option<String>,
     /// Use this existing tab or browsing context and leave it open
@@ -262,23 +262,35 @@ impl Workflow {
             }
             match method {
                 "context" => Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some()})),
+                "frames" => page
+                    .as_mut()
+                    .ok_or("Browser attachment required")?
+                    .frames(args[0].as_u64().ok_or("Invalid since")?, args[1].as_u64())
+                    .map_err(|e| e.to_string()),
+                "screenshot" => page.as_mut().ok_or("Browser attachment required")?.screenshot().map_err(|e| e.to_string()),
                 "goto" | "evaluate" => {
                     let tab = page.as_mut().ok_or("Browser attachment required")?;
                     let text = args[0].as_str().ok_or("Expected a string")?;
                     if method == "goto" {
-                        return tab.goto(text).map(|_| Value::Null).map_err(|e| e.to_string());
+                        if self.bidi_url.is_some() && args[2] == true {
+                            return Err("WebSocket frames require CDP and are unsupported over BiDi".into());
+                        }
+                        return tab.goto(text, args[1].as_u64()).map_err(|e| e.to_string());
                     }
                     tab.evaluate(text).map_err(|e| e.to_string())
                 }
-                "http" => {
-                    let reply = request(&agent, &args[0], deadline).map_err(|e| e.to_string())?;
-                    if reply["status"] == 429 {
-                        let error = RateLimit(reply["headers"]["retry-after"].as_str().map(str::to_owned));
-                        let message = error.to_string();
-                        limited = Some(error);
-                        return Err(message);
-                    }
-                    Ok(reply)
+                "post" => post(
+                    json!({}),
+                    args[0].as_str().ok_or("Expected a content type")?,
+                    args[1].as_str().ok_or("Expected a string body")?,
+                )
+                .map_err(|e| e.to_string()),
+                "http" => request(&agent, &args[0], deadline).map_err(|e| e.to_string()),
+                "rateLimit" => {
+                    let error = RateLimit(args[0].as_str().map(str::to_owned));
+                    let message = error.to_string();
+                    limited = Some(error);
+                    Err(message)
                 }
                 "finish" => {
                     result = args.as_array_mut().and_then(|args| args.pop());
@@ -298,6 +310,7 @@ impl Workflow {
                         Some("text/tab-separated-values") => "tsv",
                         Some("application/xml" | "text/xml") => "xml",
                         Some("image/png") => "png",
+                        Some("image/jpeg") => "jpg",
                         Some("text/plain") => "txt",
                         _ => "bin",
                     };
@@ -310,10 +323,16 @@ impl Workflow {
                             .map_err(|e| e.to_string())?
                     };
                     let url = reply["url"].as_str().ok_or("Missing capture URL")?;
-                    let request = match reply.get("request") {
+                    let mut request = match reply.get("request") {
                         Some(request) => request.clone(),
+                        None if !url.starts_with("https://") && !url.starts_with("http://") => {
+                            return Err("A browser capture needs an HTTP or HTTPS source URL".into());
+                        }
                         None => capture::source_request_from_url(url)?,
                     };
+                    if let Some(post) = reply["post"].as_object() {
+                        request.as_object_mut().ok_or("Invalid capture request")?.extend(post.clone());
+                    }
                     std::fs::create_dir_all(prepared.join("captures")).map_err(|e| e.to_string())?;
                     std::fs::File::create_new(prepared.join(&path))
                         .and_then(|mut file| file.write_all(&bytes))
@@ -340,7 +359,7 @@ impl Workflow {
             Err(failure) => {
                 let (logs, error) = failure.stderr.split_at(failure.log_bytes);
                 eprint!("{}{logs}", failure.stdout);
-                if failure.timed_out {
+                if failure.timed_out && limited.is_none() {
                     return Err(timeout().into());
                 }
                 let message = if error.is_empty() {
@@ -380,6 +399,37 @@ fn record(dir: &Path) -> Result<Value, Fail> {
     Ok(input)
 }
 
+// Manifest numbers pass through JavaScript. A rounded record number can
+// make the captured request identify a different document.
+fn unsafe_integer(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|n| n.abs() > 9_007_199_254_740_991.0),
+        Value::Array(items) => items.iter().any(unsafe_integer),
+        Value::Object(fields) => fields.values().any(unsafe_integer),
+        _ => false,
+    }
+}
+
+// Record the same POST metadata for browser and HTTP captures. Never retain credentials from headers.
+fn post(mut source: Value, kind: &str, body: &str) -> Result<Value, Fail> {
+    let kind = kind.split_once(';').map_or(kind, |(mime, _)| mime).trim().to_ascii_lowercase();
+    source["method"] = json!("POST");
+    source["headers"] = json!({"content-type":kind});
+    if kind == "application/json" {
+        let value: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON POST body: {e}"))?;
+        if !value.is_object() && !value.is_array() {
+            return Err("JSON POST body must be an object or array".into());
+        }
+        if unsafe_integer(&value) {
+            return Err("JSON POST number outside the JavaScript safe integer range. Send large identifiers as strings.".into());
+        }
+        source["json"] = value;
+    } else {
+        source["body"] = json!(body);
+    }
+    Ok(source)
+}
+
 fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
     let url = prepare::address(spec)?;
     let method = spec["method"].as_str().unwrap_or("GET");
@@ -409,18 +459,7 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
         if mime.is_none() {
             builder = builder.header("content-type", kind);
         }
-        let kind = kind.split_once(';').map_or(kind, |(mime, _)| mime).trim().to_ascii_lowercase();
-        source["method"] = json!("POST");
-        source["headers"] = json!({"content-type":kind});
-        if kind == "application/json" {
-            let value: Value = serde_json::from_str(&body).map_err(|e| format!("Invalid JSON POST body: {e}"))?;
-            if !value.is_object() && !value.is_array() {
-                return Err("JSON POST body must be an object or array".into());
-            }
-            source["json"] = value;
-        } else {
-            source["body"] = json!(body);
-        }
+        source = post(source, kind, &body)?;
     } else if !body.is_empty() {
         return Err("GET cannot have a body".into());
     }
@@ -429,14 +468,9 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
     let status = response.status().as_u16();
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
+    if status == 429 {
+        return Ok(json!({"status":status,"headers":headers}));
+    }
     let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec()?;
-    // Some recorders serve PDFs as generic downloads. Preserve binary encoding when embedding.
-    let kind = if bytes.starts_with(b"%PDF-") {
-        capture::PDF
-    } else {
-        response.body().mime_type().unwrap_or("application/octet-stream")
-    };
-    Ok(
-        json!({"status":status,"headers":headers,"type":kind,"encoded":Base::Base64Pad.encode(bytes),"request":source,"url":url.as_str()}),
-    )
+    Ok(json!({"status":status,"headers":headers,"encoded":Base::Base64Pad.encode(bytes),"request":source,"url":url.as_str()}))
 }
