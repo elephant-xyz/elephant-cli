@@ -45,7 +45,7 @@ cargo test --test hash                                  # one file
 
 ### Checking against 1.x
 
-`scripts/parity` holds checks that are too slow or need too much for the test suite: fuzzers for `validate` and `hash`, and comparisons with elephant-cli 1.x for hashing, validation findings, exported tables and county scripts. Run the ones that concern your change; `scripts/parity/README.md` lists them.
+`scripts/parity` holds checks that are too slow or need too much for the test suite: fuzzers for `validate` and `hash`, and comparisons with elephant-cli 1.x for hashing, validation findings and exported tables. Run the ones that concern your change; `scripts/parity/README.md` lists them.
 
 ## Style
 

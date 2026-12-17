@@ -39,7 +39,7 @@ A county dataset moves through six steps. Each step is one command; the output o
 | Step | Command | Input | Output |
 | --- | --- | --- | --- |
 | 1 | [`prepare`](#prepare) | A workflow and a date range, one JSON record or a request ZIP | A JSONL listing or a prepared ZIP with named captures |
-| 2 | [`transform`](#transform) | The prepared ZIP and county scripts or a handler package | A ZIP of lexicon data-group files |
+| 2 | [`transform`](#transform) | A prepared ZIP and a handler package, or a ZIP with `seed.csv` | A ZIP of lexicon data-group files |
 | 3 | [`validate`](#validate) | Property outputs, or a county CAR | A CSV of findings |
 | 4 | [`hash`](#hash) | A directory of property outputs | Hashed ZIPs, a CSV of CIDs and a county CAR |
 | 5 | [`export-tables`](#export-tables) | A county CAR | Parquet tables, `tables.car` and an Atlas page entry |
@@ -151,7 +151,7 @@ Global options, accepted before or after the command:
 | --- | --- | --- |
 | `--json` | Print one JSON document describing the result on stdout instead of text. | Off |
 | `--schema-cache <DIR>` | Directory holding the lexicon manifest and schemas, one `<cid>.json` per schema. Also `ELEPHANT_SCHEMA_CACHE_DIR`. | `~/.elephant-cli/schema-cache` |
-| `--offline` | Fetch no schemas (one missing from the cache is an error) and keep `transform` scripts off the network. Also `ELEPHANT_OFFLINE=1`. | Off |
+| `--offline` | Fetch no schemas (one missing from the cache is an error) and keep `transform` handlers off the network. Also `ELEPHANT_OFFLINE=1`. | Off |
 
 Examples of piping:
 
@@ -442,61 +442,54 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 
 ### transform
 
-**Purpose:** turn captured content into lexicon data-group files.
+**Purpose**
+
+Turn prepared captures into lexicon data-group files, or build a Seed data group from a CSV.
 
 **Required inputs**
 
-- `--input-zip`: the prepared ZIP, or for seed mode a ZIP holding `seed.csv`.
-- For scripts mode, `--scripts-zip`; for handler mode, `--transform-zip`.
-- In handler mode the ZIP must include `captures.json` and the files the handler reads. For any data group, missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular script or schema may still need data from these files.
+- For a handler, pass the prepared ZIP as `--input-zip` and a package with `handler.js` at its root as `--transform-zip`. The prepared ZIP must contain `captures.json` and the files the handler reads. Missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular handler or schema may still need these records.
+- For Seed records, pass a ZIP containing `seed.csv` as `--input-zip` and omit `--transform-zip`.
 
-**Modes.** The options given choose the mode:
+**Modes**
 
 | Mode | Options | What happens |
 | --- | --- | --- |
-| Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json` and the Seed data-group root. |
-| Scripts | `--scripts-zip` | `ownerMapping.js`, `structureMapping.js`, `layoutMapping.js`, `utilityMapping.js` and then `data_extractor.js` run with `input.html` (or `input.json`) and any Seed records in their working directory, and write `data/*.json`. The CLI then stamps `source_http_request` and `request_identifier` on each entity, links entities to `property.json`, and writes the County root and, when both records exist, the Seed root. |
+| Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json`, `source_http_request.json`, `address_has_parcel.json` and the Seed data-group root. |
 | Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
 
-**Where the JavaScript runs.** County scripts and handlers run on an embedded JavaScript engine (QuickJS), not on Node. What they get:
-
-It offers the part of Node the published county scripts use, and no more. A script that reaches for anything else fails with the name of what is missing.
+**Where the JavaScript runs.** Handlers run on embedded QuickJS. The CLI provides a subset of Node's APIs.
 
 - Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, `ocr` (see [Reading scanned documents](#reading-scanned-documents-ocr)), and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
 - Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex, and `Buffer.from(text, 'base64')`), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
-- Files: only the working directory, which holds the scripts, any Seed records and `input.html` or `input.json`.
+- File access is confined to the temporary workspace. Relative paths start in the unpacked handler package. Use `readCapture` or `readCaptureBytes` to read named captures.
 - Network: `http.get` and `https.get` only, and nothing with `--offline`.
-- Time: 120 seconds per script; `config.timeoutMs` for a handler.
+- Handlers have 120 seconds by default. Set `config.timeoutMs` to an integer from 1000 to 600000 to change the limit.
 
-Other npm packages are not available. `tests/fixtures/transform/engine` holds the scripts that check these behaviours against Node.
+Other npm packages are not available. `tests/fixtures/transform/engine` holds the handlers that check these behaviours against Node.
 
 **Outputs**
 
 - The output ZIP with a `data/` directory: entity files, relationship files, and one `<schema CID>.json` root per data group.
-- In scripts mode the Seed root and `address_has_parcel.json` are written when `data/address.json` and `data/parcel.json` exist.
-- In handler mode the CLI builds the requested data-group root. You can [hash it independently](#standalone-data-groups). To associate it with a property, include a Seed data group in the same ZIP or directory before hashing.
+- In handler mode the CLI builds the requested data-group root when there are relationships to index. You can [hash it independently](#standalone-data-groups). To associate it with a property, include a Seed data group in the same ZIP or directory before hashing.
 
 **Options**
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `--input-zip <PATH>` | The prepared ZIP. Required. | None |
+| `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required. | None |
 | `--output-zip <PATH>` | ZIP to write. | `transformed-data.zip` |
-| `--scripts-zip <PATH>` | ZIP of the five county scripts. | None |
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
-| `--embed-captures` | Stage each source capture (`captures.json` entries in `--transform-zip` mode, or raw HTML/JSON/CSV/TSV/XML/text files in `--scripts-zip` mode) as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise; a PDF is always `gzip` + base64 of its raw bytes, in parts past 512 KiB, see [Embedding PDF captures](#embedding-pdf-captures)), expose stems via `input.capture_documents` in handler mode, and auto-link `source_http_request_has_source_document` (plus `property_has_source_http_request` in scripts mode). Refused in seed mode. | Off |
+| `--embed-captures` | Embed each capture listed in `captures.json` as a `source_document`, expose its stems via `input.capture_documents`, and link each document to its source request with `source_http_request_has_source_document`. Text up to 4 KiB uses `identity`. Larger text uses deterministic gzip and base64. [PDFs](#embedding-pdf-captures) always use gzip and base64, in parts above 512 KiB. Requires `--transform-zip`. | Off |
 
 **Examples**
 
 ```bash
 # Seed records from a seed.csv
 elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
-
-# County scripts
-elephant-cli transform --input-zip prepared.zip --scripts-zip scripts.zip --output-zip transformed.zip
 
 # A handler package
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
@@ -521,7 +514,7 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 - `ocr(bytes, { engines: true })` returns each page's text per engine instead: `{ vision, livetext }` on macOS, `{ tesseract }` elsewhere. This is the page shape the mortgage package's `record()` reads.
 - `ocr(bytes, { pages: n })` reads only the first `n` pages (1 to 1000), or every page of a shorter document: a long PDF then costs what its first pages cost. Tesseract still reads every frame of a multi-page image. The mortgage package reads its first 4 pages this way. It combines with `engines`.
 - Limits: a document may have at most 1000 pages, unless `pages` asks for fewer. `ocr` stops at the handler's time limit (`config.timeoutMs`), killing the programs it started.
-- Both are handler arguments in `transform`. County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
+- Both are handler arguments in `transform`.
 - Each document logs its page count, the seconds it took and the engines to stderr: `ocr: 10 pages in 15.80s (vision, livetext)`.
 
 **The engines.** One per platform:
@@ -872,7 +865,7 @@ elephant-cli upload ./county-tables --api https://rpc.filebase.io --output-json 
 
 ### units
 
-**Purpose:** list the source units of one captured county page: every value it holds, named by its canonical path (XPath for HTML, JSONPath for JSON; see [docs/source-units.md](docs/source-units.md)), and with a selector set, which are kept and which are boilerplate. County scripts get the same code as `require('units')`, so the paths a script maps compare with these.
+**Purpose:** list the source units of one captured county page: every value it holds, named by its canonical path (XPath for HTML, JSONPath for JSON; see [docs/source-units.md](docs/source-units.md)), and with a selector set, which are kept and which are boilerplate. Transform handlers can use `require('units')` to compute the same paths.
 
 **Required inputs**
 
@@ -991,8 +984,7 @@ What changed:
 | `hash` | A data group that cannot be hashed is only written to `submit_errors.csv`, exit `0` | Named on stderr and in `--json`, exit `1`; `--property-cid` and `--max-concurrent-tasks` are gone; every core is used |
 | `export-tables` | hyparquet writer | Apache parquet writer: same tables, columns and rows; part bytes, part CIDs and the tables root differ |
 | `upload` | Also uploads a hashed ZIP to Pinata | County CARs and tables directories only |
-| `transform` | Scripts run as Node child processes with the CLI's `node_modules` | Scripts run on embedded QuickJS with the Node modules listed under [transform](#transform), confined to their working directory; legacy mode and the Property Improvement extractor mode are gone |
-| `transform` scripts | The four mapping scripts run at once; links in a data-group root array follow directory order, which varies | They run one after another (`ownerMapping`, `structureMapping`, `layoutMapping`, `utilityMapping`, then `data_extractor`); links follow file-name order. CIDs after `hash` are the same |
+| `transform` | County scripts run as Node child processes | Replace the five-script bundle with a [handler package](#transform). Read named captures, write entities with `writeJson` and link them with `writeRelationship`. Handlers run on embedded QuickJS. |
 | `transform` handlers | `--transform-version 2` required; no npm packages | `--transform-zip` alone is enough; `cheerio` can be imported |
 | `prepare` flows | doT templates; the built-in `SEARCH_BY_PARCEL_ID` flow | Only `{{=it.<name>}}` is filled; write the flow as a `--browser-flow-file` (`--browser-flow-template` and `--browser-flow-parameters` are gone) |
 | `prepare` browser | Bundled Chromium through Puppeteer | `list` and `fetch` can attach through CDP or WebDriver BiDi. Legacy flows can launch obscura. |
@@ -1010,6 +1002,6 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 
 - The tests run the built binary on real files. Expected outputs under `tests/fixtures` were produced by elephant-cli 1.58.1 on the same inputs.
-- `assets/cheerio.js` is cheerio's browser build as one file; `scripts/bundle-cheerio.sh` rebuilds it. `assets/units.js` gives source-unit paths to `units`, `learn-selectors` and scripts.
+- `assets/cheerio.js` is cheerio's browser build as one file; `scripts/bundle-cheerio.sh` rebuilds it. `assets/units.js` gives source-unit paths to `units`, `learn-selectors` and transform handlers.
 - `scripts/parity` holds the checks against elephant-cli 1.x and the fuzzers; its README says what each one needs.
 - `CONTEXT.md` defines the terms used in code and documentation.

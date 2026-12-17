@@ -4,7 +4,7 @@
 
 use crate::browser::{Browser, Timeout};
 use crate::canonical::pretty;
-use crate::js::{self, Sandbox, Start};
+use crate::js::{self, Sandbox};
 use crate::prepare::Fetched;
 use crate::Fail;
 use serde_json::{json, Value};
@@ -456,7 +456,7 @@ pub fn package(browser: &mut Browser, package: &Path, work: &Path, input: &Value
     };
     let sandbox =
         Sandbox { root: scratch.to_path_buf(), cwd: scratch.to_path_buf(), timeout: Duration::from_secs(300), network: true };
-    if let Err(failed) = js::run(Start::Call { file: &entry, entry: PAGE }, &sandbox, Some(&mut bridge)) {
+    if let Err(failed) = js::run(&entry, PAGE, &sandbox, &mut bridge) {
         if failed.timed_out {
             return Err("Browser flow v2 timed out after 300000ms".into());
         }

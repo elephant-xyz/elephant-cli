@@ -101,5 +101,4 @@ _Avoid_: Strip rules, static selectors
 
 ## Flagged ambiguities
 
-- "scripts ZIP" now means the v1 five-script transform bundle only; the v2 package is a **Transform v2 Handler Package**.
 - "relationship name" was split into **Relationship Key** for data-group properties and output filename stem for the physical JSON file.

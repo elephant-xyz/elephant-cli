@@ -1,6 +1,4 @@
 // Scripts turn the dates counties print into ISO dates with `new Date(text)`.
-const fs = require('fs');
-const path = require('path');
 
 const texts = [
   '1/5/2020', '01/05/2020', '12/31/1999', '6/7/1955', '1/5/20', '1/5/99', '1/5/49', '1/5/50', '13/31/1999', '2/30/2020', '2/29/2019', '0/5/2020', '1/0/2020', '1/32/2020',
@@ -29,5 +27,4 @@ const checks = {
   arithmetic: [new Date(2020, 0, 31).setMonth(1), new Date('2020-03-08T12:00:00Z') - new Date('2020-03-07T12:00:00Z'), Math.round((new Date('1/5/2021') - new Date('1/5/2020')) / 864e5)],
 };
 
-fs.mkdirSync('data', { recursive: true });
-fs.writeFileSync(path.join('data', 'probe.json'), JSON.stringify({ checks }, null, 2));
+exports.handler = ({ writeJson }) => writeJson('probe', { checks });

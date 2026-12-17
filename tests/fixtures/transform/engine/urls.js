@@ -1,6 +1,4 @@
 // Scripts take parcel ids and page numbers out of source URLs.
-const fs = require('fs');
-const path = require('path');
 
 const tryit = (run) => {
   try {
@@ -63,5 +61,4 @@ const checks = {
   text: [String(new URL('https://ex.com/a?b#c')), JSON.stringify({ url: new URL('https://ex.com/a') }), new URL('https://ex.com/a').toJSON(), `${new URL('https://ex.com')}`],
 };
 
-fs.mkdirSync('data', { recursive: true });
-fs.writeFileSync(path.join('data', 'probe.json'), JSON.stringify({ checks }, null, 2));
+exports.handler = ({ writeJson }) => writeJson('probe', { checks });

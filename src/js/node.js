@@ -568,7 +568,6 @@
   Object.assign(globalThis, { global: globalThis, console, process, Buffer, URL: URL_, setTimeout: schedule, clearTimeout: cancel });
 
   host.builtin = builtin;
-  host.main = (file) => run(file);
   // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
   // the host supplies as source text, together with `call(name, ...args)`, `limit(ms)` and `builtin(name)`.
   host.invoke = async (file, entry, esm) => {

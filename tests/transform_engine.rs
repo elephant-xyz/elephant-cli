@@ -1,16 +1,13 @@
-//! County scripts were written for Node. These tests hold the embedded engine
-//! to Node's answers for what the scripts rely on.
-//!
-//! Each case under tests/fixtures/transform/engine is a script that reports
-//! what it observed in `data/probe.json`; `<case>.json` is what Node reported
-//! for the same file (`golden.sh` there writes it).
+//! Compare the embedded engine with Node. Each case under tests/fixtures/transform/engine
+//! is a CommonJS handler that writes a probe with its observations. The corresponding
+//! JSON file holds Node's answers, recorded with golden.sh.
 
 mod support;
 
 use serde_json::json;
 use serde_json::Value;
 use support::http::{self, Reply};
-use support::{entries, fixtures, pack, zip_of, Scratch};
+use support::{entries, fixtures, zip_of, Scratch};
 
 /// What Node reported for a case.
 fn node(case: &str) -> Value {
@@ -18,27 +15,10 @@ fn node(case: &str) -> Value {
     serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap()["checks"].clone()
 }
 
-/// Run a case as a county's `data_extractor.js`; returns what it reported.
-fn engine(scratch: &Scratch, case: &str, extra: &[&str], env: &[(&str, &str)]) -> Value {
-    pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
-    let source = std::fs::read_to_string(fixtures().join("transform/engine").join(format!("{case}.js"))).unwrap();
-    script(scratch, &source, extra, env)
-}
-
-/// Run source text as a county's `data_extractor.js` on `prepared.zip`; returns what it reported.
-fn script(scratch: &Scratch, source: &str, extra: &[&str], env: &[(&str, &str)]) -> Value {
-    scratch.lexicon();
-    zip_of(
-        &[
-            ("ownerMapping.js", ""),
-            ("structureMapping.js", ""),
-            ("layoutMapping.js", ""),
-            ("utilityMapping.js", ""),
-            ("data_extractor.js", source),
-        ],
-        &scratch.path("scripts.zip"),
-    );
-    let mut args = vec!["transform", "--input-zip", "prepared.zip", "--scripts-zip", "scripts.zip", "--output-zip", "out.zip"];
+/// Run a handler and return the checks it wrote to data/probe.json.
+fn probe(scratch: &Scratch, source: &str, extra: &[&str], env: &[(&str, &str)]) -> Value {
+    zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
+    let mut args = vec!["transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"];
     args.extend(extra);
     let mut vars = vec![("TZ", "UTC")];
     vars.extend(env);
@@ -55,7 +35,9 @@ fn same(case: &str) {
 /// As `same`, leaving out entries of a check that are known to differ: `(check, entry)`.
 fn alike(case: &str, known: &[(&str, &str)]) {
     let scratch = Scratch::new();
-    let mut found = engine(&scratch, case, &[], &[]);
+    prepared(&scratch, "");
+    let source = std::fs::read_to_string(fixtures().join("transform/engine").join(format!("{case}.js"))).unwrap();
+    let mut found = probe(&scratch, &source, &[], &[]);
     let mut wanted = node(case);
     for (check, entry) in known {
         for side in [&mut found, &mut wanted] {
@@ -106,11 +88,9 @@ fn offers_the_node_modules_and_globals_scripts_use() {
     same("modules");
 }
 
-/// Asks the server named in `endpoint.csv` the way county scripts do and reports the answers.
+/// Ask the local server named in the endpoint capture.
 const ASKS: &str = r#"
-const fs = require('fs');
 const http = require('http');
-const base = fs.readFileSync('endpoint.csv', 'utf8').trim();
 const get = (url, options) =>
   new Promise((resolve) => {
     const heard = (res) => {
@@ -120,31 +100,21 @@ const get = (url, options) =>
     };
     (options ? http.get(url, options, heard) : http.get(url, heard)).on('error', (error) => resolve({ error: error.code }));
   });
-(async () => {
+exports.handler = async ({ readCapture, writeJson }) => {
+  const base = await readCapture('endpoint');
   const checks = { https: typeof require('https').get };
   checks.get = await get(`${base}/polygon?id=12`);
   checks.missing = await get(`${base}/missing`);
   checks.moved = await get(`${base}/moved`);
   checks.refused = await get('http://127.0.0.1:1/none');
   checks.headers = await get(`${base}/echo`, { headers: { 'X-County': 'volusia' } });
-  fs.mkdirSync('data', { recursive: true });
-  fs.writeFileSync('data/probe.json', JSON.stringify({ checks }));
-})();
+  await writeJson('probe', { checks });
+};
 "#;
 
-/// `prepared.zip` with the seed records and `endpoint.csv`, which scripts find in their working directory.
 fn prepared(scratch: &Scratch, endpoint: &str) {
-    let input = fixtures().join("transform/scripts-mode/input");
-    let read = |name: &str| std::fs::read_to_string(input.join(name)).unwrap();
-    zip_of(
-        &[
-            ("12345.html", &read("12345.html")),
-            ("address.json", &read("address.json")),
-            ("parcel.json", &read("parcel.json")),
-            ("endpoint.csv", endpoint),
-        ],
-        &scratch.path("prepared.zip"),
-    );
+    let manifest = r#"{"version":2,"captures":[{"name":"endpoint","path":"captures/endpoint.txt"}]}"#;
+    zip_of(&[("captures.json", manifest), ("captures/endpoint.txt", endpoint)], &scratch.path("prepared.zip"));
 }
 
 fn county_server() -> http::Server {
@@ -170,14 +140,12 @@ fn county_server() -> http::Server {
 }
 
 #[test]
-fn lets_a_script_ask_a_server_with_http_get() {
+fn lets_a_handler_ask_a_server_with_http_get() {
     let server = county_server();
     let scratch = Scratch::new();
     prepared(&scratch, &server.url);
-    // online, with the lexicon manifest read from the cache so that only the script uses the network
-    let manifest = scratch.path("schemas/manifest.json");
-    let online = [("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_SCHEMA_MANIFEST_URL", manifest.to_str().unwrap())];
-    let found = script(&scratch, ASKS, &[], &online);
+    let online = [("ELEPHANT_OFFLINE", "0")];
+    let found = probe(&scratch, ASKS, &[], &online);
     assert_eq!(
         found,
         json!({
@@ -193,21 +161,20 @@ fn lets_a_script_ask_a_server_with_http_get() {
 }
 
 #[test]
-fn keeps_scripts_off_the_network_when_offline() {
+fn keeps_handlers_off_the_network_when_offline() {
     let server = county_server();
     let scratch = Scratch::new();
     prepared(&scratch, &server.url);
     let asks = r#"
-const fs = require('fs');
-const base = fs.readFileSync('endpoint.csv', 'utf8').trim();
-require('http')
-  .get(`${base}/polygon?id=12`, () => {})
-  .on('error', (error) => {
-    fs.mkdirSync('data', { recursive: true });
-    fs.writeFileSync('data/probe.json', JSON.stringify({ checks: { get: error.code } }));
-  });
+exports.handler = async ({ readCapture, writeJson }) => {
+  const base = await readCapture('endpoint');
+  const get = await new Promise((resolve) => require('http')
+    .get(`${base}/polygon?id=12`, () => resolve('sent'))
+    .on('error', (error) => resolve(error.code)));
+  await writeJson('probe', { checks: { get } });
+};
 "#;
-    let found = script(&scratch, asks, &["--offline"], &[]);
+    let found = probe(&scratch, asks, &["--offline"], &[]);
     assert_eq!(found, json!({ "get": "EOFFLINE" }));
     assert!(server.requests().is_empty(), "{:?}", server.requests());
 }
@@ -216,9 +183,8 @@ require('http')
 #[test]
 fn refuses_what_it_cannot_answer_as_node_does() {
     let scratch = Scratch::new();
-    pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
+    prepared(&scratch, "");
     let asks = r#"
-const fs = require('fs');
 const tryit = (run) => {
   try {
     return run();
@@ -236,10 +202,9 @@ const checks = {
   absent: ['fetch', 'URLSearchParams', 'TextDecoder', 'setInterval', 'structuredClone'].filter((name) => typeof globalThis[name] !== 'undefined'),
   modules: ['util', 'assert', 'os', 'events', 'child_process'].map((name) => tryit(() => require(name)).code || tryit(() => require(name))),
 };
-fs.mkdirSync('data', { recursive: true });
-fs.writeFileSync('data/probe.json', JSON.stringify({ checks }));
+exports.handler = ({ writeJson }) => writeJson('probe', { checks });
 "#;
-    let found = script(&scratch, asks, &[], &[]);
+    let found = probe(&scratch, asks, &[], &[]);
     assert_eq!(
         found,
         json!({

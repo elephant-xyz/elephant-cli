@@ -1,8 +1,8 @@
 //! County JavaScript on QuickJS (through rquickjs, the binding AWS LLRT uses).
 //!
-//! A script runs as it would as a Node program: CommonJS or ES module, with
+//! A handler runs as a CommonJS or ES module with
 //! the built-ins in `node.js` (`fs`, `path`, `process`, `console`, `Buffer`,
-//! timers, `http`, `https`, `fetch`), `cheerio` and `units` (source-unit paths). Unlike under Node, it can
+//! timers, `http`, `https`), `cheerio` and `units` (source-unit paths). Unlike under Node, it can
 //! only read and write inside the directory it is given, reaches the network
 //! only through HTTP requests the sandbox allows, and is stopped at its
 //! deadline.
@@ -244,7 +244,7 @@ fn with_cheerio() -> String {
 }
 
 /// Call one function of the source-unit API (`assets/units.js`) with these arguments.
-/// The same code is what county scripts get as `require('units')`.
+/// The same code is what transform handlers get as `require('units')`.
 pub fn units(name: &str, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
     let prelude = format!("{} const units = ({UNITS})(cheerio);", with_cheerio());
     compute(&prelude, &format!("(args) => units.{name}(...args)"), arguments)
@@ -266,19 +266,11 @@ pub fn clean(html: &str) -> Result<String, String> {
     cleaned.as_str().map(str::to_string).ok_or_else(|| "cleaning returned no text".to_string())
 }
 
-/// What a run is asked to do once the built-ins are in place.
-pub enum Start<'a> {
-    /// Run a file as the program.
-    Script(&'a Path),
-    /// Load a module and pass its exports, and a `call(name, ...args)` into the
-    /// bridge, to `entry`: the source text of a JavaScript function.
-    Call { file: &'a Path, entry: &'a str },
-}
-
 /// Functions a caller offers to JavaScript: called with a name and JSON arguments, answering with JSON.
 pub type Bridge<'a> = &'a mut dyn FnMut(&str, serde_json::Value) -> Result<serde_json::Value, String>;
 
-pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> Result<Ran, Failed> {
+/// Load the module at `file` and pass its exports and the bridge to the JavaScript function in `entry`.
+pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> Result<Ran, Failed> {
     let out = Rc::new(RefCell::new(Ran::default()));
     let exit: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
     let unhandled: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -321,8 +313,8 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
     })));
     let context = Context::full(&runtime).map_err(broken)?;
     // The bridge lives on this stack frame; JavaScript reaches it only while `run` is on it.
-    let bridge: Rc<RefCell<Option<Bridge<'_>>>> = Rc::new(RefCell::new(bridge));
-    let bridge: Rc<RefCell<Option<Bridge<'static>>>> = unsafe { std::mem::transmute(bridge) };
+    let bridge: Rc<RefCell<Bridge<'_>>> = Rc::new(RefCell::new(bridge));
+    let bridge: Rc<RefCell<Bridge<'static>>> = unsafe { std::mem::transmute(bridge) };
 
     let outcome = context.with(|ctx| -> Result<(), Failed> {
         let fail = |described: String| -> Failed {
@@ -338,24 +330,12 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
                 None => failed(1, false, described),
             }
         };
-        let host =
-            build(&ctx, sandbox, &out, &exit, &limit, &bridge, &start).map_err(|error| fail(thrown(&ctx, None, &error)))?;
-        let started = match &start {
-            Start::Script(file) => {
-                let name = file.to_string_lossy().into_owned();
-                let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
-                match module(&source) {
-                    true => Module::evaluate(ctx.clone(), name, source).map(Some),
-                    false => host.get::<_, Function>("main").and_then(|main| main.call::<_, Value>((name,))).map(|_| None),
-                }
-            }
-            Start::Call { file, entry } => {
-                let name = file.to_string_lossy().into_owned();
-                let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
-                let invoke = host.get::<_, Function>("invoke");
-                invoke.and_then(|invoke| invoke.call::<_, Promise>((name, *entry, module(&source)))).map(Some)
-            }
-        };
+        let name = file.to_string_lossy();
+        let host = build(&ctx, sandbox, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
+        let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
+        let started = host
+            .get::<_, Function>("invoke")
+            .and_then(|invoke| invoke.call::<_, Promise>((name.as_ref(), entry, module(&source))));
         let promise = match started {
             Ok(promise) => promise,
             Err(_) if exit.get() == Some(0) => return Ok(()),
@@ -386,20 +366,18 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
             let nap = Duration::try_from_secs_f64(wait / 1000.0).map_or(remaining, |delay| delay.min(remaining));
             std::thread::sleep(nap);
         }
-        if let Some(promise) = promise {
-            match promise.state() {
-                PromiseState::Resolved => {}
-                PromiseState::Pending => {
-                    return Err(failed(
-                        1,
-                        false,
-                        "The script stopped without finishing: a promise it awaits never settles.".to_string(),
-                    ))
-                }
-                PromiseState::Rejected => {
-                    let error = promise.result::<Value>().and_then(Result::err).unwrap_or(rquickjs::Error::Unknown);
-                    return Err(fail(thrown(&ctx, Some(&host), &error)));
-                }
+        match promise.state() {
+            PromiseState::Resolved => {}
+            PromiseState::Pending => {
+                return Err(failed(
+                    1,
+                    false,
+                    "The script stopped without finishing: a promise it awaits never settles.".to_string(),
+                ))
+            }
+            PromiseState::Rejected => {
+                let error = promise.result::<Value>().and_then(Result::err).unwrap_or(rquickjs::Error::Unknown);
+                return Err(fail(thrown(&ctx, Some(&host), &error)));
             }
         }
         // As `node --unhandled-rejections=strict`: a rejection nobody handles fails the run.
@@ -422,13 +400,10 @@ fn build<'js>(
     out: &Rc<RefCell<Ran>>,
     exit: &Rc<Cell<Option<i32>>>,
     limit: &Rc<Cell<Instant>>,
-    bridge: &Rc<RefCell<Option<Bridge<'static>>>>,
-    start: &Start<'_>,
+    bridge: &Rc<RefCell<Bridge<'static>>>,
+    entry: &str,
 ) -> rquickjs::Result<Object<'js>> {
     let host = Object::new(ctx.clone())?;
-    let entry = match start {
-        Start::Script(file) | Start::Call { file, .. } => file.to_string_lossy().into_owned(),
-    };
     host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
     host.set("entry", entry)?;
     let started = Instant::now();
@@ -664,10 +639,7 @@ fn build<'js>(
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, arguments: String| -> rquickjs::Result<String> {
             let arguments = serde_json::from_str(&arguments)
                 .map_err(|error| Exception::throw_message(&ctx, &format!("Invalid bridge call arguments: {error}")))?;
-            let mut offered = offered.borrow_mut();
-            let Some(bridge) = offered.as_mut() else {
-                return Err(Exception::throw_message(&ctx, &format!("{name} is not available here")));
-            };
+            let mut bridge = offered.borrow_mut();
             bridge(&name, arguments).map(|answer| answer.to_string()).map_err(|reason| Exception::throw_message(&ctx, &reason))
         })?,
     )?;

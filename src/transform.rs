@@ -1,34 +1,27 @@
 //! `transform`: turn what `prepare` captured for one parcel into lexicon
 //! data-group files, ready for `validate` and `hash`.
 //!
-//! Three modes, chosen by the options given:
+//! Two modes, chosen by the options given:
 //! - **seed** (`--input-zip` only): a `seed.csv` row becomes the seed records.
-//! - **scripts** (`--scripts-zip`): the five county scripts run on QuickJS;
-//!   the CLI stamps request metadata on what they wrote, links entities to
-//!   the property, and builds the County and Seed data-group roots.
 //! - **handler** (`--transform-zip`): a Transform v2 handler package writes
 //!   entities and relationships through a small API, and the CLI builds the
 //!   data-group root from the relationships it was given.
 
 use crate::canonical::stringify;
 use crate::capture;
-use crate::js::{self, Sandbox, Start};
+use crate::js::{self, Sandbox};
 use crate::property::{load, names, unzip, Work};
 use crate::schemas::Schemas;
 use crate::Fail;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-const MAPPERS: [&str; 4] = ["ownerMapping.js", "structureMapping.js", "layoutMapping.js", "utilityMapping.js"];
-const SEEDS: [&str; 4] = ["address.json", "parcel.json", "unnormalized_address.json", "property_seed.json"];
+use std::path::Path;
+use std::time::Duration;
 
 pub struct Options<'a> {
     pub input: &'a Path,
     pub output: &'a Path,
-    pub scripts: Option<&'a Path>,
     pub package: Option<&'a Path>,
     pub group: Option<&'a str>,
     pub embed_captures: bool,
@@ -66,28 +59,10 @@ fn pack(data: &Path, output: &Path) -> Result<Vec<String>, Fail> {
     Ok(listed)
 }
 
-/// The Seed data group: its root and the relationship from the address to the
-/// parcel, when both are there. Files already present are left as they are.
-fn seed(data: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
-    if !data.join("address.json").is_file() || !data.join("parcel.json").is_file() {
-        return Ok(());
-    }
-    let cid = schemas.group("Seed")?.ok_or("Schema not found for data group type: Seed")?;
-    let root = data.join(format!("{cid}.json"));
-    if !root.exists() {
-        save(&root, &json!({ "label": "Seed", "relationships": { "address_has_parcel": link("address_has_parcel.json") } }))?;
-    }
-    let relation = data.join("address_has_parcel.json");
-    if !relation.exists() {
-        save(&relation, &json!({ "from": link("address.json"), "to": link("parcel.json") }))?;
-    }
-    Ok(())
-}
-
-/// Seed mode: the first row of `seed.csv` as the four seed records.
-fn seeded(input: &Path, data: &Path) -> Result<(), Fail> {
+/// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
+fn seed(input: &Path, data: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
     let text = std::fs::read(input.join("seed.csv"))
-        .map_err(|_| "seed.csv is required in the input ZIP when no scripts or handler package is given")?;
+        .map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
     let mut reader = csv::Reader::from_reader(text.as_slice());
     let headers = reader.headers()?.clone();
     let row = reader.records().next().ok_or("seed.csv has no data row")??;
@@ -166,288 +141,16 @@ fn seeded(input: &Path, data: &Path) -> Result<(), Fail> {
     save(&data.join("unnormalized_address.json"), &unnormalized)?;
     save(&data.join("property_seed.json"), &json!({ "parcel_id": field("parcel_id") }))?;
     save(&data.join("source_http_request.json"), &request)?;
-    Ok(())
+    let cid = schemas.group("Seed")?.ok_or("Schema not found for data group type: Seed")?;
+    let root = json!({ "label": "Seed", "relationships": { "address_has_parcel": link("address_has_parcel.json") } });
+    save(&data.join(format!("{cid}.json")), &root)?;
+    save(&data.join("address_has_parcel.json"), &json!({ "from": link("address.json"), "to": link("parcel.json") }))
 }
 
-/// The first file of that name anywhere under a directory.
-fn find(dir: &Path, name: &str) -> Option<PathBuf> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).collect();
-    entries.sort();
-    for entry in &entries {
-        if entry.is_file() && entry.file_name().is_some_and(|found| found == name) {
-            return Some(entry.clone());
-        }
-    }
-    entries.iter().filter(|entry| entry.is_dir()).find_map(|entry| find(entry, name))
-}
-
-/// The last lines of what a script printed.
+/// The last lines of what a handler printed.
 fn tail(text: &str) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     lines[lines.len().saturating_sub(60)..].join("\n")
-}
-
-/// Run county scripts by name, one after the other, in the work directory.
-fn scripts(work: &Path, wanted: &[&str], network: bool) -> Result<(), Fail> {
-    let found: Vec<(&str, PathBuf)> = wanted
-        .iter()
-        .map(|name| {
-            find(&work.join("scripts"), name).map(|file| (*name, file)).ok_or(format!("Required script not found: {name}"))
-        })
-        .collect::<Result<_, _>>()?;
-    for (name, file) in found {
-        let began = Instant::now();
-        let sandbox = Sandbox { root: work.to_path_buf(), cwd: work.to_path_buf(), timeout: Duration::from_secs(120), network };
-        let Err(failed) = js::run(Start::Script(&file), &sandbox, None) else {
-            continue;
-        };
-        let captured = match (failed.stderr.trim().is_empty(), failed.stdout.trim().is_empty()) {
-            (false, _) => format!("\n--- stderr (tail) ---\n{}", tail(&failed.stderr)),
-            (true, false) => format!("\n--- stdout (tail) ---\n{}", tail(&failed.stdout)),
-            (true, true) => "\n(no output captured)".to_string(),
-        };
-        let stopped = if failed.timed_out { " timedOut=true" } else { "" };
-        return Err(format!(
-            "Script failed (script={name} code={}{stopped} durationMs={}).{captured}",
-            failed.code,
-            began.elapsed().as_millis()
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// The County root: each relationship file filed under the key its name
-/// stands for. The rules, their order and the key order are those of 1.x.
-fn county(files: &[String]) -> Value {
-    const SINGLE: [&str; 6] = [
-        "property_has_address",
-        "property_has_lot",
-        "property_has_flood_storm_information",
-        "address_has_geometry",
-        "property_has_structure",
-        "property_has_utility",
-    ];
-    const ORDER: [&str; 26] = [
-        "person_has_mailing_address",
-        "company_has_mailing_address",
-        "property_has_address",
-        "property_has_lot",
-        "property_has_tax",
-        "property_has_sales_history",
-        "property_has_layout",
-        "property_has_flood_storm_information",
-        "parcel_has_geometry",
-        "address_has_geometry",
-        "layout_has_geometry",
-        "property_has_file",
-        "property_has_structure",
-        "property_has_utility",
-        "property_has_property_improvement",
-        "sales_history_has_person",
-        "sales_history_has_company",
-        "deed_has_file",
-        "sales_history_has_deed",
-        "layout_has_layout",
-        "layout_has_utility",
-        "layout_has_structure",
-        "tax_has_tax_jurisdiction",
-        "tax_jurisdiction_has_tax_exemption",
-        "property_has_source_http_request",
-        "source_http_request_has_source_document",
-    ];
-    let mut filed: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-    for file in files {
-        let name = file.to_lowercase();
-        let has = |part: &str| name.contains(part);
-        let key = match () {
-            _ if has("source_http_request") && has("source_document") => "source_http_request_has_source_document",
-            _ if has("property") && has("source_http_request") => "property_has_source_http_request",
-            _ if has("property_address") => "property_has_address",
-            _ if has("property_lot") => "property_has_lot",
-            _ if has("exemption") => "tax_jurisdiction_has_tax_exemption",
-            _ if has("tax") && has("jurisdiction") => "tax_has_tax_jurisdiction",
-            _ if has("property_tax") => "property_has_tax",
-            _ if has("property_sales") => "property_has_sales_history",
-            _ if has("property_layout") => "property_has_layout",
-            _ if has("property_flood_storm_information") => "property_has_flood_storm_information",
-            _ if has("property_has_utility") || has("property_utility") => "property_has_utility",
-            _ if has("property_has_structure") || has("property_structure") => "property_has_structure",
-            _ if has("parcel_geometry") || (has("parcel") && has("geometry") && !has("property")) => "parcel_has_geometry",
-            _ if has("address_geometry") || (has("address") && has("geometry")) => "address_has_geometry",
-            _ if has("layout_geometry") || (has("layout") && has("geometry") && !has("property")) => "layout_has_geometry",
-            _ if has("property_file") => "property_has_file",
-            _ if has("property_improvement") => "property_has_property_improvement",
-            _ if has("relationship_sales") && has("person") => "sales_history_has_person",
-            _ if has("relationship_sales") && has("company") => "sales_history_has_company",
-            _ if has("relationship_deed") && has("file") => "deed_has_file",
-            _ if has("relationship_sales") && has("deed") => "sales_history_has_deed",
-            _ if has("person") && has("mailing_address") && has("relationship") => "person_has_mailing_address",
-            _ if has("company") && has("mailing_address") && has("relationship") => "company_has_mailing_address",
-            _ if has("relationship") && name.matches("layout").count() >= 2 => "layout_has_layout",
-            _ if has("relationship") && has("layout") && has("utility") => "layout_has_utility",
-            _ if has("relationship") && has("layout") && has("structure") => "layout_has_structure",
-            _ => continue,
-        };
-        filed.entry(key).or_default().push(link(file));
-    }
-    let mut relationships = Map::new();
-    for key in ORDER {
-        let Some(mut links) = filed.remove(key) else {
-            continue;
-        };
-        // a key that holds one relationship keeps the last file that claimed it
-        let value = if SINGLE.contains(&key) { links.pop().unwrap_or(Value::Null) } else { Value::Array(links) };
-        relationships.insert(key.to_string(), value);
-    }
-    json!({ "label": "County", "relationships": relationships })
-}
-
-/// File extensions embedded as `source_document` entities when `--embed-captures`
-/// is passed in scripts mode without a `captures.json` manifest.
-const SCRIPT_CAPTURE_EXTENSIONS: [&str; 8] = ["html", "htm", "json", "ndjson", "csv", "tsv", "xml", "txt"];
-
-fn is_script_capture_file(name: &str) -> bool {
-    if SEEDS.contains(&name) || matches!(name, "source_http_request.json" | "seed.csv" | "captures.json") {
-        return false;
-    }
-    name.rsplit_once('.').is_some_and(|(_, ext)| SCRIPT_CAPTURE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-}
-
-/// Stage captures from a scripts-mode input directory into `data/` and append
-/// `property_has_source_http_request` + `source_http_request_has_source_document`
-/// relationships so legacy 5-script counties embed `source_document` cleanly.
-fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &mut Vec<String>) -> Result<(), Fail> {
-    if !schema["properties"]["relationships"]["properties"]["source_http_request_has_source_document"].is_object() {
-        return Err(
-            "Data group \"County\" schema does not declare \"source_http_request_has_source_document\"; update the lexicon schema cache to use --embed-captures"
-                .into(),
-        );
-    }
-
-    let mut used: HashSet<String> =
-        names(data).into_iter().filter_map(|name| name.strip_suffix(".json").map(str::to_string)).collect();
-    let mut reserved = used.clone();
-    let mut entities = used.clone();
-
-    let captures_manifest = if input.join("captures.json").is_file() { Some(load(&input.join("captures.json"))?) } else { None };
-
-    let doc_stems: Vec<String> = if let Some(captures) = &captures_manifest {
-        capture::stage_manifest(captures, input, data, &mut reserved, &mut entities)?.stems
-    } else {
-        let capture_files: Vec<String> = names(input).into_iter().filter(|name| is_script_capture_file(name)).collect();
-        if capture_files.is_empty() {
-            return Err("--embed-captures found no capture files in the input ZIP".into());
-        }
-        let mut stems = Vec::with_capacity(capture_files.len());
-        for file in capture_files {
-            let bytes = std::fs::read(input.join(&file))?;
-            for doc in capture::encode_individual(&file, None, &file, &bytes).map_err(Fail::from)? {
-                let stem = capture::entity_stem(doc["name"].as_str().unwrap_or(&file), &mut used);
-                save(&data.join(format!("{stem}.json")), &doc)?;
-                stems.push(stem);
-            }
-        }
-        stems
-    };
-
-    // Ensure data/source_http_request.json exists.
-    if !data.join("source_http_request.json").is_file() {
-        let request = if input.join("source_http_request.json").is_file() {
-            Some(load(&input.join("source_http_request.json"))?)
-        } else if input.join("property_seed.json").is_file() {
-            let seed = load(&input.join("property_seed.json"))?;
-            seed.get("source_http_request").filter(|value| value.is_object()).cloned()
-        } else {
-            None
-        };
-        let request = match request {
-            Some(doc) => doc,
-            None => {
-                let raw_url = captures_manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest["sourceUrl"].as_str())
-                    .ok_or(
-                        "Cannot embed captures in scripts mode: no source_http_request found in data/source_http_request.json, source_http_request.json, property_seed.json, or captures.json",
-                    )?;
-                capture::source_request_from_url(raw_url).map_err(Fail::from)?
-            }
-        };
-        save(&data.join("source_http_request.json"), &request)?;
-    }
-
-    if data.join("property.json").is_file()
-        && schema["properties"]["relationships"]["properties"]["property_has_source_http_request"].is_object()
-        && !relations.iter().any(|name| {
-            let lower = name.to_lowercase();
-            lower.contains("property") && lower.contains("source_http_request")
-        })
-    {
-        let rel = "relationship_property_has_source_http_request.json".to_string();
-        save(&data.join(&rel), &json!({ "from": link("property.json"), "to": link("source_http_request.json") }))?;
-        relations.push(rel);
-    }
-
-    for stem in doc_stems {
-        let rel = format!("relationship_source_http_request_has_{stem}.json");
-        save(&data.join(&rel), &json!({ "from": link("source_http_request.json"), "to": link(&format!("{stem}.json")) }))?;
-        relations.push(rel);
-    }
-    Ok(())
-}
-
-/// Scripts mode, after the scripts ran: link entities and build the County root.
-fn finish(work: &Path, embed_captures: bool, schemas: &mut Schemas) -> Result<(), Fail> {
-    let data = work.join("data");
-    if !data.is_dir() {
-        return Err("The scripts wrote no data/ directory".into());
-    }
-    let written = names(&data);
-    // Seed records travel with the output; only a script's own address.json is kept.
-    for name in SEEDS {
-        let kept = name == "address.json" && data.join(name).exists();
-        if work.join(name).is_file() && !kept {
-            std::fs::copy(work.join(name), data.join(name))?;
-        }
-    }
-    let mut relations = Vec::new();
-    for name in &written {
-        if !name.ends_with(".json")
-            || name.starts_with("relationship")
-            || name.ends_with("data.json")
-            || name == "source_http_request.json"
-        {
-            continue;
-        }
-        let file = data.join(name);
-        let entity = load(&file)?;
-        if !entity.is_object() {
-            continue;
-        }
-        save(&file, &entity)?;
-        // These are linked by relationships the scripts write themselves.
-        let own = name.ends_with("property.json")
-            || ["person", "company", "structure", "utility", "mailing_address"].iter().any(|prefix| name.starts_with(prefix))
-            || name.contains("exemption")
-            || name.contains("jurisdiction");
-        if !own {
-            let relation = format!("relationship_property_{name}");
-            save(&data.join(&relation), &json!({ "from": link("property.json"), "to": link(name) }))?;
-            relations.push(relation);
-        }
-    }
-    for name in names(&data) {
-        if name.starts_with("relationship_") && name.ends_with(".json") && !relations.contains(&name) {
-            relations.push(name);
-        }
-    }
-    let cid = schemas.group("County")?.ok_or("Schema not found for data group type: County")?;
-    if embed_captures {
-        let schema = schemas.get(&cid)?;
-        embed_script_captures(&work.join("input"), &data, &schema, &mut relations)?;
-    }
-    save(&data.join(format!("{cid}.json")), &county(&relations))?;
-    self::seed(&data, schemas)
 }
 
 /// What a Transform v2 handler is given, built around `call` into the CLI.
@@ -672,7 +375,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         timeout: Duration::from_secs(600),
         network: !schemas.offline(),
     };
-    let ran = js::run(Start::Call { file: &entry, entry: HANDLER }, &sandbox, Some(&mut bridge));
+    let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
     // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
     if let Ok(done) = &ran {
         eprint!("{}{}", done.stdout, done.stderr);
@@ -729,44 +432,17 @@ pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
     if !options.input.is_file() {
         return Err(format!("input-zip not found: {}", options.input.display()).into());
     }
-    if options.scripts.is_some() && options.package.is_some() {
-        return Err("--scripts-zip cannot be used with --transform-zip".into());
-    }
     let work = Work::new("transform")?;
     let (input, data) = (work.0.join("input"), work.0.join("data"));
     unzip(options.input, &input)?;
-    let mode = match (options.scripts, options.package) {
-        (_, Some(package)) => {
-            unzip(package, &work.0.join("handler"))?;
-            handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, schemas)?;
-            "handler"
-        }
-        (Some(bundle), None) => {
-            unzip(bundle, &work.0.join("scripts"))?;
-            // What the scripts expect in their working directory: the seed
-            // records, one source document, and any CSV.
-            let listed = names(&input);
-            for name in listed.iter().filter(|name| SEEDS.contains(&name.as_str()) || name.ends_with(".csv")) {
-                std::fs::copy(input.join(name), work.0.join(name))?;
-            }
-            let page = listed.iter().find(|name| name.to_lowercase().ends_with(".html") || name.to_lowercase().ends_with(".htm"));
-            let record = listed.iter().find(|name| name.ends_with(".json") && is_script_capture_file(name));
-            match (page, record) {
-                (Some(page), _) => std::fs::copy(input.join(page), work.0.join("input.html")).map(|_| ())?,
-                (None, Some(record)) => std::fs::copy(input.join(record), work.0.join("input.json")).map(|_| ())?,
-                (None, None) => {}
-            }
-            scripts(&work.0, &MAPPERS, !schemas.offline())?;
-            scripts(&work.0, &["data_extractor.js"], !schemas.offline())?;
-            finish(&work.0, options.embed_captures, schemas)?;
-            "scripts"
-        }
-        (None, None) => {
-            std::fs::create_dir_all(&data)?;
-            seeded(&input, &data)?;
-            seed(&data, schemas)?;
-            "seed"
-        }
+    let mode = if let Some(package) = options.package {
+        unzip(package, &work.0.join("handler"))?;
+        handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, schemas)?;
+        "handler"
+    } else {
+        std::fs::create_dir_all(&data)?;
+        seed(&input, &data, schemas)?;
+        "seed"
     };
     Ok(Done { mode, files: pack(&data, options.output)? })
 }

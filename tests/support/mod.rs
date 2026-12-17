@@ -60,15 +60,14 @@ impl Scratch {
 
     /// Embed the captures in prepared/ and build a CAR for the table export tests.
     pub fn embed_captures(&self) -> Ran {
-        self.copy("transform/scripts-mode/input", "prepared");
         zip_dir(&self.path("prepared"), &self.path("prepared.zip"));
-        pack("transform/scripts-mode/scripts", &self.path("scripts.zip"));
+        zip_of(&[("handler.js", "export async function handler() {}")], &self.path("handler.zip"));
         let transformed = self.run(&[
             "transform",
             "--input-zip",
             "prepared.zip",
-            "--scripts-zip",
-            "scripts.zip",
+            "--transform-zip",
+            "handler.zip",
             "--embed-captures",
             "--output-zip",
             "transformed.zip",
