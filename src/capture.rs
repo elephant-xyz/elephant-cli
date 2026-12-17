@@ -16,7 +16,6 @@ use crate::canonical::stringify;
 use cid::multibase::Base;
 use flate2::{Compression, GzBuilder};
 use serde_json::{json, Map, Value};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
@@ -166,32 +165,6 @@ pub fn source_request_from_url(raw_url: &str) -> Result<Value, String> {
     Ok(Value::Object(request))
 }
 
-/// Where staged files go: a directory (`transform`) or an in-memory map of file name to bytes (`package`,
-/// which keeps a data group of tens of thousands of work records off the file system).
-pub trait Store {
-    fn put(&mut self, name: &str, bytes: Vec<u8>) -> std::io::Result<()>;
-    fn get(&self, name: &str) -> Option<Cow<'_, [u8]>>;
-}
-
-impl Store for &Path {
-    fn put(&mut self, name: &str, bytes: Vec<u8>) -> std::io::Result<()> {
-        std::fs::write(self.join(name), bytes)
-    }
-    fn get(&self, name: &str) -> Option<Cow<'_, [u8]>> {
-        std::fs::read(self.join(name)).ok().map(Cow::Owned)
-    }
-}
-
-impl Store for BTreeMap<String, Vec<u8>> {
-    fn put(&mut self, name: &str, bytes: Vec<u8>) -> std::io::Result<()> {
-        self.insert(name.to_string(), bytes);
-        Ok(())
-    }
-    fn get(&self, name: &str) -> Option<Cow<'_, [u8]>> {
-        self.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice()))
-    }
-}
-
 /// Captures staged as `source_document` JSON entities before running a handler.
 pub struct Staged {
     /// Capture name (`captures[].name`) -> entity stem (without `.json`); for a capture carried in
@@ -201,14 +174,20 @@ pub struct Staged {
     pub stems: Vec<String>,
 }
 
+/// Read a capture at its relative path in the prepared input.
+pub fn read(input: &Path, path: &str) -> Result<Vec<u8>, String> {
+    let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
+    let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
+    bytes.ok_or_else(|| format!("Invalid capture path: {path}"))
+}
+
 /// Stage every capture listed in `captures.json` into `data/<stem>.json`.
-/// `read` loads the raw bytes for a capture's relative `path`.
-pub fn stage_manifest<'a>(
+pub fn stage_manifest(
     captures: &Value,
-    data: &mut impl Store,
+    input: &Path,
+    data: &Path,
     reserved: &mut HashSet<String>,
     entities: &mut HashSet<String>,
-    mut read: impl FnMut(&str) -> Result<Cow<'a, [u8]>, String>,
 ) -> Result<Staged, String> {
     let listed = captures["captures"].as_array().ok_or_else(|| "captures.json must contain a \"captures\" array".to_string())?;
     if listed.is_empty() {
@@ -221,10 +200,10 @@ pub fn stage_manifest<'a>(
         let name = entry["name"].as_str().ok_or_else(|| "captures.json entry is missing a string \"name\"".to_string())?;
         let path = entry["path"].as_str().ok_or_else(|| format!("Capture \"{name}\" is missing a string \"path\""))?;
         let declared = entry["type"].as_str();
-        let bytes = read(path)?;
+        let bytes = read(input, path)?;
         for doc in encode_individual(name, declared, path, &bytes)? {
             let stem = entity_stem(doc["name"].as_str().unwrap_or(name), &mut used);
-            data.put(&format!("{stem}.json"), stringify(&doc).into_bytes())
+            std::fs::write(data.join(format!("{stem}.json")), stringify(&doc))
                 .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
             reserved.insert(stem.clone());
             entities.insert(stem.clone());
@@ -235,8 +214,8 @@ pub fn stage_manifest<'a>(
     Ok(Staged { by_name, stems })
 }
 
-fn target_stem(data: &impl Store, rel_file: &str, end: &str) -> Option<String> {
-    let bytes = data.get(rel_file)?;
+fn target_stem(data: &Path, rel_file: &str, end: &str) -> Option<String> {
+    let bytes = std::fs::read(data.join(rel_file)).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let pointer = value[end]["/"].as_str()?;
     pointer.strip_prefix("./").and_then(|name| name.strip_suffix(".json")).map(str::to_string)
@@ -256,17 +235,13 @@ fn unique_rel_stem(base: &str, used: &mut HashSet<String>) -> String {
     unreachable!("u32 suffix space exhausted")
 }
 
-pub const SOURCE_LINK: &str = "source_http_request_has_source_document";
-
-pub fn requires_source(schema: &Value) -> bool {
-    schema["properties"]["relationships"]["required"].as_array().is_some_and(|keys| keys.iter().any(|key| key == SOURCE_LINK))
-}
+const SOURCE_LINK: &str = "source_http_request_has_source_document";
 
 /// Work records describe what was read. They cannot stand in for a request link.
 #[allow(clippy::too_many_arguments)]
 pub fn autolink(
     staged: &Staged,
-    data: &mut impl Store,
+    data: &Path,
     data_group_label: &str,
     group_schema: &Value,
     captures: &Value,
@@ -324,7 +299,7 @@ pub fn autolink(
             }
         };
         let req_stem = unique_rel_stem("source_http_request", &mut used);
-        data.put(&format!("{req_stem}.json"), stringify(&request_doc).into_bytes())
+        std::fs::write(data.join(format!("{req_stem}.json")), stringify(&request_doc))
             .map_err(|error| format!("Failed writing staged {req_stem}.json: {error}"))?;
         written.insert(req_stem.clone());
         entities.insert(req_stem.clone());
@@ -340,7 +315,7 @@ pub fn autolink(
                 "from": { "/": format!("./{req_stem}.json") },
                 "to": { "/": format!("./{doc_stem}.json") },
             });
-            data.put(&rel_file, stringify(&body).into_bytes())
+            std::fs::write(data.join(&rel_file), stringify(&body))
                 .map_err(|error| format!("Failed writing staged relationship {rel_file}: {error}"))?;
             written.insert(rel_stem);
             match relations.iter_mut().find(|(known, _)| known == rel_key) {

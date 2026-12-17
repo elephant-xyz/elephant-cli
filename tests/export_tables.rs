@@ -201,41 +201,16 @@ fn decode_source_documents_decodes_gzip_to_utf8_and_improves_parquet_compression
     scratch.lexicon_source_document();
     scratch.copy("transform/v2/input", "prepared");
 
-    // Large repetitive HTML (> 4 KiB) so package --embed-captures writes content_encoding: "gzip".
+    // Large repetitive HTML (> 4 KiB) so transform --embed-captures writes content_encoding: "gzip".
     let big_html = format!(
         "<!doctype html><html><body><div id=\"legal\">LOT 1 BLOCK 2</div><div id=\"use\">Single Family</div>{}</body></html>",
         "<section class=\"row\"><span>Tax Record</span><span>2026</span></section>".repeat(160)
     );
     std::fs::write(scratch.path("prepared/captures/property-detail.html"), &big_html).unwrap();
-    let handler = r#"
-export async function handler({ input, writeJson, writeRelationship }) {
-  await writeJson('property', {
-    parcel_identifier: input.parcel.parcel_identifier,
-    property_legal_description_text: 'LOT 1 BLOCK 2',
-    property_type: 'SingleFamily',
-  });
-  await writeRelationship({ type: 'property_has_address', name: 'rel_pa', from: 'property', to: 'address' });
-}
-"#;
-    std::fs::write(scratch.path("handler.js"), handler).unwrap();
-
-    let packaged = scratch.run(&[
-        "package",
-        "--input-dir",
-        "prepared",
-        "--handler",
-        "handler.js",
-        "--data-group",
-        "County",
-        "--output-dir",
-        "pkg",
-        "--embed-captures",
-        "--json",
-    ]);
-    assert_eq!(packaged.code, 0, "stderr={} stdout={}", packaged.stderr, packaged.stdout);
+    scratch.embed_captures();
 
     // Default export keeps gzip+base64 verbatim.
-    let raw_export = scratch.run(&["--json", "export-tables", "pkg/property.car", "--output", "tables-raw"]);
+    let raw_export = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables-raw"]);
     assert_eq!(raw_export.code, 0, "{}", raw_export.stderr);
     let (_, raw_rows) = table(&scratch.path("tables-raw/source_document"));
     assert_eq!(raw_rows.len(), 1);
@@ -243,7 +218,7 @@ export async function handler({ input, writeJson, writeRelationship }) {
 
     // --decode-source-documents decodes to plain UTF-8 ("identity") and records metadata.
     let dec_export =
-        scratch.run(&["--json", "export-tables", "pkg/property.car", "--output", "tables-decoded", "--decode-source-documents"]);
+        scratch.run(&["--json", "export-tables", "county.car", "--output", "tables-decoded", "--decode-source-documents"]);
     assert_eq!(dec_export.code, 0, "{}", dec_export.stderr);
     let (_, dec_rows) = table(&scratch.path("tables-decoded/source_document"));
     assert_eq!(dec_rows.len(), 1);

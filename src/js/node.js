@@ -10,7 +10,6 @@
   const toJson = JSON.stringify;
   const fromJson = JSON.parse;
   const globalEval = eval;
-  const strict = Boolean(host.strict);
 
   // ---- path (POSIX) ----
   const normalize = (parts, absolute) => {
@@ -487,17 +486,7 @@
       return hash;
     },
   };
-  const builtins = strict
-    ? { path, crypto }
-    : {
-        fs,
-        'fs/promises': fs.promises,
-        path,
-        vm,
-        http: web,
-        https: web,
-        crypto,
-      };
+  const builtins = { fs, 'fs/promises': fs.promises, path, vm, http: web, https: web, crypto };
   const packages = {};
   const loaded = new Map();
   const missing = (name) => Object.assign(new Error(`Cannot find module '${name}'`), { code: 'MODULE_NOT_FOUND' });
@@ -564,12 +553,11 @@
     const require = (name) => {
       const known = builtin(String(name));
       if (known !== undefined) return known;
-      if (strict || !/^\.{0,2}\//.test(name)) throw missing(name);
+      if (!/^\.{0,2}\//.test(name)) throw missing(name);
       return run(locate(name, from));
     };
     require.resolve = (name) => {
       if (builtin(String(name)) !== undefined) return name;
-      if (strict) throw missing(name);
       return locate(name, from);
     };
     require.cache = {};
@@ -581,22 +569,12 @@
 
   host.builtin = builtin;
   host.main = (file) => run(file);
-  host.runCjsSource = runSource;
   // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
   // the host supplies as source text, together with `call(name, ...args)`, `limit(ms)` and `builtin(name)`.
   host.invoke = async (file, entry, esm) => {
     const loaded = esm ? await import(file) : run(file);
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
     return globalEval(entry)(loaded, call, (ms) => host.limit(ms), builtin);
-  };
-  // Compile a trusted entry wrapper before any user module code executes.
-  host.prepareEntry = (entry) => globalEval(entry);
-  // Strict mode: module was already loaded by Rust and `runner` was pre-compiled
-  // before user code ran; expose `call`, `clampLimit` and `builtin` only to `runner`.
-  host.invokeLoaded = async (loaded, runner) => {
-    const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
-    const clampLimit = (ms) => host.limit(ms);
-    return runner(loaded, call, clampLimit, builtin);
   };
   // an error as Node prints it: name and message, the stack, and what caused it
   host.describe = (error) => {

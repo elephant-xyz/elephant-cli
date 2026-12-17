@@ -8,9 +8,8 @@ This context describes the county data preparation and transformation language u
 The canonical request metadata for one parcel lookup, represented by `address.json` and `parcel.json`.
 _Avoid_: Legacy seed file, property seed when referring to the v2 structure
 
-**Seedless Mortgage Group**:
-A Mortgage data group with no Seed: its loans link to the address they secure (`loan_has_address`), not to a parcel. It is keyed by its own root CID, its group CID, where a property is keyed by its property CID. Only a Mortgage group may be Seedless.
-_Avoid_: Orphan loan, parcel-less property
+**Standalone Data Group**:
+A data group without a Seed. Its own root CID is its `group_cid`. A Seed groups the data in an input under one `property_cid`, the Seed root CID. A Mortgage group linked to an address with `loan_has_address` is one example of a standalone data group.
 
 **Capture Manifest**:
 The `captures.json` file produced by Browser Flow v2 that names captured source pages and their relative HTML paths.
@@ -45,15 +44,15 @@ A **Data-Group Root** that also holds `entities`: its relationships and the enti
 _Avoid_: Bundled group, inlined group, compact root
 
 **County CAR**:
-The single archive `hash --output-car` writes for one data group of one county: every property's blocks, the **Shards** and the **County Index** as its root.
+The single archive `hash --output-car` writes for a county, containing the blocks of its properties and standalone data groups, the **Shards** and the **County Index** as its root.
 _Avoid_: Bundle, archive file when the county archive is meant
 
 **County Index**:
-The root block of a **County CAR**: the property count and links to the **Shards**.
+The root block of a **County CAR**: the count of entries and links to the **Shards**.
 _Avoid_: Manifest, root file
 
 **Shard**:
-A block of a **County CAR** listing up to 5000 properties with their data-group CIDs.
+A block of a **County CAR** listing up to 5000 properties or standalone data groups with their CIDs.
 _Avoid_: Chunk, page
 
 **Finding**:
@@ -69,12 +68,8 @@ The directory holding the lexicon manifest and one `<cid>.json` per schema; with
 _Avoid_: Schema folder, lexicon directory
 
 **Source Unit**:
-One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON; the `paths` of a **Work Ledger**.
+One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON.
 _Avoid_: Field, cell, node when the value is meant
-
-**Work Ledger**:
-The one `work` entity `package` writes per `source_document`: which of its **Source Units** were extracted, which the strip kept, and which fed which field of which entity (README "Work ledgers").
-_Avoid_: Work record, mapped work, lineage record
 
 **Part**:
 A **Source Unit** path with its value, learned as boilerplate because it appears identically on the sample pages of a county.
@@ -86,13 +81,13 @@ _Avoid_: Strip rules, static selectors
 
 ## Relationships
 
-- A **Seed Record** can produce one **Capture Manifest** through Browser Flow v2.
+- A request with or without a **Seed Record** can produce a **Capture Manifest**.
 - A **Capture Manifest** lists one or more **Captures**.
 - A **Transform v2 Handler Package** reads **Captures** and writes **Entity Outputs** and **Relationship Outputs**.
 - A **Relationship Output** links exactly two **Entity Outputs**.
 - A **Data-Group Root** indexes **Relationship Outputs** by **Relationship Key**.
 - A **Packed Data Group** unpacks to the linked **Data-Group Root** of the same data, with the same CID.
-- A **County CAR** has one **County Index**, which links one or more **Shards**; a **Shard** lists properties and their **Data-Group Roots**.
+- A **County CAR** has one **County Index**, which links one or more **Shards**; a **Shard** lists properties with their **Data-Group Roots** and standalone groups by their own roots.
 - A **Tables Directory** is exported from exactly one **County CAR**.
 - A **Capture** holds **Source Units**; a **Selector Set** marks some of them as boilerplate **Parts**.
 

@@ -1,8 +1,8 @@
 //! `prepare`: fetch the source content for one parcel and add it to the seed
 //! ZIP, ready for `transform`.
 //!
-//! The seed ZIP names the request (`source_http_request`) and the parcel
-//! (`request_identifier`). One of these mechanisms answers it, the first that
+//! The ZIP names the request, optionally with parcel records.
+//! One of these mechanisms answers it, the first that
 //! applies:
 //!
 //! 1. a Browser Flow v2 package (`--browser-flow-zip`), which saves named captures;
@@ -162,7 +162,7 @@ fn plain(request: &Value) -> Result<Fetched, Fail> {
 }
 
 /// Fill the `{{=it.request_identifier}}` templates anywhere in a value's strings.
-fn fill(value: &mut Value, identifier: &str) -> Result<(), Fail> {
+fn fill(value: &mut Value, identifier: Option<&str>) -> Result<(), Fail> {
     match value {
         Value::String(text) if text.contains("=it.") => *text = flow::fill(text, &json!({ "request_identifier": identifier }))?,
         Value::Array(items) => items.iter_mut().try_for_each(|item| fill(item, identifier))?,
@@ -232,7 +232,7 @@ fn flow_file(file: &Path) -> Result<Vec<(String, Value)>, Fail> {
 }
 
 /// Send every request of a multi-request flow and gather the answers under their keys.
-fn multi(requests: &[(String, Value)], identifier: &str) -> Result<Fetched, Fail> {
+fn multi(requests: &[(String, Value)], identifier: Option<&str>) -> Result<Fetched, Fail> {
     let mut output = Map::new();
     for (key, request) in requests {
         let mut request = request.clone();
@@ -416,7 +416,7 @@ fn rows(options: &Options, work: &Path) -> Result<(), Fail> {
     }
     let requests = flow_file(options.multi.ok_or("--multi-request-flow-file is required when using --input-csv")?)?;
     for identifier in identifiers.iter().filter(|identifier| !identifier.is_empty()) {
-        std::fs::write(work.join(format!("{identifier}.json")), multi(&requests, identifier)?.content)?;
+        std::fs::write(work.join(format!("{identifier}.json")), multi(&requests, Some(identifier))?.content)?;
     }
     Ok(())
 }
@@ -437,29 +437,50 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     unzip(input, &work.0)?;
     let exists = |name: &str| work.0.join(name).is_file();
     let parcel = ["parcel.json", "property_seed.json"].into_iter().find(|name| exists(name));
-    let parcel = parcel.ok_or("Neither parcel.json nor property_seed.json found in input zip")?;
-    let located = ["address.json", "unnormalized_address.json"].into_iter().filter(|name| exists(name));
-    let address = located.clone().find_map(|name| load(&work.0.join(name)).ok());
-    if located.count() == 0 {
-        return Err("Neither address.json nor unnormalized_address.json found in input zip".into());
-    }
-    let address = address.unwrap_or(Value::Null);
-    let seed = load(&work.0.join(parcel))?;
+    let seed = parcel.map(|name| load(&work.0.join(name))).transpose()?.unwrap_or(Value::Null);
+    let address = ["address.json", "unnormalized_address.json"]
+        .into_iter()
+        .filter(|name| exists(name))
+        .find_map(|name| load(&work.0.join(name)).ok())
+        .unwrap_or(Value::Null);
+    let standalone = parcel.is_none() || address.is_null();
     let source_file = work.0.join("source_http_request.json");
-    let source_doc = if source_file.is_file() { Some(load(&source_file)?) } else { None };
+    let mut source_doc = if source_file.is_file() { Some(load(&source_file)?) } else { None };
+    // Keep an optional identifier in the capture manifest, outside the lexicon request object.
+    let supplied = source_doc
+        .as_mut()
+        .filter(|_| standalone)
+        .and_then(Value::as_object_mut)
+        .and_then(|fields| fields.remove("request_identifier"));
     let request = match &source_doc {
         Some(doc) if doc.is_object() => doc,
-        _ => &seed["source_http_request"],
+        _ if seed["source_http_request"].is_object() => &seed["source_http_request"],
+        _ if address["source_http_request"].is_object() => &address["source_http_request"],
+        _ => {
+            return Err(match parcel {
+                Some(name) => format!("{name} missing source_http_request"),
+                None => "input ZIP needs source_http_request.json or an embedded source_http_request".to_string(),
+            }
+            .into())
+        }
     };
-    if !request.is_object() {
-        return Err(format!("{parcel} missing source_http_request").into());
+    let identifier = [
+        seed.get("request_identifier"),
+        seed.get("parcel_identifier"),
+        seed.get("parcel_id"),
+        supplied.as_ref(),
+        address.get("request_identifier"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find(|id| !id.is_empty());
+    if identifier.is_some_and(|id| id.contains(['/', '\\', '\0'])) {
+        return Err("request_identifier must be a file name without path separators".into());
     }
-    let identifier = seed["request_identifier"]
-        .as_str()
-        .or_else(|| seed["parcel_identifier"].as_str())
-        .or_else(|| seed["parcel_id"].as_str())
-        .filter(|id| !id.is_empty())
-        .ok_or(format!("{parcel} missing request_identifier"))?;
+    if supplied.is_some() {
+        std::fs::write(&source_file, pretty(request))?;
+    }
     let county = |key: &str| address[key] == "Orange";
 
     if let Some(package) = options.package {
@@ -475,22 +496,47 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         return Ok(Done { mechanism: "browser-flow-v2", files: pack(&work.0, options.output)? });
     }
     let workflow = options.flow.map(flow::load).transpose()?;
-    let (mechanism, fetched) = match (options.multi, workflow) {
-        (Some(file), _) => ("multi-request", multi(&flow_file(file)?, identifier)?),
-        _ if county("county_name") || county("county_jurisdiction") => ("orange", orange(identifier)?),
-        (None, Some(workflow)) => {
+    let (mechanism, fetched) = match (options.multi, workflow, identifier) {
+        (Some(file), _, _) => ("multi-request", multi(&flow_file(file)?, identifier)?),
+        (_, _, Some(id)) if county("county_name") || county("county_jurisdiction") => ("orange", orange(id)?),
+        (None, Some(workflow), _) => {
             let mut browser = Browser::start(&options.launch)?;
             let start = self::address(request)?;
             ("browser-flow", flow::run(&mut browser, &workflow, identifier, Some(start.as_str()))?)
         }
-        (None, None) if options.browse && request["method"].as_str().unwrap_or("GET") == "GET" => {
+        (None, None, _) if options.browse && request["method"].as_str().unwrap_or("GET") == "GET" => {
             let mut browser = Browser::start(&options.launch)?;
             let target = self::address(request)?;
             ("browser", flow::visit(&mut browser, target.as_str(), options.proceed, options.button, options.captcha)?)
         }
-        (None, None) => ("fetch", plain(request)?),
+        (None, None, _) => ("fetch", plain(request)?),
     };
-    std::fs::write(work.0.join(format!("{identifier}.{}", if fetched.html { "html" } else { "json" })), &fetched.content)?;
+    let kind = if fetched.html { "html" } else { "json" };
+    let file = format!("{}.{kind}", identifier.unwrap_or("capture"));
+    if standalone {
+        if exists(&file) || file == "captures.json" {
+            return Err(format!("capture would overwrite {file} in the input ZIP").into());
+        }
+        let path = work.0.join("captures.json");
+        let mut manifest = if path.is_file() {
+            load(&path)?
+        } else {
+            json!({
+                "version": 2,
+                "request_identifier": identifier,
+                "sourceUrl": fetched.landed.as_deref().or_else(|| request["url"].as_str()),
+                "captures": []
+            })
+        };
+        let captures =
+            manifest.get_mut("captures").and_then(Value::as_array_mut).ok_or("captures.json must contain a captures array")?;
+        if captures.iter().any(|entry| entry["name"] == "capture") {
+            return Err("captures.json already lists a capture named capture".into());
+        }
+        captures.push(json!({ "name": "capture", "path": file, "type": kind }));
+        std::fs::write(path, pretty(&manifest))?;
+    }
+    std::fs::write(work.0.join(file), &fetched.content)?;
     // After a browser flow, record the page it landed on cleanly in source_http_request.json
     // (or update legacy seed files when no standalone source_http_request.json was provided).
     if let Some(landed) = fetched.landed.as_deref().filter(|_| mechanism == "browser-flow") {
@@ -501,9 +547,8 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
             for name in SEEDS.into_iter().filter(|name| exists(name)) {
                 let mut record = load(&work.0.join(name))?;
                 let had = record.get("source_http_request").cloned();
-                if let Some(fields) = record
-                    .as_object_mut()
-                    .filter(|_| had.is_some() || name == parcel || name == "property_seed.json" || name == "parcel.json")
+                if let Some(fields) =
+                    record.as_object_mut().filter(|_| had.is_some() || name == "property_seed.json" || name == "parcel.json")
                 {
                     fields.insert("entry_http_request".to_string(), had.unwrap_or(Value::Null));
                     fields.insert("source_http_request".to_string(), request.clone());

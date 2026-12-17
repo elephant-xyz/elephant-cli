@@ -1,4 +1,4 @@
-//! `package --embed-captures` with a PDF capture, and `export-tables --decode-source-documents`
+//! `transform --embed-captures` with a PDF capture, and `export-tables --decode-source-documents`
 //! giving the same bytes back.
 //!
 //! The schema cache is `tests/fixtures/lexicon-pdf-source-document`: the source-document snapshot
@@ -14,17 +14,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use support::Scratch;
 
-const HANDLER: &str = r#"
-export async function handler({ input, writeJson, writeRelationship }) {
-  await writeJson('property', {
-    parcel_identifier: input.parcel.parcel_identifier,
-    property_legal_description_text: 'LOT 1 BLOCK 2',
-    property_type: 'SingleFamily',
-  });
-  await writeRelationship({ type: 'property_has_address', name: 'rel_pa', from: 'property', to: 'address' });
-}
-"#;
-
 /// A prepared property whose only capture is `captures/mortgage.pdf` holding `pdf`.
 fn prepared(scratch: &Scratch, pdf: &[u8]) {
     scratch.copy("lexicon-pdf-source-document", "schemas");
@@ -37,21 +26,7 @@ fn prepared(scratch: &Scratch, pdf: &[u8]) {
   "captures": [{ "name": "mortgage", "path": "captures/mortgage.pdf" }]
 }"#;
     std::fs::write(scratch.path("prepared/captures.json"), captures).unwrap();
-    std::fs::write(scratch.path("handler.js"), HANDLER).unwrap();
-    let packaged = scratch.run(&[
-        "package",
-        "--input-dir",
-        "prepared",
-        "--handler",
-        "handler.js",
-        "--data-group",
-        "County",
-        "--output-dir",
-        "pkg",
-        "--embed-captures",
-        "--json",
-    ]);
-    assert_eq!(packaged.code, 0, "stderr={} stdout={}", packaged.stderr, packaged.stdout);
+    scratch.embed_captures();
 }
 
 /// Bytes that are not UTF-8 and do not compress, as a scanned document's are.
@@ -136,10 +111,10 @@ fn embeds_a_small_pdf_byte_for_byte_and_decodes_it_back() {
     let pdf = scan(20_000);
     prepared(&scratch, &pdf);
 
-    let checked = scratch.run(&["--json", "validate", "pkg/property.car", "--output-csv", "errors.csv"]);
+    let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
     assert_eq!(checked.code, 0, "stderr={} stdout={} errors={}", checked.stderr, checked.stdout, scratch.text("errors.csv"));
 
-    let raw = scratch.run(&["--json", "export-tables", "pkg/property.car", "--output", "tables-raw"]);
+    let raw = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables-raw"]);
     assert_eq!(raw.code, 0, "{}", raw.stderr);
     let documents = rows(&scratch.path("tables-raw/source_document"));
     assert_eq!(documents.len(), 1, "{documents:?}");
@@ -152,8 +127,7 @@ fn embeds_a_small_pdf_byte_for_byte_and_decodes_it_back() {
     assert_eq!(sha(&inline), sha(&pdf));
     assert!(!scratch.path("tables-raw/source_documents").exists(), "no decoded files without the flag");
 
-    let decoding =
-        scratch.run(&["--json", "export-tables", "pkg/property.car", "--output", "tables", "--decode-source-documents"]);
+    let decoding = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(decoding.code, 0, "{}", decoding.stderr);
     // The PDF row keeps its gzip+base64 content: Parquet holds text, the file holds the bytes.
     let documents = rows(&scratch.path("tables/source_document"));
@@ -171,12 +145,11 @@ fn splits_a_10_mib_scan_into_blocks_under_2_mib_and_decodes_it_back() {
     let pdf = scan(10 << 20);
     prepared(&scratch, &pdf);
 
-    assert!(largest_block(&scratch.path("pkg/property.car")) <= 2 << 20);
-    let checked = scratch.run(&["--json", "validate", "pkg/property.car", "--output-csv", "errors.csv"]);
+    assert!(largest_block(&scratch.path("county.car")) <= 2 << 20);
+    let checked = scratch.run(&["--json", "validate", "county.car", "--output-csv", "errors.csv"]);
     assert_eq!(checked.code, 0, "stderr={} stdout={} errors={}", checked.stderr, checked.stdout, scratch.text("errors.csv"));
 
-    let decoding =
-        scratch.run(&["--json", "export-tables", "pkg/property.car", "--output", "tables", "--decode-source-documents"]);
+    let decoding = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(decoding.code, 0, "{}", decoding.stderr);
     let documents = rows(&scratch.path("tables/source_document"));
     assert!(documents.len() > 1, "a 10 MiB scan is carried in parts");

@@ -135,6 +135,9 @@ pub fn fill(text: &str, known: &Value) -> Result<String, Fail> {
     if NAMED.replace_all(text, "").contains("{{=") {
         return Err(format!("only {{{{=it.<name>}}}} templates are filled; this one is not: {text}").into());
     }
+    if known["request_identifier"].is_null() && NAMED.captures_iter(text).any(|found| &found[1] == "request_identifier") {
+        return Err("flow template needs a request_identifier".into());
+    }
     let filled = NAMED.replace_all(text, |found: &regex::Captures| match known.get(&found[1]) {
         Some(Value::String(value)) => value.clone(),
         // as JavaScript prints a value that is not text, or one that is absent
@@ -145,7 +148,7 @@ pub fn fill(text: &str, known: &Value) -> Result<String, Fail> {
 }
 
 /// Run a browser flow and capture the page, or one iframe, it ends on.
-pub fn run(browser: &mut Browser, flow: &Value, identifier: &str, address: Option<&str>) -> Result<Fetched, Fail> {
+pub fn run(browser: &mut Browser, flow: &Value, identifier: Option<&str>, address: Option<&str>) -> Result<Fetched, Fail> {
     let mut known = json!({ "request_identifier": identifier, "url": address });
     let mut state = flow["starts_at"].as_str().unwrap_or_default().to_string();
     for _ in 0..1000 {

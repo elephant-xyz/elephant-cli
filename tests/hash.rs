@@ -132,12 +132,13 @@ fn fails_a_property_whose_link_cannot_be_followed() {
 }
 
 #[test]
-fn keeps_going_past_a_property_without_a_seed_and_leaves_it_out_of_the_car() {
+fn keeps_going_past_an_input_without_roots_and_leaves_it_out_of_the_car() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/single/property", "county/good");
     scratch.copy("hash/single/property", "county/bad");
     std::fs::remove_file(scratch.path("county/bad/seed.json")).unwrap();
+    std::fs::remove_file(scratch.path("county/bad/county.json")).unwrap();
     let ran = scratch.run(&[
         "--json",
         "hash",
@@ -176,6 +177,7 @@ fn reports_a_batch_as_a_batch_when_every_property_fails() {
     scratch.lexicon();
     scratch.copy("hash/single/property", "county/only");
     std::fs::remove_file(scratch.path("county/only/seed.json")).unwrap();
+    std::fs::remove_file(scratch.path("county/only/county.json")).unwrap();
     let ran = scratch.run(&["hash", "county", "--output-zip", "hashed", "--output-csv", "hash.csv"]);
     assert_eq!(ran.code, 1, "{}", ran.stderr);
     assert_eq!(ran.stdout, "Properties processed: 1, succeeded: 0, failed: 1\n");

@@ -178,7 +178,7 @@ fn says_why_it_could_not_prepare() {
         (vec!["--output-zip", "out.zip"], "Either provide an input ZIP or use --input-csv"),
         (vec!["missing.zip", "--output-zip", "out.zip"], "HTTP error 404: Not Found"),
         (vec!["bare.zip", "--output-zip", "out.zip"], "parcel.json missing source_http_request"),
-        (vec!["no-parcel.zip", "--output-zip", "out.zip"], "Neither parcel.json nor property_seed.json found in input zip"),
+        (vec!["no-parcel.zip", "--output-zip", "out.zip"], "source_http_request.json"),
         (
             vec!["seed.zip", "--output-zip", "out.zip", "--continue-button", "#go"],
             "--continue-button requires --use-browser to be enabled",
@@ -218,4 +218,77 @@ fn says_how_to_get_the_browser_when_it_is_missing() {
     );
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("the obscura browser was not found") && ran.stderr.contains("--cdp-url"), "{}", ran.stderr);
+}
+
+#[test]
+fn prepares_a_standalone_request_for_a_handler() {
+    let scratch = Scratch::new();
+    let site = site();
+    let request = json!({"url":format!("{}/html",site.url),"method":"GET"});
+    zip_of(&[("source_http_request.json", &request.to_string())], &scratch.path("request.zip"));
+    let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let manifest: Value = serde_json::from_str(&text(&scratch, "captures.json")).unwrap();
+    assert_eq!(manifest["captures"][0]["path"], "capture.html");
+    assert!(text(&scratch, "capture.html").contains("/html"));
+    assert!(!entries(&scratch.path("out.zip")).contains_key("parcel.json"));
+    scratch.lexicon_v2();
+    let handler = r#"export async function handler({input,readCapture,writeJson}) {
+      if(input.address !== null || input.parcel !== null) throw Error("unexpected seed");
+      await writeJson("page",{content:await readCapture("capture")});
+    }"#;
+    zip_of(&[("handler.js", handler)], &scratch.path("handler.zip"));
+    let ran = scratch.run(&["transform", "--input-zip", "out.zip", "--transform-zip", "handler.zip"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+}
+
+#[test]
+fn prepares_a_parcel_without_an_address_and_uses_the_identifier() {
+    let scratch = Scratch::new();
+    let site = site();
+    let parcel = json!({"parcel_identifier":"abc","source_http_request":{"url":format!("{}/data",site.url),"method":"GET"}});
+    zip_of(&[("parcel.json", &parcel.to_string())], &scratch.path("request.zip"));
+    let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(text(&scratch, "abc.json").contains("/data"));
+}
+
+#[test]
+fn fills_request_templates_only_with_real_identifiers() {
+    let scratch = Scratch::new();
+    let site = site();
+    std::fs::write(scratch.path("flow.json"), fixture("flow.json", &site)).unwrap();
+    let request = json!({"url":format!("{}/data",site.url),"method":"GET"});
+    zip_of(&[("source_http_request.json", &request.to_string())], &scratch.path("request.zip"));
+    let args = ["prepare", "request.zip", "--output-zip", "out.zip", "--multi-request-flow-file", "flow.json"];
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("request_identifier"), "{}", ran.stderr);
+    assert!(site.requests().is_empty());
+    let request = json!({"url":format!("{}/data",site.url),"method":"GET","request_identifier":"doc-42"});
+    zip_of(&[("source_http_request.json", &request.to_string())], &scratch.path("request.zip"));
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(text(&scratch, "doc-42.json").contains("doc-42"));
+}
+
+#[test]
+fn preserves_existing_captures_when_preparing_a_request() {
+    let scratch = Scratch::new();
+    let site = site();
+    let request = json!({"url":format!("{}/html",site.url),"method":"GET"});
+    let manifest = json!({"version":2,"captures":[{"name":"earlier","path":"earlier.html","type":"html"}]});
+    zip_of(
+        &[
+            ("source_http_request.json", &request.to_string()),
+            ("captures.json", &manifest.to_string()),
+            ("earlier.html", "<p>first</p>"),
+        ],
+        &scratch.path("request.zip"),
+    );
+    let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let saved: Value = serde_json::from_str(&text(&scratch, "captures.json")).unwrap();
+    assert_eq!(saved["captures"][0], manifest["captures"][0]);
+    assert_eq!(saved["captures"][1]["path"], "capture.html");
 }

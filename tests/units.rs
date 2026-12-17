@@ -237,37 +237,3 @@ fn gives_county_handlers_the_same_paths_as_units() {
     let property: Value = serde_json::from_slice(&files["data/property.json"]).unwrap();
     assert_eq!(property["property_legal_description_text"], json!(legal_path(&scratch)));
 }
-
-#[test]
-fn gives_packaged_handlers_the_same_paths_as_units() {
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    pack("transform/v2/input", &scratch.path("prepared.zip"));
-    let expected = legal_path(&scratch);
-    let handler = format!(
-        "import * as cheerio from 'cheerio';\n\
-         import {{ within, jsonPath }} from 'units';\n\
-         export async function handler({{ input, readCapture, writeJson, writeRelationship }}) {{\n\
-           const $ = cheerio.load(await readCapture('property-detail'));\n\
-           const found = within($('#legal')).join('|');\n\
-           if (found !== '{expected}') throw new Error(`got ${{found}}`);\n\
-           if (jsonPath(['owners', 0, 'owner name']) !== \"$.owners[0]['owner name']\") throw new Error('jsonPath');\n\
-           await writeJson('property', {{ parcel_identifier: input.parcel.parcel_identifier, property_legal_description_text: $('#legal').text().trim(), property_type: 'SingleFamily' }});\n\
-           await writeRelationship({{ type: 'property_has_address', name: 'relationship_property_address', from: 'property', to: 'address' }});\n\
-         }}\n"
-    );
-    std::fs::write(scratch.path("handler.js"), handler).unwrap();
-    let ran = scratch.run(&[
-        "package",
-        "--input-zip",
-        "prepared.zip",
-        "--handler",
-        "handler.js",
-        "--data-group",
-        "County",
-        "--output-dir",
-        "out",
-        "--json",
-    ]);
-    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
-}

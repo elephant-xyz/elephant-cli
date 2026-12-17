@@ -18,10 +18,8 @@ mod county;
 mod flow;
 mod hash;
 mod js;
-mod ledger;
 mod lexicon;
 mod ocr;
-mod package;
 mod packed;
 mod prepare;
 mod property;
@@ -72,15 +70,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch the source content for a parcel and add it to its seed ZIP
+    /// Fetch source content with optional parcel and address records
     Prepare(Prepare),
-    /// Turn prepared source content into lexicon data-group files with county scripts or a handler package
+    /// Turn prepared source content into lexicon data-group files with county scripts or a handler ZIP
     Transform(Transform),
-    /// Transform, validate, hash (packed), and self-verify one property in a single strict sandbox process
-    Package(Package),
-    /// Check property outputs or a county CAR against the lexicon
+    /// Check data groups or a county CAR against the lexicon
     Validate(Validate),
-    /// Give property outputs their CIDs and pack them into hashed ZIPs, a CSV and a county CAR
+    /// Give data groups their CIDs and pack them into hashed ZIPs, a CSV and a county CAR
     Hash(Hash),
     /// Turn a county CAR into Parquet tables and, optionally, its Atlas page entry
     ExportTables(ExportTables),
@@ -94,15 +90,15 @@ enum Command {
 
 #[derive(Args)]
 #[command(
-    after_help = "The first mechanism that applies answers the seed's request:\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nBrowser mechanisms need the obscura headless browser (https://github.com/h4ckf0r0day/obscura):\n`obscura` on PATH, --browser/OBSCURA_BIN, or --cdp-url/ELEPHANT_CDP_URL for a running browser.\n\nExamples:\n  elephant-cli prepare seed.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "A ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare lists the response as 'capture' in captures.json. The filename defaults to capture.html or capture.json.\nSupply request_identifier for flow templates that use it.\n\nThe first mechanism that applies answers the request:\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nBrowser mechanisms need the obscura headless browser (https://github.com/h4ckf0r0day/obscura):\n`obscura` on PATH, --browser/OBSCURA_BIN, or --cdp-url/ELEPHANT_CDP_URL for a running browser.\n\nExamples:\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
-    /// The seed ZIP: parcel.json or property_seed.json, and address.json or unnormalized_address.json
+    /// ZIP with source_http_request.json or a request embedded in a parcel or address record
     input_zip: Option<PathBuf>,
-    /// ZIP to write: the seed files plus what was fetched
+    /// ZIP to write with the input files and fetched content
     #[arg(long, value_name = "PATH")]
     output_zip: PathBuf,
-    /// Instead of a seed ZIP: a CSV with a request_identifier column, one output file per row (with --multi-request-flow-file)
+    /// A CSV with a request_identifier column, one output file per row (with --multi-request-flow-file)
     #[arg(long, value_name = "PATH")]
     input_csv: Option<PathBuf>,
     /// A multi-request flow: several HTTP requests answered into one JSON file
@@ -142,10 +138,10 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --scripts-zip <zip>              the five county scripts (ownerMapping.js ... data_extractor.js)\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nScripts and handlers run on an embedded JavaScript engine with the Node modules county scripts\nuse (fs, path, vm, crypto's sha256, http.get and https.get) and cheerio. They can read and\nwrite only their working directory, and reach the network only with those two calls, not at\nall with --offline.\n\nExamples:\n  elephant-cli transform --input-zip prepared.zip --scripts-zip scripts.zip --output-zip transformed.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --scripts-zip <zip>              the five county scripts (ownerMapping.js ... data_extractor.js)\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\n\nScripts and handlers run on an embedded JavaScript engine with the Node modules county scripts\nuse (fs, path, vm, crypto's sha256, http.get and https.get) and cheerio. They can read and\nwrite only their working directory, and reach the network only with those two calls, not at\nall with --offline.\n\nExamples:\n  elephant-cli transform --input-zip prepared.zip --scripts-zip scripts.zip --output-zip transformed.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
 )]
 struct Transform {
-    /// What `prepare` wrote for one parcel (or a ZIP holding seed.csv)
+    /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
     #[arg(long, value_name = "PATH")]
     input_zip: PathBuf,
     /// ZIP to write, holding data/*.json
@@ -167,52 +163,6 @@ struct Transform {
     /// and auto-link source_http_request_has_source_document (--transform-zip or --scripts-zip)
     #[arg(long)]
     embed_captures: bool,
-}
-
-#[derive(Args)]
-#[command(
-    after_help = "Runs a Transform v2 handler in a strict QuickJS sandbox (no network, no filesystem, hard memory and time ceilings), validates against the lexicon, hashes in packed layout, self-validates the CAR, and writes property.car, hashed.zip and hash-results.csv into --output-dir only on complete success.\n\nWith --data-group Mortgage, an input with neither parcel.json nor address.json is a Seedless Mortgage group: no Seed is staged, input.address and input.parcel are null, and the group is keyed by its own root CID (group_cid in --json).\n\nExample:\n  elephant-cli package --input-zip prepared.zip --handler handler.js --data-group County --output-dir ./out --json"
-)]
-struct Package {
-    /// Prepared input ZIP (parcel.json, address.json, captures.json, captures/*)
-    #[arg(long, value_name = "PATH", conflicts_with = "input_dir", required_unless_present = "input_dir")]
-    input_zip: Option<PathBuf>,
-    /// Prepared input directory (parcel.json, address.json, captures.json, captures/*)
-    #[arg(long, value_name = "PATH", conflicts_with = "input_zip", required_unless_present = "input_zip")]
-    input_dir: Option<PathBuf>,
-    /// Path to the Transform v2 handler.js file
-    #[arg(long, value_name = "PATH")]
-    handler: PathBuf,
-    /// Label of the data group the handler builds (for example, County)
-    #[arg(long, value_name = "LABEL")]
-    data_group: String,
-    /// Directory receiving property.car, hashed.zip, and hash-results.csv on success
-    #[arg(long, value_name = "DIR")]
-    output_dir: PathBuf,
-    /// Hard JavaScript execution time ceiling in milliseconds (1..=600000)
-    #[arg(long, value_name = "MS", default_value_t = package::DEFAULT_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=600_000))]
-    timeout_ms: u64,
-    /// Most files the handler may write (1..=1000000); the 16 MiB output size cap still applies
-    #[arg(long, value_name = "N", env = "ELEPHANT_MAX_OUTPUT_FILES", default_value_t = package::DEFAULT_MAX_OUTPUT_FILES as u64, value_parser = clap::value_parser!(u64).range(1..=package::MAX_OUTPUT_FILES_CEILING as u64))]
-    max_output_files: u64,
-    /// When the input has no address.json, build the Seed from its property.json and parcel.json
-    /// (property_has_parcel, the lexicon's Seed without an address) instead of failing. Inputs with an
-    /// address.json are unaffected
-    #[arg(long)]
-    property_seed: bool,
-    /// Reuse the original Seed request and first capture, creating FILE after validation if absent.
-    /// Use the same file for every group and refresh of this property. Requires a sourced Seed schema
-    #[arg(long, value_name = "FILE")]
-    seed_evidence: Option<PathBuf>,
-    /// Embed each capture from captures.json as a source_document entity (gzip+base64 when > 4 KiB)
-    /// and auto-link source_http_request_has_source_document. Automatic when the schema requires it
-    #[arg(long)]
-    embed_captures: bool,
-    /// Record what the handler read with `map` (source-unit path to field) in the work ledger of the capture's
-    /// source_document: one `work` per document, linked from every entity mapped (<class>_has_work) and to the
-    /// document (work_has_source_document). Needs --embed-captures. Without it, `map` only returns the value
-    #[arg(long)]
-    record_work: bool,
 }
 
 #[derive(Args)]
@@ -245,7 +195,7 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "Examples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "Standalone data groups have null property_cid and no row in the properties table.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
@@ -280,12 +230,12 @@ struct ExportTables {
 
 #[derive(Args)]
 #[command(
-    after_help = "A data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. --linked writes every data group as one block\nper file, with the CIDs elephant-cli gave before packing. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid,\ngroup_cid or, for multiple standalone groups, group_cids. Their ZIP has no wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. --linked writes every data group as one block\nper file, with the CIDs elephant-cli gave before packing. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
-    /// A property directory or ZIP, or a directory of properties
+    /// A directory or ZIP of data groups, or a batch directory
     input: PathBuf,
-    /// Hashed ZIP to write; for a directory of properties, a directory that receives one ZIP each
+    /// Hashed ZIP to write, or a directory for one ZIP per batch input
     #[arg(short = 'o', long, value_name = "PATH", default_value = "hashed-data.zip")]
     output_zip: PathBuf,
     /// CSV listing each data group's CID
@@ -301,10 +251,10 @@ struct Hash {
 
 #[derive(Args)]
 #[command(
-    after_help = "Examples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. A standalone group must be the only group in its index entry and match group_cid.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
-    /// A property directory or ZIP, a directory of properties, or a county CAR (`.car`)
+    /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)
     input: PathBuf,
     /// CSV file for the findings, one row each; `-` writes them to stdout
     #[arg(short, long, value_name = "PATH", default_value = "submit_errors.csv")]
@@ -523,11 +473,13 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     }
     let batch = outcome.batch;
     let mut text = String::new();
-    if let Some(cid) = &outcome.cid {
+    if !batch {
         text += "Hash report\n";
-        match outcome.seeded {
-            true => text += &format!("  Property CID:        {cid}\n"),
-            false => text += &format!("  Group CID:           {cid}\n"),
+        if let Some(cid) = &outcome.property_cid {
+            text += &format!("  Property CID:        {cid}\n");
+        }
+        for cid in &outcome.group_cids {
+            text += &format!("  Group CID:           {cid}\n");
         }
         text += &format!("  Data groups hashed:  {}\n", outcome.groups);
         if !args.linked {
@@ -558,29 +510,29 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         let first = outcome.first.join(", ");
         eprintln!("warning: {} data groups could not be packed and stay linked: {first}{rest}", outcome.left);
     }
-    Ok(Done {
-        json: json!({
-            "command": "hash",
-            "input": args.input,
-            "kind": if batch { "batch" } else { "property" },
-            "ok": outcome.failed.is_empty(),
-            "properties": outcome.properties,
-            "succeeded": outcome.properties - outcome.failed.len(),
-            "failed": outcome.failed,
-            "errors": outcome.errors,
-            "data_groups": outcome.groups,
-            "packed": outcome.packed,
-            "not_packed": outcome.left,
-            "not_packed_first": outcome.first,
-            "property_cid": outcome.cid.as_ref().filter(|_| outcome.seeded),
-            "group_cid": outcome.cid.as_ref().filter(|_| !outcome.seeded),
-            "output_zip": args.output_zip,
-            "output_csv": args.output_csv,
-            "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),
-        }),
-        text,
-        passed: outcome.failed.is_empty(),
-    })
+    let mut json = json!({
+        "command": "hash",
+        "input": args.input,
+        "kind": if batch { "batch" } else { "property" },
+        "ok": outcome.failed.is_empty(),
+        "properties": outcome.properties,
+        "succeeded": outcome.properties - outcome.failed.len(),
+        "failed": outcome.failed,
+        "errors": outcome.errors,
+        "data_groups": outcome.groups,
+        "packed": outcome.packed,
+        "not_packed": outcome.left,
+        "not_packed_first": outcome.first,
+        "property_cid": outcome.property_cid,
+        "group_cid": match outcome.group_cids.as_slice() { [cid] => Some(cid), _ => None },
+        "output_zip": args.output_zip,
+        "output_csv": args.output_csv,
+        "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),
+    });
+    if outcome.group_cids.len() > 1 {
+        json["group_cids"] = json!(outcome.group_cids);
+    }
+    Ok(Done { json, text, passed: outcome.failed.is_empty() })
 }
 
 /// `300`, `64m`, `1g`: a positive byte count.
@@ -802,33 +754,6 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
     })
 }
 
-fn package_cmd(args: &Package, cli: &Cli) -> Result<Done, Fail> {
-    let input = match (&args.input_zip, &args.input_dir) {
-        (Some(zip), None) => package::Input::Zip(zip),
-        (None, Some(dir)) => package::Input::Dir(dir),
-        _ => return Err("exactly one of --input-zip or --input-dir is required".into()),
-    };
-    if args.record_work && !args.embed_captures {
-        return Err("--record-work needs --embed-captures: each work record links to its capture's source_document".into());
-    }
-    let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
-    let options = package::Options {
-        input,
-        handler: &args.handler,
-        data_group: &args.data_group,
-        output_dir: &args.output_dir,
-        timeout_ms: args.timeout_ms,
-        max_output_files: args.max_output_files as usize,
-        max_block_bytes: package::MAX_BLOCK_BYTES,
-        json_output: cli.json,
-        property_seed: args.property_seed,
-        seed_evidence: args.seed_evidence.as_deref(),
-        embed_captures: args.embed_captures,
-        record_work: args.record_work,
-    };
-    package::run(&options, &mut schemas)
-}
-
 fn run(cli: &Cli) -> Result<Done, Fail> {
     match &cli.command {
         Command::Validate(args) => validate(args, cli),
@@ -836,7 +761,6 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
         Command::ExportTables(args) => export_tables(args, cli),
         Command::Upload(args) => upload(args).map_err(|error| format!("Upload failed: {error}").into()),
         Command::Transform(args) => transform(args, cli),
-        Command::Package(args) => package_cmd(args, cli),
         Command::Prepare(args) => prepare(args),
         Command::Units(args) => units_cmd(args),
         Command::LearnSelectors(args) => learn_selectors(args),
@@ -901,7 +825,6 @@ fn piped(cli: &Cli) -> bool {
         | Command::ExportTables(_)
         | Command::Upload(_)
         | Command::Transform(_)
-        | Command::Package(_)
         | Command::Prepare(_)
         | Command::Units(_)
         | Command::LearnSelectors(_) => false,
@@ -917,7 +840,6 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
         | Command::Hash(_)
         | Command::ExportTables(_)
         | Command::Transform(_)
-        | Command::Package(_)
         | Command::Units(_)
         | Command::LearnSelectors(_) => return None,
     };
@@ -935,6 +857,29 @@ fn say(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
+/// Keep JSON argument errors short and strip temporary paths.
+fn argument_error(text: &str) -> String {
+    static TEMP_PATH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"/(?:private/)?(?:tmp|var/folders)/[^\s'`,:)\x22]+").expect("valid temp path regex")
+    });
+    let mut cleaned = TEMP_PATH_RE.replace_all(text, "<temp>").into_owned();
+    let tmp = std::env::temp_dir();
+    let tmp_str = tmp.to_string_lossy();
+    if !tmp_str.is_empty() {
+        let with_slash = if tmp_str.ends_with('/') { tmp_str.into_owned() } else { format!("{tmp_str}/") };
+        cleaned = cleaned.replace(&with_slash, "");
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= 1024 {
+        return trimmed.to_string();
+    }
+    let mut end = 1024;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
 fn main() -> ExitCode {
     let json_flag = std::env::args_os().any(|arg| arg == "--json");
     let matches = match Cli::command().try_get_matches() {
@@ -944,7 +889,7 @@ fn main() -> ExitCode {
                 let message = error.render().to_string();
                 eprint!("{message}");
                 let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
-                say(&format!("{}\n", json!({ "error": package::sanitize_error(raw) })));
+                say(&format!("{}\n", json!({ "error": argument_error(raw) })));
                 return ExitCode::from(2);
             }
             error.exit();

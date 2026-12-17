@@ -1,6 +1,4 @@
-//! Seedless Mortgage groups: a Mortgage group with no Seed, its loan linked to the address it
-//! secures and not to a parcel, validated, hashed and listed in a county CAR by its own root CID
-//! (`group_cid`) instead of a `property_cid`. Only a Mortgage group may go without a Seed.
+//! Data groups without a Seed are listed individually by their own root CIDs.
 //!
 //! The schema cache is `tests/fixtures/lexicon-mortgage`: the live lexicon after lexicon PR 236,
 //! whose Mortgage group requires only `source_http_request_has_source_document`.
@@ -90,34 +88,42 @@ fn lists_seeded_properties_by_property_cid_and_seedless_groups_by_group_cid_in_o
 }
 
 #[test]
-fn keeps_refusing_any_other_data_group_with_no_seed() {
-    let scratch = scratch();
-    scratch.copy("lexicon", "schemas");
-    scratch.copy("validate/clean", "house");
-    std::fs::remove_file(scratch.path("house/seed.json")).unwrap();
-    let ran = scratch.run(&["hash", "house", "--output-zip", "hashed.zip", "--output-csv", "hash.csv"]);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(
-        ran.stderr.contains(
-            "the property has no Seed data group (only a Mortgage group may go without one; found Property Management)"
-        ),
-        "{}",
-        ran.stderr
-    );
-}
-
-#[test]
-fn refuses_a_seedless_folder_that_holds_more_than_one_data_group() {
-    let scratch = scratch();
-    scratch.copy("seedless/mortgage", "loan");
-    std::fs::copy(scratch.path("loan/mortgage.json"), scratch.path("loan/second.json")).unwrap();
-    let ran = scratch.run(&["hash", "loan", "--output-zip", "hashed.zip", "--output-csv", "hash.csv"]);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(
-        ran.stderr.contains("a Mortgage group without a Seed is keyed by its own root CID, so it must be the only data group in its folder; found 2: mortgage.json, second.json"),
-        "{}",
-        ran.stderr
-    );
+fn hashes_independent_groups_even_when_they_share_a_schema() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("validate/clean", "groups");
+    std::fs::remove_file(scratch.path("groups/seed.json")).unwrap();
+    let company = scratch.text("groups/company.json").replace("Acme", "Another");
+    let relation = scratch.text("groups/relationship_property_has_company.json").replace("company.json", "other.json");
+    let group = scratch.text("groups/property_management.json").replace("relationship_property_has_company.json", "rel.json");
+    for (file, value) in [("other.json", company), ("rel.json", relation), ("second.json", group)] {
+        std::fs::write(scratch.path("groups").join(file), value).unwrap();
+    }
+    for flags in [&[][..], &["--linked"][..]] {
+        let ran = scratch.run(
+            &[&["--json", "hash", "groups", "--output-zip", "groups.zip", "--output-car", "groups.car"][..], flags].concat(),
+        );
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let rows = scratch.rows("hash-results.csv");
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0][2], rows[1][2]);
+        assert_eq!(ran.json()["group_cids"], json!([rows[0][2], rows[1][2]]));
+        assert_eq!(ran.json()["property_cid"], Value::Null);
+        assert_eq!(ran.json()["group_cid"], Value::Null);
+        let listed = entries("groups.car", &scratch);
+        assert_eq!(listed.len(), 2);
+        for (entry, row) in listed.iter().zip(&rows) {
+            assert!(row[0].is_empty());
+            assert_eq!(entry, &json!({"group_cid":{"/":row[2]},"data_groups":{(row[1].clone()):{"/":row[2]}}}));
+        }
+        let checked = scratch.run(&["--json", "validate", "groups.car"]);
+        assert_eq!(checked.code, 0, "{} {}", checked.stdout, scratch.text("submit_errors.csv"));
+        assert_eq!(checked.json()["data_groups"], 2);
+        let files = support::entries(&scratch.path("groups.zip"));
+        for row in rows {
+            assert!(files.contains_key(&format!("{}.json", row[2])));
+        }
+    }
 }
 
 #[test]
@@ -157,7 +163,7 @@ fn exports_tables_from_a_car_with_a_seedless_group() {
 }
 
 #[test]
-fn flags_a_car_that_lists_any_other_data_group_by_group_cid() {
+fn refuses_a_group_cid_that_does_not_match_its_only_group() {
     let scratch = scratch();
     scratch.copy("lexicon", "schemas");
     scratch.copy("validate/clean", "house");
@@ -173,7 +179,7 @@ fn flags_a_car_that_lists_any_other_data_group_by_group_cid() {
         "house.car",
     ]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    // the same blocks, the Property Management group listed alone by group_cid
+    // Deliberately point group_cid at a different block.
     let (_, blocks) = read_car(&scratch.path("house.car"));
     let rows = scratch.rows("hash.csv");
     let row = rows.iter().find(|row| row[3] == "property_management.json").unwrap();
@@ -184,7 +190,7 @@ fn flags_a_car_that_lists_any_other_data_group_by_group_cid() {
         .map(support::node)
         .collect();
     let shard =
-        support::node(&json!({ "properties": [{ "data_groups": { schema: { "/": root } }, "group_cid": { "/": root } }] }));
+        support::node(&json!({ "properties": [{ "data_groups": { schema: { "/": root } }, "group_cid": { "/": row[0] } }] }));
     let index =
         support::node(&json!({ "label": "CountyIndex", "properties": 1, "shards": [support::link(&shard.cid)], "version": 1 }));
     kept.push(shard);
@@ -192,11 +198,7 @@ fn flags_a_car_that_lists_any_other_data_group_by_group_cid() {
     support::write_car(&scratch.path("county.car"), &index.cid, &kept);
     let checked = scratch.run(&["validate", "county.car", "--output-csv", "errors.csv"]);
     assert_eq!(checked.code, 1, "{}", checked.stdout);
-    assert!(
-        scratch.text("errors.csv").contains("a data group listed by group_cid, without a Seed, must be a Mortgage group"),
-        "{}",
-        scratch.text("errors.csv")
-    );
+    assert!(scratch.text("errors.csv").contains("must list exactly that data group"), "{}", scratch.text("errors.csv"));
 }
 
 /// A Mortgage handler that writes one loan and the address it secures, linking the parcel only
@@ -265,126 +267,44 @@ fn transforms_a_mortgage_input_with_no_seed_files_into_a_seedless_group_hash_and
 }
 
 #[test]
-fn keeps_requiring_the_seed_files_for_any_other_data_group() {
-    let scratch = scratch();
-    scratch.copy("seedless/mortgage", "loan");
-    seedless_input(&scratch, "export async function handler() {}");
-    let ran = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "prepared.zip",
-        "--transform-zip",
-        "handler.zip",
-        "--data-group",
-        "County",
-        "--output-zip",
-        "out.zip",
-    ]);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("address.json"), "{}", ran.stderr);
-}
-
-/// `package` on the Seedless input of `seedless_input`, building `group` with `handler.js` into `out`.
-fn package(scratch: &Scratch, group: &str, out: &str, extra: &[&str]) -> support::Ran {
-    std::fs::write(scratch.path("handler.js"), MORTGAGE_HANDLER).unwrap();
-    let mut args =
-        vec!["package", "--input-zip", "prepared.zip", "--handler", "handler.js", "--data-group", group, "--output-dir", out];
-    args.extend(extra);
-    scratch.run(&args)
-}
-
-#[test]
-fn packages_a_mortgage_input_with_no_seed_files_as_a_seedless_group_keyed_by_group_cid() {
-    let scratch = scratch();
-    scratch.copy("seedless/mortgage", "loan");
-    seedless_input(&scratch, MORTGAGE_HANDLER);
-    let ran = package(&scratch, "Mortgage", "out", &["--json"]);
-    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
-    let doc = ran.json();
-    let group = doc["group_cid"].as_str().expect("group_cid").to_string();
-    assert!(doc.get("property_cid").is_none(), "{doc}");
-    assert_eq!(doc["groups"], json!([{ "data_group_cid": MORTGAGE, "data_cid": group, "file": format!("{MORTGAGE}.json") }]));
-    // no Seed: the CAR lists the group by its own root, the CSV leaves the property empty, the ZIP is filed under the group
-    assert_eq!(
-        entries("out/property.car", &scratch),
-        vec![json!({ "data_groups": { MORTGAGE: { "/": group } }, "group_cid": { "/": group } })]
-    );
-    assert_eq!(
-        scratch.rows("out/hash-results.csv"),
-        vec![vec![String::new(), MORTGAGE.to_string(), group.clone(), format!("{MORTGAGE}.json"), String::new()]]
-    );
-    let zipped = support::entries(&scratch.path("out/hashed.zip"));
-    assert!(zipped.keys().all(|name| name.starts_with(&format!("{group}/"))), "{:?}", zipped.keys());
-    let checked = scratch.run(&["validate", "out/property.car", "--output-csv", "errors.csv"]);
-    assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, scratch.text("errors.csv"));
-    // the text report names it as a group
-    let text = package(&scratch, "Mortgage", "text", &[]);
-    assert_eq!(text.code, 0, "{}", text.stderr);
-    assert!(text.stdout.contains(&format!("Group CID:     {group}")), "{}", text.stdout);
-
-    // the same group `transform --embed-captures` and `hash` give
-    let transformed = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "prepared.zip",
-        "--transform-zip",
-        "handler.zip",
-        "--data-group",
-        "Mortgage",
-        "--embed-captures",
-        "--output-zip",
-        "transformed.zip",
-    ]);
-    assert_eq!(transformed.code, 0, "{}", transformed.stderr);
-    let hashed = scratch.run(&["--json", "hash", "transformed.zip", "--output-zip", "hashed.zip", "--output-csv", "hash.csv"]);
-    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
-    assert_eq!(hashed.json()["group_cid"], json!(group));
-}
-
-#[test]
-fn keeps_requiring_the_seed_files_when_packaging_any_other_data_group() {
-    let scratch = scratch();
-    scratch.copy("seedless/mortgage", "loan");
-    seedless_input(&scratch, MORTGAGE_HANDLER);
-    let ran = package(&scratch, "County", "out", &["--json"]);
-    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
-    assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
-    assert!(ran.json()["message"].as_str().unwrap().contains("Missing required input file: address.json"), "{}", ran.stdout);
-    assert!(!scratch.path("out/property.car").exists());
-
-    // a Mortgage input with only one of the two Seed files is an unfinished Seed, not a Seedless group
-    let parcel = r#"{"parcel_identifier":"1","request_identifier":"1"}"#;
-    let loan = scratch.text("loan/loan.json");
-    let captures = r#"{"version":2,"captures":[{"name":"loan","path":"captures/loan.json"}]}"#;
-    support::zip_of(
-        &[("captures.json", captures), ("captures/loan.json", &loan), ("parcel.json", parcel)],
-        &scratch.path("prepared.zip"),
-    );
-    let ran = package(&scratch, "Mortgage", "half", &["--json"]);
-    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
-    assert!(ran.json()["message"].as_str().unwrap().contains("Missing required input file: address.json"), "{}", ran.stdout);
-}
-
-#[test]
-fn keeps_requiring_the_seed_files_for_a_mortgage_input_with_property_seed_or_seed_evidence() {
-    let scratch = scratch();
-    scratch.copy("seedless/mortgage", "loan");
-    seedless_input(&scratch, MORTGAGE_HANDLER);
-    let ran = package(&scratch, "Mortgage", "out", &["--json", "--property-seed"]);
-    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
-    assert_eq!(ran.json()["error_kind"], json!("invalid_input"));
-    assert!(ran.json()["message"].as_str().unwrap().contains("Missing required input file: property.json"), "{}", ran.stdout);
-    assert!(!scratch.path("out/property.car").exists());
-
-    let ran = package(&scratch, "Mortgage", "evidence", &["--json", "--seed-evidence", "seed.json"]);
-    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
-    assert!(
-        ran.json()["message"]
-            .as_str()
-            .unwrap()
-            .contains("--seed-evidence needs a Seed; a Mortgage input with no address.json or parcel.json has none"),
-        "{}",
-        ran.stdout
-    );
-    assert!(!scratch.path("seed.json").exists());
+fn county_handler_accepts_each_missing_record_independently() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let captures = r#"{"captures":[{"name":"page","path":"page.html"}],"sourceUrl":"https://example.com/detail"}"#;
+    for (extra, expected) in [(None, "null,null"), (Some("address.json"), "{},null"), (Some("parcel.json"), "null,{}")] {
+        let mut files = vec![("captures.json", captures), ("page.html", "<p>Page</p>")];
+        if let Some(name) = extra {
+            files.push((name, "{}"));
+        }
+        support::zip_of(&files, &scratch.path("input.zip"));
+        let handler = format!(
+            r#"export async function handler({{ input }}) {{
+            if (JSON.stringify([input.address,input.parcel]) !== '[{expected}]') throw Error('wrong records');
+        }}"#
+        );
+        support::zip_of(&[("handler.js", &handler)], &scratch.path("handler.zip"));
+        let ran = scratch.run(&[
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--embed-captures",
+            "--output-zip",
+            "out.zip",
+        ]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+    }
+    let checked = scratch.run(&["validate", "out.zip"]);
+    assert_eq!(checked.code, 0, "{} {}", checked.stderr, scratch.text("submit_errors.csv"));
+    let ran = scratch.run(&["--json", "hash", "out.zip", "--output-car", "county.car"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let group = ran.json()["group_cid"].as_str().unwrap().to_owned();
+    assert_eq!(entries("county.car", &scratch)[0]["group_cid"]["/"], group);
+    let checked = scratch.run(&["validate", "county.car"]);
+    assert_eq!(checked.code, 0, "{} {}", checked.stderr, scratch.text("submit_errors.csv"));
+    let exported = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables"]);
+    assert_eq!(exported.code, 0, "{}", exported.stderr);
+    assert_eq!(exported.json()["tables"]["properties"]["rows"], 0);
+    assert_eq!(exported.json()["tables"]["source_document"]["rows"], 1);
 }
