@@ -451,6 +451,9 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
     let status = response.status().as_u16();
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
+    if status == 429 {
+        return Ok(json!({"status":status,"headers":headers}));
+    }
     let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec()?;
     Ok(json!({"status":status,"headers":headers,"encoded":Base::Base64Pad.encode(bytes),"request":source,"url":url.as_str()}))
 }

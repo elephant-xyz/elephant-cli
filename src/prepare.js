@@ -35,7 +35,12 @@
     const target = document.querySelector(selector);
     if (fields === undefined) return fill(target, selector, value);
     if (!(target instanceof HTMLFormElement)) throw Error(`Expected a form: ${selector}`);
-    for (const [name, value] of Object.entries(fields)) fill(target.elements.namedItem(name), name, value);
+    for (const [name, value] of Object.entries(fields)) {
+      const control = target.elements.namedItem(name);
+      // namedItem also matches an id, which is never sent with the form.
+      if (control?.name !== name) throw Error(`Missing form field: ${name}`);
+      fill(control, name, value);
+    }
     const button = submitter === undefined ? null : document.querySelector(submitter);
     if (submitter !== undefined && !button?.matches(':enabled')) throw Error(`Unavailable submitter: ${submitter}`);
     HTMLFormElement.prototype.requestSubmit.call(target, button);

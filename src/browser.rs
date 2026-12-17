@@ -230,13 +230,13 @@ impl Browser {
                 // BiDi waits for all subresources before replying. A document
                 // rate limit already identifies the navigation we must stop.
                 if method == "browsingContext.navigate"
-                    && message["method"] == "network.responseCompleted"
+                    && matches!(message["method"].as_str(), Some("network.responseStarted" | "network.responseCompleted"))
                     && message["params"]["context"] == command["params"]["context"]
                     && message["params"]["navigation"].is_string()
                     && message["params"]["response"]["status"].as_f64() == Some(429.0)
                 {
                     let navigation = json!({"navigation":message["params"]["navigation"]});
-                    self.note(message, true);
+                    self.events.push(message);
                     return Ok(navigation);
                 }
                 self.note(message, matches!(method, "Page.navigate" | "browsingContext.navigate"));
@@ -321,7 +321,9 @@ impl Browser {
                 let frame = &params["frame"];
                 if event["method"] == "Network.responseReceived" && params["frameId"] == answer["frameId"] {
                     // Subresources can stall load long after the server told us to stop.
-                    if params["loaderId"] == loader && params["response"]["status"].as_f64() == Some(429.0) {
+                    if (committed.is_some() || params["loaderId"] == loader)
+                        && params["response"]["status"].as_f64() == Some(429.0)
+                    {
                         return Ok(Some(params.clone()));
                     }
                     document = Some(params.clone());

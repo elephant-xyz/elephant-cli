@@ -200,6 +200,27 @@ fn a_rate_limit_after_a_capture_reports_retry_after_without_publishing() {
 }
 
 #[test]
+fn an_unreadable_rate_limit_body_cannot_hide_the_retry_delay() {
+    let site = http::serve(|_| http::Reply {
+        status: 429,
+        headers: vec![("Retry-After".into(), "17".into()), ("Content-Encoding".into(), "gzip".into())],
+        body: b"invalid gzip".to_vec(),
+    });
+    let dir = Scratch::new();
+    let handler = r#"export async function list({params, tools}) {
+        try { await tools.http.get(params.url) } catch {}
+        return [];
+    }"#;
+    zip_of(&[("handler.js", handler)], &dir.path("flow.zip"));
+    std::fs::write(dir.path("params.json"), json!({"url":site.url}).to_string()).unwrap();
+    let ran = list(&dir, "2026-01-01", "2026-01-01");
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(ran.json()["error_kind"], "rate_limited");
+    assert_eq!(ran.json()["retry_after_seconds"], 17);
+    assert!(!dir.path("rows.jsonl").exists());
+}
+
+#[test]
 fn a_timeout_keeps_the_previous_zip() {
     let dir = Scratch::new();
     zip_of(

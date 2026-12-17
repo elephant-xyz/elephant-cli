@@ -94,11 +94,11 @@ fn a_form_with_unfillable_fields_or_an_unavailable_submitter_does_not_submit() {
     check(
         r#"
         await page.evaluate(() => {
-            document.body.innerHTML = '<form><input name=date disabled><input name=deeds type=checkbox><button disabled id=off>Search</button></form>'
+            document.body.innerHTML = '<form><input id=from><input name=date disabled><input name=deeds type=checkbox><button disabled id=off>Search</button></form>'
             window.count = 0
             document.addEventListener('submit', e => { e.preventDefault(); window.count++ })
         })
-        for (const key of ['date', 'deeds', 'absent', '#missing', '#off']) {
+        for (const key of ['from', 'date', 'deeds', 'absent', '#missing', '#off']) {
             try {
                 await page.submitForm('form', key.startsWith('#') ? {submitter: key} : {fields: {[key]: 'x'}})
             } catch (e) {

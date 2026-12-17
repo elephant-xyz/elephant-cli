@@ -78,8 +78,10 @@ impl Page {
     }
 
     fn bidi(browser: &mut Browser, target: &str, url: &str) -> Result<Value, Fail> {
-        let subscription =
-            browser.call("session.subscribe", json!({"events":["network.responseCompleted"],"contexts":[target]}))?;
+        let subscription = browser.call(
+            "session.subscribe",
+            json!({"events":["network.responseStarted","network.responseCompleted"],"contexts":[target]}),
+        )?;
         let collector = browser.call(
             "network.addDataCollector",
             json!({"dataTypes":["response"],"maxEncodedDataSize":64 << 20,"contexts":[target]}),
