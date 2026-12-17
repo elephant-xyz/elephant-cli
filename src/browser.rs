@@ -206,8 +206,8 @@ impl Browser {
         }
     }
 
-    /// Send one command and wait for its answer.
-    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, Fail> {
+    /// Send a command without waiting for a reply.
+    pub fn send(&mut self, method: &str, params: Value) -> Result<Value, Fail> {
         self.sent += 1;
         let id = self.sent;
         let mut command = json!({ "id": id, "method": method, "params": params });
@@ -219,6 +219,22 @@ impl Browser {
             stream.set_write_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
         }
         self.socket.send(Message::Text(command.to_string().into()))?;
+        Ok(command)
+    }
+
+    /// Send one command and wait for its answer.
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, Fail> {
+        let until = self.deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(120));
+        // After a timeout only cleanup may still touch the caller's session.
+        if Instant::now() >= until
+            && !matches!(
+                method,
+                "network.removeDataCollector" | "session.unsubscribe" | "browsingContext.close" | "Target.closeTarget"
+            )
+        {
+            return Err(format!("browser timed out before {method}").into());
+        }
+        let command = self.send(method, params)?;
         loop {
             let Some(left) = until.checked_duration_since(Instant::now()) else {
                 return Err(format!("browser timed out waiting for {method}").into());
@@ -226,7 +242,7 @@ impl Browser {
             let Some(message) = self.read(left)? else {
                 continue;
             };
-            if message["id"].as_u64() != Some(id) {
+            if message["id"] != command["id"] {
                 // BiDi waits for all subresources before replying. A document
                 // rate limit already identifies the navigation we must stop.
                 if method == "browsingContext.navigate"
@@ -351,6 +367,12 @@ impl Browser {
             // Chrome reports an empty HTTP error page as a failed navigation
             // after sending its response headers.
             if let Some(reason) = error {
+                if let Some(doc) = document.filter(|doc| doc["loaderId"] == loader) {
+                    let status = doc["response"]["status"].as_f64().unwrap_or_default();
+                    if status >= 400.0 || matches!(status, 204.0 | 205.0) {
+                        return Ok(Some(doc));
+                    }
+                }
                 return Err(format!("navigation failed: {reason}").into());
             }
             let left = until.checked_duration_since(Instant::now()).ok_or("browser timed out waiting for page load")?;

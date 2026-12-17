@@ -25,25 +25,36 @@
         throw Error(`Cannot fill form control: ${name}`);
       }
       control.value = value;
+      verify(control, name, value);
+      for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true }));
+    }
+    function verify(control, name, value) {
+      if (!control || control.matches(':disabled')) throw Error(`Unavailable field: ${name}`);
       if (control.matches('select') && !control.options[control.selectedIndex]?.matches(':enabled')) {
         throw Error(`No available option for ${name}`);
       }
       // Reject silently cleared dates, clamped ranges and other changed filters.
       const expected = control.matches('textarea') ? String(value).replace(/\r\n?/g, '\n') : String(value);
       if (control.value !== expected) throw Error(`Invalid value for ${name}`);
-      for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true }));
     }
     const target = document.querySelector(selector);
-    if (fields === undefined) return fill(target, selector, value);
+    if (fields === undefined) {
+      fill(target, selector, value);
+      return verify(document.querySelector(selector), selector, value);
+    }
     if (!target || !Element.prototype.matches.call(target, 'form')) throw Error(`Expected a form: ${selector}`);
     // A form field named elements can hide the native collection.
     const controls = Reflect.get(HTMLFormElement.prototype, 'elements', target);
-    for (const [name, value] of Object.entries(fields)) {
+    function field(name) {
       const control = controls.namedItem(name);
       // namedItem also matches an id, which is never sent with the form.
       if (control?.name !== name) throw Error(`Missing form field: ${name}`);
-      fill(control, name, value);
+      return control;
     }
+    const entries = Object.entries(fields);
+    for (const [name, value] of entries) fill(field(name), name, value);
+    // A change handler for one field can reset another.
+    for (const [name, value] of entries) verify(field(name), name, value);
     const button = submitter === undefined ? null : document.querySelector(submitter);
     if (submitter !== undefined && !button?.matches(':enabled')) throw Error(`Unavailable submitter: ${submitter}`);
     HTMLFormElement.prototype.requestSubmit.call(target, button);
@@ -70,7 +81,9 @@
       const deadline = deadlineAfter(timeoutMs);
       const reply = call('goto', url, timeoutMs, !!waitForWebSocket);
       const result = reply && response(reply);
-      if (waitForWebSocket && !(result?.status >= 400)) await waitForSocket(waitForWebSocket, deadline);
+      if (waitForWebSocket && !(result?.status >= 400) && ![204, 205].includes(result?.status)) {
+        await waitForSocket(waitForWebSocket, deadline);
+      }
       return result;
     },
     evaluate: async (fn, ...args) => call('evaluate', typeof fn === 'function' || args.length

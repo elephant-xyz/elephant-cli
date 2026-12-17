@@ -299,7 +299,7 @@ export async function fetch({ input, tools: { page, capture } }) {
 | `evaluate(fn, ...args)` | Run a function in the page with JSON arguments and await its result. A string with arguments is called as a function. A string alone is evaluated as written and must be a single expression on BiDi. |
 | `waitForSelector(selector)`, `click(selector)` | Wait for a matching element or click the first match. Use CSS selectors. |
 | `fill(selector, value)` | Set an editable input, textarea or select and dispatch `input` and `change`. If the browser clears or changes the requested value, the call fails. Use `click` for checkboxes and radio buttons. |
-| `submitForm(selector, { fields, submitter } = {})` | Fill named controls in the existing form, preserve other fields such as generated tokens and call native `requestSubmit`. An optional CSS selector chooses the submit button. Validation or a submit handler can stop submission. Wait separately for the result. |
+| `submitForm(selector, { fields, submitter } = {})` | Fill named controls in the existing form, preserve other fields such as generated tokens and call native `requestSubmit`. An optional CSS selector chooses the submit button. The CLI rechecks requested values after change handlers run. Validation or a submit handler can stop submission. Wait separately for the result. |
 | `fetch(url, { method, headers, body } = {})` | Fetch a relative or absolute URL in the tab. Browser cookie and cross-origin rules apply. Redirects fail. Defaults to GET. POST takes a string body and defaults to `application/x-www-form-urlencoded`. Use a JSON object or array encoded as a string for `application/json`. The decoded response limit is 64 MiB. |
 | `screenshot()` | Return the visible viewport as PNG bytes. Pass the result directly to `capture.save` to record it with the page URL. |
 
@@ -307,7 +307,7 @@ Like `tools.http.request`, `goto` and `page.fetch` return `url`, `status`, lower
 
 **WebSocket messages (CDP only)**
 
-Pass `waitForWebSocket: true` to `goto` to wait for socket creation, or `'frame'` to wait for a text message from the server. The default is `false`. Readiness waits have a 120-second default from the start of navigation and are skipped on HTTP errors. All waits are bounded by the workflow deadline. BiDi rejects WebSocket observation, including readiness options, before navigating.
+Pass `waitForWebSocket: true` to `goto` to wait for socket creation, or `'frame'` to wait for a text message from the server. The default is `false`. Readiness waits have a 120-second default from the start of navigation and are skipped on HTTP errors and on 204 or 205 responses. All waits are bounded by the workflow deadline. BiDi rejects WebSocket observation, including readiness options, before navigating.
 
 ```js
 await page.goto(url, { waitForWebSocket: 'frame', timeoutMs: 30000 });

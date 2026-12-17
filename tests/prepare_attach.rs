@@ -386,12 +386,12 @@ fn navigation_body_retrieval_is_part_of_the_navigation_timeout() {
     assert!(ran.json()["error"].as_str().unwrap().contains("timed out"));
 }
 
-fn check_rate_limit(protocol: &str, url: &str) {
+fn check_rate_limit(url: &str) {
     let dir = Scratch::new();
     let ran = support::browser::list(
         &dir,
         "try { await page.goto('https://example.org/', {timeoutMs: 300}) } catch {} return [];",
-        &[protocol, url, "--target-id", "mine", "--json"],
+        &["--cdp-url", url, "--target-id", "mine", "--json"],
     );
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert_eq!(ran.json()["error_kind"], "rate_limited");
@@ -409,7 +409,7 @@ fn a_rate_limited_document_stops_the_workflow_before_slow_subresources_finish() 
         ]}),
         _ => json!({}),
     });
-    check_rate_limit("--cdp-url", &url);
+    check_rate_limit(&url);
     calls.join().unwrap();
 }
 
@@ -423,7 +423,7 @@ fn an_empty_rate_limit_response_takes_precedence_over_chromes_navigation_error()
         ]}),
         _ => json!({}),
     });
-    check_rate_limit("--cdp-url", &url);
+    check_rate_limit(&url);
     calls.join().unwrap();
 }
 
@@ -439,7 +439,7 @@ fn a_rate_limited_replacement_document_stops_the_workflow_too() {
         ]}),
         _ => json!({}),
     });
-    check_rate_limit("--cdp-url", &url);
+    check_rate_limit(&url);
     calls.join().unwrap();
 }
 
@@ -459,6 +459,57 @@ fn bidi_preserves_a_rate_limit_when_the_document_never_finishes_loading() {
         ]}),
         _ => json!({}),
     });
-    check_rate_limit("--bidi-url", &url);
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "try { await page.goto('https://example.org/') } catch {} return [];",
+        &["--bidi-url", &url, "--target-id", "mine", "--json", "--timeout-ms", "900"],
+    );
+    let commands = calls.join().unwrap();
+    assert!(commands.iter().any(|c| c["method"] == "session.unsubscribe"));
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(ran.json()["error_kind"], "rate_limited");
+    assert_eq!(ran.json()["retry_after_seconds"], 13);
+    assert!(!dir.path("rows.jsonl").exists());
+}
+
+#[test]
+fn an_empty_http_error_page_still_exposes_its_status_and_headers() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "Target.attachToTarget" => json!({"sessionId":"sid"}),
+        "Page.navigate" => json!({"errorText":"net::ERR_HTTP_RESPONSE_CODE_FAILURE","loaderId":"L","frameId":"main","events":[
+            {"method":"Network.responseReceived","params":{"type":"Document","frameId":"main","loaderId":"L",
+                "response":{"url":"https://example.org/","status":403,"headers":{"X-Test":"denied"}}}}
+        ]}),
+        "Network.getResponseBody" => json!("No resource with given identifier"),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "const r = await page.goto('https://example.org/', {waitForWebSocket:true,timeoutMs:500}); return [{status:r.status,header:r.headers['x-test']}];",
+        &["--cdp-url", &url, "--target-id", "mine"],
+    );
     calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(serde_json::from_str::<Value>(&dir.text("rows.jsonl")).unwrap(), json!({"status":403,"header":"denied"}));
+}
+
+#[test]
+fn expired_collector_setup_cannot_navigate_a_borrowed_tab() {
+    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+        "session.subscribe" => json!({"subscription":"sub"}),
+        "network.addDataCollector" => json!({"noReply":true}),
+        _ => json!({}),
+    });
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        "try { await page.goto('https://example.org/', {timeoutMs: 250}) } catch { return [] } throw Error('expected timeout')",
+        &["--bidi-url", &url, "--target-id", "mine", "--timeout-ms", "2000"],
+    );
+    let commands = calls.join().unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(commands.iter().any(|c| c["method"] == "session.unsubscribe"));
+    assert!(!commands.iter().any(|c| c["method"] == "browsingContext.navigate"));
 }

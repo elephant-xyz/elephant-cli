@@ -139,3 +139,26 @@ fn a_filter_the_browser_clears_or_clamps_is_never_submitted() {
         json!({"submitted":false}),
     );
 }
+
+#[test]
+fn a_change_handler_cannot_silently_reset_a_requested_filter() {
+    check(
+        r#"
+        await page.evaluate(() => {
+            document.body.innerHTML = '<form><input name=q><input name=date></form>'
+            const form = document.querySelector('form')
+            form.onchange = e => { if (e.target.name === 'date') form.elements.q.value = '' }
+            window.submitted = false
+            form.onsubmit = e => { e.preventDefault(); window.submitted = true }
+        })
+        try {
+            await page.submitForm('form', {fields: {q: 'parcel', date: '2026'}})
+        } catch (e) {
+            if (!e.message.includes('q')) throw e
+            return [{submitted: await page.evaluate('window.submitted')}]
+        }
+        throw Error('A changed filter reached submission')
+    "#,
+        json!({"submitted":false}),
+    );
+}

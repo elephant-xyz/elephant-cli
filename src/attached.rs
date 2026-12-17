@@ -99,10 +99,13 @@ impl Page {
                 Ok(if bytes["type"] == "base64" { body.to_owned() } else { Base::Base64Pad.encode(body) })
             })
         })();
+        // A rate limit ends the workflow. Send both cleanup commands without
+        // letting a stalled acknowledgement consume the remaining deadline.
+        let release = if result.as_ref().is_ok_and(|r| r["status"] == 429) { Browser::send } else { Browser::call };
         if let Ok(id) = collector {
-            let _ = browser.call("network.removeDataCollector", json!({"collector":id["collector"]}));
+            let _ = release(browser, "network.removeDataCollector", json!({"collector":id["collector"]}));
         }
-        let _ = browser.call("session.unsubscribe", json!({"subscriptions":[subscription["subscription"]]}));
+        let _ = release(browser, "session.unsubscribe", json!({"subscriptions":[subscription["subscription"]]}));
         result
     }
 
