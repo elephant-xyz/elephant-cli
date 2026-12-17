@@ -95,7 +95,8 @@ fn cdp_removes_its_own_tab_on_navigation_failure() {
 
 #[test]
 fn bidi_navigates_in_a_temporary_context_and_disconnects_from_the_session() {
-    let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
+    let mut navigating = true;
+    let (url, calls) = endpoint(move |call| match call["method"].as_str().unwrap() {
         "browsingContext.create" => json!({"context":"temp"}),
         "browsingContext.navigate" => {
             assert_eq!(call["params"]["context"], "temp");
@@ -106,6 +107,12 @@ fn bidi_navigates_in_a_temporary_context_and_disconnects_from_the_session() {
             assert_eq!(call["params"]["target"]["context"], "temp");
             assert_eq!(call["params"]["awaitPromise"], true);
             let expr = call["params"]["expression"].as_str().unwrap();
+            if expr.contains("querySelector") {
+                if std::mem::take(&mut navigating) {
+                    return json!("DiscardedBrowsingContextError: Browsing context was discarded");
+                }
+                return json!({"type":"success","realm":"2","result":{"type":"string","value":"true"}});
+            }
             let value = if expr.contains("outerHTML") { "<p>hello</p>" } else { "https://example.org" };
             json!({"type":"success","realm":"1","result":{"type":"string","value":json!(value).to_string()}})
         }
@@ -113,8 +120,12 @@ fn bidi_navigates_in_a_temporary_context_and_disconnects_from_the_session() {
         method => panic!("unexpected BiDi command {method}"),
     });
     let dir = Scratch::new();
-    let js = "export async function fetch({ tools }) { await tools.page.goto('https://example.org'); await tools.capture.html('property'); }";
-    let ran = fetch(&dir, js, &["--bidi-url", &url]);
+    let js = r#"export async function fetch({ tools }) {
+        await tools.page.goto('https://example.org');
+        await tools.page.waitForSelector('p');
+        await tools.capture.html('property');
+    }"#;
+    let ran = fetch(&dir, js, &["--bidi-url", &url, "--timeout-ms", "2000"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(entries(&dir.path("out.zip"))["captures/property.html"], b"<p>hello</p>");
     let calls = calls.join().unwrap();

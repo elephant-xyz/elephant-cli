@@ -21,7 +21,7 @@
           if (await page.evaluate(s => !!document.querySelector(s), selector)) return;
         } catch (error) {
           // Navigation can replace the document between polls.
-          if (!/execution context|context with specified id|target navigated or closed|no such realm/i.test(error.message)) throw error;
+          if (!/execution context|context with specified id|target navigated or closed|DiscardedBrowsingContextError/i.test(error.message)) throw error;
         }
         await new Promise(resolve => setTimeout(resolve, 50));
       }
