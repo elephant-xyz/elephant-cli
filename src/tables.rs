@@ -1,6 +1,6 @@
 //! `export-tables`: turn a validated county CAR into Parquet tables, one per
 //! lexicon class, one per relationship type and a `properties` table from the
-//! index, plus a `tables.car` whose single block records every part by CID.
+//! index, plus a `tables.json` recording every part by CID.
 //!
 //! Which table a block belongs to comes from the schemas, never from a file
 //! name: a data-group schema names its relationship schemas, and each of those
@@ -1146,7 +1146,7 @@ pub fn export(
         writer.seal()?;
     }
 
-    // `tables.car`: one dag-json block naming every part, tables by name.
+    // A raw block keeps the JSON links out of the recursively pinned DAG.
     let tables: BTreeMap<&str, Value> = export
         .writers
         .iter()
@@ -1168,7 +1168,9 @@ pub fn export(
         "version": 1,
     })
     .to_string();
-    let tables_root = cids::of(DAG_JSON, document.as_bytes());
+    let tables_root = cids::of(cids::RAW, document.as_bytes());
+    std::fs::write(output.join("tables.json"), &document)?;
+    // Keep the one-block CAR for RPC import and consumers of the car field.
     let mut bytes = car::header(&[tables_root]);
     car::put(&mut bytes, &tables_root, document.as_bytes())?;
     File::create(output.join("tables.car"))?.write_all(&bytes)?;

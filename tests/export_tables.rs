@@ -87,23 +87,32 @@ fn exports_the_tables_columns_and_rows_elephant_cli_1_exported() {
 }
 
 #[test]
-fn records_every_part_by_cid_in_tables_car() {
+fn records_every_part_in_one_raw_manifest_shared_by_the_page_and_both_summaries() {
     let scratch = Scratch::new();
-    let ran = export(&scratch, &[]);
+    let ran = export(&scratch, &["--atlas-page", "in/existing.before.json", "--output-json", "export.json"]);
     let summary = ran.json();
-    let car = std::fs::read(scratch.path("tables/tables.car")).unwrap();
-    // one block: the CountyTables document, as compact JSON after the header and the block's CID
-    let start = car.windows(8).position(|window| window == b"{\"codec\"").unwrap();
-    let document: Value = serde_json::from_slice(&car[start..]).unwrap();
+    let record: Value = serde_json::from_str(&scratch.text("export.json")).unwrap();
+    let page: Value = serde_json::from_str(&scratch.text("in/existing.before.json")).unwrap();
+    let manifest = support::text(&scratch.text("tables/tables.json"));
+    let root = manifest.cid.to_string();
+    assert_eq!(summary["root"], root);
+    assert_eq!(record["root"], root);
+    assert_eq!(page["groups"]["county"]["tables"], root);
+    assert_eq!(page["groups"]["county"]["cid"], summary["county_root"]);
+    assert_eq!(record["manifest"], summary["manifest"]);
+    assert_eq!(std::fs::read(record["manifest"].as_str().unwrap()).unwrap(), manifest.bytes);
+    support::write_car(&scratch.path("expected.car"), &manifest.cid, std::slice::from_ref(&manifest));
+    assert_eq!(std::fs::read(record["car"].as_str().unwrap()).unwrap(), std::fs::read(scratch.path("expected.car")).unwrap());
+    let document: Value = serde_json::from_slice(&manifest.bytes).unwrap();
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["codec"], summary["codec"]);
+    assert_eq!(document["part_size_bytes"], summary["part_size_bytes"]);
     assert_eq!(document["label"], "CountyTables");
     assert_eq!(document["county_root"]["/"], summary["county_root"]);
     let names: Vec<&String> = document["tables"].as_object().unwrap().keys().collect();
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(names, sorted, "tables by name");
-    let hash = Sha256::digest(&car[start..]);
-    let root = cid::Cid::new_v1(0x0129, cid::multihash::Multihash::<64>::wrap(0x12, &hash).unwrap());
-    assert_eq!(summary["root"], root.to_string());
     for (name, table) in document["tables"].as_object().unwrap() {
         let bytes = std::fs::read(scratch.path("tables").join(name).join("part-00000.parquet")).unwrap();
         let part = &table["parts"][0];
@@ -151,7 +160,7 @@ fn writes_a_new_atlas_page() {
     ]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let lines: Vec<&str> = ran.stdout.lines().collect();
-    assert!(lines[0].starts_with("Tables written: tables (8 tables, 8 parts, root baguqeera"), "{}", ran.stdout);
+    assert!(lines[0].starts_with("Tables written: tables (8 tables, 8 parts, root bafkrei"), "{}", ran.stdout);
     assert_eq!(lines[1], "Atlas page written: atlas/counties/IL/test.json group county");
     let root = lines[0].rsplit(' ').next().unwrap().trim_end_matches(')');
     let golden = fixture("page.json");

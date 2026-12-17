@@ -66,7 +66,7 @@ One row of a validation CSV: a thing `validate` found wrong, with where and why.
 _Avoid_: Warning, issue
 
 **Tables Directory**:
-What `export-tables` writes for a **County CAR**: Parquet parts per table and `tables.car`, the document recording every part by CID.
+What `export-tables` writes for a **County CAR**: Parquet parts per table and `tables.json`, the **CountyTables** document recording every part by CID. `tables.car` carries that document as one raw block. Older exports used a DAG-JSON block.
 _Avoid_: Export folder, Parquet dump
 
 **Schema Cache**:
