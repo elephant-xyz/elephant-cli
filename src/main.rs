@@ -202,7 +202,7 @@ struct Upload {
     /// Gateway to read the upload back from [default: the node's, or Filebase's for its API]
     #[arg(long, value_name = "URL")]
     gateway: Option<String>,
-    /// Seconds to wait for each pin confirmation or gateway readback
+    /// Seconds to wait for each pin or gateway response and between reads of a Parquet part
     #[arg(long, value_name = "SECONDS", default_value = "300")]
     timeout: String,
     /// Also write the camelCase summary to a separate file
@@ -218,7 +218,7 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`

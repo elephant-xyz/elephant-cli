@@ -950,7 +950,7 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--api <URL>` | Kubo RPC API of the node. Also `IPFS_API`. | `http://127.0.0.1:5001` |
 | `--token <BEARER>` | Bearer token for the API. Also `IPFS_API_TOKEN`, or the three `FILEBASE_*` variables. | None |
 | `--gateway <URL>` | Gateway to read back from. Also `ELEPHANT_CAR_GATEWAY`. | The node's, or Filebase's for its API |
-| `--timeout <SECONDS>` | How long to wait for each pin confirmation or gateway readback. | `300` |
+| `--timeout <SECONDS>` | How long to wait for each pin or gateway response. For a streaming Parquet part this also limits the wait between reads. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
 
@@ -1073,7 +1073,7 @@ elephant-cli hash sales.zip --output-car sales.car
 
 ## Publish a County
 
-**Release order.** Deploy Atlas support for raw `CountyTables` manifests and independent retention of every Parquet part before releasing this CLI. Atlas must continue to handle existing DAG-JSON publications.
+Publishing requires an Atlas deployment that reads raw `CountyTables` manifests and retains each Parquet CID independently.
 
 Once every property of a data group has been transformed, run this sequence once per data group:
 

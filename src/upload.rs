@@ -59,30 +59,31 @@ impl Target {
         })
     }
 
-    /// RPC calls use the node token. Stream the file when the call takes one.
-    fn post(&self, call: &str, file: Option<&Path>, within: Option<Duration>) -> Result<String, Fail> {
+    fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build().into();
         let mut request = agent.post(format!("{}/api/v0/{call}", self.api));
         if let Some(token) = &self.token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let mut response = if let Some(file) = file {
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-            let boundary = format!("----elephant-cli-{stamp:x}-{:x}", std::process::id());
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let head = format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-            );
-            let tail = format!("\r\n--{boundary}--\r\n");
-            let length = head.len() as u64 + std::fs::metadata(file)?.len() + tail.len() as u64;
-            let mut body = Cursor::new(head.into_bytes()).chain(File::open(file)?).chain(Cursor::new(tail.into_bytes()));
-            request
-                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
-                .header("content-length", length.to_string())
-                .send(ureq::SendBody::from_reader(&mut body))?
-        } else {
-            request.send_empty()?
-        };
+        request
+    }
+
+    /// Stream the file as the one field of a multipart form.
+    fn post(&self, call: &str, file: &Path) -> Result<String, Fail> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let boundary = format!("----elephant-cli-{stamp:x}-{:x}", std::process::id());
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        );
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let length = head.len() as u64 + std::fs::metadata(file)?.len() + tail.len() as u64;
+        let mut body = Cursor::new(head.into_bytes()).chain(File::open(file)?).chain(Cursor::new(tail.into_bytes()));
+        let mut response = self
+            .rpc(call, None)
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .header("content-length", length.to_string())
+            .send(ureq::SendBody::from_reader(&mut body))?;
         let status = response.status();
         let text = response.body_mut().with_config().limit(64 << 20).read_to_string()?;
         if !status.is_success() {
@@ -96,13 +97,16 @@ impl Target {
     fn retain(&self, cid: &Cid, send: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
         let query = format!("pin/ls?arg={cid}&type=recursive");
         let pinned = |left| -> Result<Option<()>, Fail> {
-            let text = match self.post(&query, None, Some(left)) {
-                Ok(text) => text,
-                // Kubo reports an absent pin with an HTTP error.
-                Err(error) if error.to_string().contains("not pinned") => return Ok(None),
-                Err(error) => return Err(format!("checking pin of {cid}: {error}").into()),
-            };
-            let answer: Value = serde_json::from_str(&text)?;
+            let mut response = self.rpc(&query, Some(left)).send_empty()?;
+            let status = response.status();
+            if matches!(status.as_u16(), 401 | 403) {
+                return Err(format!("pin/ls failed: {status} for {cid}").into());
+            }
+            // Providers report absent pins with different errors. Only a confirmed pin skips a send.
+            if !status.is_success() {
+                return Ok(None);
+            }
+            let answer: Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;
             Ok((answer["Keys"][cid.to_string()]["Type"] == "recursive").then_some(()))
         };
         if pinned(self.timeout)?.is_some() {
@@ -114,9 +118,18 @@ impl Target {
 }
 
 /// Stream a successful gateway response, retrying unavailable content in `poll`.
-fn get(url: &str, within: Duration) -> Result<Option<ureq::Body>, Fail> {
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(within)).build().into();
+fn get(url: &str, within: Duration, part_timeout: Option<Duration>) -> Result<Option<ureq::Body>, Fail> {
+    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    // A large Parquet transfer can outlast the wait for the gateway. Bound stalls between reads.
+    let config = match part_timeout {
+        Some(idle) => config
+            .timeout_resolve(Some(within))
+            .timeout_connect(Some(within))
+            .timeout_recv_response(Some(within))
+            .timeout_per_read(Some(idle)),
+        None => config.timeout_global(Some(within)),
+    };
+    let agent: ureq::Agent = config.build().into();
     let response = agent.get(url).call()?;
     Ok(response.status().is_success().then(|| response.into_body()))
 }
@@ -169,7 +182,7 @@ fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, att
     let mut attempt = 0;
     let text = loop {
         attempt += 1;
-        match target.post(&call, Some(file), None) {
+        match target.post(&call, file) {
             Ok(text) => break text,
             Err(error) if attempt < attempts && retryable_error(&error) => {
                 std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
@@ -302,7 +315,7 @@ fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Impo
     let gateway_url = format!("{}/ipfs/{root}", target.gateway);
     let deadline = Instant::now() + target.timeout;
     let bytes = poll(deadline, &format!("{gateway_url} to resolve"), |left| {
-        Ok(get(&format!("{gateway_url}?format=raw"), left)?
+        Ok(get(&format!("{gateway_url}?format=raw"), left, None)?
             .map(|mut body| body.with_config().limit(1 << 30).read_to_vec())
             .transpose()?)
     })?;
@@ -369,13 +382,10 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         }
     }
     let mut seen = HashSet::new();
-    for (file, cid, recorded) in &parts {
-        if !seen.insert(cid) {
-            continue;
-        }
+    for (file, cid, recorded) in parts.iter().filter(|part| seen.insert(part.1)) {
         target.retain(cid, || {
             let text = target
-                .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", Some(file), None)
+                .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", file)
                 .map_err(|error| format!("{}: {error}", file.display()))?;
             let answers = lines(&text)?;
             let hash = answers.iter().find_map(|answer| answer["Hash"].as_str());
@@ -391,7 +401,9 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         })?;
         let url = format!("{}/ipfs/{cid}", target.gateway);
         let served = poll(Instant::now() + target.timeout, &url, |left| {
-            get(&url, left)?.map(|body| unixfs::cid(body.into_reader().take(recorded.saturating_add(1)))).transpose()
+            get(&url, left, Some(target.timeout))?
+                .map(|body| unixfs::cid(body.into_reader().take(recorded.saturating_add(1))))
+                .transpose()
         })?;
         if served != *cid {
             return Err(format!("Gateway bytes for {cid} hash to {served}, not the recorded part").into());

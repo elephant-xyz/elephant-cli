@@ -29,6 +29,7 @@ enum Fault {
     /// The node computes another CID for every part.
     OtherPart,
     CorruptPart,
+    SlowPart,
     IndirectPart,
     UnpinnedRoot,
     LostResponse,
@@ -81,7 +82,7 @@ fn blocks(car: &[u8]) -> (Cid, Vec<(Cid, Vec<u8>)>) {
 /// A stand-in for a Kubo node and its gateway.
 fn node(fault: Fault) -> Server {
     let stored: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
-    serve(move |request| -> Reply {
+    let handler = move |request: &Request| -> Reply {
         let mut stored = stored.lock().unwrap();
         let path = request.path.split('?').next().unwrap();
         if request.method == "POST" && path == "/api/v0/dag/import" {
@@ -125,7 +126,7 @@ fn node(fault: Fault) -> Server {
                 return status(400);
             };
             let Some(bytes) = stored.get(cid) else {
-                return Reply { status: 500, ..ok("not pinned") };
+                return Reply { status: 500, ..ok("no such object in this bucket") };
             };
             if fault == Fault::UnpinnedRoot && bytes.starts_with(b"{") {
                 return ok(r#"{"Keys":{}}"#);
@@ -141,6 +142,22 @@ fn node(fault: Fault) -> Server {
             bytes[0] ^= 1;
         }
         ok(bytes)
+    };
+    if fault != Fault::SlowPart {
+        return serve(handler);
+    }
+    let mut slow = true;
+    support::http::serve_with_body(handler, move |stream, bytes| {
+        use std::io::Write;
+        if slow && bytes.starts_with(b"PAR1") {
+            slow = false;
+            for chunk in bytes.chunks(bytes.len().div_ceil(8)) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                stream.write_all(chunk)?;
+            }
+            return Ok(());
+        }
+        stream.write_all(bytes)
     })
 }
 
@@ -336,6 +353,15 @@ fn verifies_a_repeated_multichunk_part_once_but_counts_both_references() {
     let requests = node.requests();
     assert_eq!(requests.iter().filter(|r| r.path.contains("/add?")).count(), 1);
     assert_eq!(requests.iter().filter(|r| r.path == format!("/ipfs/{MULTI}")).count(), 1);
+}
+
+#[test]
+fn a_part_can_take_longer_than_the_timeout_while_bytes_keep_arriving() {
+    let scratch = Scratch::new();
+    export(&scratch);
+    // The first part takes 400 ms to download. No read stalls for the 200 ms timeout.
+    let sent = upload(&scratch, &node(Fault::SlowPart));
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
 }
 
 #[test]
