@@ -1,3 +1,15 @@
+# [2.8.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.7.0...v2.8.0) (2026-12-17)
+
+### Features
+
+* **Bundled county scripts** ([#310](https://github.com/elephant-xyz/elephant-cli/pull/310)). Run `prepare list`, `prepare fetch` and `transform` without a script ZIP. Select a built-in script with `--state`, `--county`, `--data-group` and `--source`. Use `--json` to see the script path, commit and SHA-256 digest.
+* **Work ledgers** ([#323](https://github.com/elephant-xyz/elephant-cli/pull/323)). `transform --embed-captures` writes one ledger per source document. Each ledger counts extracted units, retained units, mapped units and the units that were both mapped and retained. Use `map()` to link HTML or JSON values to output entities and fields. Direct reads and OCR receive no mapping credit. Unsupported formats get empty ledgers.
+
+### Upgrade notes
+
+* Refresh the schema cache for version 1 of `work` and the corresponding `<class>_has_work` relationships. Remove manual work records for embedded documents. Each mapped entity and field must exist in the output. Rebuilding with ledgers changes group CIDs and counts toward the 2 MiB packed group limit.
+* Building from source needs Git and network access to fetch the pinned county scripts. Set `ELEPHANT_CLI_CONFIGURATIONS` to a local checkout for an offline build.
+
 # [2.7.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.6.0...v2.7.0) (2026-12-17)
 
 ### BREAKING CHANGES
