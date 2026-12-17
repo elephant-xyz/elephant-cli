@@ -82,6 +82,7 @@ fn main() {
     county_scripts(&dir);
     println!("cargo:rerun-if-changed=src/mac-ocr.swift");
     let target = std::env::var("TARGET").unwrap_or_default();
+    println!("cargo:rustc-env=ELEPHANT_TARGET={target}");
     if !target.ends_with("-apple-darwin") {
         return;
     }

@@ -28,6 +28,7 @@
   - [upload](#upload)
   - [units](#units)
   - [learn-selectors](#learn-selectors)
+  - [update](#update)
 - [Bundled county scripts](#bundled-county-scripts)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
@@ -85,6 +86,8 @@ curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$vers
 ```bash
 cargo install --git https://github.com/elephant-xyz/elephant-cli --locked
 ```
+
+To check for a newer stable v2 release, run [`elephant-cli update --check`](#update). Run `elephant-cli update` to install it.
 
 `prepare list` and `prepare fetch` run with HTTP alone or [attach to a running browser](#attach-a-browser). Only the legacy browser flows launch obscura. To use those flows locally, download [obscura](https://github.com/h4ckf0r0day/obscura/releases) and put it on your `PATH`.
 
@@ -144,7 +147,7 @@ Every command follows the same rules, so the CLI is easy to script and to drive 
 - **stderr carries everything else**: warnings, per-item errors and the reason a command could not run.
 - **Exit codes:** `0` success; `1` the input was checked and failed (validation findings, a property that could not be hashed); `2` the command could not run (bad arguments, unreadable input, network or browser failure).
 - **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`.
-- **Nothing prompts** and nothing needs a terminal. There is no update check.
+- **Nothing prompts** and nothing needs a terminal. Only [`update`](#update) checks for new releases.
 - **`--help` on every command** lists its options, modes and examples.
 
 Global options, accepted before or after the command:
@@ -170,7 +173,7 @@ elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 
 The lexicon manifest and every schema fetched are kept in the schema cache, so a later run with `--offline` needs no network. Without `--offline` the manifest is fetched on every run, and a fetch that fails stops the command (exit `2`): a copy from an earlier run is never used unasked.
 
-`--schema-cache` and `--offline` belong to the commands that read lexicon schemas: `transform`, `validate`, `hash` and `export-tables`. Given on the command line to `prepare` or `upload` they are refused; set through the environment they are ignored there.
+`--schema-cache` and `--offline` belong to the commands that read lexicon schemas: `transform`, `validate`, `hash` and `export-tables`. The commands `prepare`, `upload` and `update` reject these options on the command line and ignore their environment variables.
 
 ## Workflow
 
@@ -994,6 +997,22 @@ A page strips a unit only when it has a learned part's path with that part's val
 ```bash
 elephant-cli learn-selectors ./mecklenburg-samples --output-json mecklenburg-selectors.json
 ```
+
+### update
+
+Update the running copy of `elephant-cli` to the latest stable v2 release on GitHub. The command skips prereleases and `build-<commit>` builds. It leaves an equal or newer version in place.
+
+```bash
+elephant-cli update --check
+elephant-cli update
+elephant-cli --json update --check
+```
+
+No input files are required. Both modes need network access. **`--check`** reports the installed and latest versions without downloading the binary or writing files. A successful check exits `0` even when an update is available.
+
+Installing requires a writable installation directory and a [published binary for the same target](#installation). The CLI verifies the archive against the release's `SHA256SUMS` and runs the new executable with `--version` before replacing the old one atomically. If either check fails, the original stays in place and the command exits `2`.
+
+With `--json`, `input` is the executable path. The report includes `current_version` (before the command), `latest_version`, `update_available` (whether a newer version was found) and `updated` (whether it was installed).
 
 ## Bundled county scripts
 
