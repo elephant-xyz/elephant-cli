@@ -269,7 +269,7 @@ Save this as `handler.js` and run `zip workflow.zip handler.js`. The CLI runs th
 - A ZIP containing just `source_http_request.json` is enough. The CLI checks that file first, then the request in the parcel, then the address. Use `await tools.http.request(input.source_http_request)` to replay it. A workflow can also build the request from a parcel or address alone. Both ZIP interfaces use the same [record names and identifier priority](#legacy-zip-and-csv-usage). When either record is missing, the CLI moves an identifier from the request file into the manifest and keeps the request separate.
 - `tools.http.get(url)` and `tools.http.request({ url, method, headers, multiValueQueryString, json, body })` support GET and POST. For POST supply either `json` or a string `body`. An `application/json` POST must contain an object or array. The CLI validates it before sending and records it as `json` in the Capture Manifest. For both HTTP and browser JSON POSTs, send large identifiers as strings. Numbers outside JavaScript's safe integer range (±9,007,199,254,740,991) are rejected to avoid recording a different identifier. Responses expose `status`, `headers`, `body` (bytes), `text()` and `json()`. Cookies persist within one invocation and are separate from browser cookies. Redirects are returned to the workflow. Use `tools.cheerio.load(response.text())` to parse HTML and `tools.logger.info(...)` to log.
 - A fetch must save at least one capture. Use `await tools.capture.save(name, response)` for a successful HTTP response. Names must be unique and use lowercase letters, digits and single hyphens between words. The CLI preserves response bytes. Request URLs, query parameters, POST bodies and input ZIP files can contain sensitive data. Review them before publishing.
-- When you run [transform](#transform) with `--transform-zip` and `--embed-captures`, the CLI links each document to its recorded request unless the handler already linked it. Use text or PDF captures for embedding. Other binary files can be read with `readCaptureBytes`.
+- When you run [transform](#transform) with `--embed-captures`, the CLI links each document to its recorded request unless the handler already linked it. Use text or PDF captures for embedding. Other binary files can be read with `readCaptureBytes`.
 
 #### Attach a browser
 
@@ -454,7 +454,7 @@ Turn prepared captures into lexicon data-group files, or build a Seed data group
 
 **Required inputs**
 
-- For a handler, pass the prepared ZIP as `--input-zip` and a package with `handler.js` at its root as `--transform-zip`. The prepared ZIP must contain `captures.json` and the files the handler reads. Missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular handler or schema may still need these records.
+- For a handler, pass the prepared ZIP as `--input-zip`. Select a [bundled county script](#bundled-county-scripts) or pass a ZIP with `handler.js` at its root as `--transform-zip`. The prepared ZIP must contain `captures.json` and the files the handler reads. Missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular handler or schema may still need these records.
 - For Seed records, pass a ZIP containing `seed.csv` as `--input-zip` and omit `--transform-zip`.
 
 **Modes**
@@ -462,7 +462,7 @@ Turn prepared captures into lexicon data-group files, or build a Seed data group
 | Mode | Options | What happens |
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json`, `source_http_request.json`, `address_has_parcel.json` and the Seed data-group root. |
-| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
+| Handler | `--transform-zip` or [bundled county flags](#bundled-county-scripts) | `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
 
 **Where the JavaScript runs.** Handlers run on embedded QuickJS. The CLI provides a subset of Node's APIs.
 
@@ -491,7 +491,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--county <COUNTY>`, `--source <HOST>` | With `--state`: the county and source folders. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip` or `--state`. | `County` |
-| `--embed-captures` | Write one [source archive](#embedding-source-captures) and one individual `source_document` per capture. Link each document to its source request. Requires `--transform-zip` or `--state`. | Off |
+| `--embed-captures` | Write a [source archive](#embedding-source-captures), an individual `source_document` and a [work ledger](#work-ledgers) for each capture. Link each document to its source request. Requires `--transform-zip` or `--state`. | Off |
 
 **Examples**
 
@@ -499,8 +499,8 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 # Seed records from a seed.csv
 elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 
-# A handler package
-elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
+# A handler package with source archives and work ledgers
+elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip
 
 # The handler bundled for a county and data group
 elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \
@@ -570,11 +570,54 @@ export async function handler({ input, map, writeJson, writeRelationship }) {
 - `capture`: a capture name from `captures.json`.
 - `selector`: a CSS selector for an HTML capture (the value is the selection's text, trimmed), or an array of keys
   from the root of a JSON capture (the value is what is there, `undefined` when a key is missing).
-- `{ entity, field }` identifies the output entity and the lexicon field the value fills.
+- `entity` is the exact name passed to `writeJson`, and `field` is a top-level key of that output. You can
+  call `map` before writing it. With embedding enabled, a mapped unit whose target is missing fails the transform.
+- The class defaults to the entity name without trailing numeric suffixes (`tax_2025_1` becomes `tax`).
+  Supply `{ entity: 'site', class: 'lot', field: 'lot_area_sqft' }` for a custom name. The data group must
+  declare the corresponding relationship, here `lot_has_work`.
+
+#### Work ledgers
+
+`transform --embed-captures` automatically writes one version 1 `work` entity per embedded document.
+Use a current schema cache with the ledger version of `work`. Each mapped entity links to its ledger by
+`<class>_has_work`. Each ledger links to its document by `work_has_source_document` and stores the document
+CID that `hash` will produce after resolving the archive link. Without embedding, `map` only returns the value.
+
+To get field coverage, replace direct reads of individual values with `map` as above. A CSS selection
+records its nonblank source text nodes. A JSON selection records all scalar units under the selected key,
+so select the leaf you use. Missing keys, empty strings and nulls contribute no paths. The CLI records
+the target you declare, even if you later transform or discard the returned value. It cannot infer which
+fields came from `readCapture`, `readCaptureBytes`, OCR or other direct reads.
+
+Each ledger counts distinct [source-unit paths](docs/source-units.md) within its document.
+
+| Count | Meaning |
+| --- | --- |
+| `extracted` | HTML or JSON units, including those the handler never reads |
+| `retained` | Extracted units kept after stripping boilerplate. By default all are kept. |
+| `mapped` | Paths selected by `map` for at least one output field, counted once across repeated reads, fields and entities |
+| `mapped_retained` | Mapped paths that were retained |
+
+Divide `mapped_retained` by `retained` for coverage when `retained` is positive. Direct reads alone leave
+both mapping counts at zero. PDFs and other formats without a unit extractor get an empty ledger.
+With zero retained units, coverage is undefined.
+
+If extraction or encoding fails (for example, malformed JSON or a path tree over 124 levels deep),
+a document without mappings or strip records gets an empty ledger and a warning on stderr.
+The transform fails if it would lose mappings or strip records.
+
+The ledger's `labels` group sorted entity CIDs and field columns by class. A field cell holds a path ID,
+several IDs, or null for an entity with no mapping to that field. IDs start at zero in UTF-8 byte order
+over the paths expanded from `paths` and `shapes`. See [source units](docs/source-units.md#work-ledgers)
+for the encoding and how to supply strip results.
+
+The CLI owns `work_ledger_<n>` and its relationship outputs. Remove manual ledger writes for embedded
+documents. Rebuilding a group with ledgers changes its CID and adds to the 2 MiB packed group limit.
+Existing CARs and uploads stay unchanged.
 
 #### Embedding source captures
 
-Use `transform --embed-captures` with `--transform-zip` to keep the original source bytes
+Use `transform --embed-captures` with a packaged or [bundled handler](#bundled-county-scripts) to keep the original source bytes
 with the data. The CLI reads the captures listed in `captures.json` and gives the handler
 each document's entity stem through `input.capture_documents`. It adds
 `source_http_request_has_source_document` relationships for documents the handler left unlinked.

@@ -77,6 +77,9 @@ _Avoid_: Schema folder, lexicon directory
 One value a captured page holds: a non-blank text node or content attribute of HTML, a scalar of JSON. Named by its canonical path (`docs/source-units.md`), XPath for HTML and JSONPath for JSON.
 _Avoid_: Field, cell, node when the value is meant
 
+**Work Ledger**:
+One `work` entity per embedded Source Document. It records extracted and retained Source Units and the paths a handler mapped to fields of each Entity Output. Each mapped entity links to the ledger, which links to its Source Document.
+
 **Part**:
 A **Source Unit** path with its value, learned as boilerplate because it appears identically on the sample pages of a county.
 _Avoid_: Static part, template element

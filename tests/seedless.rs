@@ -213,6 +213,7 @@ fn seedless_input(scratch: &Scratch, handler: &str) {
 fn transforms_a_mortgage_input_with_no_seed_files_into_a_seedless_group_hash_and_validate_accept() {
     let scratch = scratch();
     scratch.copy("seedless/mortgage", "loan");
+    scratch.ledger_schema();
     seedless_input(&scratch, MORTGAGE_HANDLER);
     let args = [
         "transform",

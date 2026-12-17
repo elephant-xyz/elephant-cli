@@ -108,11 +108,15 @@
   // The paths of the units at or under `keys` of a parsed JSON page, in the order `page` lists them.
   const withinJson = (root, keys) => {
     let node = root;
+    const resolved = [];
     for (const step of keys) {
       if (node === null || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, step)) return [];
+      // JS accepts "0" for an array index and 0 for an object key. Paths reflect the container.
+      if (Array.isArray(node) && step === 'length') return [];
+      resolved.push(Array.isArray(node) ? Number(step) : String(step));
       node = node[step];
     }
-    return leaves(node, keys, []).map((unit) => unit.path);
+    return leaves(node, resolved, []).map((unit) => unit.path);
   };
 
   const key = (unit) => unit.path + '\u0000' + JSON.stringify(unit.value);

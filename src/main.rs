@@ -22,6 +22,7 @@ mod flow;
 mod frames;
 mod hash;
 mod js;
+mod ledger;
 mod lexicon;
 mod ocr;
 mod packed;
@@ -146,7 +147,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county, --data-group and --source, the handler built in from\nelephant-xyz/cli-configurations at states/<STATE>/<County>/<Data_group>/<source>/transform runs; a name that matches no\nbuilt-in folder lists those built in there."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county, --data-group and --source, the handler built in from\nelephant-xyz/cli-configurations at states/<STATE>/<County>/<Data_group>/<source>/transform runs; a name that matches no\nbuilt-in folder lists those built in there."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -174,7 +175,8 @@ struct Transform {
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
     /// Stage one tar.gz per capture (1 byte to 255 MiB) beside its individual source_document
-    /// and auto-link source_http_request_has_source_document (requires --transform-zip)
+    /// and link it to its source request. Write one work ledger per document, linking
+    /// map() reads to output fields. Direct reads record no mappings. Requires --transform-zip or --state
     #[arg(long)]
     embed_captures: bool,
 }
