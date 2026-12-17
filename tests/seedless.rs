@@ -42,6 +42,7 @@ fn hashes_a_seedless_group_by_its_own_root_cid_into_a_car_validate_accepts() {
     let ran = scratch.run(&args);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let summary = ran.json();
+    assert_eq!(summary["packed"], 1);
     let group = summary["group_cid"].as_str().expect("group_cid").to_string();
     assert_eq!(summary["property_cid"], Value::Null);
     assert_eq!(summary["group_cids"], json!([group]));
@@ -100,30 +101,27 @@ fn hashes_independent_groups_even_when_they_share_a_schema() {
     for (file, value) in [("other.json", company), ("rel.json", relation), ("second.json", group)] {
         std::fs::write(scratch.path("groups").join(file), value).unwrap();
     }
-    for flags in [&[][..], &["--linked"][..]] {
-        let ran = scratch.run(
-            &[&["--json", "hash", "groups", "--output-zip", "groups.zip", "--output-car", "groups.car"][..], flags].concat(),
-        );
-        assert_eq!(ran.code, 0, "{}", ran.stderr);
-        let rows = scratch.rows("hash-results.csv");
-        assert_eq!(rows.len(), 2);
-        assert_ne!(rows[0][2], rows[1][2]);
-        assert_eq!(ran.json()["group_cids"], json!([rows[0][2], rows[1][2]]));
-        assert_eq!(ran.json()["property_cid"], Value::Null);
-        assert_eq!(ran.json()["group_cid"], Value::Null);
-        let listed = entries("groups.car", &scratch);
-        assert_eq!(listed.len(), 2);
-        for (entry, row) in listed.iter().zip(&rows) {
-            assert!(row[0].is_empty());
-            assert_eq!(entry, &json!({"group_cid":{"/":row[2]},"data_groups":{(row[1].clone()):{"/":row[2]}}}));
-        }
-        let checked = scratch.run(&["--json", "validate", "groups.car"]);
-        assert_eq!(checked.code, 0, "{} {}", checked.stdout, scratch.text("submit_errors.csv"));
-        assert_eq!(checked.json()["data_groups"], 2);
-        let files = support::entries(&scratch.path("groups.zip"));
-        for row in rows {
-            assert!(files.contains_key(&format!("{}.json", row[2])));
-        }
+    let ran = scratch.run(&["--json", "hash", "groups", "--output-zip", "groups.zip", "--output-car", "groups.car"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let rows = scratch.rows("hash-results.csv");
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0][2], rows[1][2]);
+    assert_eq!(ran.json()["group_cids"], json!([rows[0][2], rows[1][2]]));
+    assert_eq!(ran.json()["property_cid"], Value::Null);
+    assert_eq!(ran.json()["group_cid"], Value::Null);
+    let listed = entries("groups.car", &scratch);
+    assert_eq!(listed.len(), 2);
+    for (entry, row) in listed.iter().zip(&rows) {
+        assert!(row[0].is_empty());
+        assert_eq!(entry, &json!({"group_cid":{"/":row[2]},"data_groups":{(row[1].clone()):{"/":row[2]}}}));
+    }
+    let checked = scratch.run(&["--json", "validate", "groups.car"]);
+    assert_eq!(checked.code, 0, "{} {}", checked.stdout, scratch.text("submit_errors.csv"));
+    assert_eq!(checked.json()["data_groups"], 2);
+    let files = support::entries(&scratch.path("groups.zip"));
+    assert_eq!(files.len(), 2);
+    for row in rows {
+        assert!(files.contains_key(&format!("{}.json", row[2])));
     }
 }
 
@@ -168,17 +166,8 @@ fn refuses_a_group_cid_that_does_not_match_its_only_group() {
     let scratch = scratch();
     scratch.copy("lexicon", "schemas");
     scratch.copy("validate/clean", "house");
-    let ran = scratch.run(&[
-        "hash",
-        "house",
-        "--linked",
-        "--output-zip",
-        "hashed.zip",
-        "--output-csv",
-        "hash.csv",
-        "--output-car",
-        "house.car",
-    ]);
+    let ran =
+        scratch.run(&["hash", "house", "--output-zip", "hashed.zip", "--output-csv", "hash.csv", "--output-car", "house.car"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     // Deliberately point group_cid at a different block.
     let (_, blocks) = read_car(&scratch.path("house.car"));

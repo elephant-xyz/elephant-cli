@@ -239,7 +239,7 @@ struct ExportTables {
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. Individual sources must link to tar.gz archives.\nThe link stays in a packed group. --linked writes one block per JSON file. Both layouts keep complete archives\nin the ZIP and include their UnixFS blocks in the CAR. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -253,9 +253,6 @@ struct Hash {
     /// County CAR to write with JSON, UnixFS source blocks, shards and the county index as root
     #[arg(long, value_name = "PATH")]
     output_car: Option<PathBuf>,
-    /// Write one block per JSON file. Source archives use the same UnixFS layout in both modes
-    #[arg(long)]
-    linked: bool,
 }
 
 #[derive(Args)]
@@ -475,8 +472,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         return Err(format!("{} is not a readable file", args.input.display()).into());
     }
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-    let outcome =
-        hash::run(&args.input, &args.output_zip, &args.output_csv, args.output_car.as_deref(), &shared, threads(), !args.linked)?;
+    let outcome = hash::run(&args.input, &args.output_zip, &args.output_csv, args.output_car.as_deref(), &shared, threads())?;
     for error in &outcome.errors {
         eprintln!("error: {error}");
     }
@@ -491,9 +487,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
             text += &format!("  Group CID:           {cid}\n");
         }
         text += &format!("  Data groups hashed:  {}\n", outcome.groups);
-        if !args.linked {
-            text += &format!("  Data groups packed:  {}\n", outcome.packed);
-        }
+        text += &format!("  Data groups packed:  {}\n", outcome.packed);
         text += &format!("  Output ZIP:          {}\n", args.output_zip.display());
         text += &format!("  Output CSV:          {}\n", args.output_csv.display());
     }
@@ -510,14 +504,6 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     }
     if !outcome.failed.is_empty() {
         eprintln!("{} of {} properties failed: {}", outcome.failed.len(), outcome.properties, listed(&outcome.failed));
-    }
-    if outcome.left > 0 {
-        let rest = match outcome.left - outcome.first.len() {
-            0 => String::new(),
-            more => format!(", and {more} more"),
-        };
-        let first = outcome.first.join(", ");
-        eprintln!("warning: {} data groups could not be packed and stay linked: {first}{rest}", outcome.left);
     }
     let json = json!({
         "command": "hash",

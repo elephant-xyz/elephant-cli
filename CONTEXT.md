@@ -46,7 +46,7 @@ The CID-named JSON file with `label` and `relationships` that indexes relationsh
 _Avoid_: Manifest, bundle root
 
 **Packed Data Group**:
-A **Data-Group Root** that also holds `entities`: its relationships and the entities they name are inside the one block, referenced by plain CID strings, as `hash` writes it unless `--linked`. A **Source Document** can keep its link to the archive in the packed block. The linked layout uses a block per JSON file.
+A **Data-Group Root** that also holds `entities`: its relationships and the entities they name are inside the one block, referenced by plain CID strings, as `hash` writes every non-Seed group. A **Source Document** keeps its link to the source archive. The optional Seed retains its linked root for property identity.
 _Avoid_: Bundled group, inlined group, compact root
 
 **County CAR**:

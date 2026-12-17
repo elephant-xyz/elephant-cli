@@ -21,8 +21,8 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// The largest packed block, in canonical bytes; a bigger data group stays linked.
-const LIMIT: usize = 1 << 20;
+/// Bitswap peers must support up to 2 MiB of block data, excluding CAR framing.
+const LIMIT: usize = 2 << 20;
 
 /// Whether a value holds a link anywhere.
 fn linked(value: &Value) -> bool {
@@ -33,55 +33,71 @@ fn linked(value: &Value) -> bool {
     }
 }
 
-/// Only the archive link on an individual source document may leave a packed root.
-fn packable(entity: &Value) -> bool {
-    if crate::archive::individual(entity) && link(&entity["content"]).is_some() {
-        return entity.as_object().is_some_and(|fields| fields.iter().all(|(key, v)| key == "content" || !linked(v)));
+/// Encode a packed root, including one supplied already packed.
+pub fn encode(value: &Value) -> Result<(String, Vec<u8>), String> {
+    if !cids::dag_json(value) {
+        return Err("packed root is not dag-json".into());
     }
-    !linked(entity)
+    // An individual source's content is the only link that can leave a packed group.
+    let extra_link = |entity: &Value| {
+        if crate::archive::individual(entity) && link(&entity["content"]).is_some() {
+            return entity.as_object().is_some_and(|fields| fields.iter().any(|(key, v)| key != "content" && linked(v)));
+        }
+        linked(entity)
+    };
+    if value.as_object().is_some_and(|root| {
+        root.iter().any(|(key, v)| match (key, v) {
+            (key, Value::Object(entities)) if key == "entities" => link(v).is_some() || entities.values().any(extra_link),
+            _ => linked(v),
+        })
+    }) {
+        return Err("packed root contains an extra link".into());
+    }
+    let text = canonical(value);
+    if text.len() > LIMIT {
+        return Err(format!("packed root is {} bytes, exceeding the {LIMIT}-byte limit", text.len()));
+    }
+    Ok((cids::of_json(value, &text).to_string(), text.into_bytes()))
 }
 
-/// Pack the data group whose linked root is the block `root` of `blocks`:
-/// the CID and the canonical bytes of the packed block. `None` when the data
-/// group has to stay linked: it is the Seed, it holds something other than
-/// relationships linking two packable entities of `blocks`, it is too big,
-/// its packed block would not be dag-json, or one of its blocks does not have
-/// the CID of its canonical JSON.
-pub fn pack(root: &str, blocks: &BTreeMap<String, Vec<u8>>) -> Option<(String, Vec<u8>)> {
-    // A block is read back from its canonical bytes and has to be filed under the CID those give
-    // it, or the packed block could not be unpacked to the same CIDs. It is not when the JSON had a
-    // `__proto__` key that decided the codec: canonical JSON drops the key, `hash` chooses before that.
-    let read = |key: &str| serde_json::from_slice::<Value>(blocks.get(key)?).ok().filter(|value| cid(value).to_string() == key);
-    // The canonical bytes, so a list of relationships is in the order of the linked root.
+/// Read each block under its canonical CID so unpacking recovers the same identities.
+pub fn pack(root: &str, blocks: &BTreeMap<String, Vec<u8>>) -> Result<(String, Vec<u8>), String> {
+    let read = |key: &str| {
+        let bytes = blocks.get(key).ok_or_else(|| format!("missing block {key}"))?;
+        let value: Value = serde_json::from_slice(bytes).map_err(|error| format!("{key}: {error}"))?;
+        if cid(&value).to_string() != key {
+            return Err(format!("block {key} does not match its canonical JSON"));
+        }
+        Ok(value)
+    };
     let top = read(root)?;
-    let fields = top.as_object().filter(|fields| fields.len() == 2)?;
-    let label = fields.get("label").filter(|label| *label != "Seed")?;
+    let fields = top.as_object().filter(|fields| fields.len() == 2).ok_or("expected label and relationships")?;
+    let label = fields.get("label").filter(|label| *label != "Seed").ok_or("expected a non-Seed label")?;
     let mut entities = Map::new();
-    let mut pack = |item: &Value| -> Option<Value> {
-        let mut relation = read(link(item)?)?;
+    let mut pack = |item: &Value| -> Result<Value, String> {
+        let target = link(item).ok_or("expected a relationship link")?;
+        let mut relation = read(target)?;
         for end in ["from", "to"] {
-            let side = relation.as_object_mut()?.get_mut(end)?;
-            let cid = link(side)?.to_string();
+            let side = relation.get_mut(end).ok_or_else(|| format!("relationship {target} is missing {end}"))?;
+            let cid = link(side).ok_or_else(|| format!("relationship {target} needs a link at {end}"))?.to_string();
             if !entities.contains_key(&cid) {
-                entities.insert(cid.clone(), read(&cid).filter(packable)?);
+                entities.insert(cid.clone(), read(&cid)?);
             }
             *side = Value::String(cid);
         }
-        (!linked(&relation)).then_some(relation)
+        Ok(relation)
     };
     let mut relationships = Map::new();
-    for (key, value) in fields.get("relationships")?.as_object()? {
+    let listed = fields.get("relationships").and_then(Value::as_object).ok_or("expected a relationships object")?;
+    for (key, value) in listed {
         let packed = match value {
             Value::Null => Value::Null,
-            Value::Array(items) => Value::Array(items.iter().map(&mut pack).collect::<Option<_>>()?),
+            Value::Array(items) => Value::Array(items.iter().map(&mut pack).collect::<Result<_, _>>()?),
             item => pack(item)?,
         };
         relationships.insert(key.clone(), packed);
     }
-    let value = json!({ "entities": entities, "label": label, "relationships": relationships });
-    let text = canonical(&value);
-    // A block dag-json refuses would get a raw CID, and no reader takes a raw data-group root.
-    (text.len() <= LIMIT && cids::dag_json(&value)).then(|| (cids::of_json(&value, &text).to_string(), text.into_bytes()))
+    encode(&json!({ "entities": entities, "label": label, "relationships": relationships }))
 }
 
 /// A packed data group as the linked layout holds it.
@@ -176,7 +192,7 @@ pub fn validate<'a>(group: &Group, root: &Value, source: Source<'_, 'a>) -> (Vec
     let Some(unpacked) = verify(root) else {
         // A split root is checked as the linked root it stands for, its parts read through `source`.
         let (joined, mut findings) = crate::split::join(root, source);
-        // Only the split `hash` writes, so a data group has one CID.
+        // Only the canonical split of a legacy root is valid.
         if findings.is_empty() && crate::split::is_split(root) {
             findings.extend(crate::split::canonical_split(root, &joined));
         }
