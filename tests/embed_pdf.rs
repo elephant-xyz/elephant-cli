@@ -182,7 +182,7 @@ fn numbers_colliding_pdf_paths_even_when_they_differ_in_case() {
 }
 
 #[test]
-fn writes_one_copy_per_property_when_requests_or_index_entries_repeat() {
+fn writes_one_copy_per_group_when_requests_or_index_entries_repeat() {
     let scratch = Scratch::new();
     let pdf = scan(100);
     prepared(&scratch, &pdf);
@@ -198,7 +198,7 @@ fn writes_one_copy_per_property_when_requests_or_index_entries_repeat() {
                 .unwrap();
         }
         if name == "d" {
-            std::fs::write(dir.join("parcel.json"), r#"{"parcel_identifier":"98765"}"#).unwrap();
+            std::fs::write(dir.join("property.json"), r#"{"parcel_identifier":"98765"}"#).unwrap();
         }
     }
     let hash = scratch.run(&["hash", "batch", "--output-zip", "hashed", "--output-car", "batch.car"]);
@@ -206,8 +206,8 @@ fn writes_one_copy_per_property_when_requests_or_index_entries_repeat() {
     let run = scratch.run(&["--json", "export-tables", "batch.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let files = decoded(&scratch.path("tables"));
-    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files.len(), 3, "{files:?}");
     assert!(files.iter().all(|(path, bytes)| path.ends_with("/mortgage.pdf") && bytes == &pdf), "{files:?}");
-    assert_eq!(run.json()["source_files"], 2);
+    assert_eq!(run.json()["source_files"], 3);
     assert_eq!(rows(&scratch.path("tables/source_document")).len(), 1);
 }

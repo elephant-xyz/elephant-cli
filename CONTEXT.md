@@ -9,7 +9,7 @@ The canonical request metadata for one parcel lookup, represented by `address.js
 _Avoid_: Legacy seed file, property seed when referring to the v2 structure
 
 **Standalone Data Group**:
-A data group without a Seed. Its own root CID is its `group_cid`. A Seed groups the data in an input under one `property_cid`, the Seed root CID. A Mortgage group linked to an address with `loan_has_address` is one example of a standalone data group.
+A data group identified by its own root CID. Every record in a new CAR stands alone. Records in different publications can refer to the same entity by its canonical CID. A Seed may identify an input in legacy ZIP and CSV output.
 
 **Prepare Workflow**:
 A ZIP with a root `handler.js` that lists records by date or fetches named captures for one record. It uses HTTP and can optionally drive an attached browser.
@@ -50,15 +50,15 @@ A **Data-Group Root** that also holds `entities`: its relationships and the enti
 _Avoid_: Bundled group, inlined group, compact root
 
 **County CAR**:
-The single archive `hash --output-car` writes for a county, containing the blocks of its properties and standalone data groups, the **Shards** and the **County Index** as its root.
+An archive for one county and one data-group schema. Its **Data Group Index** links to **Shards** of packed data groups.
 _Avoid_: Bundle, archive file when the county archive is meant
 
-**County Index**:
-The root block of a **County CAR**: the count of entries and links to the **Shards**.
+**Data Group Index**:
+The `DataGroupIndex` version 2 root of a **County CAR**. It carries the schema CID, record count and links to the **Shards**. Legacy archives use `CountyIndex` version 1.
 _Avoid_: Manifest, root file
 
 **Shard**:
-A block of a **County CAR** listing up to 5000 properties or standalone data groups with their CIDs.
+A block of a **County CAR** listing links to up to 5000 packed data groups.
 _Avoid_: Chunk, page
 
 **Finding**:

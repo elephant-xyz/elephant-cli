@@ -20,9 +20,10 @@ fn scratch() -> Scratch {
 /// Every shard entry of a county CAR, in order.
 fn entries(car: &str, scratch: &Scratch) -> Vec<Value> {
     let (index, blocks) = read_car(&scratch.path(car));
-    assert_eq!(index["label"], "CountyIndex");
+    assert_eq!(index["label"], "DataGroupIndex");
+    assert_eq!(index["version"], 2);
     let shards = index["shards"].as_array().unwrap();
-    shards.iter().flat_map(|shard| blocks[shard["/"].as_str().unwrap()]["properties"].as_array().unwrap().clone()).collect()
+    shards.iter().flat_map(|shard| blocks[shard["/"].as_str().unwrap()]["groups"].as_array().unwrap().clone()).collect()
 }
 
 #[test]
@@ -46,10 +47,9 @@ fn hashes_a_seedless_group_by_its_own_root_cid_into_a_car_validate_accepts() {
     let group = summary["group_cid"].as_str().expect("group_cid").to_string();
     assert_eq!(summary["property_cid"], Value::Null);
     assert_eq!(summary["group_cids"], json!([group]));
-    assert_eq!(
-        entries("county.car", &scratch),
-        vec![json!({ "data_groups": { MORTGAGE: { "/": group } }, "group_cid": { "/": group } })]
-    );
+    let (root, _) = read_car(&scratch.path("county.car"));
+    assert_eq!(root, json!({"label":"DataGroupIndex","version":2,"schema":MORTGAGE,"count":1,"shards":root["shards"]}));
+    assert_eq!(entries("county.car", &scratch), vec![json!({"/":group})]);
     // the hashed ZIP is filed under the group, and the CSV leaves the property column empty
     assert!(support::entries(&scratch.path("hashed.zip")).keys().all(|name| name.starts_with(&format!("{group}/"))));
     assert_eq!(
@@ -65,7 +65,7 @@ fn hashes_a_seedless_group_by_its_own_root_cid_into_a_car_validate_accepts() {
 }
 
 #[test]
-fn lists_seeded_properties_by_property_cid_and_seedless_groups_by_group_cid_in_one_car() {
+fn rejects_mixed_schemas_across_a_batch() {
     let scratch = scratch();
     scratch.copy("lexicon", "schemas");
     scratch.copy("lexicon-mortgage", "schemas");
@@ -82,11 +82,9 @@ fn lists_seeded_properties_by_property_cid_and_seedless_groups_by_group_cid_in_o
         "--output-car",
         "county.car",
     ]);
-    assert_eq!((ran.code, &ran.json()["succeeded"]), (0, &json!(2)), "{}", ran.stderr);
-    let listed = entries("county.car", &scratch);
-    let keys: Vec<Vec<&String>> = listed.iter().map(|entry| entry.as_object().unwrap().keys().collect()).collect();
-    assert_eq!(keys, vec![vec!["data_groups", "property_cid"], vec!["data_groups", "group_cid"]]);
-    assert_eq!(listed[1]["data_groups"][MORTGAGE], listed[1]["group_cid"]);
+    assert_ne!(ran.code, 0);
+    assert!(ran.stderr.contains("one data-group schema"), "{}", ran.stderr);
+    assert!(!scratch.path("county.car").exists());
 }
 
 #[test]
@@ -113,7 +111,7 @@ fn hashes_independent_groups_even_when_they_share_a_schema() {
     assert_eq!(listed.len(), 2);
     for (entry, row) in listed.iter().zip(&rows) {
         assert!(row[0].is_empty());
-        assert_eq!(entry, &json!({"group_cid":{"/":row[2]},"data_groups":{(row[1].clone()):{"/":row[2]}}}));
+        assert_eq!(entry, &json!({"/":row[2]}));
     }
     let checked = scratch.run(&["--json", "validate", "groups.car"]);
     assert_eq!(checked.code, 0, "{} {}", checked.stdout, scratch.text("submit_errors.csv"));
@@ -176,7 +174,7 @@ fn refuses_a_group_cid_that_does_not_match_its_only_group() {
     let (schema, root) = (row[1].clone(), row[2].clone());
     let mut kept: Vec<support::Block> = blocks
         .values()
-        .filter(|value| value.get("properties").is_none() && value.get("shards").is_none())
+        .filter(|value| value.get("groups").is_none() && value.get("shards").is_none())
         .map(support::node)
         .collect();
     let shard =
@@ -290,7 +288,7 @@ fn county_handler_accepts_each_missing_record_independently() {
     let ran = scratch.run(&["--json", "hash", "out.zip", "--output-car", "county.car"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let group = ran.json()["group_cid"].as_str().unwrap().to_owned();
-    assert_eq!(entries("county.car", &scratch)[0]["group_cid"]["/"], group);
+    assert_eq!(entries("county.car", &scratch)[0]["/"], group);
     let checked = scratch.run(&["validate", "county.car"]);
     assert_eq!(checked.code, 0, "{} {}", checked.stderr, scratch.text("submit_errors.csv"));
     let exported = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables"]);
@@ -431,4 +429,76 @@ fn preserves_individual_scope_in_a_request_body() {
     assert_eq!(hashed.code, 0, "{}", hashed.stderr);
     let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
     assert_eq!(checked.code, 0, "{}", scratch.text("issues.csv"));
+}
+
+#[test]
+fn separate_county_and_mortgage_publications_share_the_address_entity() {
+    let county = Scratch::new();
+    county.lexicon_source_document();
+    county.copy("hash/single/property", "record");
+    std::fs::remove_file(county.path("record/seed.json")).unwrap();
+    std::fs::write(
+        county.path("record/property.json"),
+        r#"{"parcel_identifier":"12345","property_legal_description_text":null,"property_type":"LandParcel"}"#,
+    )
+    .unwrap();
+    let mortgage = scratch();
+    mortgage.copy("seedless/mortgage", "record");
+    let address = json!({"city_name":"JACKSONVILLE","country_code":"US","plus_four_postal_code":null,"postal_code":"32256","state_code":"FL","street_name":"EXAMPLE","street_post_directional_text":null,"street_pre_directional_text":null,"street_number":"100","street_suffix_type":null,"unit_identifier":null,"route_number":null,"township":null,"range":null,"section":null,"block":null});
+    for record in [&county, &mortgage] {
+        std::fs::write(record.path("record/address.json"), address.to_string()).unwrap();
+    }
+    let publish = |dir: &Scratch, relation: &str| {
+        let hash = dir.run(&["--json", "hash", "record", "--output-car", "record.car"]);
+        assert_eq!(hash.code, 0, "{}", hash.stderr);
+        let validation = dir.run(&["validate", "record.car"]);
+        assert_eq!(validation.code, 0, "{} {}", validation.stderr, dir.text("submit_errors.csv"));
+        let export = dir.run(&["export-tables", "record.car", "--output", "tables"]);
+        assert_eq!(export.code, 0, "{}", export.stderr);
+        let row = |table: &str| {
+            use parquet::file::reader::{FileReader, SerializedFileReader};
+            let file = std::fs::File::open(dir.path(&format!("tables/{table}/part-00000.parquet"))).unwrap();
+            SerializedFileReader::new(file).unwrap().get_row_iter(None).unwrap().next().unwrap().unwrap().to_json_value()
+        };
+        let address = row("address");
+        assert!(address["cid"].is_string());
+        assert_eq!(address["cid"], row(relation)["to_cid"]);
+        assert!(address["property_cid"].is_null());
+        (hash.json()["car"]["root"].clone(), address["cid"].clone())
+    };
+    let (county_root, first) = publish(&county, "property_has_address");
+    let (mortgage_root, second) = publish(&mortgage, "loan_has_address");
+    assert_ne!(county_root, mortgage_root);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn rejects_bad_versions_counts_shards_and_unpacked_records() {
+    use support::{link, node, write_car};
+    let dir = scratch();
+    for (key, value) in
+        [("version", json!(1)), ("count", json!(2)), ("schema", json!("bad")), ("shard", Value::Null), ("linked", Value::Null)]
+    {
+        let group = node(&json!({"label":"Mortgage","relationships":{}}));
+        let shard =
+            node(&if key == "shard" { json!({"groups":[group.cid.to_string()]}) } else { json!({"groups":[link(&group.cid)]}) });
+        let mut root = json!({"label":"DataGroupIndex","version":2,"count":1,"schema":MORTGAGE,"shards":[link(&shard.cid)]});
+        if !value.is_null() {
+            root[key] = value;
+        }
+        let index = node(&root);
+        write_car(&dir.path("bad.car"), &index.cid, &[group, shard, index.clone()]);
+        let ran = dir.run(&["validate", "bad.car"]);
+        assert_eq!(ran.code, 1, "{key} {}", ran.stdout);
+        let message = match key {
+            "count" => "index declares",
+            "shard" => "groups",
+            "linked" => "packed data group",
+            _ => key,
+        };
+        assert!(dir.text("submit_errors.csv").contains(message), "{key} {}", dir.text("submit_errors.csv"));
+        let export = dir.run(&["export-tables", "bad.car", "--output", "tables"]);
+        assert_ne!(export.code, 0, "{key}");
+        assert!(export.stderr.contains(message), "{key} {}", export.stderr);
+    }
 }
