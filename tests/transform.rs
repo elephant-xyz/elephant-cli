@@ -186,8 +186,8 @@ fn refuses_option_combinations_that_make_no_sense() {
         (vec!["--input-zip", "seed.zip", "--transform-version", "2"], "--transform-zip is required for transform v2"),
         (vec!["--input-zip", "seed.zip", "--transform-version", "1"], "--transform-version 1 is not supported"),
         (vec!["--input-zip", "missing.zip"], "input-zip not found: missing.zip"),
-        (vec!["--input-zip", "seed.zip", "--data-group", "County"], "--data-group applies to --transform-zip only"),
-        (vec!["--input-zip", "seed.zip", "--embed-captures"], "--embed-captures applies to --transform-zip only"),
+        (vec!["--input-zip", "seed.zip", "--data-group", "County"], "--data-group applies to --transform-zip or --county only"),
+        (vec!["--input-zip", "seed.zip", "--embed-captures"], "--embed-captures applies to --transform-zip or --county only"),
     ] {
         let mut all = vec!["transform"];
         all.extend(args);

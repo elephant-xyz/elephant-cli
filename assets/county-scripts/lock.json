@@ -1,0 +1,519 @@
+{
+  "_about": "Scripts bundled into elephant-cli, by county slug, command and data group, each pinned to a commit and sha256. `prepare --county <slug> --data-group <label>` runs the county's prepare workflow (list/fetch) with its `params` as defaults under the caller's --params; `transform --county <slug> --data-group <label>` runs the county's transform handler, or the shared one. A data group with several transform scripts (one per permit source platform) lists them under `scripts`, each with the URL prefixes (`match`, `*.` for any subdomain) of the sources it reads: the CLI picks the one the input's captures.json sourceUrl starts with. Refresh with scripts/vendor-county-scripts.py, then rebuild the CLI.",
+  "counties": {
+    "bexar-tx": {
+      "state": "TX",
+      "name": "Bexar",
+      "fips": "48029",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "texas/handler.js",
+          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
+          "params": {
+            "county": "bexar",
+            "docTypes": [
+              "DT",
+              "MORTG",
+              "M MORTG"
+            ]
+          }
+        }
+      },
+      "transform": {
+        "Property Improvement": {
+          "scripts": {
+            "accela": {
+              "repository": "elephant-xyz/Counties-trasform-scripts",
+              "commit": "2e312f3e1ae2d64e4d882b051cf504816a320119",
+              "version": "2e312f3",
+              "kind": "handler",
+              "path": "bexar/transform/converter/tracks/buildsa-permits/transform/handler.js",
+              "sha256": "a281198793af1ffba44783ef77af230c56c31eddacaca1cb6ccc3e73ad4f3b9e",
+              "match": [
+                "https://aca-prod.accela.com/COSA"
+              ]
+            },
+            "hansen": {
+              "repository": "elephant-xyz/Counties-trasform-scripts",
+              "commit": "2e312f3e1ae2d64e4d882b051cf504816a320119",
+              "version": "2e312f3",
+              "kind": "handler",
+              "path": "bexar/transform/converter/vendor/oracle-bexar/sa-permits/transform/handler.js",
+              "sha256": "737330a07c6ee1ae6178d55ec42cf26fea411aab5443cc1b8b794db37cb57e92",
+              "match": [
+                "https://legacypermitdataportal.sanantonio.gov/"
+              ]
+            },
+            "city-permits": {
+              "repository": "elephant-xyz/Counties-trasform-scripts",
+              "commit": "2e312f3e1ae2d64e4d882b051cf504816a320119",
+              "version": "2e312f3",
+              "kind": "handler",
+              "path": "bexar/transform/converter/vendor/oracle-bexar/city-permits/transform/handler.js",
+              "sha256": "8d2dd2f2358f20f7383898d34f1c9eebf63af8f8c410c7f6ff053aaa13773c8d",
+              "match": [
+                "https://*.smartgovcommunity.com/PermittingPublic/",
+                "https://www.leonvalleytexas.gov/sites/default/files/",
+                "https://us.cloudpermit.com/api/command/public-records/",
+                "https://maps.bexar.org/arcgis/rest/services/PW/SWQ_Permits/"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "chatham-nc": {
+      "state": "NC",
+      "name": "Chatham",
+      "fips": "37037",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "logan/handler.js",
+          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
+          "params": {
+            "county": "chatham",
+            "docTypes": [
+              "D-T",
+              "MTG"
+            ],
+            "adaptiveViewerWait": true
+          }
+        }
+      }
+    },
+    "cobb-ga": {
+      "state": "GA",
+      "name": "Cobb",
+      "fips": "13067",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "cobb/handler.js",
+          "sha256": "e0e11bc6467405234744b460a5c62508770cd09408770f8303ef8f8258b2710f"
+        }
+      }
+    },
+    "collin-tx": {
+      "state": "TX",
+      "name": "Collin",
+      "fips": "48085",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "texas/handler.js",
+          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
+          "params": {
+            "county": "collin",
+            "docTypes": [
+              "DT"
+            ]
+          }
+        }
+      }
+    },
+    "dallas-tx": {
+      "state": "TX",
+      "name": "Dallas",
+      "fips": "48113",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "texas/handler.js",
+          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
+          "params": {
+            "county": "dallas",
+            "docTypes": [
+              "DT",
+              "CORR DT",
+              "D/T & ASGMT",
+              "MTG",
+              "MDT",
+              "MORTGAGE"
+            ]
+          }
+        }
+      }
+    },
+    "denton-tx": {
+      "state": "TX",
+      "name": "Denton",
+      "fips": "48121",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "texas/handler.js",
+          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
+          "params": {
+            "county": "denton",
+            "docTypes": [
+              "DT",
+              "MTG",
+              "MDT",
+              "ASSUMED MORTGAG",
+              "COLLATERAL MTG",
+              "AMENDED MORTGAG"
+            ]
+          }
+        }
+      }
+    },
+    "duval-fl": {
+      "state": "FL",
+      "name": "Duval",
+      "fips": "12031",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "duval/handler.js",
+          "sha256": "4bf2079b2f871170d217995b364a5cfb249070d0f21c7b30ed40a5cc8ebbaf4b"
+        }
+      }
+    },
+    "hillsborough-fl": {
+      "state": "FL",
+      "name": "Hillsborough",
+      "fips": "12057",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "hillsborough/handler.js",
+          "sha256": "03c00111da9f8276516bc5be24f1eee5406e57622d2b31dff806041b87c883de"
+        }
+      }
+    },
+    "hoke-nc": {
+      "state": "NC",
+      "name": "Hoke",
+      "fips": "37093",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "logan/handler.js",
+          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
+          "params": {
+            "county": "hoke",
+            "docTypes": [
+              "DT",
+              "MTG"
+            ],
+            "adaptiveViewerWait": true
+          }
+        }
+      }
+    },
+    "lake-fl": {
+      "state": "FL",
+      "name": "Lake",
+      "fips": "12069",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "lake-fl/handler.js",
+          "sha256": "539f8794addd316d7b0add4177029a8d1edc2c7db0683af27923b1e9e4d64b56"
+        }
+      }
+    },
+    "lee-nc": {
+      "state": "NC",
+      "name": "Lee",
+      "fips": "37105",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "logan/handler.js",
+          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
+          "params": {
+            "county": "lee",
+            "docTypes": [
+              "D T",
+              "MTG",
+              "DT&SA",
+              "DT&AS"
+            ],
+            "adaptiveViewerWait": false
+          }
+        }
+      }
+    },
+    "maricopa-az": {
+      "state": "AZ",
+      "name": "Maricopa",
+      "fips": "04013",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "maricopa/handler.js",
+          "sha256": "d963db3fc813e47b01c16967202cf614bb5f721936a34778ac4f4ddceac5f0f1"
+        }
+      }
+    },
+    "osceola-fl": {
+      "state": "FL",
+      "name": "Osceola",
+      "fips": "12097",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "osceola-fl/handler.js",
+          "sha256": "7bf541e26c789e91d32c3af29a68b1f8618acbc02e1e67e91cd8a80141e3c1b5"
+        }
+      }
+    },
+    "pasco-fl": {
+      "state": "FL",
+      "name": "Pasco",
+      "fips": "12101",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "pasco-fl/handler.js",
+          "sha256": "ab611e7039bf825103065d92c452c2186308d7e4d7524eac5edc1efa205c2dc6"
+        }
+      }
+    },
+    "pima-az": {
+      "state": "AZ",
+      "name": "Pima",
+      "fips": "04019",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "pima-az/handler.js",
+          "sha256": "410afeb0974add528e9827e619902165a8b3c4f0c8f868354c1d13cf2cac6567"
+        }
+      }
+    },
+    "pinal-az": {
+      "state": "AZ",
+      "name": "Pinal",
+      "fips": "04021",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "pinal-az/handler.js",
+          "sha256": "c374878fe53f6a5a7039a069f88a0dca79e14825774cb31f28dce9f4b648c276"
+        }
+      }
+    },
+    "pinellas-fl": {
+      "state": "FL",
+      "name": "Pinellas",
+      "fips": "12103",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "pinellas-fl/handler.js",
+          "sha256": "5b05a125c5c18504909e1ddc92ea797749211bbe7fd8a184ef3f265ba497a32f"
+        }
+      }
+    },
+    "polk-fl": {
+      "state": "FL",
+      "name": "Polk",
+      "fips": "12105",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "polk-fl/handler.js",
+          "sha256": "d5eb0a145896a4f7e8e7949a99c7ecaa1b86ce5df85459e7a90a9d785d5c74a9"
+        }
+      }
+    },
+    "sacramento-ca": {
+      "state": "CA",
+      "name": "Sacramento",
+      "fips": "06067",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "sacramento-ca/handler.js",
+          "sha256": "885dfe7b33c353826f862a42fb89acca4c5c42306cb193f873f046059aa46714"
+        }
+      }
+    },
+    "sampson-nc": {
+      "state": "NC",
+      "name": "Sampson",
+      "fips": "37163",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "logan/handler.js",
+          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
+          "params": {
+            "county": "sampson",
+            "docTypes": [
+              "DEED TRUST"
+            ],
+            "adaptiveViewerWait": false
+          }
+        }
+      }
+    },
+    "san-bernardino-ca": {
+      "state": "CA",
+      "name": "San Bernardino",
+      "fips": "06071",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "san-bernardino-ca/handler.js",
+          "sha256": "05ca9562e404c7248c42e7ac4d54e4b622c9a511d723e15dc40064ce07b1cdd2"
+        }
+      }
+    },
+    "san-diego-ca": {
+      "state": "CA",
+      "name": "San Diego",
+      "fips": "06073",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "san-diego-ca/handler.js",
+          "sha256": "0ef22bb15d23b59019bce57516207d502966497dfad98b5f06bff4212013f527"
+        }
+      }
+    },
+    "tarrant-tx": {
+      "state": "TX",
+      "name": "Tarrant",
+      "fips": "48439",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "texas/handler.js",
+          "sha256": "6f5955d4e1589f714f07adf38991b2f09bd8003163b94be581046178361292fb",
+          "params": {
+            "county": "tarrant",
+            "docTypes": [
+              "DT",
+              "MDT"
+            ]
+          }
+        }
+      }
+    },
+    "vance-nc": {
+      "state": "NC",
+      "name": "Vance",
+      "fips": "37181",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "logan/handler.js",
+          "sha256": "3b96e39810fd1d88a0d99a88d812493f4a8e272e3a93fd093e34896b579a82eb",
+          "params": {
+            "county": "vance",
+            "docTypes": [
+              "D-T",
+              "MTG"
+            ],
+            "adaptiveViewerWait": false
+          }
+        }
+      }
+    },
+    "wake-nc": {
+      "state": "NC",
+      "name": "Wake",
+      "fips": "37183",
+      "prepare": {
+        "Mortgage": {
+          "repository": "elephant-xyz/county-scripts",
+          "commit": "ed8e3aac56ed883d79106f56eaef15c8c65cb66b",
+          "version": "ed8e3aa",
+          "kind": "workflow",
+          "path": "wake/handler.js",
+          "sha256": "6f1a0f775a8479e74e846f64ea712c77488a8a661c25014f6d9012d5649d5753"
+        }
+      }
+    }
+  },
+  "shared": {
+    "transform": {
+      "Mortgage": {
+        "repository": "elephant-xyz/county-scripts",
+        "commit": "9fee3de1733294f7838aaf9859597a03750671d7",
+        "version": "mortgage-1",
+        "kind": "handler",
+        "build": "npm ci --ignore-scripts && npm run build",
+        "path": "dist/mortgage/handler.js",
+        "sha256": "904fa5a83ad709214e107642aa5af34ffbf7844a6d2989bde70aaaad6bcc4714"
+      }
+    }
+  }
+}

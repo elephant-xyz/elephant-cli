@@ -29,6 +29,7 @@ mod prepare;
 mod property;
 mod report;
 mod schemas;
+mod scripts;
 mod split;
 mod tables;
 mod transform;
@@ -90,6 +91,8 @@ enum Command {
     Units(Units),
     /// Learn a county's selector set: the parts that appear identically on its sample pages
     LearnSelectors(LearnSelectors),
+    /// List the county scripts bundled into this binary, for --county and --data-group
+    Scripts,
 }
 
 #[derive(Args)]
@@ -145,7 +148,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip\n  elephant-cli transform --county duval-fl --data-group Mortgage --input-zip prepared.zip --output-zip mortgage.zip\n\nWith --county, the handler bundled into the binary for that county and --data-group runs (list them with\n`elephant-cli scripts`). A data group with one script per source platform picks it by captures.json's sourceUrl.\nA receipt.json for another county's FIPS is refused."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -157,6 +160,9 @@ struct Transform {
     /// Transform v2 handler package
     #[arg(long, value_name = "PATH")]
     transform_zip: Option<PathBuf>,
+    /// Run the handler bundled for this county (a slug such as duval-fl; see `elephant-cli scripts`) and --data-group
+    #[arg(long, value_name = "SLUG", requires = "data_group", conflicts_with_all = ["transform_zip", "transform_version"])]
+    county: Option<String>,
     /// Accepted for compatibility: `2` with --transform-zip
     #[arg(long, value_name = "VERSION")]
     transform_version: Option<String>,
@@ -667,37 +673,54 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
+    // --county: the bundled handler, picked by captures.json's sourceUrl when the data group has several,
+    // checked against the input's receipt, and written where --transform-zip would name it
+    let found = match (&args.county, &args.data_group) {
+        (Some(county), Some(group)) => {
+            let url = scripts::source_url(scripts::in_zip(&args.input_zip, "captures.json")?);
+            let found = scripts::find(county, "transform", group, url.as_deref())?;
+            found.check(scripts::in_zip(&args.input_zip, "captures/receipt.json")?)?;
+            Some(found)
+        }
+        _ => None,
+    };
+    let script = property::Work::new("county-script")?;
+    let package = match &found {
+        Some(found) => Some(found.zip(&script.0)?),
+        None => args.transform_zip.clone(),
+    };
     match args.transform_version.as_deref() {
         Some("2") if args.transform_zip.is_none() => return Err("--transform-zip is required for transform v2".into()),
         Some("2") | None => {}
         Some(other) => return Err(format!("--transform-version {other} is not supported; only 2 is").into()),
     }
-    if args.data_group.is_some() && args.transform_zip.is_none() {
-        return Err("--data-group applies to --transform-zip only".into());
+    if args.data_group.is_some() && package.is_none() {
+        return Err("--data-group applies to --transform-zip or --county only".into());
     }
-    if args.embed_captures && args.transform_zip.is_none() {
-        return Err("--embed-captures applies to --transform-zip only".into());
+    if args.embed_captures && package.is_none() {
+        return Err("--embed-captures applies to --transform-zip or --county only".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
-        package: args.transform_zip.as_deref(),
+        package: package.as_deref(),
         group: args.data_group.as_deref(),
         embed_captures: args.embed_captures,
     };
     let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;
     let text = format!(
-        "Transform finished ({} mode)\n  Files written:  {}\n  Output ZIP:     {}\n",
+        "Transform finished ({} mode)\n  Files written:  {}\n  Output ZIP:     {}\n{}",
         done.mode,
         done.files.len(),
-        args.output_zip.display()
+        args.output_zip.display(),
+        found.as_ref().map(scripts::Found::line).unwrap_or_default()
     );
-    Ok(Done {
-        json: json!({ "command": "transform", "mode": done.mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": done.files }),
-        text,
-        passed: true,
-    })
+    let mut json = json!({ "command": "transform", "mode": done.mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": done.files });
+    if let Some(found) = &found {
+        json["script"] = found.describe();
+    }
+    Ok(Done { json, text, passed: true })
 }
 
 fn prepare(args: &Prepare) -> Result<Done, Fail> {
@@ -752,6 +775,10 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
         Command::Prepare(args) => prepare(args),
         Command::Units(args) => units_cmd(args),
         Command::LearnSelectors(args) => learn_selectors(args),
+        Command::Scripts => {
+            let (json, text) = scripts::list()?;
+            Ok(Done { json, text, passed: true })
+        }
     }
 }
 
@@ -815,7 +842,8 @@ fn piped(cli: &Cli) -> bool {
         | Command::Transform(_)
         | Command::Prepare(_)
         | Command::Units(_)
-        | Command::LearnSelectors(_) => false,
+        | Command::LearnSelectors(_)
+        | Command::Scripts => false,
     }
 }
 
@@ -829,7 +857,8 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
         | Command::ExportTables(_)
         | Command::Transform(_)
         | Command::Units(_)
-        | Command::LearnSelectors(_) => return None,
+        | Command::LearnSelectors(_)
+        | Command::Scripts => return None,
     };
     let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     let given = |id: &str| typed(matches, id) || matches.subcommand().is_some_and(|(_, inner)| typed(inner, id));

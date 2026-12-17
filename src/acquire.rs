@@ -51,8 +51,14 @@ pub enum Operation {
 #[derive(Args)]
 pub struct Workflow {
     /// Workflow ZIP with handler.js at its root
-    #[arg(long)]
-    prepare_zip: PathBuf,
+    #[arg(long, required_unless_present = "county", conflicts_with = "county")]
+    prepare_zip: Option<PathBuf>,
+    /// Run the workflow bundled for this county (a slug such as bexar-tx; see `elephant-cli scripts`) and --data-group
+    #[arg(long, value_name = "SLUG", requires = "data_group")]
+    county: Option<String>,
+    /// Label of the data group the bundled workflow prepares (with --county)
+    #[arg(long, value_name = "LABEL", requires = "county")]
+    data_group: Option<String>,
     /// File containing a JSON object of workflow parameters
     #[arg(long, value_name = "PATH")]
     params: Option<PathBuf>,
@@ -101,11 +107,18 @@ impl Operation {
     }
 
     fn report(&self) -> Value {
-        let (action, input) = match self {
-            Self::Fetch { input, .. } => ("fetch", json!(input)),
-            Self::List { from, to, .. } => ("list", json!({"from":from,"to":to})),
+        let (action, input, workflow) = match self {
+            Self::Fetch { input, workflow, .. } => ("fetch", json!(input), workflow),
+            Self::List { from, to, workflow, .. } => ("list", json!({"from":from,"to":to}), workflow),
         };
-        json!({"command":"prepare","operation":action,"input":input})
+        let mut report = json!({"command":"prepare","operation":action,"input":input});
+        // a workflow bundled for --county: name what ran, as a failed run's report too
+        if let (Some(county), Some(group)) = (&workflow.county, &workflow.data_group) {
+            if let Ok(found) = crate::scripts::find(county, "prepare", group, None) {
+                report["script"] = found.describe();
+            }
+        }
+        report
     }
 
     fn invalid(&self, message: &str) -> Done {
@@ -179,16 +192,30 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
             (workflow, "list", json!({"from":from,"to":to}), output_jsonl)
         }
     };
-    let params = match &workflow.params {
+    // --county: the bundled workflow, written where --prepare-zip would name it, and its default params,
+    // which the caller's --params override key by key
+    let bundled = match (&workflow.county, &workflow.data_group) {
+        (Some(county), Some(group)) => Some(crate::scripts::find(county, "prepare", group, None)?),
+        _ => None,
+    };
+    let script = Work::new("county-script")?;
+    let package = match (&bundled, &workflow.prepare_zip) {
+        (Some(found), _) => found.zip(&script.0)?,
+        (None, Some(path)) => path.clone(),
+        (None, None) => return Err("one of --prepare-zip or --county is required".into()),
+    };
+    let given = match &workflow.params {
         Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
-            Ok(value) if value.is_object() => value,
+            Ok(Value::Object(value)) => value,
             _ => return Ok(operation.invalid("--params requires a JSON object")),
         },
-        None => json!({}),
+        None => serde_json::Map::new(),
     };
+    let defaults = bundled.as_ref().map(crate::scripts::Found::params).unwrap_or_else(|| json!({}));
+    let params = Value::Object(defaults.as_object().cloned().unwrap_or_default().into_iter().chain(given).collect());
     let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
 
-    let mut result = workflow.execute(action, &record, &params, deadline, &prepared.0)?;
+    let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0)?;
     let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut builder = tempfile::Builder::new();
@@ -234,16 +261,25 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         return Err(crate::browser::Timeout(format!("Workflow timed out after {}ms", workflow.timeout_ms)).into());
     }
     out.persist(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
+    let text = text + &bundled.as_ref().map(crate::scripts::Found::line).unwrap_or_default();
     Ok(Done { json: report, text, passed: true })
 }
 
 impl Workflow {
-    fn execute(&self, action: &str, record: &Value, params: &Value, deadline: Instant, prepared: &Path) -> Result<Value, Fail> {
+    fn execute(
+        &self,
+        package: &Path,
+        action: &str,
+        record: &Value,
+        params: &Value,
+        deadline: Instant,
+        prepared: &Path,
+    ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {}ms", self.timeout_ms));
         let work = Work::new("workflow")?;
         let entry = work.0.join("handler.js");
-        unpack(&self.prepare_zip, &work.0)?;
+        unpack(package, &work.0)?;
         if !entry.is_file() {
             return Err("--prepare-zip needs handler.js at its root".into());
         }

@@ -79,7 +79,7 @@ fn exposes_only_the_supported_commands() {
         .collect();
     assert_eq!(
         commands,
-        ["prepare", "transform", "validate", "hash", "export-tables", "upload", "units", "learn-selectors", "help"]
+        ["prepare", "transform", "validate", "hash", "export-tables", "upload", "units", "learn-selectors", "scripts", "help"]
     );
 
     let removed = scratch.run(&["package", "--help"]);
