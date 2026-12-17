@@ -55,6 +55,26 @@ fn a_blob_cannot_be_recorded_as_an_http_source() {
 }
 
 #[test]
+fn a_json_record_number_cannot_be_rounded_in_the_capture_manifest() {
+    let (url, calls) = endpoint(|_| {
+        let reply = json!({"url":"https://example.org/scan","status":200,"headers":{},"encoded":"eHl6"});
+        json!({"type":"success","result":{"type":"string","value":reply.to_string()}})
+    });
+    let dir = Scratch::new();
+    let js = r#"export async function fetch({tools: {page, capture}}) {
+        await capture.save('scan', await page.fetch('/scan', {
+            method: 'POST', headers: {'Content-Type':'application/json'}, body: '{"records":[9007199254740993]}'
+        }))
+    }"#;
+    let ran = fetch(&dir, js, &["--bidi-url", &url, "--target-id", "mine"]);
+    let commands = calls.join().unwrap();
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("safe integer"), "{}", ran.stderr);
+    assert!(commands.is_empty());
+    assert!(!dir.path("out.zip").exists());
+}
+
+#[test]
 fn browser_form_posts_record_the_body_and_detect_generic_pdf_downloads() {
     let (url, calls) = endpoint(|call| match call["method"].as_str().unwrap() {
         "Target.attachToTarget" => json!({"sessionId":"sid"}),

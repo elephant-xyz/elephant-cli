@@ -365,8 +365,8 @@ fn json_post_body_becomes_a_structured_request_before_sending() {
         await capture.save('result', await http.request(input));
     }"#;
     zip_of(&[("handler.js", handler)], &dir.path("flow.zip"));
-    let body = r#"{"year": 2026}"#;
-    for data in [body, "invalid", "", "null"] {
+    let body = r#"{"year": 2026,"id":9007199254740991,"large":"9007199254740993"}"#;
+    for data in [body, "invalid", "", "null", "[-9007199254740993]"] {
         let request =
             json!({"url":site.url,"method":"POST","body":data,"headers":{"Content-Type":"Application/JSON; charset=utf-8"}});
         std::fs::write(dir.path("row.json"), request.to_string()).unwrap();
@@ -378,7 +378,7 @@ fn json_post_body_becomes_a_structured_request_before_sending() {
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         let manifest: Value = serde_json::from_slice(&entries(&dir.path("out.zip"))["captures.json"]).unwrap();
         let source = &manifest["captures"][0]["request"];
-        assert_eq!(source["json"], json!({"year":2026}));
+        assert_eq!(source["json"], serde_json::from_str::<Value>(body).unwrap());
         assert_eq!(source["headers"]["content-type"], "application/json");
         assert!(source.get("body").is_none());
     }

@@ -399,6 +399,17 @@ fn record(dir: &Path) -> Result<Value, Fail> {
     Ok(input)
 }
 
+// Manifest numbers pass through JavaScript. A rounded record number can
+// make the captured request identify a different document.
+fn unsafe_integer(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|n| n.abs() > 9_007_199_254_740_991.0),
+        Value::Array(items) => items.iter().any(unsafe_integer),
+        Value::Object(fields) => fields.values().any(unsafe_integer),
+        _ => false,
+    }
+}
+
 // Record the same POST metadata for browser and HTTP captures. Never retain credentials from headers.
 fn post(mut source: Value, kind: &str, body: &str) -> Result<Value, Fail> {
     let kind = kind.split_once(';').map_or(kind, |(mime, _)| mime).trim().to_ascii_lowercase();
@@ -408,6 +419,9 @@ fn post(mut source: Value, kind: &str, body: &str) -> Result<Value, Fail> {
         let value: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON POST body: {e}"))?;
         if !value.is_object() && !value.is_array() {
             return Err("JSON POST body must be an object or array".into());
+        }
+        if unsafe_integer(&value) {
+            return Err("JSON POST number outside the JavaScript safe integer range. Send large identifiers as strings.".into());
         }
         source["json"] = value;
     } else {
