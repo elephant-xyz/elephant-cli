@@ -57,6 +57,16 @@ fn leaves_a_current_or_newer_installation_alone() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn reports_an_executable_path_with_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let server = http::serve(|_| http::ok(r#"[{"tag_name":"v2.0.0"}]"#));
+    let exe = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/bin/cli-\xff"));
+    let done = update(true, exe, &server.url, &server.url).unwrap();
+    assert_eq!(done.json["input"], "/bin/cli-\u{fffd}");
+}
+
 const ASSET: &str = concat!("elephant-cli-", env!("ELEPHANT_TARGET"), ".tar.gz");
 
 fn release(archive: Vec<u8>, sums: String) -> http::Server {

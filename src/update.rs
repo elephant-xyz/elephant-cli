@@ -75,7 +75,7 @@ fn update(check: bool, exe: &Path, releases: &str, downloads: &str) -> Result<Do
     };
     Ok(Done {
         json: json!({
-            "command": "update", "input": exe, "current_version": current, "latest_version": latest,
+            "command": "update", "input": exe.to_string_lossy(), "current_version": current, "latest_version": latest,
             "update_available": available, "updated": updated,
         }),
         text,
