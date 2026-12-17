@@ -77,13 +77,14 @@ impl Drop for Chrome {
 
 impl Chrome {
     pub fn start() -> Option<Self> {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         use std::time::{Duration, Instant};
         let Some(binary) = std::env::var_os("ELEPHANT_CHROME_BIN") else {
             eprintln!("skipped: set ELEPHANT_CHROME_BIN to run browser tests with Chrome");
             return None;
         };
         let profile = Scratch::new();
+        let log = profile.path("chrome.log");
         let child = Command::new(binary)
             .arg(format!("--user-data-dir={}", profile.0.display()))
             .args([
@@ -95,7 +96,7 @@ impl Chrome {
                 "--remote-debugging-port=0",
                 "about:blank",
             ])
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
         let mut chrome = Self { url: String::new(), child, profile };
@@ -107,10 +108,13 @@ impl Chrome {
                     return Some(chrome);
                 }
             }
-            assert!(
-                chrome.child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10),
-                "Chrome did not start"
-            );
+            // The first Chrome launch on a fresh Ubuntu runner can take over ten seconds.
+            let status = chrome.child.try_wait().unwrap();
+            if status.is_some() || start.elapsed() >= Duration::from_secs(60) {
+                let reason = status.map_or_else(|| "timed out".to_owned(), |s| s.to_string());
+                let stderr = std::fs::read_to_string(&log).unwrap_or_default();
+                panic!("Chrome did not start ({reason}) after {:?}\n{stderr}", start.elapsed());
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }
