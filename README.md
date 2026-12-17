@@ -634,7 +634,7 @@ from an HTTP request to its captured source document.
 
 **What is checked for a county CAR**
 
-For each linked source archive, the CLI follows the UnixFS links, verifies the archive CID and checks the gzip stream and tar member as it does for a local file.
+Individual source documents in a CAR must be in DAG-JSON blocks so IPFS can follow their archive links. For each source archive, the CLI follows the UnixFS links, verifies the archive CID and checks the gzip stream and tar member as it does for a local file.
 
 - **integrity:** every block's bytes hash to its CID.
 - **root:** exactly one root, a `CountyIndex` version 1 with a numeric `properties` count and a `shards` array of links.
@@ -854,7 +854,7 @@ elephant-cli export-tables county.car --output ./county-tables \
 
 **What is verified**
 
-- Before sending a CAR or any of its chunks, the CLI checks that individual sources link to `tar.gz` archives by CID. Run `validate` first to check the archive bytes.
+- Before sending a CAR or any of its chunks, the CLI checks that individual sources are in DAG-JSON blocks and link to `tar.gz` archives by CID. Run `validate` first to check the archive bytes.
 - For a CAR: the node reports the root the archive declares, and the gateway serves the root block with bytes that hash to its CID.
 - For a tables directory: every part has the size `tables.car` records before anything is sent; the node's CID for every part equals the recorded one; then `tables.car` is imported as above and the first part is read back.
 

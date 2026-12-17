@@ -174,7 +174,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Before uploading a CAR, check that individual sources link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gatewayUrl"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gatewayUrl"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -257,7 +257,7 @@ struct Hash {
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. A standalone group must be the only group in its index entry and match group_cid.\nIndividual sources must link to tar.gz archives, even under an older schema.\nCheck archive bytes and filenames in local inputs and CARs.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. A standalone group must be the only group in its index entry and match group_cid.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)

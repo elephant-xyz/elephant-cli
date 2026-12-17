@@ -31,6 +31,23 @@ fn hash_rejects_inline_documents() {
 }
 
 #[test]
+fn refuses_a_raw_document_that_hides_a_missing_archive() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let doc = json!({"name":"page","scope":"individual","content_type":"text/html",
+        "content_encoding":"tar.gz","content":support::link(&support::text("absent").cid)});
+    support::county_with_source(&scratch, support::text(&doc.to_string()));
+    let checked = scratch.run(&["validate", "legacy.car", "--output-csv", "issues.csv"]);
+    assert_eq!(checked.code, 1, "{} {}", checked.stdout, scratch.text("issues.csv"));
+    assert!(scratch.text("issues.csv").contains("dag-json"), "{}", scratch.text("issues.csv"));
+    let server = support::http::serve(|_| support::http::status(400));
+    let upload = scratch.run(&["upload", "legacy.car", "--api", &server.url]);
+    assert!(server.requests().is_empty(), "{}", upload.stderr);
+    assert_eq!(upload.code, 2);
+    assert!(upload.stderr.contains("dag-json"), "{}", upload.stderr);
+}
+
+#[test]
 fn validates_against_the_current_source_format_even_with_an_old_county_schema() {
     let scratch = Scratch::new();
     support::legacy_car(&scratch);

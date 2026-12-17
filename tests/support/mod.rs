@@ -268,10 +268,13 @@ pub fn legacy_car(scratch: &Scratch) {
 
 pub fn source_car(scratch: &Scratch, source: &Value) {
     scratch.copy("lexicon-pdf-source-document", "schemas");
+    county_with_source(scratch, node(source));
+}
+
+pub fn county_with_source(scratch: &Scratch, doc: Block) {
     let manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
     let schema = manifest["County"]["ipfsCid"].as_str().unwrap();
     let request = node(&json!({"method":"GET","url":"https://example.com/parcel"}));
-    let doc = node(source);
     let relation = node(&json!({"from":link(&request.cid),"to":link(&doc.cid)}));
     let group =
         node(&json!({"label":"County","relationships":{"source_http_request_has_source_document":[link(&relation.cid)]}}));

@@ -256,9 +256,11 @@ fn property(
         let (Found::Near(bytes) | Found::Far(bytes)) = view.find(&cid) else {
             return Err(format!("block {pointer} is not in the car"));
         };
-        Ok(Cow::Owned(
-            serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned())),
-        ))
+        let value = serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
+        if crate::archive::individual(&value) {
+            return Err(format!("individual source {cid} must be a dag-json block"));
+        }
+        Ok(Cow::Owned(value))
     };
     // Once per listing: an index that names a shard twice holds its properties twice.
     for entry in entry.into_iter().flat_map(|entry| std::iter::repeat_n(entry, times)) {

@@ -206,7 +206,10 @@ fn sources(car: &Car) -> Result<(), Fail> {
             Err(_) => continue,
         };
         for doc in crate::archive::documents(&value) {
-            crate::archive::require_link(doc).map_err(|error| format!("{cid}: {error}"))?;
+            let source = crate::archive::require_link(doc).map_err(|error| format!("{cid}: {error}"))?;
+            if source.is_some() && cid.codec() != DAG_JSON {
+                return Err(format!("block {cid} contains an individual source and must use dag-json").into());
+            }
         }
     }
     Ok(())
