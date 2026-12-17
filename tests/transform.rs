@@ -1,8 +1,8 @@
 //! `elephant-cli transform`: prepared source content to lexicon data-group
-//! files, with county JavaScript run on the embedded engine.
+//! files, with handlers run on the embedded engine.
 //!
-//! Inputs, scripts and expected `data/` files under tests/fixtures/transform
-//! are those of runs of elephant-cli 1.58.1, which ran the same scripts on Node.
+//! Inputs, handlers and expected `data/` files under tests/fixtures/transform
+//! are those of runs of elephant-cli 1.58.1, which ran the same handlers on Node.
 
 mod support;
 
@@ -23,50 +23,6 @@ fn expected(fixture: &str) -> BTreeMap<String, Vec<u8>> {
 
 fn text(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<&str, String> {
     files.iter().map(|(name, bytes)| (name.as_str(), String::from_utf8_lossy(bytes).into_owned())).collect()
-}
-
-#[test]
-fn runs_the_five_county_scripts_and_builds_the_county_and_seed_groups() {
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
-    pack("transform/scripts-mode/scripts", &scratch.path("scripts.zip"));
-    let ran = scratch.run(&[
-        "--json",
-        "transform",
-        "--input-zip",
-        "prepared.zip",
-        "--scripts-zip",
-        "scripts.zip",
-        "--output-zip",
-        "out.zip",
-    ]);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(text(&entries(&scratch.path("out.zip"))), text(&expected("scripts-mode")));
-    assert_eq!(ran.json()["mode"], "scripts");
-    // what was written validates, as it did in 1.x
-    let checked = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
-    assert_eq!(checked.json()["data_groups"], json!(2));
-}
-
-#[test]
-fn reports_the_script_that_failed_with_what_it_threw() {
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
-    pack("transform/failing-scripts/scripts", &scratch.path("scripts.zip"));
-    let ran =
-        scratch.run(&["transform", "--input-zip", "prepared.zip", "--scripts-zip", "scripts.zip", "--output-zip", "out.zip"]);
-    assert_eq!(ran.code, 2);
-    assert!(ran.stderr.contains("Script failed (script=data_extractor.js code=1 durationMs="), "{}", ran.stderr);
-    // the unmapped-value convention: the thrown message is the JSON the caller parses
-    assert!(
-        ran.stderr.contains(r#"Error: {"type":"error","message":"Unknown enum value Barn.","path":"property.property_type"}"#),
-        "{}",
-        ran.stderr
-    );
-    assert!(ran.stderr.contains("data_extractor.js:2"), "the stack names the file and line: {}", ran.stderr);
-    assert!(!scratch.path("out.zip").exists());
 }
 
 #[test]
@@ -207,21 +163,17 @@ fn rejects_what_a_handler_may_not_write() {
 }
 
 #[test]
-fn fails_a_script_that_exits_non_zero_or_leaves_a_rejection_unhandled() {
-    let quiet = "require('fs').mkdirSync('owners', { recursive: true });";
-    for (extractor, reason) in [
-        ("console.error('bad page'); process.exit(3);", "code=3"),
+fn fails_a_handler_that_exits_non_zero_or_leaves_a_rejection_unhandled() {
+    for (body, reason) in [
+        ("console.error('bad page'); process.exit(3);", "bad page"),
         ("Promise.reject(new Error('lost'));", "Unhandled promise rejection: lost"),
-        ("main().catch((error) => { console.error(error.message); process.exit(1); }); async function main() { throw new Error('inside main'); }", "inside main"),
+        ("throw new Error('inside handler');", "inside handler"),
     ] {
         let scratch = Scratch::new();
-        scratch.lexicon_v2();
-        pack("transform/scripts-mode/input", &scratch.path("prepared.zip"));
-        let scripts = [("ownerMapping.js", quiet), ("structureMapping.js", quiet), ("layoutMapping.js", quiet), ("utilityMapping.js", quiet), ("data_extractor.js", extractor)];
-        zip_of(&scripts, &scratch.path("scripts.zip"));
-        let ran = scratch.run(&["transform", "--input-zip", "prepared.zip", "--scripts-zip", "scripts.zip", "--output-zip", "out.zip"]);
-        assert_eq!(ran.code, 2, "{extractor}");
-        assert!(ran.stderr.contains("Script failed (script=data_extractor.js") && ran.stderr.contains(reason), "{extractor}: {}", ran.stderr);
+        let ran = handle(&scratch, &format!("export async function handler() {{ {body} }}"));
+        assert_eq!(ran.code, 2, "{body}");
+        assert!(ran.stderr.contains(reason), "{body}: {}", ran.stderr);
+        assert!(!scratch.path("out.zip").exists());
     }
 }
 
@@ -230,28 +182,19 @@ fn refuses_option_combinations_that_make_no_sense() {
     let scratch = Scratch::new();
     pack("transform/seed/input", &scratch.path("seed.zip"));
     for (args, reason) in [
+        (vec!["--input-zip", "seed.zip", "--scripts-zip", "seed.zip"], "--scripts-zip"),
         (vec!["--input-zip", "seed.zip", "--transform-version", "2"], "--transform-zip is required for transform v2"),
-        (
-            vec!["--input-zip", "seed.zip", "--transform-zip", "seed.zip", "--scripts-zip", "seed.zip"],
-            "--scripts-zip cannot be used with --transform-zip",
-        ),
+        (vec!["--input-zip", "seed.zip", "--transform-version", "1"], "--transform-version 1 is not supported"),
         (vec!["--input-zip", "missing.zip"], "input-zip not found: missing.zip"),
-        // a data group is named for a handler; scripts and seeds build the County and Seed groups
-        (
-            vec!["--input-zip", "seed.zip", "--scripts-zip", "seed.zip", "--data-group", "Property Improvement"],
-            "--data-group applies to --transform-zip only",
-        ),
         (vec!["--input-zip", "seed.zip", "--data-group", "County"], "--data-group applies to --transform-zip only"),
-        (
-            vec!["--input-zip", "seed.zip", "--embed-captures"],
-            "--embed-captures applies to --transform-zip or --scripts-zip only",
-        ),
+        (vec!["--input-zip", "seed.zip", "--embed-captures"], "--embed-captures applies to --transform-zip only"),
     ] {
         let mut all = vec!["transform"];
         all.extend(args);
         let ran = scratch.run(&all);
         assert_eq!(ran.code, 2, "{all:?}");
         assert!(ran.stderr.contains(reason), "{all:?}: {}", ran.stderr);
+        assert!(!scratch.path("transformed-data.zip").exists(), "{all:?}");
     }
 }
 
@@ -265,6 +208,20 @@ fn assert_member(bytes: &[u8], name: &str, value: &str) {
     assert!(members.next().is_none());
 }
 
+fn embed(scratch: &Scratch) -> support::Ran {
+    zip_of(&[("handler.js", "export async function handler() {}")], &scratch.path("handler.zip"));
+    scratch.run(&[
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ])
+}
+
 #[test]
 fn stages_a_distinct_archive_for_each_capture_even_when_their_stems_collide() {
     let scratch = Scratch::new();
@@ -274,17 +231,7 @@ fn stages_a_distinct_archive_for_each_capture_even_when_their_stems_collide() {
         {"name":"tax_detail", "path":"two.json"}
     ]});
     zip_of(&[("captures.json", &manifest.to_string()), ("one.json", "1"), ("two.json", "2")], &scratch.path("input.zip"));
-    zip_of(&[("handler.js", "export async function handler() {}")], &scratch.path("handler.zip"));
-    let ran = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "input.zip",
-        "--transform-zip",
-        "handler.zip",
-        "--embed-captures",
-        "--output-zip",
-        "out.zip",
-    ]);
+    let ran = embed(&scratch);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let files = entries(&scratch.path("out.zip"));
     for (stem, name, value) in
@@ -392,125 +339,7 @@ fn links_each_capture_once_to_its_own_request_even_for_a_large_pdf() {
 }
 
 #[test]
-fn transform_scripts_mode_embed_captures_stages_and_validates_source_document() {
-    let scratch = Scratch::new();
-    scratch.lexicon_source_document();
-
-    // Build a scripts-mode input ZIP with a small HTML capture, a >4 KiB HTML capture (named with a
-    // keyword like `tax` to prove county() doesn't misclassify it), and property_seed.json holding
-    // source_http_request (matching real Cobb/Pima prepare captures).
-    let input_dir = scratch.path("scripts-input");
-    std::fs::create_dir_all(&input_dir).unwrap();
-    for file in ["12345.html", "address.json", "parcel.json", "unnormalized_address.json"] {
-        std::fs::copy(support::fixtures().join(format!("transform/scripts-mode/input/{file}")), input_dir.join(file)).unwrap();
-    }
-    let big_html = format!("<html><body>{}</body></html>", "<p>Property tax detail row</p>".repeat(250));
-    std::fs::write(input_dir.join("tax_detail.html"), &big_html).unwrap();
-    std::fs::write(
-        input_dir.join("property_seed.json"),
-        serde_json::json!({
-            "parcel_id": "12345",
-            "source_http_request": {
-                "method": "GET",
-                "url": "https://assessor.example.gov/parcel",
-                "multiValueQueryString": { "parcel": ["12345"] }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    support::zip_dir(&input_dir, &scratch.path("input.zip"));
-    pack("transform/scripts-mode/scripts", &scratch.path("scripts.zip"));
-
-    let ran = scratch.run(&[
-        "--json",
-        "transform",
-        "--input-zip",
-        "input.zip",
-        "--scripts-zip",
-        "scripts.zip",
-        "--embed-captures",
-        "--output-zip",
-        "out.zip",
-    ]);
-    assert_eq!(ran.code, 0, "stderr: {}\nstdout: {}", ran.stderr, ran.stdout);
-
-    let files = entries(&scratch.path("out.zip"));
-    assert!(files.contains_key("data/source_http_request.json"), "missing source_http_request.json");
-    assert!(
-        files.contains_key("data/source_document_12345_html.json"),
-        "missing small html source_document: {:?}",
-        files.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        files.contains_key("data/source_document_tax_detail_html.json"),
-        "missing large html source_document: {:?}",
-        files.keys().collect::<Vec<_>>()
-    );
-
-    let small: serde_json::Value = serde_json::from_slice(&files["data/source_document_12345_html.json"]).unwrap();
-    assert_eq!(small["name"], "12345.html");
-    assert_eq!(small["scope"], "individual");
-    assert_eq!(small["content_type"], "text/html");
-    assert_eq!(small["content_encoding"], "tar.gz");
-    assert_eq!(small["content"], json!({"/":"./source_document_12345_html.tar.gz"}));
-
-    let large: serde_json::Value = serde_json::from_slice(&files["data/source_document_tax_detail_html.json"]).unwrap();
-    assert_eq!(large["name"], "tax_detail.html");
-    assert_eq!(large["scope"], "individual");
-    assert_eq!(large["content_type"], "text/html");
-    assert_eq!(large["content_encoding"], "tar.gz");
-    assert_eq!(large["content"], json!({"/":"./source_document_tax_detail_html.tar.gz"}));
-
-    // Validate transformed ZIP AND packed CAR against the updated lexicon schema cache.
-    let validated = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
-    assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
-
-    let hashed = scratch.run(&[
-        "--json",
-        "hash",
-        "out.zip",
-        "--output-zip",
-        "hashed.zip",
-        "--output-csv",
-        "hash.csv",
-        "--output-car",
-        "county.car",
-    ]);
-    assert_eq!(hashed.code, 0, "stderr: {}\nstdout: {}", hashed.stderr, hashed.stdout);
-    let hash_json: serde_json::Value = serde_json::from_str(&hashed.stdout).unwrap();
-    assert_eq!(hash_json["packed"], 1, "County group should pack into 1 block: {hash_json}");
-
-    let car_valid = scratch.run(&["--json", "validate", "county.car", "--output-csv", "car_errors.csv"]);
-    assert_eq!(car_valid.code, 0, "{}", scratch.text("car_errors.csv"));
-}
-
-fn run_scripts(scratch: &Scratch, script: &str) -> support::Ran {
-    zip_of(
-        &[
-            ("ownerMapping.js", ""),
-            ("structureMapping.js", ""),
-            ("layoutMapping.js", ""),
-            ("utilityMapping.js", ""),
-            ("data_extractor.js", script),
-        ],
-        &scratch.path("scripts.zip"),
-    );
-    scratch.run(&[
-        "transform",
-        "--input-zip",
-        "input.zip",
-        "--scripts-zip",
-        "scripts.zip",
-        "--embed-captures",
-        "--output-zip",
-        "out.zip",
-    ])
-}
-
-#[test]
-fn scripts_archive_each_format_with_a_fixed_member_name() {
+fn archives_each_capture_format_with_a_fixed_member_name() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
     let sources = [
@@ -524,10 +353,12 @@ fn scripts_archive_each_format_with_a_fixed_member_name() {
         ("notes.txt", "document.txt"),
     ];
     let mut input: Vec<_> = sources.iter().map(|(name, _)| (*name, *name)).collect();
-    input.push(("source_http_request.json", r#"{"url":"https://example.com","method":"GET"}"#));
+    let captures: Vec<_> = sources.iter().map(|(name, _)| json!({"name":name,"path":name})).collect();
+    let manifest = json!({"sourceUrl":"https://example.com","captures":captures}).to_string();
+    input.push(("captures.json", &manifest));
     zip_of(&input, &scratch.path("input.zip"));
     let run = || {
-        let ran = run_scripts(&scratch, "require('fs').mkdirSync('data');");
+        let ran = embed(&scratch);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         entries(&scratch.path("out.zip"))
     };
@@ -544,52 +375,12 @@ fn scripts_archive_each_format_with_a_fixed_member_name() {
 fn an_empty_capture_produces_no_archive_or_output_zip() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
-    zip_of(
-        &[("empty.txt", ""), ("source_http_request.json", r#"{"url":"https://example.com","method":"GET"}"#)],
-        &scratch.path("input.zip"),
-    );
-    let ran = run_scripts(&scratch, "require('fs').mkdirSync('data');");
+    let manifest = r#"{"captures":[{"name":"empty.txt","path":"empty.txt"}]}"#;
+    zip_of(&[("empty.txt", ""), ("captures.json", manifest)], &scratch.path("input.zip"));
+    let ran = embed(&scratch);
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("empty.txt") && ran.stderr.contains("is empty"), "{}", ran.stderr);
     assert!(!scratch.path("out.zip").exists());
-}
-
-#[test]
-fn embedding_never_overwrites_an_archive_written_by_a_script() {
-    let scratch = Scratch::new();
-    scratch.lexicon_source_document();
-    zip_of(
-        &[("data.txt", "source"), ("source_http_request.json", r#"{"url":"https://example.com","method":"GET"}"#)],
-        &scratch.path("input.zip"),
-    );
-    let ran = run_scripts(
-        &scratch,
-        "const fs=require('fs'); fs.mkdirSync('data'); fs.writeFileSync('data/source_document_data_txt.tar.gz','original');",
-    );
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let files = entries(&scratch.path("out.zip"));
-    assert_eq!(files["data/source_document_data_txt.tar.gz"], b"original");
-    assert_member(&files["data/source_document_data_txt_2.tar.gz"], "document.txt", "source");
-}
-
-#[test]
-fn scripts_can_build_a_county_group_without_seed_records() {
-    let scratch = Scratch::new();
-    scratch.lexicon_source_document();
-    zip_of(
-        &[("z.json", r#"{"name":"Example"}"#), ("source_http_request.json", r#"{"url":"https://example.com","method":"GET"}"#)],
-        &scratch.path("input.zip"),
-    );
-    let script = r#"const fs = require('fs');
-      fs.mkdirSync("data");
-      if(JSON.parse(fs.readFileSync("input.json","utf8")).name !== "Example") throw Error("wrong input");
-      fs.writeFileSync("data/property.json", JSON.stringify({parcel_identifier:"12345",property_type:"SingleFamily",property_legal_description_text:null}));"#;
-    let ran = run_scripts(&scratch, script);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(!ran.stderr.contains("Seed"), "{}", ran.stderr);
-    let hashed = scratch.run(&["--json", "hash", "out.zip", "--output-car", "county.car"]);
-    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
-    assert!(hashed.json()["group_cid"].is_string());
 }
 
 #[test]

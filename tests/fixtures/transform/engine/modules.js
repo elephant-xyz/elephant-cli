@@ -1,6 +1,5 @@
 // The Node modules and globals county scripts reach for besides fs and path.
 const fs = require('fs');
-const path = require('path');
 
 const tryit = (run) => {
   try {
@@ -90,7 +89,7 @@ done.push(new Promise((resolve) => setTimeout(() => {
   setTimeout(resolve, 20);
 }, 0)));
 
-Promise.all(done).then(() => {
-  fs.mkdirSync('data', { recursive: true });
-  fs.writeFileSync(path.join('data', 'probe.json'), JSON.stringify({ checks }, null, 2));
-});
+exports.handler = async ({ writeJson }) => {
+  await Promise.all(done);
+  await writeJson('probe', { checks });
+};

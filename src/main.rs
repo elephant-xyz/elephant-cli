@@ -65,7 +65,7 @@ struct Cli {
     /// Directory holding lexicon schemas, one <cid>.json per schema [default: ~/.elephant-cli/schema-cache]
     #[arg(long, global = true, value_name = "DIR", env = "ELEPHANT_SCHEMA_CACHE_DIR")]
     schema_cache: Option<PathBuf>,
-    /// Fetch no schemas (one missing from the cache is an error) and keep transform scripts off the network
+    /// Fetch no schemas (one missing from the cache is an error) and keep transform handlers off the network
     #[arg(long, global = true, env = "ELEPHANT_OFFLINE", value_parser = clap::builder::BoolishValueParser::new())]
     offline: bool,
     #[command(subcommand)]
@@ -76,7 +76,7 @@ struct Cli {
 enum Command {
     /// List records by date or fetch source content with optional parcel and address records
     Prepare(Prepare),
-    /// Turn prepared source content into lexicon data-group files with county scripts or a handler ZIP
+    /// Build lexicon data-group files from prepared captures and a handler ZIP, or from seed.csv
     Transform(Transform),
     /// Check data groups or a county CAR against the lexicon
     Validate(Validate),
@@ -145,7 +145,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --scripts-zip <zip>              the five county scripts (ownerMapping.js ... data_extractor.js)\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a script or handler.\n\nScripts and handlers run on an embedded JavaScript engine with the Node modules county scripts\nuse (fs, path, vm, crypto's sha256, http.get and https.get) and cheerio. They can read and\nwrite only their working directory, and reach the network only with those two calls, not at\nall with --offline.\n\nExamples:\n  elephant-cli transform --input-zip prepared.zip --scripts-zip scripts.zip --output-zip transformed.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip"
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -154,9 +154,6 @@ struct Transform {
     /// ZIP to write, holding data/*.json and any data/*.tar.gz source archives
     #[arg(long, value_name = "PATH", default_value = "transformed-data.zip")]
     output_zip: PathBuf,
-    /// ZIP of county scripts
-    #[arg(long, value_name = "PATH")]
-    scripts_zip: Option<PathBuf>,
     /// Transform v2 handler package
     #[arg(long, value_name = "PATH")]
     transform_zip: Option<PathBuf>,
@@ -167,7 +164,7 @@ struct Transform {
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
     /// Stage one tar.gz per capture (1 byte to 255 MiB) beside its individual source_document
-    /// and auto-link source_http_request_has_source_document (--transform-zip or --scripts-zip)
+    /// and auto-link source_http_request_has_source_document (requires --transform-zip)
     #[arg(long)]
     embed_captures: bool,
 }
@@ -272,7 +269,7 @@ struct Validate {
 
 #[derive(Args)]
 #[command(
-    after_help = "A source unit is one value a page holds: a non-blank text node or a content attribute (href, src, value,\nalt, title; not a hidden input's value) of HTML, a scalar of JSON other than null and \"\". Its path is absolute\nand indexed: /html[1]/body[1]/table[1]/tbody[1]/tr[2]/td[1]/text()[1], /html[1]/body[1]/a[1]/@href, $.owners[0].name.\nThe same page always gives the same paths. County scripts get the same code as require('units').\n\nExamples:\n  elephant-cli units page.html\n  elephant-cli units page.html --selectors county-selectors.json\n  elephant-cli --json units record.json --selectors county-selectors.json | jq '.paths[] | select(.kept) | .path'"
+    after_help = "A source unit is one value a page holds: a non-blank text node or a content attribute (href, src, value,\nalt, title; not a hidden input's value) of HTML, a scalar of JSON other than null and \"\". Its path is absolute\nand indexed: /html[1]/body[1]/table[1]/tbody[1]/tr[2]/td[1]/text()[1], /html[1]/body[1]/a[1]/@href, $.owners[0].name.\nThe same page always gives the same paths. Transform handlers get the same code as require('units').\n\nExamples:\n  elephant-cli units page.html\n  elephant-cli units page.html --selectors county-selectors.json\n  elephant-cli --json units record.json --selectors county-selectors.json | jq '.paths[] | select(.kept) | .path'"
 )]
 struct Units {
     /// One captured page: HTML, or JSON (told apart by a leading `{` or `[`)
@@ -670,27 +667,21 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
-    match (args.transform_version.as_deref(), &args.transform_zip, &args.scripts_zip) {
-        (Some("2"), None, _) => return Err("--transform-zip is required for transform v2".into()),
-        (Some("2"), _, Some(_)) => return Err("--scripts-zip cannot be used with transform v2".into()),
-        (Some(other), _, _) if other != "2" => {
-            return Err(format!("--transform-version {other} is not supported; only 2 is").into())
-        }
-        _ => {}
+    match args.transform_version.as_deref() {
+        Some("2") if args.transform_zip.is_none() => return Err("--transform-zip is required for transform v2".into()),
+        Some("2") | None => {}
+        Some(other) => return Err(format!("--transform-version {other} is not supported; only 2 is").into()),
     }
     if args.data_group.is_some() && args.transform_zip.is_none() {
-        return Err(
-            "--data-group applies to --transform-zip only: scripts and a seed build the County and Seed data groups".into()
-        );
+        return Err("--data-group applies to --transform-zip only".into());
     }
-    if args.embed_captures && args.transform_zip.is_none() && args.scripts_zip.is_none() {
-        return Err("--embed-captures applies to --transform-zip or --scripts-zip only".into());
+    if args.embed_captures && args.transform_zip.is_none() {
+        return Err("--embed-captures applies to --transform-zip only".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
-        scripts: args.scripts_zip.as_deref(),
         package: args.transform_zip.as_deref(),
         group: args.data_group.as_deref(),
         embed_captures: args.embed_captures,

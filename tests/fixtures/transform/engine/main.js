@@ -21,5 +21,4 @@ function main() {
 if (require.main === module) main();
 
 fs.unlinkSync('helper.js');
-fs.mkdirSync('data', { recursive: true });
-fs.writeFileSync(path.join('data', 'probe.json'), JSON.stringify({ checks }, null, 2));
+exports.handler = ({ writeJson }) => writeJson('probe', { checks });

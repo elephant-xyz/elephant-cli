@@ -350,7 +350,7 @@ impl Workflow {
             timeout: deadline.saturating_duration_since(Instant::now()),
             network: false,
         };
-        let ran = js::run(js::Start::Call { file: &entry, entry: include_str!("prepare.js") }, &sandbox, Some(&mut bridge));
+        let ran = js::run(&entry, include_str!("prepare.js"), &sandbox, &mut bridge);
         let outcome = match ran {
             Ok(out) => {
                 eprint!("{}{}", out.stdout, out.stderr);

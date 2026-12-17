@@ -1,6 +1,4 @@
 // Scripts order owners, sales and keys with `a.localeCompare(b)`.
-const fs = require('fs');
-const path = require('path');
 
 const ascii = [];
 for (let code = 32; code < 127; code++) ascii.push(String.fromCharCode(code));
@@ -50,5 +48,4 @@ const checks = {
   random_numeric: sorted(random, undefined, { numeric: true }),
 };
 
-fs.mkdirSync('data', { recursive: true });
-fs.writeFileSync(path.join('data', 'probe.json'), JSON.stringify({ checks }, null, 2));
+exports.handler = ({ writeJson }) => writeJson('probe', { checks });

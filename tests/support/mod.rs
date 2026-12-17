@@ -60,15 +60,20 @@ impl Scratch {
 
     /// Embed the captures in prepared/ and build a CAR for the table export tests.
     pub fn embed_captures(&self) {
-        self.copy("transform/scripts-mode/input", "prepared");
         zip_dir(&self.path("prepared"), &self.path("prepared.zip"));
-        pack("transform/scripts-mode/scripts", &self.path("scripts.zip"));
+        let handler = r#"export async function handler({ input, writeJson, writeRelationship }) {
+            await writeJson('property', { ...input.parcel, property_type: 'SingleFamily', property_legal_description_text: null });
+            await writeJson('source_http_request', input.source_http_request);
+            await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_request',
+                                      from: 'property', to: 'source_http_request' });
+        }"#;
+        zip_of(&[("handler.js", handler)], &self.path("handler.zip"));
         let transformed = self.run(&[
             "transform",
             "--input-zip",
             "prepared.zip",
-            "--scripts-zip",
-            "scripts.zip",
+            "--transform-zip",
+            "handler.zip",
             "--embed-captures",
             "--output-zip",
             "transformed.zip",

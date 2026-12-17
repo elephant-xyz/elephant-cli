@@ -1,6 +1,4 @@
 // Scripts format areas and amounts with `value.toLocaleString()`.
-const fs = require('fs');
-const path = require('path');
 
 const values = [0, 12, 999, 1000, 1234, -98765, 1234567.891, 0.5, 1234.5678, 999.9995, 0.0005, 0.0004, 1e21, 123456789012345680000, -0, -0.0001, 2.5, 1e-7, NaN, Infinity, -Infinity];
 const checks = {
@@ -16,5 +14,4 @@ const checks = {
   in_a_template: `${(2400).toLocaleString()} sq ft`,
 };
 
-fs.mkdirSync('data', { recursive: true });
-fs.writeFileSync(path.join('data', 'probe.json'), JSON.stringify({ checks }, null, 2));
+exports.handler = ({ writeJson }) => writeJson('probe', { checks });

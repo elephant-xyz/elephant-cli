@@ -5,8 +5,8 @@ a page has (extracted) and keeps those that are not boilerplate (retained); the 
 lexicon field came from (mapped). Coverage is mapped ÷ retained, so both must write the same string for the same unit.
 This document fixes that string.
 
-One implementation, `assets/units.js`, gives the paths. `elephant-cli units` and `learn-selectors` run it, and county
-scripts get it as `require('units')` (or `import units from 'units'`) in `transform`.
+One implementation, `assets/units.js`, gives the paths. `elephant-cli units` and `learn-selectors` run it, and transform
+handlers get it as `require('units')` (or `import units from 'units'`).
 
 ## HTML: absolute, indexed XPath
 

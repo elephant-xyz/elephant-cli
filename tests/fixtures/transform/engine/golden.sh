@@ -5,10 +5,15 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 for script in "$here"/*.js; do
-  # a directory of its own: outside this package, where .js files are CommonJS as county scripts are
+  # Run the handler as the main CommonJS module so require.main and process.argv match the CLI.
   work="$(mktemp -d)"
-  cp "$script" "$work/data_extractor.js"
-  (cd "$work" && TZ=UTC node data_extractor.js)
-  cp "$work/data/probe.json" "${script%.js}.json"
+  cp "$script" "$work/handler.cjs"
+  cat >> "$work/handler.cjs" <<'JS'
+exports.handler({
+  writeJson: (name, value) => require('fs').writeFileSync(name + '.json', JSON.stringify(value, null, 2)),
+});
+JS
+  (cd "$work" && TZ=UTC node handler.cjs)
+  cp "$work/probe.json" "${script%.js}.json"
   rm -rf "$work"
 done
