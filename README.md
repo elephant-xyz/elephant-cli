@@ -46,7 +46,7 @@ A county dataset moves through six steps. Each step is one command; the output o
 | 2 | [`transform`](#transform) | A prepared ZIP and a handler package, or a ZIP with `seed.csv` | A ZIP of lexicon data-group files |
 | 3 | [`validate`](#validate) | Property outputs, or a county CAR | A CSV of findings |
 | 4 | [`hash`](#hash) | A directory of property outputs | Hashed ZIPs, a CSV of CIDs and a county CAR |
-| 5 | [`export-tables`](#export-tables) | A county CAR | Parquet tables, `tables.car` and an Atlas page entry |
+| 5 | [`export-tables`](#export-tables) | A county CAR | Parquet tables, `tables.json`, `tables.car` and an Atlas page entry |
 | 6 | [`upload`](#upload) | A county CAR or a tables directory | The content on an IPFS node, verified |
 
 ## Installation
@@ -205,7 +205,7 @@ input.zip ─prepare──▶ prepared.zip ──transform──▶ transformed.
                              │
                          validate county.car ──▶ car-errors.csv
                              │
-                      export-tables ──▶ tables/, tables.car, Atlas page
+                      export-tables ──▶ tables/, tables.json, tables.car, Atlas page
                              │
                           upload ──▶ IPFS node, read back through a gateway
 ```
@@ -887,8 +887,10 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 - `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` for legacy property entries. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
 - A [standalone data group](#standalone-data-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
-- `<output>/tables.car`: one dag-json block, the `CountyTables` document, recording every part by CID, rows and bytes. Part CIDs are UnixFS CIDs as `ipfs add --cid-version 1 --raw-leaves` computes them.
-- `--output-json`: the summary (`output`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`), under the names 1.x gave them.
+- `<output>/tables.json` holds the compact `CountyTables` v1 manifest. It records the county root and each part's CID as `{"/":"<cid>"}`, plus row and byte counts. Parts keep their UnixFS CIDs from `ipfs add --cid-version 1 --raw-leaves` with 256 KiB chunks.
+- `root` and `groups.<label>.tables` name the exact bytes of `tables.json` as one CIDv1 raw block (codec `0x55`, sha2-256). Read the full JSON at `/ipfs/<root>?format=raw`. The county CAR keeps its own CID in `countyRoot` and `groups.<label>.cid`.
+- `<output>/tables.car` carries just that raw block for Kubo and Filebase RPC import and for existing CAR readers. Keep both files together.
+- `--output-json` writes the summary (`output`, `manifest`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`) to a separate path. The `manifest` and `car` fields point to the two files above.
 - `--json`: the same values under snake_case names (`county_root`, `part_size_bytes`, `exported_at`), with `command` and `input`, like every other command's document.
 - `--atlas-page`: the county page, created or updated with `groups.<label> = { cid, schema, tables }`. Other groups and unknown keys are kept.
 - stdout: `Tables written: <output> (<n> tables, <n> parts, root <cid>)` and `Atlas page written: <path> group <key>`.
@@ -921,14 +923,19 @@ elephant-cli export-tables county.car --output ./county-tables \
 
 **Required inputs**
 
-- A county CAR (`.car`), or a tables directory written by `export-tables` (one holding `tables.car`).
+- A county CAR (`.car`) or the whole tables directory written by `export-tables`. Upload the county CAR separately. Passing `tables.car` alone skips the Parquet files.
 - A node: a local kubo daemon by default, or `--api` with a pinning provider such as `https://rpc.filebase.io`.
 
 **What is verified**
 
 - Before sending a CAR or any of its chunks, the CLI checks that individual sources are in DAG-JSON blocks and link to `tar.gz` archives by CID. Run `validate` first to check the archive bytes.
 - For a CAR: the node reports the root the archive declares, and the gateway serves the root block with bytes that hash to its CID.
-- For a tables directory: every part has the size `tables.car` records before anything is sent; the node's CID for every part equals the recorded one; then `tables.car` is imported as above and the first part is read back.
+- For a tables directory, the CLI checks the manifest bytes against the CAR root and every local part against its size and UnixFS CID before sending anything.
+- IPFS cannot follow the links inside a raw block. The CLI adds each distinct part with pinning enabled, confirms its recursive pin with `pin/ls`, and streams `/ipfs/<part-cid>` from the gateway to recompute the UnixFS CID. Only after every part passes does it import, pin and verify the manifest by its own CID.
+
+If a step fails, rerun `upload` on the same directory. The CLI reuses confirmed pins and reads the bytes back again. A successful tables upload requires both pin confirmation and gateway verification for every distinct part and the manifest.
+
+Older directories with a DAG-JSON `tables.car` keep their original root on nodes that can resolve the links. Filebase can reject that CAR with HTTP 400 because it lacks the linked blocks. To publish a new root, rerun `export-tables` with `--atlas-page` and upload the resulting directory.
 
 **Outputs**
 
@@ -943,7 +950,7 @@ elephant-cli export-tables county.car --output ./county-tables \
 | `--api <URL>` | Kubo RPC API of the node. Also `IPFS_API`. | `http://127.0.0.1:5001` |
 | `--token <BEARER>` | Bearer token for the API. Also `IPFS_API_TOKEN`, or the three `FILEBASE_*` variables. | None |
 | `--gateway <URL>` | Gateway to read back from. Also `ELEPHANT_CAR_GATEWAY`. | The node's, or Filebase's for its API |
-| `--timeout <SECONDS>` | How long to wait for the gateway to serve what was uploaded. | `300` |
+| `--timeout <SECONDS>` | How long to wait for each pin or gateway response. For a streaming Parquet part this also limits the wait between reads. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
 
@@ -1065,6 +1072,8 @@ elephant-cli hash sales.zip --output-car sales.car
 - **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch). At build time it replaces the pinned commit; at run time it replaces the built-in scripts, so no rebuild is needed. The JSON `script` then reports that path and the commit `local`.
 
 ## Publish a County
+
+Publishing requires an Atlas deployment that reads raw `CountyTables` manifests and retains each Parquet CID independently.
 
 Once every property of a data group has been transformed, run this sequence once per data group:
 

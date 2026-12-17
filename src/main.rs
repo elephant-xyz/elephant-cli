@@ -188,7 +188,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gatewayUrl"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -202,10 +202,10 @@ struct Upload {
     /// Gateway to read the upload back from [default: the node's, or Filebase's for its API]
     #[arg(long, value_name = "URL")]
     gateway: Option<String>,
-    /// Seconds to wait for the gateway to serve what was uploaded
+    /// Seconds to wait for each pin or gateway response and between reads of a Parquet part
     #[arg(long, value_name = "SECONDS", default_value = "300")]
     timeout: String,
-    /// Also write the summary (the same document --json prints) to this file
+    /// Also write the camelCase summary to a separate file
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
     /// Split CAR uploads larger than this byte count (for example, 2g) into chunk CARs
@@ -218,18 +218,18 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "Standalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
     input: PathBuf,
-    /// Directory that receives <table>/part-NNNNN.parquet files and tables.car
+    /// Directory for <table>/part-NNNNN.parquet, tables.json and its one-block tables.car
     #[arg(long, value_name = "DIR")]
     output: PathBuf,
     /// Largest part file, as a byte count with an optional k, m or g
     #[arg(long, value_name = "BYTES", default_value = "1g")]
     part_size: String,
-    /// Also write the summary (the same document --json prints) to this file
+    /// Also write the camelCase summary to a separate file
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
     /// Create or update the Atlas county page with this archive's root, schema and tables root
@@ -608,6 +608,7 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     let parts: usize = exported.tables.iter().map(|table| table.2).sum();
     let mut summary = json!({
         "output": whole(&args.output),
+        "manifest": whole(&args.output).join("tables.json"),
         "car": whole(&args.output).join("tables.car"),
         "root": exported.root,
         "countyRoot": exported.county_root,

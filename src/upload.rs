@@ -3,17 +3,17 @@
 //!
 //! A CAR is imported whole (`dag/import`); the node must report the root the
 //! archive declares, and a gateway must serve the root block with bytes that
-//! hash to it. For tables, every part is added first and the node's CID for
-//! it must equal the one `tables.car` records.
+//! hash to it. A raw CountyTables block has no traversable links, so each
+//! distinct part needs its own pin and full UnixFS readback first.
 
 use crate::car::{self, Car, Place};
-use crate::cids::DAG_JSON;
+use crate::cids::{self, DAG_JSON, RAW};
 use crate::property::Work;
 use crate::report::now;
-use crate::Fail;
+use crate::{unixfs, Fail};
 use cid::Cid;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
@@ -59,8 +59,17 @@ impl Target {
         })
     }
 
-    /// POST a file as the one field of a multipart form; the file is streamed, not loaded.
-    fn post(&self, call: &str, file: &Path) -> Result<(u16, String), Fail> {
+    fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build().into();
+        let mut request = agent.post(format!("{}/api/v0/{call}", self.api));
+        if let Some(token) = &self.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request
+    }
+
+    /// Stream the file as the one field of a multipart form.
+    fn post(&self, call: &str, file: &Path) -> Result<String, Fail> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let boundary = format!("----elephant-cli-{stamp:x}-{:x}", std::process::id());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -70,40 +79,59 @@ impl Target {
         let tail = format!("\r\n--{boundary}--\r\n");
         let length = head.len() as u64 + std::fs::metadata(file)?.len() + tail.len() as u64;
         let mut body = Cursor::new(head.into_bytes()).chain(File::open(file)?).chain(Cursor::new(tail.into_bytes()));
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-        let mut request = agent
-            .post(format!("{}/api/v0/{call}", self.api))
+        let mut response = self
+            .rpc(call, None)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
-            .header("content-length", length.to_string());
-        if let Some(token) = &self.token {
-            request = request.header("authorization", format!("Bearer {token}"));
-        }
-        let mut response = request.send(ureq::SendBody::from_reader(&mut body))?;
+            .header("content-length", length.to_string())
+            .send(ureq::SendBody::from_reader(&mut body))?;
         let status = response.status();
         let text = response.body_mut().with_config().limit(64 << 20).read_to_string()?;
         if !status.is_success() {
             let call = call.split('?').next().unwrap_or(call);
             return Err(format!("{call} failed: {} {}: {text}", status.as_u16(), status.canonical_reason().unwrap_or("")).into());
         }
-        Ok((status.as_u16(), text))
+        Ok(text)
+    }
+
+    /// A retry can reuse an independent pin, but must still read back the bytes.
+    fn retain(&self, cid: &Cid, send: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
+        let query = format!("pin/ls?arg={cid}&type=recursive");
+        let pinned = |left| -> Result<Option<()>, Fail> {
+            let mut response = self.rpc(&query, Some(left)).send_empty()?;
+            let status = response.status();
+            if matches!(status.as_u16(), 401 | 403) {
+                return Err(format!("pin/ls failed: {status} for {cid}").into());
+            }
+            // Providers report absent pins with different errors. Only a confirmed pin skips a send.
+            if !status.is_success() {
+                return Ok(None);
+            }
+            let answer: Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+            Ok((answer["Keys"][cid.to_string()]["Type"] == "recursive").then_some(()))
+        };
+        if pinned(self.timeout)?.is_some() {
+            return Ok(());
+        }
+        send()?;
+        poll(Instant::now() + self.timeout, &format!("recursive pin of {cid}"), pinned)
     }
 }
 
-/// What a gateway answered: its `Content-Range` header and the body.
-type Served = (Option<String>, Vec<u8>);
-
-/// GET from a gateway. `None` for anything but a 2xx answer.
-fn get(url: &str, range: bool, within: Duration) -> Result<Option<Served>, Fail> {
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(within)).build().into();
-    let request = agent.get(url);
-    let request = if range { request.header("range", "bytes=0-0") } else { request };
-    let mut response = request.call()?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    let ranged = response.headers().get("content-range").and_then(|value| value.to_str().ok()).map(str::to_string);
-    Ok(Some((ranged, response.body_mut().with_config().limit(1 << 30).read_to_vec()?)))
+/// Stream a successful gateway response, retrying unavailable content in `poll`.
+fn get(url: &str, within: Duration, part_timeout: Option<Duration>) -> Result<Option<ureq::Body>, Fail> {
+    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    // A large Parquet transfer can outlast the wait for the gateway. Bound stalls between reads.
+    let config = match part_timeout {
+        Some(idle) => config
+            .timeout_resolve(Some(within))
+            .timeout_connect(Some(within))
+            .timeout_recv_response(Some(within))
+            .timeout_per_read(Some(idle)),
+        None => config.timeout_global(Some(within)),
+    };
+    let agent: ureq::Agent = config.build().into();
+    let response = agent.get(url).call()?;
+    Ok(response.status().is_success().then(|| response.into_body()))
 }
 
 /// Try `step` every two seconds until it gives a value or the time is up.
@@ -129,9 +157,9 @@ fn lines(text: &str) -> Result<Vec<Value>, Fail> {
     Ok(kept.map(serde_json::from_str).collect::<Result<_, _>>()?)
 }
 
-/// Whether two CID strings name the same bytes, whatever their codecs.
+/// Compare the full CID. A matching digest under DAG-JSON would expose links again.
 fn same(a: &str, b: &Cid) -> bool {
-    Cid::try_from(a).is_ok_and(|a| a.hash() == b.hash())
+    Cid::try_from(a).is_ok_and(|a| a == *b)
 }
 
 pub struct Imported {
@@ -155,7 +183,7 @@ fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, att
     let text = loop {
         attempt += 1;
         match target.post(&call, file) {
-            Ok((_, text)) => break text,
+            Ok(text) => break text,
             Err(error) if attempt < attempts && retryable_error(&error) => {
                 std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
             }
@@ -279,15 +307,20 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
             (total_blocks, chunk_count)
         }
     };
+    verify(target, root, blocks, chunks)
+}
+
+fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Imported, Fail> {
     let uploaded_at = now();
     let gateway_url = format!("{}/ipfs/{root}", target.gateway);
     let deadline = Instant::now() + target.timeout;
     let bytes = poll(deadline, &format!("{gateway_url} to resolve"), |left| {
-        Ok(get(&format!("{gateway_url}?format=raw"), false, left)?.map(|(_, bytes)| bytes))
+        Ok(get(&format!("{gateway_url}?format=raw"), left, None)?
+            .map(|mut body| body.with_config().limit(1 << 30).read_to_vec())
+            .transpose()?)
     })?;
-    let digest = Sha256::digest(&bytes);
-    if root.hash().digest() != digest.as_slice() {
-        let served = crate::cids::of(root.codec(), &bytes);
+    let served = cids::of(root.codec(), &bytes);
+    if served.hash() != root.hash() {
         return Err(format!("Gateway bytes for {root} hash to {served}, not the root").into());
     }
     Ok(Imported { root, blocks, chunks, gateway_url, uploaded_at })
@@ -299,80 +332,91 @@ pub struct Tables {
     pub parts: usize,
 }
 
-/// The size a gateway serves at `url`, asked for with a one-byte range first.
-fn served(url: &str, within: Duration) -> Result<Option<u64>, Fail> {
-    let Some((ranged, _)) = get(url, true, within)? else {
-        return Ok(None);
-    };
-    let total = ranged.and_then(|ranged| ranged.rsplit('/').next().and_then(|total| total.parse().ok()));
-    match total {
-        Some(total) => Ok(Some(total)),
-        None => Ok(get(url, false, within)?.map(|(_, bytes)| bytes.len() as u64)),
-    }
-}
-
-/// Add every part of a tables directory, import `tables.car`, and read the first part back.
+/// Verify every Parquet file through its own CID before publishing the table list.
 pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     let index = dir.join("tables.car");
     let archive = Car::open(&index)?;
     let blocks: Vec<_> = archive.blocks().collect::<Result<_, _>>()?;
-    let document: Option<Value> = match (&archive.roots[..], &blocks[..]) {
-        ([root], [(cid, place)]) if root == cid => serde_json::from_slice(archive.bytes(*place)).ok(),
-        _ => None,
+    let ([root], [(cid, place)]) = (&archive.roots[..], &blocks[..]) else {
+        return Err(format!("{} must hold one CountyTables block", index.display()).into());
     };
+    let bytes = archive.bytes(*place);
+    if root != cid || !matches!(root.codec(), RAW | DAG_JSON) || cids::of(root.codec(), bytes) != *root {
+        return Err(format!("{} does not match its CountyTables root {root}", index.display()).into());
+    }
+    if root.codec() == RAW {
+        let manifest = dir.join("tables.json");
+        if std::fs::read(&manifest).map_err(|error| format!("{}: {error}", manifest.display()))? != bytes {
+            return Err(format!("{} does not match {} root {root}", manifest.display(), index.display()).into());
+        }
+    }
+    let document: Value = serde_json::from_slice(bytes).map_err(|error| format!("{root}: {error}"))?;
     let link = |value: &Value| value["/"].as_str().and_then(|text| Cid::try_from(text).ok());
-    let held = document.as_ref().filter(|document| document["label"] == "CountyTables");
-    let (Some(county), Some(listed)) =
-        (held.and_then(|held| link(&held["county_root"])), held.and_then(|held| held["tables"].as_object()))
+    let (Some("CountyTables"), Some(county), Some(listed)) =
+        (document["label"].as_str(), link(&document["county_root"]), document["tables"].as_object())
     else {
         return Err(format!("{} does not hold a CountyTables root", index.display()).into());
     };
     // Every part is checked on disk before anything is sent.
     let mut parts = Vec::new();
     for (table, entry) in listed {
-        for (at, part) in entry["parts"].as_array().into_iter().flatten().enumerate() {
+        let Some(entries) = entry["parts"].as_array() else {
+            return Err(format!("{} records no parts list for {table}", index.display()).into());
+        };
+        for (at, part) in entries.iter().enumerate() {
             let file = dir.join(table).join(format!("part-{at:05}.parquet"));
             let Some(cid) = link(&part["cid"]) else {
                 return Err(format!("{} records no CID for {table} part {at}", index.display()).into());
             };
-            let Ok(found) = std::fs::metadata(&file) else {
-                return Err(format!("{} is missing but {} records it", file.display(), index.display()).into());
-            };
-            let recorded = part["bytes"].as_u64().unwrap_or(0);
-            if found.len() != recorded {
-                return Err(
-                    format!("{} is {} bytes but {} records {recorded}", file.display(), found.len(), index.display()).into()
-                );
+            let source = File::open(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+            let size = source.metadata()?.len();
+            let recorded = part["bytes"].as_u64().ok_or_else(|| format!("missing byte count for {}", file.display()))?;
+            if size != recorded {
+                return Err(format!("{} is {size} bytes but {} records {recorded}", file.display(), index.display()).into());
             }
-            parts.push((table.clone(), at, file, cid, recorded));
+            let actual = unixfs::cid(source).map_err(|error| format!("{}: {error}", file.display()))?;
+            if actual != cid {
+                return Err(format!("{} has CID {actual} but the index records {cid}", file.display()).into());
+            }
+            parts.push((file, cid, recorded));
         }
     }
-    for (_, _, file, cid, _) in &parts {
-        let (_, text) = target
-            .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", file)
-            .map_err(|error| error.to_string().replacen("add failed:", &format!("add failed for {}:", file.display()), 1))?;
-        let answers = lines(&text)?;
-        let hash = answers.iter().find_map(|answer| answer["Hash"].as_str());
-        if !hash.is_some_and(|hash| same(hash, cid)) {
-            return Err(
-                format!("add returned {} for {} but the index records {cid}", hash.unwrap_or("no CID"), file.display()).into()
-            );
-        }
-    }
-    let imported = car(&index, target, None)?;
-    if let Some((table, at, _, cid, recorded)) = parts.first() {
-        let deadline = Instant::now() + target.timeout;
-        let what = format!("{table} part {at} to resolve on {}", target.gateway);
-        let size = poll(deadline, &what, |left| {
-            let by_path = served(&format!("{}/tables/{table}/parts/{at}/cid", imported.gateway_url), left)?;
-            match by_path {
-                Some(size) => Ok(Some(size)),
-                None => served(&format!("{}/ipfs/{cid}", target.gateway), left),
+    let mut seen = HashSet::new();
+    for (file, cid, recorded) in parts.iter().filter(|part| seen.insert(part.1)) {
+        target.retain(cid, || {
+            let text = target
+                .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", file)
+                .map_err(|error| format!("{}: {error}", file.display()))?;
+            let answers = lines(&text)?;
+            let hash = answers.iter().find_map(|answer| answer["Hash"].as_str());
+            if !hash.is_some_and(|hash| same(hash, cid)) {
+                return Err(format!(
+                    "add returned {} for {} but the index records {cid}",
+                    hash.unwrap_or("no CID"),
+                    file.display()
+                )
+                .into());
             }
+            Ok(())
         })?;
-        if size != *recorded {
-            return Err(format!("Gateway serves {size} bytes for {cid} but the index records {recorded}").into());
+        let url = format!("{}/ipfs/{cid}", target.gateway);
+        let served = poll(Instant::now() + target.timeout, &url, |left| {
+            get(&url, left, Some(target.timeout))?
+                .map(|body| unixfs::cid(body.into_reader().take(recorded.saturating_add(1))))
+                .transpose()
+        })?;
+        if served != *cid {
+            return Err(format!("Gateway bytes for {cid} hash to {served}, not the recorded part").into());
         }
     }
+    target.retain(root, || match import(&index, root, None, target, 1) {
+        Ok(_) => Ok(()),
+        Err(error) if root.codec() == DAG_JSON && error.to_string().contains("dag/import failed: 400") => {
+            Err(format!("{error}. For a legacy tables CAR, rerun export-tables with --atlas-page to publish a new raw root")
+                .into())
+        }
+        Err(error) => Err(error),
+    })?;
+    let imported = verify(target, *root, 1, 1)?;
     Ok(Tables { imported, county_root: county.to_string(), parts: parts.len() })
 }

@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use support::http::{ok, serve, status, Reply, Request, Server};
 use support::Scratch;
 
+// ipfs-unixfs-importer CID for the 262145-byte vector in src/unixfs.rs.
+const MULTI: &str = "bafybeich6cqd6yabw3cku6edwmz4rvwe275nx2l6ootvc2bpbt5bdvarua";
 const COUNTY: &str = "baguqeerai2wamycgxkpzd7wyncncl4srp4ykab4aw62bcb3mvcrlkknzo57a";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,12 +21,19 @@ enum Fault {
     None,
     /// The node says it imported some other root.
     OtherRoot,
+    WrongCodec,
     /// The gateway serves bytes that are not the root block.
     WrongBytes,
     /// The gateway never has the root.
     NotServed,
     /// The node computes another CID for every part.
     OtherPart,
+    CorruptPart,
+    SlowPart,
+    IndirectPart,
+    UnpinnedRoot,
+    LostResponse,
+    Filebase,
 }
 
 fn raw(bytes: &[u8]) -> Cid {
@@ -73,14 +82,28 @@ fn blocks(car: &[u8]) -> (Cid, Vec<(Cid, Vec<u8>)>) {
 /// A stand-in for a Kubo node and its gateway.
 fn node(fault: Fault) -> Server {
     let stored: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
-    serve(move |request| -> Reply {
+    let handler = move |request: &Request| -> Reply {
         let mut stored = stored.lock().unwrap();
         let path = request.path.split('?').next().unwrap();
         if request.method == "POST" && path == "/api/v0/dag/import" {
             let (root, found) = blocks(&file(request));
             let block = found.iter().find(|(cid, _)| *cid == root).unwrap().1.clone();
-            stored.insert(root.to_string(), block);
-            let named = if fault == Fault::OtherRoot { raw(b"other").to_string() } else { root.to_string() };
+            // Filebase checks the imported CAR in isolation, even when the bucket has the parts.
+            if fault == Fault::Filebase && root.codec() == support::DAG_JSON && found.len() == 1 {
+                let document: Value = serde_json::from_slice(&block).unwrap();
+                let links = document["tables"]["tax"]["parts"].as_array().unwrap().len() + 1;
+                return Reply { status: 400, ..ok(format!("missing {links} links")) };
+            }
+            let new = stored.insert(root.to_string(), block).is_none();
+            if new && fault == Fault::LostResponse {
+                return status(502);
+            }
+            let named = match fault {
+                Fault::OtherRoot => raw(b"other"),
+                Fault::WrongCodec => Cid::new_v1(0x0129, *root.hash()),
+                _ => root,
+            }
+            .to_string();
             return ok(format!(
                 "{}\n{}\n",
                 json!({ "Root": { "Cid": { "/": named }, "PinErrorMsg": "" } }),
@@ -89,22 +112,52 @@ fn node(fault: Fault) -> Server {
         }
         if request.method == "POST" && path == "/api/v0/add" {
             let bytes = file(request);
-            let cid = if fault == Fault::OtherPart { raw(b"other") } else { raw(&bytes) };
+            let cid = match (fault, bytes.len()) {
+                (Fault::OtherPart, _) => Cid::new_v1(0x0129, *raw(&bytes).hash()),
+                (_, 262_145) => Cid::try_from(MULTI).unwrap(),
+                _ => raw(&bytes),
+            };
             stored.insert(cid.to_string(), bytes);
             return ok(format!("{}\n", json!({ "Name": "part", "Hash": cid.to_string(), "Size": "1" })));
         }
-        let parts: Vec<&str> = path.trim_start_matches("/ipfs/").split('/').collect();
-        let Some(block) = stored.get(parts[0]).filter(|_| fault != Fault::NotServed) else {
+        if request.method == "POST" && path == "/api/v0/pin/ls" {
+            let Some(cid) = request.path.strip_prefix("/api/v0/pin/ls?arg=").and_then(|arg| arg.strip_suffix("&type=recursive"))
+            else {
+                return status(400);
+            };
+            let Some(bytes) = stored.get(cid) else {
+                return Reply { status: 500, ..ok("no such object in this bucket") };
+            };
+            if fault == Fault::UnpinnedRoot && bytes.starts_with(b"{") {
+                return ok(r#"{"Keys":{}}"#);
+            }
+            let kind = if fault == Fault::IndirectPart { "indirect" } else { "recursive" };
+            return ok(json!({"Keys": {cid:{"Type":kind}}}).to_string());
+        }
+        let Some(block) = stored.get(path.trim_start_matches("/ipfs/")).filter(|_| fault != Fault::NotServed) else {
             return status(404);
         };
-        if parts.len() == 1 {
-            return ok(if fault == Fault::WrongBytes { b"not the block".to_vec() } else { block.clone() });
+        let mut bytes = block.clone();
+        if fault == Fault::WrongBytes || (fault == Fault::CorruptPart && stored.len() == 2) {
+            bytes[0] ^= 1;
         }
-        // <tables root>/tables/<table>/parts/<n>/cid: the size of that part, as a one-byte range
-        let document: Value = serde_json::from_slice(block).unwrap();
-        let cid = document["tables"][parts[2]]["parts"][parts[4].parse::<usize>().unwrap()]["cid"]["/"].as_str().unwrap();
-        let total = stored[cid].len();
-        Reply { status: 206, headers: vec![("content-range".to_string(), format!("bytes 0-0/{total}"))], body: b"P".to_vec() }
+        ok(bytes)
+    };
+    if fault != Fault::SlowPart {
+        return serve(handler);
+    }
+    let mut slow = true;
+    support::http::serve_with_body(handler, move |stream, bytes| {
+        use std::io::Write;
+        if slow && bytes.starts_with(b"PAR1") {
+            slow = false;
+            for chunk in bytes.chunks(bytes.len().div_ceil(8)) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                stream.write_all(chunk)?;
+            }
+            return Ok(());
+        }
+        stream.write_all(bytes)
     })
 }
 
@@ -185,15 +238,43 @@ fn imports_a_car_and_reads_its_root_back() {
     assert_eq!(asked[1].header("authorization"), None, "the gateway gets no token");
 }
 
+fn export(scratch: &Scratch) -> Value {
+    scratch.lexicon();
+    county(scratch);
+    let run = scratch.run(&[
+        "--json",
+        "export-tables",
+        "in/county.car",
+        "--output",
+        "tables",
+        "--atlas-page",
+        "in/existing.before.json",
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    run.json()
+}
+
+fn upload(scratch: &Scratch, node: &Server) -> support::Ran {
+    let api = node.url.as_str();
+    scratch.run_with(
+        &["--json", "upload", "tables", "--output-json", "sent.json", "--timeout", "0.2"],
+        &[("IPFS_API", api), ("ELEPHANT_CAR_GATEWAY", api), ("IPFS_API_TOKEN", "secret")],
+    )
+}
+
+fn write_manifest(scratch: &Scratch, document: &Value) -> Cid {
+    let manifest = support::text(&document.to_string());
+    std::fs::write(scratch.path("tables/tables.json"), &manifest.bytes).unwrap();
+    support::write_car(&scratch.path("tables/tables.car"), &manifest.cid, std::slice::from_ref(&manifest));
+    manifest.cid
+}
+
 #[test]
 fn adds_every_part_of_a_tables_directory_and_checks_each_cid() {
     let scratch = Scratch::new();
-    scratch.lexicon();
-    county(&scratch);
-    let exported = scratch.run(&["--json", "export-tables", "in/county.car", "--output", "tables"]).json();
+    let exported = export(&scratch);
     let node = node(Fault::None);
-    let api = node.url.as_str();
-    let ran = scratch.run_with(&["--json", "upload", "tables"], &[("IPFS_API", api), ("ELEPHANT_CAR_GATEWAY", api)]);
+    let ran = upload(&scratch, &node);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let summary = ran.json();
     assert_eq!((&summary["root"], &summary["county_root"], &summary["parts"]), (&exported["root"], &json!(COUNTY), &json!(8)));
@@ -201,13 +282,151 @@ fn adds_every_part_of_a_tables_directory_and_checks_each_cid() {
     let adds: Vec<&Request> = asked.iter().filter(|request| request.path.starts_with("/api/v0/add")).collect();
     assert_eq!(adds.len(), 8);
     assert!(adds.iter().all(|add| add.path == "/api/v0/add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144"));
-    // parts first, then tables.car, then the root and the first part read back
-    let order: Vec<&str> = asked[8..].iter().map(|request| request.path.as_str()).collect();
     let root = exported["root"].as_str().unwrap();
-    assert_eq!(order[0], "/api/v0/dag/import?pin-roots=true&stats=true");
-    assert_eq!(order[1], format!("/ipfs/{root}?format=raw"));
-    assert_eq!(order[2], format!("/ipfs/{root}/tables/address/parts/0/cid"));
-    assert_eq!(asked[10].header("range"), Some("bytes=0-0"));
+    let (readback, checked) = asked.split_last().unwrap();
+    let (pin, before) = checked.split_last().unwrap();
+    assert_eq!(pin.path, format!("/api/v0/pin/ls?arg={root}&type=recursive"));
+    assert_eq!(readback.path, format!("/ipfs/{root}?format=raw"));
+    let (import, parts) = before.split_last().unwrap();
+    assert_eq!(import.path, "/api/v0/dag/import?pin-roots=true&stats=true");
+    let manifest = scratch.text("tables/tables.json");
+    let cid = raw(manifest.as_bytes());
+    assert_eq!(blocks(&file(import)), (cid, vec![(cid, manifest.into_bytes())]));
+    for add in adds {
+        let path = format!("/ipfs/{}", raw(&file(add)));
+        assert!(parts.iter().any(|r| r.method == "GET" && r.path == path && r.header("range").is_none()), "{path}");
+    }
+}
+
+#[test]
+fn filebase_rejects_the_legacy_car_but_accepts_the_same_manifest_as_one_raw_block() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.path("tables/tax")).unwrap();
+    let parts: Vec<_> = (0..20)
+        .map(|n| {
+            let bytes = format!("part {n}");
+            std::fs::write(scratch.path(&format!("tables/tax/part-{n:05}.parquet")), &bytes).unwrap();
+            json!({"bytes":bytes.len(),"cid":support::link(&raw(bytes.as_bytes())),"rows":1})
+        })
+        .collect();
+    let document = json!({"codec":"zstd","county_root":{"/":COUNTY},"label":"CountyTables","part_size_bytes":1073741824,
+        "tables":{"tax":{"parts":parts,"rows":20}},"version":1});
+    let legacy = support::node(&document);
+    let index = scratch.path("tables/tables.car");
+    support::write_car(&index, &legacy.cid, std::slice::from_ref(&legacy));
+    // Legacy directories keep the DAG-JSON CID on a node with the linked county.
+    let kubo = node(Fault::None);
+    let old = upload(&scratch, &kubo);
+    assert_eq!(old.json()["root"], legacy.cid.to_string(), "{}", old.stderr);
+    let filebase = node(Fault::Filebase);
+    let failed = upload(&scratch, &filebase);
+    assert_eq!(failed.code, 2);
+    assert!(failed.stderr.contains("400") && failed.stderr.contains("missing 21 links"), "{}", failed.stderr);
+    assert!(failed.stderr.contains("export-tables"), "{}", failed.stderr);
+    let manifest = write_manifest(&scratch, &document);
+    let retried = upload(&scratch, &filebase);
+    assert_eq!(retried.code, 0, "{}", retried.stderr);
+    assert_eq!(retried.json()["root"], manifest.to_string());
+    assert_eq!(retried.json()["county_root"], COUNTY);
+    let requests = filebase.requests();
+    assert_eq!(requests.iter().filter(|r| r.path.contains("/add?")).count(), 20);
+    assert_eq!(requests.iter().filter(|r| r.path.contains("/dag/import")).count(), 2);
+    assert!(!requests.iter().any(|r| r.path.contains(COUNTY)));
+}
+
+#[test]
+fn verifies_a_repeated_multichunk_part_once_but_counts_both_references() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.path("tables/tax")).unwrap();
+    let bytes: Vec<u8> = (0..262_145).map(|at| ((at * 31 + 7) % 251) as u8).collect();
+    for n in 0..2 {
+        std::fs::write(scratch.path(&format!("tables/tax/part-{n:05}.parquet")), &bytes).unwrap();
+    }
+    let part = json!({"bytes":bytes.len(), "cid":{"/":MULTI},"rows":1});
+    let document = json!({"codec":"zstd","county_root":{"/":COUNTY},"label":"CountyTables","part_size_bytes":1073741824,
+        "tables":{"tax":{"parts":[part,part],"rows":2}},"version":1});
+    write_manifest(&scratch, &document);
+    let node = node(Fault::None);
+    let sent = upload(&scratch, &node);
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert_eq!(sent.json()["parts"], 2);
+    let requests = node.requests();
+    assert_eq!(requests.iter().filter(|r| r.path.contains("/add?")).count(), 1);
+    assert_eq!(requests.iter().filter(|r| r.path == format!("/ipfs/{MULTI}")).count(), 1);
+}
+
+#[test]
+fn a_part_can_take_longer_than_the_timeout_while_bytes_keep_arriving() {
+    let scratch = Scratch::new();
+    export(&scratch);
+    // The first part takes 400 ms to download. No read stalls for the 200 ms timeout.
+    let sent = upload(&scratch, &node(Fault::SlowPart));
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+}
+
+#[test]
+fn stops_before_publishing_when_a_later_part_has_the_right_size_but_wrong_bytes() {
+    let scratch = Scratch::new();
+    export(&scratch);
+    let node = node(Fault::CorruptPart);
+    let ran = upload(&scratch, &node);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    let second = raw(&std::fs::read(scratch.path("tables/address_has_parcel/part-00000.parquet")).unwrap());
+    assert!(ran.stderr.contains(&format!("Gateway bytes for {second}")), "{}", ran.stderr);
+    assert!(!node.requests().iter().any(|r| r.path.contains("dag/import")));
+    assert!(!scratch.path("sent.json").exists());
+}
+
+#[test]
+fn requires_independent_pins_even_when_the_gateway_has_the_bytes() {
+    let scratch = Scratch::new();
+    export(&scratch);
+    for fault in [Fault::IndirectPart, Fault::UnpinnedRoot] {
+        let node = node(fault);
+        let ran = upload(&scratch, &node);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert!(ran.stderr.contains("recursive pin"), "{}", ran.stderr);
+        assert_eq!(node.requests().iter().any(|r| r.path.contains("dag/import")), fault == Fault::UnpinnedRoot);
+        assert!(!scratch.path("sent.json").exists());
+    }
+}
+
+#[test]
+fn a_denied_pin_lookup_cannot_trigger_a_blind_reupload() {
+    let scratch = Scratch::new();
+    export(&scratch);
+    let peer = serve(|_| status(403));
+    let ran = upload(&scratch, &peer);
+    assert_eq!(ran.code, 2);
+    assert!(ran.stderr.contains("pin/ls failed: 403"), "{}", ran.stderr);
+    assert_eq!(peer.requests().len(), 1);
+    assert!(peer.requests()[0].body.is_empty());
+}
+
+#[test]
+fn retry_after_lost_import_response_rechecks_all_bytes_without_resending_pinned_content() {
+    let scratch = Scratch::new();
+    let exported = export(&scratch);
+    let node = node(Fault::LostResponse);
+    let upload = || upload(&scratch, &node);
+    let lost = upload();
+    assert_eq!(lost.code, 2, "{}", lost.stdout);
+    assert!(lost.stderr.contains("502"), "{}", lost.stderr);
+    assert!(!scratch.path("sent.json").exists());
+    let first = node.requests().len();
+    let retried = upload();
+    assert_eq!(retried.code, 0, "{}", retried.stderr);
+    let record: Value = serde_json::from_str(&scratch.text("sent.json")).unwrap();
+    assert_eq!(record["root"], exported["root"]);
+    assert_eq!(record["countyRoot"], COUNTY);
+    assert_eq!(record["gatewayUrl"], format!("{}/ipfs/{}", node.url, record["root"].as_str().unwrap()));
+    let asked = node.requests();
+    let retry = &asked[first..];
+    assert!(retry.iter().all(|r| r.body.is_empty()));
+    assert_eq!(retry.iter().filter(|r| r.method == "GET").count(), 9);
+    for r in retry {
+        assert_eq!(r.header("authorization"), (r.method == "POST").then_some("Bearer secret"));
+    }
 }
 
 #[test]
@@ -229,27 +448,66 @@ fn fails_when_the_node_or_the_gateway_disagrees() {
 }
 
 #[test]
-fn refuses_a_part_the_node_gives_another_cid() {
+fn refuses_the_right_hash_under_the_wrong_codec() {
     let scratch = Scratch::new();
-    scratch.lexicon();
-    county(&scratch);
-    scratch.run(&["export-tables", "in/county.car", "--output", "tables"]);
-    let node = node(Fault::OtherPart);
-    let ran = scratch.run(&["upload", "tables", "--api", &node.url, "--gateway", &node.url]);
-    assert_eq!(ran.code, 2);
-    assert!(ran.stderr.contains("but the index records bafkrei"), "{}", ran.stderr);
-    assert_eq!(node.requests().len(), 1, "the first mismatch stops the upload");
+    export(&scratch);
+    for (fault, reason) in
+        [(Fault::OtherPart, "but the index records bafkrei"), (Fault::WrongCodec, "but the CAR root is bafkrei")]
+    {
+        let node = node(fault);
+        let ran = upload(&scratch, &node);
+        assert_eq!(ran.code, 2);
+        assert!(ran.stderr.contains(reason), "{}", ran.stderr);
+        if fault == Fault::OtherPart {
+            assert_eq!(node.requests().iter().filter(|r| !r.body.is_empty()).count(), 1, "the first mismatch stops the upload");
+        }
+    }
+}
+
+#[test]
+fn detects_changes_to_the_export_before_contacting_the_node() {
+    let scratch = Scratch::new();
+    export(&scratch);
+    let node = node(Fault::None);
+    for name in ["tables.json", "tables.car", "tax/part-00000.parquet"] {
+        let file = scratch.path("tables").join(name);
+        let original = std::fs::read(&file).unwrap();
+        let mut corrupt = original.clone();
+        // Keep both copies parseable while changing a byte in version or in the part.
+        let at = corrupt.len() - 2;
+        corrupt[at] ^= 1;
+        std::fs::write(&file, corrupt).unwrap();
+        let run = upload(&scratch, &node);
+        assert_eq!(run.code, 2, "{name}: {}", run.stdout);
+        assert!(run.stderr.contains(name), "{}", run.stderr);
+        assert!(node.requests().is_empty(), "{name}");
+        std::fs::write(file, original).unwrap();
+    }
+}
+
+#[test]
+fn refuses_an_unreadable_part_list_before_pinning_the_manifest() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.path("tables")).unwrap();
+    write_manifest(
+        &scratch,
+        &json!({"label":"CountyTables","version":1,"county_root":{"/":COUNTY},
+        "tables":{"tax":{"parts":{},"rows":1}}}),
+    );
+    let peer = node(Fault::None);
+    let sent = upload(&scratch, &peer);
+    assert_eq!(sent.code, 2, "{}", sent.stdout);
+    assert!(sent.stderr.contains("tax"), "{}", sent.stderr);
+    assert!(peer.requests().is_empty());
 }
 
 #[test]
 fn checks_parts_on_disk_before_sending_anything() {
     let scratch = Scratch::new();
-    scratch.lexicon();
-    county(&scratch);
-    scratch.run(&["export-tables", "in/county.car", "--output", "tables"]);
+    export(&scratch);
     std::fs::write(scratch.path("tables/tax/part-00000.parquet"), b"cut short").unwrap();
     let node = node(Fault::None);
-    let ran = scratch.run(&["upload", "tables", "--api", &node.url, "--gateway", &node.url]);
+    let ran = upload(&scratch, &node);
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("part-00000.parquet is 9 bytes but"), "{}", ran.stderr);
     assert!(node.requests().is_empty());
