@@ -19,17 +19,20 @@
   };
   // Runs in the page so changes and native submission see the same live form.
   function edit(selector, { value, fields, submitter }) {
-    function fill(control, name, value) {
+    function editable(control, name) {
       if (!control?.matches?.('input:enabled, textarea:enabled, select:enabled') || control.readOnly ||
           ['checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'image'].includes(control.type)) {
         throw Error(`Cannot fill form control: ${name}`);
       }
+    }
+    function fill(control, name, value) {
+      editable(control, name);
       control.value = value;
       verify(control, name, value);
       for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true }));
     }
     function verify(control, name, value) {
-      if (!control || control.matches(':disabled')) throw Error(`Unavailable field: ${name}`);
+      editable(control, name);
       if (control.matches('select') && !control.options[control.selectedIndex]?.matches(':enabled')) {
         throw Error(`No available option for ${name}`);
       }
@@ -75,6 +78,10 @@
     }
     throw Error(mode === true ? 'Timed out waiting for WebSocket creation' : 'Timed out waiting for WebSocket frame');
   }
+  function evaluate(fn, ...args) {
+    return call('evaluate', typeof fn === 'function' || args.length
+      ? `(${fn})(...${JSON.stringify(args)})` : fn);
+  }
   const page = browser ? {
     async goto(url, { timeoutMs, waitForWebSocket = false } = {}) {
       if (![false, true, 'frame'].includes(waitForWebSocket)) throw Error('Invalid waitForWebSocket');
@@ -86,8 +93,7 @@
       }
       return result;
     },
-    evaluate: async (fn, ...args) => call('evaluate', typeof fn === 'function' || args.length
-      ? `(${fn})(...${JSON.stringify(args)})` : fn),
+    evaluate: async (fn, ...args) => evaluate(fn, ...args),
     async fetch(url, { method = 'GET', headers = {}, body } = {}) {
       if (method !== 'GET' && method !== 'POST') throw Error('Expected a GET or POST request');
       if (method === 'GET' && body != null) throw Error('GET cannot have a body');
@@ -99,7 +105,8 @@
         if (!key) options.headers['content-type'] = 'application/x-www-form-urlencoded';
         post = call('post', options.headers[key ?? 'content-type'], body ?? '');
       }
-      const reply = await page.evaluate(async (target, init) => {
+      // Process a 429 before another request in the same Promise.all can start.
+      const reply = evaluate(async (target, init) => {
         const res = await globalThis.fetch(target, { ...init, redirect: 'error' });
         const headers = Object.fromEntries(res.headers);
         if (res.status === 429) return { status: 429, headers };

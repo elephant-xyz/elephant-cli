@@ -114,7 +114,7 @@ fn a_caught_browser_rate_limit_still_stops_the_workflow() {
     });
     let dir = Scratch::new();
     let js = r#"export async function fetch({tools: {page, capture}}) {
-        try { await page.fetch('/scan') } catch {}
+        try { await Promise.all([page.fetch('/scan'), page.fetch('/next')]) } catch {}
         await capture.html('fallback')
     }"#;
     let ran = fetch(&dir, js, &["--bidi-url", &url, "--target-id", "mine", "--json"]);

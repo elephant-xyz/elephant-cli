@@ -147,17 +147,24 @@ fn a_change_handler_cannot_silently_reset_a_requested_filter() {
         await page.evaluate(() => {
             document.body.innerHTML = '<form><input name=q><input name=date></form>'
             const form = document.querySelector('form')
-            form.onchange = e => { if (e.target.name === 'date') form.elements.q.value = '' }
+            form.onchange = e => {
+                if (e.target.name !== 'date') return
+                if (e.target.value === '2025') form.elements.q.value = ''
+                else form.elements.q.type = 'checkbox'
+            }
             window.submitted = false
             form.onsubmit = e => { e.preventDefault(); window.submitted = true }
         })
-        try {
-            await page.submitForm('form', {fields: {q: 'parcel', date: '2026'}})
-        } catch (e) {
-            if (!e.message.includes('q')) throw e
-            return [{submitted: await page.evaluate('window.submitted')}]
+        for (const date of ['2025', '2026']) {
+            try {
+                await page.submitForm('form', {fields: {q: 'parcel', date}})
+            } catch (e) {
+                if (!e.message.includes('q')) throw e
+                continue
+            }
+            throw Error('A changed filter reached submission')
         }
-        throw Error('A changed filter reached submission')
+        return [{submitted: await page.evaluate('window.submitted')}]
     "#,
         json!({"submitted":false}),
     );
