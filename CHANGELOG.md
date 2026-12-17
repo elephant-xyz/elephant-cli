@@ -1,3 +1,18 @@
+# [2.9.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.8.0...v2.9.0) (2026-12-18)
+
+### Features
+
+* **CLI updates** ([#325](https://github.com/elephant-xyz/elephant-cli/pull/325)). Run `elephant-cli update --check` to compare your installed version with the latest stable v2 release. Run `elephant-cli update` to download, verify and install it.
+* **Shared Lexicon cache** ([#328](https://github.com/elephant-xyz/elephant-cli/pull/328)). Processes using the same schema cache and manifest URL share one check every 15 minutes by default. Set `ELEPHANT_SCHEMA_REFRESH_MINUTES=0` to check on every online run.
+
+### Bug fixes
+
+* **Tables publication** ([#327](https://github.com/elephant-xyz/elephant-cli/pull/327)). Filebase could reject a tables CAR because its links pointed outside the archive. `export-tables` now writes `tables.json` as one raw IPFS block and puts its CID in the Atlas page. `upload` pins and verifies each distinct Parquet part by CID before publishing the manifest. Retries reuse confirmed pins and verify the bytes again.
+
+### Upgrade notes
+
+* Upload the county CAR separately, then pass the whole tables directory to `upload`. Keep `tables.json` and `tables.car` together. Re-exporting changes the tables root. Existing DAG-JSON exports retain their original root. Readers and pinning services must retrieve each part by CID because IPFS cannot follow links inside a raw block.
+
 # [2.8.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.7.0...v2.8.0) (2026-12-17)
 
 ### Features
