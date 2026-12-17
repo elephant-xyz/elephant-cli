@@ -63,7 +63,7 @@ jobs:
               elephant-cli validate county.car --output-csv car-errors.csv'
       - name: Pack
         run: tar -czf "elephant-cli-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" elephant-cli
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: elephant-cli-${{ matrix.target }}
           path: elephant-cli-${{ matrix.target }}.tar.gz
