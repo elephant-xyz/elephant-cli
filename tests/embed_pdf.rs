@@ -153,7 +153,7 @@ fn splits_a_10_mib_scan_into_unixfs_chunks_and_decodes_one_document() {
 }
 
 #[test]
-fn preserves_both_pdfs_when_capture_names_give_the_same_export_path() {
+fn numbers_colliding_pdf_paths_even_when_they_differ_in_case() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
     scratch.copy("transform/v2/input", "prepared");
@@ -161,18 +161,21 @@ fn preserves_both_pdfs_when_capture_names_give_the_same_export_path() {
         scratch.path("prepared/captures.json"),
         r#"{
         "version":2, "sourceUrl":"https://county.example.com/deeds",
-        "captures":[{"name":"tax/deed","path":"a.pdf"},{"name":"tax_deed","path":"b.pdf"}]
+        "captures":[{"name":"tax/deed","path":"a.pdf"},{"name":"tax_deed","path":"b.pdf"},{"name":"TAX_DEED.PDF","path":"c.pdf"}]
     }"#,
     )
     .unwrap();
-    let pdfs = [scan(50), scan(80)];
+    let pdfs = [scan(50), scan(80), scan(100)];
     std::fs::write(scratch.path("prepared/a.pdf"), &pdfs[0]).unwrap();
     std::fs::write(scratch.path("prepared/b.pdf"), &pdfs[1]).unwrap();
+    std::fs::write(scratch.path("prepared/c.pdf"), &pdfs[2]).unwrap();
     scratch.embed_captures();
     let decoding = scratch.run(&["export-tables", "county.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(decoding.code, 0, "{}", decoding.stderr);
     let files = decoded(&scratch.path("tables"));
-    assert_eq!(files.len(), 2);
+    let mut names: Vec<_> = files.iter().map(|(file, _)| file.rsplit('/').next().unwrap().to_ascii_lowercase()).collect();
+    names.sort();
+    assert_eq!(names, ["tax_deed-2.pdf", "tax_deed-3.pdf", "tax_deed.pdf"]);
     for pdf in pdfs {
         assert!(files.iter().any(|(_, bytes)| bytes == &pdf));
     }

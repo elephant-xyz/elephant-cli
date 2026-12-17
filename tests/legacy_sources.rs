@@ -19,7 +19,9 @@ fn validates_hashes_and_decodes_inline_html_and_split_pdf() {
     // Fixed gzip+base64 payloads, independent of the CLI's current capture writer.
     for (name, mime, content) in [
         ("deed#part-2-of-2", "application/pdf", "H4sIAAAAAAAAE+NSVXX1d+MCAK7XpvYHAAAA"),
+        ("DEED#part-1-of-2", "application/pdf", "H4sIAAAAAAACE1MNcHHTNdQz5/oAAJDbSLMKAAAA"),
         ("detail", "text/html", "H4sIAAAAAAAAE7MpsPNJTU9MrrTRL7ADAF3jbLQNAAAA"),
+        ("DEED#part-2-of-2", "application/pdf", "H4sIAAAAAAACE+NSVXX1d+MCAK7XpvYHAAAA"),
         ("deed#part-1-of-2", "application/pdf", "H4sIAAAAAAAAE1MNcHHTNdQz4VL9/w8Ak49aJAwAAAA="),
     ] {
         let i = links.len();
@@ -40,8 +42,18 @@ fn validates_hashes_and_decodes_inline_html_and_split_pdf() {
     assert_eq!(checked.code, 0, "{} {}", checked.stderr, scratch.text("errors.csv"));
     let exported = scratch.run(&["export-tables", "legacy.car", "--output", "tables", "--decode-source-documents"]);
     assert_eq!(exported.code, 0, "{}", exported.stderr);
-    let pdf = scratch.path(&format!("tables/source_documents/{group}/deed.pdf"));
-    assert_eq!(fs::read(pdf).unwrap(), b"%PDF-1.4\n%\xff\xfe\n%%EOF\n");
+    let dir = scratch.path(&format!("tables/source_documents/{group}"));
+    let pdfs = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    assert_eq!(pdfs.len(), 2);
+    assert!(pdfs.iter().any(|p| p.to_string_lossy().ends_with("-2.pdf")));
+    for path in pdfs {
+        let bytes = fs::read(&path).unwrap();
+        if path.file_name().unwrap().to_str().unwrap().starts_with("DEED") {
+            assert_eq!(bytes, b"%PDF-1.7\n\xf0\n%%EOF\n");
+        } else {
+            assert_eq!(bytes, b"%PDF-1.4\n%\xff\xfe\n%%EOF\n");
+        }
+    }
     let file = fs::File::open(scratch.path("tables/source_document/part-00000.parquet")).unwrap();
     let table = SerializedFileReader::new(file).unwrap();
     let page =

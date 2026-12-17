@@ -797,7 +797,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
-| `--decode-source-documents` | Decode individual `tar.gz` and legacy gzip+base64 sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, joining legacy parts and numbering colliding filenames. Without this flag, a `tar.gz` row holds the archive CID as text. | Off |
+| `--decode-source-documents` | Decode individual `tar.gz` and legacy gzip+base64 sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, joining legacy parts and numbering colliding filenames, including names that differ only in case. Without this flag, a `tar.gz` row holds the archive CID as text. | Off |
 
 **Example**
 

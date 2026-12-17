@@ -417,8 +417,17 @@ struct Export<'a> {
     decode_source_documents: bool,
     /// A shared PDF is written once per property, even when several requests point to it.
     copies: HashSet<(Cid, String)>,
-    /// The decoded PDFs being written: the file -> its part count and the parts written so far.
-    sources: BTreeMap<PathBuf, (usize, Vec<usize>)>,
+    sources: Sources,
+}
+
+/// Reserve filenames without regard to case. Only legacy split PDFs hold pending parts.
+type Sources = BTreeMap<PathBuf, Option<Box<Parts>>>;
+
+struct Parts {
+    target: PathBuf,
+    name: String,
+    count: usize,
+    written: HashSet<usize>,
 }
 
 /// Decode text into its row and write PDFs to disk, including legacy inline gzip parts.
@@ -427,7 +436,7 @@ fn extract_source(
     property: &str,
     cid: &Cid,
     block: &mut Map<String, Value>,
-    sources: &mut BTreeMap<PathBuf, (usize, Vec<usize>)>,
+    sources: &mut Sources,
     view: &ShardView<'_>,
 ) -> Result<(), Fail> {
     let field = |key: &str| block.get(key).and_then(Value::as_str);
@@ -466,25 +475,36 @@ fn extract_source(
         if stem.to_ascii_lowercase().ends_with(".pdf") { stem.split_at(stem.len() - 4) } else { (stem, ".pdf") };
     let dir = output.join("source_documents").join(property);
     std::fs::create_dir_all(&dir)?;
-    let mut target = dir.join(format!("{stem}{extension}"));
-    // Different capture names can become the same path after sanitizing.
-    if count == 1 {
-        let mut suffix = 2;
-        while sources.contains_key(&target) {
-            target = dir.join(format!("{stem}-{suffix}{extension}"));
-            suffix += 1;
+    // Only parts of the same original PDF share a target. Preserve case on disk.
+    let mut file = format!("{stem}{extension}");
+    let mut suffix = 2;
+    let key = loop {
+        let key = dir.join(file.to_ascii_lowercase());
+        match sources.get(&key) {
+            None => break key,
+            Some(Some(parts)) if count > 1 && parts.name == base => break key,
+            _ => {
+                file = format!("{stem}-{suffix}{extension}");
+                suffix += 1;
+            }
         }
-    }
-    let entry = sources.entry(target.clone()).or_insert((count, Vec::new()));
-    if entry.0 != count {
-        return Err(format!("source_document {cid}: {name} says {count} parts, another part of {base} said {}", entry.0).into());
-    }
-    entry.1.push(at);
+    };
     if count == 1 {
-        std::fs::write(&target, raw)?;
+        std::fs::write(dir.join(file), raw)?;
+        sources.insert(key, None);
         return Ok(());
     }
-    std::fs::write(part_path(&target, at), raw)?;
+    let parts = sources
+        .entry(key)
+        .or_default()
+        .get_or_insert_with(|| Box::new(Parts { target: dir.join(file), name: base.to_owned(), count, written: HashSet::new() }));
+    if parts.count != count {
+        return Err(
+            format!("source_document {cid}: {name} says {count} parts, another part of {base} said {}", parts.count).into()
+        );
+    }
+    parts.written.insert(at);
+    std::fs::write(part_path(&parts.target, at), raw)?;
     Ok(())
 }
 
@@ -495,16 +515,12 @@ fn part_path(target: &Path, at: usize) -> PathBuf {
 }
 
 /// Join every PDF written in parts into its file, in part order, and remove the parts.
-fn join_sources(sources: &BTreeMap<PathBuf, (usize, Vec<usize>)>) -> Result<(), Fail> {
-    for (target, (count, written)) in sources {
-        if *count == 1 {
-            continue;
-        }
-        let mut have = written.clone();
-        have.sort_unstable();
-        have.dedup();
-        if have != (1..=*count).collect::<Vec<_>>() {
-            return Err(format!("{}: {} of {count} parts in the car", target.display(), have.len()).into());
+fn join_sources(sources: &Sources) -> Result<(), Fail> {
+    for parts in sources.values().flatten() {
+        let Parts { target, count, written, .. } = parts.as_ref();
+        // capture::part accepts only indices in 1..=count.
+        if written.len() != *count {
+            return Err(format!("{}: {} of {count} parts in the car", target.display(), written.len()).into());
         }
         let mut joined = File::create(target)?;
         for at in 1..=*count {

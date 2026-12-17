@@ -159,23 +159,24 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
 
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         // A file of the property is already parsed: a target many relationships link to is not read again for each.
-        let bytes = if let Ok(cid) = Cid::try_from(pointer) {
-            if let Some((name, value)) = part(pointer) {
-                if canonical::cid(value) != cid {
-                    return Err(format!("{name} does not match its CID"));
-                }
-                return Ok(Cow::Borrowed(value));
+        let cid = Cid::try_from(pointer).ok();
+        let name = match cid {
+            Some(_) => Cow::Owned(format!("{pointer}.json")),
+            None => Cow::Borrowed(pointer.strip_prefix("./").unwrap_or(pointer)),
+        };
+        if let Some(value) = parsed.get(name.as_ref()) {
+            if cid.is_some_and(|cid| canonical::cid(value) != cid) {
+                return Err(format!("{name} does not match its CID"));
             }
-            shared.lock().expect("shared state").schemas.fetch(pointer)?
-        } else if let Some(value) = parsed.get(pointer.strip_prefix("./").unwrap_or(pointer)) {
             return Ok(Cow::Borrowed(value));
-        } else if pointer.starts_with("./") {
-            property
+        }
+        let bytes = match cid {
+            Some(_) => shared.lock().expect("shared state").schemas.fetch(pointer)?,
+            None if pointer.starts_with("./") => property
                 .read(pointer)
                 .ok_or_else(|| format!("Failed to resolve pointer - not a valid CID or accessible file path: {pointer}"))?
-                .into_owned()
-        } else {
-            return Err(format!("Invalid IPLD link: {pointer}"));
+                .into_owned(),
+            None => return Err(format!("Invalid IPLD link: {pointer}")),
         };
         Ok(Cow::Owned(
             serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),

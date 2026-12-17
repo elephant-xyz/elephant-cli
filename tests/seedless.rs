@@ -385,3 +385,32 @@ fn a_shared_archive_must_match_every_documents_expected_filename() {
     assert_eq!(checked.code, 1, "{}", checked.stdout);
     assert!(scratch.text("issues.csv").contains("document.json"), "{}", scratch.text("issues.csv"));
 }
+
+#[test]
+fn reports_bad_archives_in_stable_order_across_linked_and_packed_cars() {
+    let scratch = archived_loan("wrong.json");
+    let mut root: Value = serde_json::from_str(&scratch.text("loan/mortgage.json")).unwrap();
+    let links = root["relationships"]["source_http_request_has_source_document"].as_array_mut().unwrap();
+    for n in 0..5 {
+        let archive = format!("bad{n}.tar.gz");
+        std::fs::write(scratch.path(&format!("loan/{archive}")), [n]).unwrap();
+        let doc = json!({"name":format!("source{n}"),"scope":"individual","content_type":"text/html",
+            "content_encoding":"tar.gz","content":{"/":format!("./{archive}")}});
+        std::fs::write(scratch.path(&format!("loan/doc{n}.json")), doc.to_string()).unwrap();
+        let rel = json!({"from":{"/":"./source_http_request.json"},"to":{"/":format!("./doc{n}.json")}});
+        std::fs::write(scratch.path(&format!("loan/link{n}.json")), rel.to_string()).unwrap();
+        links.push(json!({"/":format!("./link{n}.json")}));
+    }
+    std::fs::write(scratch.path("loan/mortgage.json"), root.to_string()).unwrap();
+    let mut results = Vec::new();
+    for mode in [&[][..], &["--linked"][..]] {
+        let hash = scratch.run(&[&["hash", "loan", "--output-car", "loan.car"][..], mode].concat());
+        assert_eq!(hash.code, 0, "{}", hash.stderr);
+        let checked = scratch.run(&["validate", "loan.car", "--output-csv", "issues.csv"]);
+        assert_eq!(checked.code, 1, "{}", checked.stdout);
+        let issues = scratch.rows("issues.csv");
+        assert_eq!(issues.len(), 6, "{issues:?}");
+        results.push(issues.into_iter().map(|row| (row[2].clone(), row[4].clone())).collect::<Vec<_>>());
+    }
+    assert_eq!(results[0], results[1]);
+}
