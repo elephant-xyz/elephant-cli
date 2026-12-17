@@ -24,6 +24,7 @@ mod hash;
 mod js;
 mod ledger;
 mod lexicon;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod ocr;
 mod packed;
 mod prepare;

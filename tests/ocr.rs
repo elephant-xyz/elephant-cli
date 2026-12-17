@@ -1,38 +1,32 @@
 //! `ocr(bytes)` and `readCaptureBytes(name)` for handlers, in `transform`.
 //!
 //! The inputs are those of `examples/ocr`: a two-page scanned PDF (images only, no text layer) and
-//! the second page alone as a PNG. On macOS `ocr` reads with Apple Vision and LiveText, built into
-//! the binary; elsewhere, and with `ELEPHANT_OCR_ENGINE=tesseract`, with Tesseract and poppler's
-//! `pdftoppm`. Without those on PATH the Tesseract tests are skipped, unless `ELEPHANT_OCR_REQUIRED`
-//! is set, as CI sets it.
+//! the second page alone as a PNG. Only Apple silicon Macs run the embedded reader.
 
 mod support;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use support::{entries, zip_dir, zip_of, Scratch};
 
 fn example() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("ocr")
 }
 
-/// Whether Tesseract and pdftoppm are there; panics when they are required and missing.
-fn tesseract() -> bool {
-    let there = |program: &str, flag: &str| Command::new(program).arg(flag).output().is_ok_and(|ran| ran.status.success());
-    let found = there("tesseract", "--version") && there("pdftoppm", "-v");
-    if !found && std::env::var_os("ELEPHANT_OCR_REQUIRED").is_some() {
-        panic!("ELEPHANT_OCR_REQUIRED is set but tesseract or pdftoppm is not on PATH");
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn reports_unsupported_ocr_when_called() {
+    for handler in [
+        "export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }",
+        "exports.handler = ({ readCaptureBytes }) => require('ocr')(readCaptureBytes('document'));",
+        "import read from 'ocr';\nexport async function handler({ readCaptureBytes }) { read(readCaptureBytes('document')); }",
+    ] {
+        let scratch = Scratch::new();
+        let ran = transform(&scratch, handler);
+        assert_eq!(ran.code, 2, "{}", ran.stderr);
+        assert!(ran.stderr.contains("ocr requires macOS on Apple silicon"), "{}", ran.stderr);
+        assert!(!scratch.path("out.zip").exists());
     }
-    if !found {
-        eprintln!("skipped: tesseract and pdftoppm are needed on PATH");
-    }
-    found
-}
-
-/// Whether the default engine can run: Apple's, built in, on macOS; Tesseract elsewhere.
-fn engine() -> bool {
-    cfg!(target_os = "macos") || tesseract()
 }
 
 /// The example input, with the PNG and an HTML page added as captures.
@@ -69,11 +63,9 @@ fn written(scratch: &Scratch, name: &str) -> Value {
     serde_json::from_slice(&entries(&scratch.path("out.zip"))[&format!("data/{name}.json")]).unwrap()
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn runs_the_example_with_the_command_the_readme_gives() {
-    if !engine() {
-        return;
-    }
     let scratch = Scratch::new();
     scratch.lexicon_v2();
     let (inputs, handler) = (example().join("input.zip"), example().join("handler.zip"));
@@ -106,11 +98,9 @@ fn keeps_the_example_zips_in_step_with_their_sources() {
     assert_eq!(handler["handler.js"], std::fs::read(example().join("handler/handler.js")).unwrap());
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn reads_text_page_by_page_in_page_order_from_a_pdf_and_from_an_image() {
-    if !engine() {
-        return;
-    }
     let scratch = Scratch::new();
     let ran = transform(
         &scratch,
@@ -131,11 +121,9 @@ fn reads_text_page_by_page_in_page_order_from_a_pdf_and_from_an_image() {
     assert!(ran.stderr.contains("ocr: 2 pages in ") && ran.stderr.contains("ocr: 1 page in "), "{}", ran.stderr);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn reads_only_the_first_pages_asked_for() {
-    if !engine() {
-        return;
-    }
     let scratch = Scratch::new();
     let ran = transform(
         &scratch,
@@ -153,6 +141,7 @@ fn reads_only_the_first_pages_asked_for() {
     assert!(ran.stderr.contains("ocr: 1 page in ") && ran.stderr.contains("ocr: 2 pages in "), "{}", ran.stderr);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn refuses_a_page_limit_that_is_not_a_whole_number_of_pages() {
     for limit in ["0", "2.5", "'4'", "1001"] {
@@ -191,6 +180,7 @@ fn reads_capture_bytes_exactly_as_they_are_on_disk() {
     );
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn fails_with_a_clear_error_for_bytes_that_are_neither_a_pdf_nor_an_image() {
     let scratch = Scratch::new();
@@ -211,11 +201,9 @@ fn fails_with_a_clear_error_for_bytes_that_are_neither_a_pdf_nor_an_image() {
     );
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn keeps_a_blank_page_of_a_tiff_as_an_empty_string() {
-    if !engine() {
-        return;
-    }
     let scratch = Scratch::new();
     let ran = transform(
         &scratch,
@@ -228,13 +216,11 @@ fn keeps_a_blank_page_of_a_tiff_as_an_empty_string() {
     assert!(ran.stderr.contains("ocr: 2 pages in "), "{}", ran.stderr);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn reads_a_line_once_on_a_short_image_and_across_the_middle_of_a_page() {
     // Vision reads a page in two halves; a 700x60 image is too short for halves, and a line
     // centred near the middle of a 2550x3300 page is in both halves
-    if !cfg!(target_os = "macos") {
-        return;
-    }
     let scratch = Scratch::new();
     let ran = transform(
         &scratch,
@@ -246,144 +232,73 @@ fn reads_a_line_once_on_a_short_image_and_across_the_middle_of_a_page() {
     assert_eq!(written(&scratch, "pages"), json!({ "pages": vec!["Parcel Number 012345-0000"; 4] }));
 }
 
-/// A directory of stand-ins for the OCR programs, first on PATH, and a TMPDIR of its own to look in.
-fn stand_ins(scratch: &Scratch, programs: &[(&str, &str)]) -> Vec<(String, String)> {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = scratch.path("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::create_dir_all(scratch.path("tmp")).unwrap();
-    for (name, body) in programs {
-        let file = bin.join(name);
-        std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod reader {
+    use super::*;
+
+    /// Populate a private cache with the embedded reader, then replace only that copy for the test.
+    fn stand_in(scratch: &Scratch, body: &str) -> support::Ran {
+        scratch.lexicon_v2();
+        input(scratch);
+        let home = scratch.0.to_str().unwrap();
+        let env = [("HOME", home), ("TMPDIR", home)];
+        let args = ["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"];
+        let handler = scratch.path("handler.zip");
+        zip_of(&[("handler.js", "exports.handler = ({ ocr }) => ocr(Buffer.from('%PDF-'));")], &handler);
+        assert_eq!(scratch.run_with(&args, &env).code, 2);
+        let cache = scratch.path("Library/Caches/elephant-cli");
+        let reader = std::fs::read_dir(cache).unwrap().next().unwrap().unwrap().path();
+        std::fs::write(reader, format!("#!/bin/sh\n{body}\n")).unwrap();
+
+        let source = "export const config = { timeoutMs: 1000 };\n\
+                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
+        zip_of(&[("handler.js", source)], &handler);
+        let began = std::time::Instant::now();
+        let ran = scratch.run_with(&args, &env);
+        assert_eq!(ran.code, 2, "{}", ran.stderr);
+        assert!(began.elapsed().as_secs() < 10, "transform ran {:?}: {}", began.elapsed(), ran.stderr);
+        assert!(!std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("elephant-ocr-")));
+        ran
     }
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    vec![
-        ("PATH".to_string(), path),
-        ("TMPDIR".to_string(), scratch.path("tmp").display().to_string()),
-        ("PIDFILE".to_string(), scratch.path("tesseract.pid").display().to_string()),
-        ("ELEPHANT_OCR_ENGINE".to_string(), "tesseract".to_string()),
-    ]
+
+    #[test]
+    fn stops_ocr_at_the_handler_time_limit_in_transform() {
+        let scratch = Scratch::new();
+        stand_in(&scratch, r#"echo $$ > "$HOME/reader.pid"; exec sleep 30"#);
+        let pid = scratch.text("reader.pid");
+        let running = std::process::Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success();
+        assert!(!running, "the reader outlived the handler");
+    }
+
+    #[test]
+    fn refuses_a_pdf_of_more_pages_than_ocr_reads() {
+        let ran = stand_in(&Scratch::new(), "echo 1001");
+        assert!(ran.stderr.contains("the PDF has 1001 pages; ocr reads at most 1000"), "{}", ran.stderr);
+    }
 }
 
-/// The OCR scratch directories left in the stand-ins' TMPDIR.
-fn left(scratch: &Scratch) -> Vec<String> {
-    std::fs::read_dir(scratch.path("tmp"))
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("elephant-ocr-"))
-        .collect()
-}
-
-/// Whether the stand-in Tesseract, which wrote its process id, still runs.
-fn running(scratch: &Scratch) -> bool {
-    let pid = scratch.text("tesseract.pid");
-    Command::new("kill").args(["-0", pid.trim()]).output().is_ok_and(|ran| ran.status.success())
-}
-
-const SLOW: &str = "echo $$ > \"$PIDFILE\"; exec sleep 30";
-
-#[test]
-fn stops_ocr_at_the_handler_time_limit_in_transform() {
-    let handler = "export const config = { timeoutMs: 1000 };\n\
-                   export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('page-two')); }\n";
-
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    input(&scratch);
-    zip_of(&[("handler.js", handler)], &scratch.path("handler.zip"));
-    let env = stand_ins(&scratch, &[("tesseract", SLOW)]);
-    let env: Vec<(&str, &str)> = env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-    let began = std::time::Instant::now();
-    let ran = scratch
-        .run_with(&["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"], &env);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(began.elapsed().as_secs() < 10, "transform ran {:?}: {}", began.elapsed(), ran.stderr);
-    assert!(!running(&scratch), "tesseract outlived the handler");
-    assert_eq!(left(&scratch), Vec::<String>::new());
-}
-
-#[test]
-fn refuses_a_pdf_of_more_pages_than_ocr_reads() {
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    input(&scratch);
-    zip_of(
-        &[("handler.js", "export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }\n")],
-        &scratch.path("handler.zip"),
-    );
-    let env = stand_ins(&scratch, &[("pdfinfo", "echo 'Pages:          1001'"), ("pdftoppm", "exit 3"), ("tesseract", "exit 3")]);
-    let env: Vec<(&str, &str)> = env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-    let ran = scratch
-        .run_with(&["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"], &env);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("the PDF has 1001 pages; ocr reads at most 1000"), "{}", ran.stderr);
-    assert_eq!(left(&scratch), Vec::<String>::new());
-}
-
-/// What a handler reading every engine's text of the PDF wrote, run with extra environment.
-fn engines(scratch: &Scratch, env: &[(&str, &str)]) -> (support::Ran, Value) {
-    scratch.lexicon_v2();
-    input(scratch);
-    let source = "export async function handler({ readCaptureBytes, ocr, writeJson }) {\n\
-                    await writeJson('pages', { pages: ocr(readCaptureBytes('document'), { engines: true }) });\n\
-                  }\n";
-    zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
-    let ran = scratch
-        .run_with(&["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"], env);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let pages = written(scratch, "pages")["pages"].clone();
-    (ran, pages)
-}
-
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn gives_each_engines_text_per_page_when_asked() {
-    if !engine() {
-        return;
-    }
     let scratch = Scratch::new();
-    let (ran, pages) = engines(&scratch, &[]);
-    let pages = pages.as_array().unwrap().clone();
+    let ran = transform(
+        &scratch,
+        "export async function handler({ readCaptureBytes, ocr, writeJson }) {\n\
+           await writeJson('pages', { pages: ocr(readCaptureBytes('document'), { engines: true }) });\n\
+         }",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let output = written(&scratch, "pages");
+    let pages = output["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 2, "{pages:?}");
     let keys: Vec<&str> = pages[0].as_object().unwrap().keys().map(String::as_str).collect();
-    if cfg!(target_os = "macos") {
-        // LiveText is a private API: when it fails, Vision alone
-        assert!(keys == ["vision", "livetext"] || keys == ["vision"], "{keys:?}");
-        assert!(pages[0]["vision"].as_str().unwrap().contains("Parcel Identification Number: 012345-0000"), "{pages:?}");
-        assert!(ran.stderr.contains("(vision"), "{}", ran.stderr);
-        return;
-    }
-    assert_eq!(keys, ["tesseract"]);
-    assert!(pages[1]["tesseract"].as_str().unwrap().starts_with("PAGE TWO"), "{pages:?}");
-}
-
-#[test]
-fn reads_with_tesseract_on_any_platform_when_asked() {
-    if !tesseract() {
-        return;
-    }
-    let scratch = Scratch::new();
-    let (ran, pages) = engines(&scratch, &[("ELEPHANT_OCR_ENGINE", "tesseract")]);
-    assert_eq!(pages.as_array().unwrap().len(), 2, "{pages}");
-    assert!(pages[0]["tesseract"].as_str().unwrap().contains("Parcel Identification Number: 012345-0000"), "{pages}");
-    assert!(pages[1]["tesseract"].as_str().unwrap().starts_with("PAGE TWO"), "{pages}");
-    assert!(ran.stderr.contains("(tesseract)"), "{}", ran.stderr);
-}
-
-#[test]
-fn refuses_an_engine_it_does_not_know() {
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    input(&scratch);
-    zip_of(
-        &[("handler.js", "export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }\n")],
-        &scratch.path("handler.zip"),
-    );
-    let ran = scratch.run_with(
-        &["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
-        &[("ELEPHANT_OCR_ENGINE", "paper")],
-    );
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("ELEPHANT_OCR_ENGINE is \"paper\"; it may be apple or tesseract"), "{}", ran.stderr);
+    // LiveText is a private API. When it fails, the whole document uses Vision alone.
+    assert!(keys == ["vision", "livetext"] || keys == ["vision"], "{keys:?}");
+    assert_eq!(pages[0]["livetext"].is_string(), pages[1]["livetext"].is_string());
+    assert!(pages[0]["vision"].as_str().unwrap().contains("Parcel Identification Number: 012345-0000"), "{pages:?}");
+    assert!(pages[1]["vision"].as_str().unwrap().starts_with("PAGE TWO"), "{pages:?}");
+    assert!(ran.stderr.contains("(vision"), "{}", ran.stderr);
 }
