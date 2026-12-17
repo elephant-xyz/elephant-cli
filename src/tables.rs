@@ -711,14 +711,14 @@ fn relation() -> Vec<(String, Kind)> {
 }
 
 struct Entry {
-    /// The property CID, or a Seedless Mortgage group's own root CID (`group_cid`).
+    /// The property CID, or a standalone group's own root CID (`group_cid`).
     property: String,
     seeded: bool,
     groups: Vec<(String, Cid)>,
 }
 
 impl Entry {
-    /// What a row's `property_cid` column holds: nothing for a Seedless group.
+    /// What a row's `property_cid` column holds: nothing for a standalone group.
     fn owner(&self) -> Option<&str> {
         self.seeded.then_some(self.property.as_str())
     }
@@ -778,7 +778,7 @@ fn parse_shard(shard: &Cid, place: Place, view: &ShardView<'_>) -> Result<Vec<En
     };
     let mut entries = Vec::with_capacity(listed.len());
     for item in listed {
-        // A property is listed by property_cid; a Seedless Mortgage group by group_cid, its own root.
+        // A property is listed by property_cid; a standalone group by group_cid, its own root.
         let (property, seeded) = match (link(&item["property_cid"]), link(&item["group_cid"])) {
             (Some(property), None) => (property, true),
             (None, Some(group)) => (group, false),
@@ -1120,7 +1120,7 @@ pub fn export(
         let shard_entries = parse_shard(shard, place, view)?;
         for entry in &shard_entries {
             export.local_seen.clear();
-            // A Seedless Mortgage group is no property: it has no row in `properties`.
+            // Standalone groups have no row in `properties`.
             if entry.seeded {
                 let mut row = vec![Cell::Text(entry.property.clone())];
                 for group in &groups {

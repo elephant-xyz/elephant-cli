@@ -34,22 +34,24 @@ fn image(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| IMAGES.contains(&extension.to_lowercase().as_str()))
 }
 
-/// One property, hashed.
-pub struct Hashed {
-    /// The CID of its link-resolved Seed data group; for a Seedless Mortgage group, the CID of that group's root.
-    pub cid: String,
-    /// Whether `cid` is a property CID (a Seed's) and not a Seedless group's own root CID.
-    pub seeded: bool,
-    /// One per data-group root: schema CID, root CID, file name. The seed comes first.
-    pub groups: Vec<(String, String, String)>,
-    /// Every JSON block reached, by CID.
-    pub blocks: BTreeMap<String, Vec<u8>>,
+/// A property and its groups, or one standalone group keyed by its own root CID.
+struct Entry {
+    cid: String,
+    seeded: bool,
+    /// Schema CID, root CID, file name. The Seed comes first when present.
+    groups: Vec<(String, String, String)>,
+    blocks: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Hashed {
+    entries: Vec<Entry>,
     /// Roots that could not be hashed: file name and reason.
-    pub errors: Vec<(String, String)>,
+    errors: Vec<(String, String)>,
     /// Data groups written packed.
-    pub packed: usize,
+    packed: usize,
     /// Roots that could not be packed and stay linked, by file name; a Seed is not one of them.
-    pub left: Vec<String>,
+    left: Vec<String>,
 }
 
 struct Work<'a> {
@@ -60,7 +62,7 @@ struct Work<'a> {
     /// The files being hashed, outermost first, to stop a cycle of links.
     open: Vec<String>,
     /// The CID of every JSON file already hashed, by name: a file many relationships link to (a capture's
-    /// `source_document`, linked from every work record mapped from it) is read and hashed once.
+    /// `source_document`, linked from multiple requests) is read and hashed once.
     done: HashMap<String, String>,
 }
 
@@ -138,46 +140,34 @@ impl Work<'_> {
 
 /// Hash one property. `Err` means nothing could be hashed. With `packed`,
 /// every data group but the Seed becomes one block where `packed::pack` allows it.
-pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result<Hashed, String> {
+fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result<Hashed, String> {
     let found = scan(property, shared)?;
     let seed = shared.lock().expect("shared state").schemas.group("Seed")?;
-    let seeded = |cid: &String| cid == SEED || Some(cid) == seed.as_ref();
+    let seeded = |cid: &str| cid == SEED || Some(cid) == seed.as_deref();
     let position = found.roots.iter().position(|(_, cid)| seeded(cid));
-    // Only a Mortgage group may go without a Seed (a loan secured by an address no parcel is known for); alone in
-    // its folder, it is keyed by its own root CID. Any other data group without a Seed is an unfinished property.
-    let mortgage = shared.lock().expect("shared state").schemas.group("Mortgage")?;
-    let seedless = position.is_none() && found.roots.iter().any(|(_, cid)| Some(cid) == mortgage.as_ref());
-    if seedless && found.roots.len() > 1 {
-        let names: Vec<&str> = found.roots.iter().map(|(name, _)| name.as_str()).collect();
-        return Err(format!(
-            "Group CID could not be determined: a Mortgage group without a Seed is keyed by its own root CID, so it must be the only data group in its folder; found {}: {}",
-            names.len(),
-            names.join(", ")
-        ));
+    // A damaged Seed must not silently change the identity of every other group.
+    if position.is_none() {
+        for name in &found.names {
+            let stem = name.strip_suffix(".json").unwrap_or(name);
+            if seeded(stem)
+                || found.parsed.get(name).map_or_else(|| stem.eq_ignore_ascii_case("seed"), |value| value["label"] == "Seed")
+            {
+                return Err(format!("Cannot read the Seed data group in {name}"));
+            }
+        }
     }
-    let Some(first) = position.or(seedless.then_some(0)) else {
-        let labels: Vec<&str> =
-            found.roots.iter().filter_map(|(name, _)| found.parsed[name].get("label").and_then(Value::as_str)).collect();
-        return Err(format!(
-            "Property CID could not be determined: the property has no Seed data group (only a Mortgage group may go without one; found {})",
-            labels.join(", ")
-        ));
-    };
     // The CID of the linked Seed root is the property CID: a packed one would give the property another.
     if let Some((name, _)) = found.roots.iter().find(|(name, cid)| seeded(cid) && found.parsed[name].get("entities").is_some()) {
         return Err(format!("Property CID could not be determined: the Seed data group in {name} is packed"));
     }
-    let mut hashed = Hashed {
-        // Until the seed resolves, the property goes by the CID of the seed file as written.
+    let mut hashed = Hashed::default();
+    let mut owner = position.map(|first| Entry {
         cid: crate::canonical::cid(&found.parsed[&found.roots[first].0]).to_string(),
-        seeded: !seedless,
+        seeded: true,
         groups: Vec::new(),
         blocks: BTreeMap::new(),
-        errors: Vec::new(),
-        packed: 0,
-        left: Vec::new(),
-    };
-    let order = std::iter::once(first).chain((0..found.roots.len()).filter(|at| *at != first));
+    });
+    let order = position.into_iter().chain((0..found.roots.len()).filter(|at| Some(*at) != position));
     for at in order {
         let (name, group) = &found.roots[at];
         let value = &found.parsed[name];
@@ -198,9 +188,6 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
             }
         };
         let cid = work.block(&resolved);
-        if at == first {
-            hashed.cid = cid.clone();
-        }
         // A root too big for one IPFS block keeps its longest lists in part blocks (see `split`);
         // every root that fits keeps its bytes. A Seed root's CID is the property CID: it is never split.
         let split = (!seeded(group)).then(|| work.blocks.get(&cid).and_then(|bytes| crate::split::split(bytes))).flatten();
@@ -217,12 +204,11 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
         let candidate = packed && !ready && !seeded(group);
         let cid = match candidate.then(|| crate::packed::pack(&cid, &work.blocks)).flatten() {
             Some((cid, bytes)) => {
-                hashed.blocks.insert(cid.clone(), bytes);
+                work.blocks = BTreeMap::from([(cid.clone(), bytes)]);
                 hashed.packed += 1;
                 cid
             }
             None => {
-                hashed.blocks.append(&mut work.blocks);
                 hashed.packed += usize::from(ready);
                 if candidate {
                     hashed.left.push(name.clone());
@@ -230,26 +216,38 @@ pub fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Re
                 cid
             }
         };
-        // A Seedless group goes by its root's CID as written: split, packed or linked.
-        if seedless {
-            hashed.cid = cid.clone();
+        let group = (group.clone(), cid.clone(), name.clone());
+        if let Some(entry) = &mut owner {
+            if Some(at) == position {
+                entry.cid = cid;
+            }
+            entry.blocks.append(&mut work.blocks);
+            entry.groups.push(group);
+            continue;
         }
-        hashed.groups.push((group.clone(), cid, name.clone()));
+        // Each standalone group travels with its own blocks, even across a shard boundary.
+        hashed.entries.push(Entry { cid, seeded: false, groups: vec![group], blocks: work.blocks });
     }
+    hashed.entries.extend(owner);
     Ok(hashed)
 }
 
-/// Write a property's hashed ZIP: `<property cid>/<cid>.json` for every block
-/// and `<property cid>/<name>` for every image directly in the property.
-pub fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> {
+/// Only a single index entry has a common CID for the ZIP's wrapping folder.
+/// Multiple standalone groups share a flat set of CID-named blocks, readable by Property::open.
+fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> {
+    let prefix = match hashed.entries.as_slice() {
+        [entry] => format!("{}/", entry.cid),
+        _ => String::new(),
+    };
     let mut entries: BTreeMap<String, Cow<'_, [u8]>> = hashed
-        .blocks
+        .entries
         .iter()
-        .map(|(cid, bytes)| (format!("{}/{cid}.json", hashed.cid), Cow::Borrowed(bytes.as_slice())))
+        .flat_map(|entry| &entry.blocks)
+        .map(|(cid, bytes)| (format!("{prefix}{cid}.json"), Cow::Borrowed(bytes.as_slice())))
         .collect();
     for name in property.names().into_iter().filter(|name| image(name)) {
         let bytes = property.read(&name).ok_or_else(|| format!("cannot read {name}"))?;
-        entries.insert(format!("{}/{name}", hashed.cid), bytes);
+        entries.insert(format!("{prefix}{name}"), bytes);
     }
     let failed = |error: &dyn std::fmt::Display| format!("cannot write {}: {error}", file.display());
     if let Some(parent) = file.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -273,7 +271,7 @@ pub fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), Stri
 
 /// A county CAR being written: each property's blocks, a shard block after
 /// every `SHARD` properties, and the county index last.
-pub struct Archive {
+struct Archive {
     path: PathBuf,
     out: BufWriter<File>,
     pending: Vec<String>,
@@ -312,7 +310,7 @@ impl Archive {
     }
 
     /// Append a property's blocks, in CID order, and list it in the current shard.
-    pub fn add(&mut self, hashed: &Hashed) -> Result<(), Fail> {
+    fn add(&mut self, hashed: &Entry) -> Result<(), Fail> {
         for (cid, bytes) in &hashed.blocks {
             car::put(&mut self.out, &cid::Cid::try_from(cid.as_str())?, bytes)?;
             self.blocks += 1;
@@ -320,7 +318,7 @@ impl Archive {
         // One entry per schema; of two roots with the same schema the later file wins.
         let groups: BTreeMap<&str, &str> = hashed.groups.iter().map(|(group, cid, _)| (group.as_str(), cid.as_str())).collect();
         let listed: Vec<String> = groups.iter().map(|(group, cid)| format!("\"{group}\":{}", linked(cid))).collect();
-        // A property is listed by its property CID, a Seedless Mortgage group by its own root CID.
+        // A property is listed by its property CID, a standalone group by its own root CID.
         let key = match hashed.seeded {
             true => "property_cid",
             false => "group_cid",
@@ -368,10 +366,9 @@ pub struct Outcome {
     pub groups: usize,
     /// Whether the input was a directory of properties.
     pub batch: bool,
-    /// The property CID, when the input was a single property; a group CID when that was a Seedless Mortgage group.
-    pub cid: Option<String>,
-    /// Whether `cid` is a property CID.
-    pub seeded: bool,
+    /// Identities for a single input. Batch identities are recorded in the CSV.
+    pub property_cid: Option<String>,
+    pub group_cids: Vec<String>,
     /// Blocks in the CAR and its root, when one was asked for.
     pub car: Option<(u64, String)>,
     /// Data groups written packed.
@@ -429,8 +426,8 @@ pub fn run(
         errors: Vec::new(),
         groups: 0,
         batch: !single,
-        cid: None,
-        seeded: true,
+        property_cid: None,
+        group_cids: Vec::new(),
         car: None,
         packed: 0,
         left: 0,
@@ -459,15 +456,22 @@ pub fn run(
                     continue;
                 }
             };
-            // A Seedless group has no property: its row leaves the property column empty.
-            let owner = if hashed.seeded { hashed.cid.as_str() } else { "" };
-            for (group, cid, file) in &hashed.groups {
-                writeln!(csv, "{owner},{group},{cid},{file},")?;
+            for entry in hashed.entries {
+                let owner = if entry.seeded { entry.cid.as_str() } else { "" };
+                for (group, cid, file) in &entry.groups {
+                    writeln!(csv, "{owner},{group},{cid},{file},")?;
+                }
+                if let Some(archive) = archive.as_mut() {
+                    archive.add(&entry)?;
+                }
+                outcome.groups += entry.groups.len();
+                if single {
+                    match entry.seeded {
+                        true => outcome.property_cid = Some(entry.cid),
+                        false => outcome.group_cids.push(entry.cid),
+                    }
+                }
             }
-            if let Some(archive) = archive.as_mut() {
-                archive.add(&hashed)?;
-            }
-            outcome.groups += hashed.groups.len();
             outcome.packed += hashed.packed;
             outcome.left += hashed.left.len();
             let room = NAMED.saturating_sub(outcome.first.len());
@@ -476,8 +480,6 @@ pub fn run(
             if !hashed.errors.is_empty() {
                 outcome.failed.push(name.clone());
             }
-            outcome.seeded = hashed.seeded;
-            outcome.cid = single.then_some(hashed.cid);
         }
     }
     csv.flush()?;

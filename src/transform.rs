@@ -17,7 +17,6 @@ use crate::property::{load, names, unzip, Work};
 use crate::schemas::Schemas;
 use crate::Fail;
 use serde_json::{json, Map, Value};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -71,7 +70,6 @@ fn pack(data: &Path, output: &Path) -> Result<Vec<String>, Fail> {
 /// parcel, when both are there. Files already present are left as they are.
 fn seed(data: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
     if !data.join("address.json").is_file() || !data.join("parcel.json").is_file() {
-        eprintln!("warning: address.json or parcel.json is missing, so no Seed data group was written; `hash` needs one");
         return Ok(());
     }
     let cid = schemas.group("Seed")?.ok_or("Schema not found for data group type: Seed")?;
@@ -335,13 +333,7 @@ fn embed_script_captures(input: &Path, data: &Path, schema: &Value, relations: &
     let captures_manifest = if input.join("captures.json").is_file() { Some(load(&input.join("captures.json"))?) } else { None };
 
     let doc_stems: Vec<String> = if let Some(captures) = &captures_manifest {
-        capture::stage_manifest(captures, &mut &*data, &mut reserved, &mut entities, |path| {
-            let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
-            let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
-            bytes.map(Cow::Owned).ok_or_else(|| format!("Invalid capture path: {path}"))
-        })
-        .map_err(Fail::from)?
-        .stems
+        capture::stage_manifest(captures, input, data, &mut reserved, &mut entities)?.stems
     } else {
         let capture_files: Vec<String> = names(input).into_iter().filter(|name| is_script_capture_file(name)).collect();
         if capture_files.is_empty() {
@@ -459,19 +451,12 @@ fn finish(work: &Path, embed_captures: bool, schemas: &mut Schemas) -> Result<()
 }
 
 /// What a Transform v2 handler is given, built around `call` into the CLI.
-///
-/// `map(capture, selector, { entity, field, class })` reads one value of a capture and, when the run records
-/// work (`package --record-work`), remembers which source units it came from: their paths come from
-/// `units.within` (HTML, a CSS selector) or `units.withinJson` (JSON, an array of keys), the functions
-/// `elephant-cli units` lists a page with. After the handler returns, the CLI records each remembered unit in the
-/// work ledger of the capture's `source_document`, linked from the entity by `<class>_has_work`.
-pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
+const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const exported = module && typeof module.handler === 'function' ? module : (module && module.default) || {};
   if (typeof exported.handler !== 'function') throw new Error('Transform v2 package must export a handler function');
   const limit = ((exported && exported.config) || (module && module.config) || {}).timeoutMs;
   clampLimit(call('limit', limit === undefined ? null : limit));
   const input = call('input');
-  const recording = call('recordWork') === true;
   const readCapture = async (name) => call('readCapture', name);
   // the bytes of a capture as they are on disk, for a PDF or an image; `ocr(bytes)` reads its text, page by page
   const readCaptureBytes = (name) => Buffer.from(call('readCaptureBytes', name), 'base64');
@@ -540,8 +525,6 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
     }
     return found.$(nodes || []);
   };
-  const mapped = [];
-  const seen = new Set();
   const map = (capture, selector, target) => {
     const { entity, field } = target || {};
     if (typeof capture !== 'string') throw new TypeError('map needs the name of a capture');
@@ -549,39 +532,21 @@ pub(crate) const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) =
       throw new TypeError('map needs a target { entity, field } with the output name of the entity and a lexicon field name');
     }
     const found = page(capture);
-    let value;
-    let paths = [];
     if (Array.isArray(selector)) {
       if (!found.json) throw new TypeError(`map: capture ${capture} is HTML; select in it with a CSS selector`);
-      value = selector.reduce((node, step) => (own(node, step) ? node[step] : undefined), found.json);
-      if (recording) paths = builtin('units').withinJson(found.json, selector);
-    } else if (typeof selector === 'string') {
-      if (!found.$) throw new TypeError(`map: capture ${capture} is JSON; select in it with an array of keys`);
-      const selection = walk(found, selector) || found.$(selector);
-      value = selection.text().trim();
-      if (recording) paths = builtin('units').within(selection);
-    } else {
-      throw new TypeError('map needs a selector: a CSS selector for HTML, an array of keys for JSON');
+      return selector.reduce((node, step) => (own(node, step) ? node[step] : undefined), found.json);
     }
-    const kind = target.class || entity.replace(/(_\d+)+$/, '');
-    for (const from of paths) {
-      const key = [capture, from, field, entity].join('\u0000');
-      if (seen.has(key)) continue;
-      seen.add(key);
-      mapped.push({ capture, from, field, entity, kind });
-    }
-    return value;
+    if (typeof selector !== 'string') throw new TypeError('map needs a selector: a CSS selector for HTML, an array of keys for JSON');
+    if (!found.$) throw new TypeError(`map: capture ${capture} is JSON; select in it with an array of keys`);
+    const selection = walk(found, selector) || found.$(selector);
+    return selection.text().trim();
   };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
   await exported.handler({ input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger });
-  // what was mapped, a chunk per call: the CLI folds it into the work ledger of each capture's source_document
-  for (let at = 0; at < mapped.length; at += 1000) {
-    call('writeMapped', mapped.slice(at, at + 1000).map((one) => [one.capture, one.from, one.field, one.entity, `${one.kind}`]));
-  }
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
-pub(crate) fn stem(name: &str) -> bool {
+fn stem(name: &str) -> bool {
     let part = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
     name.starts_with(|first: char| first.is_ascii_lowercase()) && name.split('_').all(part)
 }
@@ -595,11 +560,10 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     }
     let captures = std::fs::read(input.join("captures.json")).map_err(|_| "captures.json is required for transform v2")?;
     let captures: Value = serde_json::from_slice(&captures).map_err(|_| "captures.json is invalid JSON")?;
-    // A Mortgage group may go without a Seed (a loan secured by an address no parcel is known for): its input may
-    // hold no seed files, and the handler gets `input.address` and `input.parcel` as null. Every other group needs them.
+    // Handlers can use either record when available, independently of the group label.
     let seed = |name: &str| -> Result<Value, Fail> {
         let path = input.join(name);
-        if label == "Mortgage" && !path.exists() {
+        if !path.try_exists().map_err(|error| format!("{}: {error}", path.display()))? {
             return Ok(Value::Null);
         }
         load(&path)
@@ -613,14 +577,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     let mut written: HashSet<String> = HashSet::new();
     let mut entities: HashSet<String> = HashSet::new();
     let staged_captures = if embed_captures {
-        Some(
-            capture::stage_manifest(&captures, &mut data.as_path(), &mut reserved, &mut entities, |path| {
-                let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
-                let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
-                bytes.map(Cow::Owned).ok_or_else(|| format!("Invalid capture path: {path}"))
-            })
-            .map_err(Fail::from)?,
-        )
+        Some(capture::stage_manifest(&captures, &input, &data, &mut reserved, &mut entities)?)
     } else {
         None
     };
@@ -671,9 +628,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 let listed = captures["captures"].as_array().into_iter().flatten();
                 let found = listed.clone().find(|capture| capture["name"] == wanted.as_str());
                 let path = found.and_then(|capture| capture["path"].as_str()).ok_or(format!("Unknown capture: {wanted}"))?;
-                let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
-                let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
-                let bytes = bytes.ok_or(format!("Invalid capture path: {path}"))?;
+                let bytes = capture::read(&input, path)?;
                 if name == "readCaptureBytes" {
                     return Ok(json!(cid::multibase::Base::Base64Pad.encode(&bytes)));
                 }
@@ -708,8 +663,6 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 }
                 Ok(Value::Null)
             }
-            // `transform` does not record work: `map` only reads
-            "recordWork" => Ok(json!(false)),
             other => Err(format!("{other} is not part of the transform v2 API")),
         }
     };
@@ -741,7 +694,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     if let Some(staged) = &staged_captures {
         capture::autolink(
             staged,
-            &mut data.as_path(),
+            &data,
             label,
             &schema,
             &captures,
@@ -797,7 +750,7 @@ pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
                 std::fs::copy(input.join(name), work.0.join(name))?;
             }
             let page = listed.iter().find(|name| name.to_lowercase().ends_with(".html") || name.to_lowercase().ends_with(".htm"));
-            let record = listed.iter().find(|name| name.ends_with(".json") && !SEEDS.contains(&name.as_str()));
+            let record = listed.iter().find(|name| name.ends_with(".json") && is_script_capture_file(name));
             match (page, record) {
                 (Some(page), _) => std::fs::copy(input.join(page), work.0.join("input.html")).map(|_| ())?,
                 (None, Some(record)) => std::fs::copy(input.join(record), work.0.join("input.json")).map(|_| ())?,

@@ -4,7 +4,7 @@
 
 - Version 2 of elephant-cli, developed on `main` with its own releases (tags `v2.*`); 1.x (TypeScript) lives on the `v1` branch. Pull requests for this code go to `main`.
 - One Rust crate that builds one binary, `elephant-cli`. There is no npm package: the binary is distributed through GitHub releases and `cargo install`.
-- Nine commands: seven in workflow order, `prepare`, `transform`, `package`, `validate`, `hash`, `export-tables`, `upload`, then two that read captured pages for the strip and mapping stories: `units`, `learn-selectors`. `README.md` documents them in that order; keep it that way.
+- Eight commands: six in workflow order, `prepare`, `transform`, `validate`, `hash`, `export-tables`, `upload`, then two that read captured pages for the strip and mapping stories: `units`, `learn-selectors`. `README.md` documents them in that order; keep it that way.
 - `CONTEXT.md` defines the domain terms. Use them in code, tests and docs.
 
 ## Commands
@@ -18,8 +18,8 @@
 ## Layout
 
 - `src/main.rs`: the clap definitions, the exit codes and what each command prints. Every command module returns a `Done { json, text, passed }`.
-- One module per command: `prepare.rs` (with `flow.rs`, `browser.rs`), `transform.rs`, `package.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs`, `upload.rs`; `units.rs` holds `units` and `learn-selectors`.
-- Shared code: `lexicon.rs` and `schemas.rs` (manifest, schema cache, validation), `property.rs` (a property directory or ZIP), `packed.rs` (pack and unpack a packed data group), `split.rs` (split and join a data-group root over 2 MiB), `car.rs`, `cids.rs`, `canonical.rs`, `ledger.rs` (the work ledger `package` writes per source document), `unixfs.rs`, `report.rs`, `js/` (the QuickJS runtime and its Node shim `js/node.js`), `ocr.rs` (`ocr(bytes)` for scripts: Apple Vision and LiveText on macOS through `mac-ocr.swift`, which `build.rs` compiles and the binary embeds; Tesseract and poppler, run as programs, elsewhere).
+- One module per command: `prepare.rs` (with `flow.rs`, `browser.rs`), `transform.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs`, `tables.rs`, `upload.rs`; `units.rs` holds `units` and `learn-selectors`.
+- Shared code: `lexicon.rs` and `schemas.rs` (manifest, schema cache, validation), `property.rs` (a property directory or ZIP), `packed.rs` (pack and unpack a packed data group), `split.rs` (split and join a data-group root over 2 MiB), `car.rs`, `cids.rs`, `canonical.rs`, `unixfs.rs`, `report.rs`, `js/` (the QuickJS runtime and its Node shim `js/node.js`), `ocr.rs` (`ocr(bytes)` for scripts: Apple Vision and LiveText on macOS through `mac-ocr.swift`, which `build.rs` compiles and the binary embeds; Tesseract and poppler, run as programs, elsewhere).
 - `assets/`: JavaScript embedded in the binary (`cheerio.js`; `units.js`, the source-unit paths of `docs/source-units.md`, also `require('units')` for scripts). `scripts/bundle-cheerio.sh` rebuilds the cheerio bundle.
 - `.github/workflows`: `ci.yml` (pull requests), `build.yml` (binaries of every commit on `main`, as pre-release `build-<commit>`), `release.yml` (a `v2.*` tag: GitHub release, "Latest" unless it is a pre-release), `binaries.yml` (the build matrix both use).
 
@@ -28,18 +28,18 @@
 - **Installing `main` needs no Rust.** `build.yml` publishes `elephant-cli-<target>.tar.gz` for every commit on `main` as the pre-release `build-<commit>`; keep the archive names and the single `elephant-cli` file inside them.
 - **1.x stays untouched.** The `v1` branch and the npm package belong to 1.x. Atlas CI installs a pinned `v2.*` release (`.github/workflows/validate.yml` in the atlas repository).
 - **Atlas CI** runs `elephant-cli validate <file.car> --output-csv <csv>` and treats exit `0` as a valid archive. It feeds CARs written by `hash --output-car` and CARs exported by a gateway, with linked and with packed data groups, and passes no option for either: an archive that was valid stays valid.
-- **County index entries** are `{data_groups, property_cid}` for a property, keyed by its Seed root, and `{data_groups, group_cid}` for a Seedless Mortgage group, keyed by its own root (README "Seedless Mortgage groups"). Atlas `npm run verify`, the mortgage pipeline's `county-car.mjs` and Transform's `hash.csv` check read these keys. Only a Mortgage group may go without a Seed.
+- **County index entries** are `{data_groups, property_cid}` for a property, keyed by its Seed root, and `{data_groups, group_cid}` for each standalone data group, keyed by its own root (README "Standalone data groups"). Atlas `npm run verify`, the mortgage pipeline's `county-car.mjs` and Transform's `hash.csv` check read these keys. A Seed is optional for every data group.
 - **The kit's oracle agent** runs the sequence under "Publish a County" in the README and reads these stdout lines: `CAR written: <file> (<n> blocks, root <cid>)`, `Tables written: <dir> (<n> tables, <n> parts, root <cid>)`, `Atlas page written: <path> group <key>`, `Properties processed: <n>, succeeded: <n>, failed: <n>`.
 - **`hash` output is byte-identical to elephant-cli 1.x**: packed (the default) to the 1.x releases that pack, and with `--linked` to every 1.x release; the fixtures under `tests/fixtures/*/expected` are linked. The one exception: a linked root over 2 MiB, which 1.x wrote as one block IPFS refuses, is split into parts (README "Split data-group roots"); every root up to 2 MiB keeps its bytes. CIDs are published; a change to canonical JSON, link sorting, codec choice or CAR layout changes them.
 
 ## CLI rules
 
 - stdout is the result: a text report, or exactly one JSON document with `--json`. Everything else goes to stderr.
-- Every `--json` document names its `command` and `input` and uses snake_case keys, except `package` which uses the frozen `schema_version: 1` envelope (`ok`, `property_cid` (`group_cid` for a Seedless Mortgage group)/`root_cid`/`counts`/`groups`/`files` on exit 0; `ok: false`, `error_kind`, `message`, `findings`/`total_findings` on exit 1). The `--output-json` files of `export-tables` and `upload` keep the camelCase record 1.x wrote, because publication notes hold them.
+- Every `--json` document names its `command` and `input` and uses snake_case keys. The `--output-json` files of `export-tables` and `upload` keep the camelCase record 1.x wrote, because publication notes hold them.
 - A reader that closes stdout early (`| head`) does not change the exit code or print an error.
 - Exit `0` success, `1` the input failed its checks, `2` the command could not run.
 - No prompts, no colour, no emoji, no progress bars, no network call that the command does not need.
-- Do not add a command before trying to fit the work into one of the others.
+- Do not add new CLI commands. Fit changes into the existing commands.
 
 ## Tests
 

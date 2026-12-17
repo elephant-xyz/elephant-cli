@@ -14,12 +14,11 @@
 - [Commands](#commands)
   - [prepare](#prepare)
   - [transform](#transform)
-  - [package](#package)
   - [validate](#validate)
   - [hash](#hash)
     - [Packed data groups](#packed-data-groups)
     - [Split data-group roots](#split-data-group-roots)
-    - [Seedless Mortgage groups](#seedless-mortgage-groups)
+    - [Standalone data groups](#standalone-data-groups)
   - [export-tables](#export-tables)
   - [upload](#upload)
   - [units](#units)
@@ -31,13 +30,12 @@
 
 ## Overview
 
-A county dataset moves through six steps (plus `package` for single-property strict-sandbox runs). Each step is one command; the output of one is the input of the next.
+A county dataset moves through six steps. Each step is one command; the output of one is the input of the next.
 
 | Step | Command | Input | Output |
 | --- | --- | --- | --- |
-| 1 | [`prepare`](#prepare) | A seed ZIP naming the request for one parcel | The seed ZIP plus the fetched source content |
+| 1 | [`prepare`](#prepare) | A ZIP naming the request | The input ZIP plus the fetched source content |
 | 2 | [`transform`](#transform) | The prepared ZIP and county scripts or a handler package | A ZIP of lexicon data-group files |
-| 2b | [`package`](#package) | Prepared ZIP or directory and a single `handler.js` | Verified `property.car`, deterministic `hashed.zip`, and `hash-results.csv` |
 | 3 | [`validate`](#validate) | Property outputs, or a county CAR | A CSV of findings |
 | 4 | [`hash`](#hash) | A directory of property outputs | Hashed ZIPs, a CSV of CIDs and a county CAR |
 | 5 | [`export-tables`](#export-tables) | A county CAR | Parquet tables, `tables.car` and an Atlas page entry |
@@ -171,9 +169,9 @@ The lexicon manifest and every schema fetched are kept in the schema cache, so a
 ## Workflow
 
 ```text
-seed.zip ──prepare──▶ prepared.zip ──transform──▶ transformed.zip
+input.zip ─prepare──▶ prepared.zip ──transform──▶ transformed.zip
                                                         │
-              one ZIP or folder per property ◀──────────┘
+              one ZIP or folder per input ◀──────────┘
                              │
                          validate ──▶ errors.csv
                              │
@@ -190,21 +188,28 @@ seed.zip ──prepare──▶ prepared.zip ──transform──▶ transforme
 
 ### prepare
 
-**Purpose:** fetch the source content for one parcel and add it to its seed ZIP.
+**Purpose:** fetch source content and add it to the input ZIP.
 
 **Required inputs**
 
-- A seed ZIP holding `parcel.json` or `property_seed.json` (with `source_http_request` and `request_identifier`) and `address.json` or `unnormalized_address.json`. [`transform`](#transform) in seed mode writes these files.
+- A ZIP containing `source_http_request.json`. A request such as `{"method":"GET","url":"https://example.com/records"}` is enough.
+- The ZIP can also supply the request inside `parcel.json`, `property_seed.json`, `address.json` or `unnormalized_address.json`. A standalone request takes priority. Parcel and address records are optional.
 - Or `--input-csv`: a CSV with a `request_identifier` column, together with `--multi-request-flow-file`.
 - `--output-zip`.
 
-**Mechanisms.** The first one that applies answers the seed's request:
+For ZIP inputs, an identifier is optional unless a flow template uses it. `prepare` checks these fields in order and uses the first nonempty string it finds.
+
+1. The parcel's `request_identifier`, `parcel_identifier` or `parcel_id`.
+2. The `request_identifier` in `source_http_request.json` if either parcel or address is missing.
+3. The address's `request_identifier`.
+
+**Mechanisms.** The first one that applies answers the request:
 
 | Order | Applies when | What it does | File written |
 | --- | --- | --- | --- |
 | 1 | `--browser-flow-zip` | Runs a Browser Flow v2 package: its `handler.js` drives the page and saves named captures. | `captures/<name>.html`, `captures.json` |
 | 2 | `--multi-request-flow-file` | Sends every request of the flow and gathers the answers under their keys. | `<request_identifier>.json` |
-| 3 | The seed's `county_name` or `county_jurisdiction` is `Orange` | Walks the Orange County, FL property appraiser API. | `<request_identifier>.json` |
+| 3 | The address names `Orange` as `county_name` or `county_jurisdiction` and an identifier is available | Walks the Orange County, FL property appraiser API. | `<request_identifier>.json` |
 | 4 | `--browser-flow-file` | Runs a browser flow, a small state machine written as JSON, and captures the page it ends on. | `<request_identifier>.html` |
 | 5 | `--use-browser` and the request is a GET | Loads the page in the browser. | `<request_identifier>.html` |
 | 6 | Otherwise | Sends the request as one HTTP request. | `<request_identifier>.html` or `.json` |
@@ -213,15 +218,16 @@ Mechanisms 1, 4 and 5 use the obscura browser. `prepare` starts `obscura serve` 
 
 **Outputs**
 
-- The output ZIP: every file of the seed ZIP plus the file or files in the table above.
-- After a browser flow (mechanism 4) the seed files point at the page the flow ended on: `source_http_request` becomes that page's URL and the original request moves to `entry_http_request`.
+- The output ZIP contains the input files and the fetched content. The output filename uses the request identifier, falling back to `capture` when none is supplied.
+- When either the parcel or address record is absent, `prepare` saves the full request in `source_http_request.json` and lists the fetched file in `captures.json` under the name `capture`. Existing capture names must be distinct from `capture`. A Transform v2 handler reads it with `await readCapture('capture')`. An optional `request_identifier` in the standalone request moves to the manifest. Browser Flow v2 keeps the capture names its handler supplies.
+- After a browser flow (mechanism 4), `source_http_request.json` points to the landing page. If the request exists only in a complete pair of seed files, the CLI updates their embedded requests and saves the original as `entry_http_request`.
 - Captured HTML from mechanisms 1 and 4 is cleaned: scripts, styles and inline styles are removed. Mechanisms 5 and 6 keep the content as received.
 
 **Options**
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `[INPUT_ZIP]` | The seed ZIP. | None |
+| `[INPUT_ZIP]` | ZIP containing a request and optional Seed records. | None |
 | `--output-zip <PATH>` | ZIP to write. Required. | None |
 | `--input-csv <PATH>` | A CSV with a `request_identifier` column; one output file per row, answered by the multi-request flow. | None |
 | `--multi-request-flow-file <PATH>` | A multi-request flow (JSON). | None |
@@ -236,7 +242,7 @@ Mechanisms 1, 4 and 5 use the obscura browser. `prepare` starts `obscura serve` 
 | `--browser <PATH>` | The obscura binary to start. Also `OBSCURA_BIN`. | `obscura` on `PATH` |
 | `--cdp-url <WS_URL>` | Attach to a running browser's DevTools WebSocket instead of starting obscura. Also `ELEPHANT_CDP_URL`. | None |
 
-**Multi-request flow.** A JSON file listing requests. `{{=it.request_identifier}}` in any string is replaced by the parcel's identifier (in a browser flow, `{{=it.<name>}}` names any stored value). Nothing else of the doT template language is filled; another `{{=...}}` expression is an error:
+**Multi-request flow.** A JSON file listing requests. `{{=it.request_identifier}}` in any string is replaced by the request identifier (in a browser flow, `{{=it.<name>}}` names any stored value). Nothing else of the doT template language is filled; another `{{=...}}` expression is an error:
 
 ```json
 {
@@ -284,7 +290,7 @@ export async function handler({ page, input, saveHtml, saveSourceUrl }) {
 
 ```bash
 # One HTTP request
-elephant-cli prepare seed.zip --output-zip prepared.zip
+elephant-cli prepare request.zip --output-zip prepared.zip
 
 # A Browser Flow v2 package
 elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip
@@ -297,21 +303,21 @@ obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NET
 
 ### transform
 
-**Purpose:** turn what `prepare` captured for one parcel into lexicon data-group files.
+**Purpose:** turn captured content into lexicon data-group files.
 
 **Required inputs**
 
 - `--input-zip`: the prepared ZIP, or for seed mode a ZIP holding `seed.csv`.
 - For scripts mode, `--scripts-zip`; for handler mode, `--transform-zip`.
-- The prepared ZIP holds `address.json` and `parcel.json`, except for a handler with `--data-group Mortgage`: a loan with no known parcel comes with neither, and the handler gets `input.address` and `input.parcel` as `null`. It writes the address the loan secures itself, making a [Seedless Mortgage group](#seedless-mortgage-groups).
+- In handler mode the ZIP must include `captures.json` and the files the handler reads. For any data group, missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular script or schema may still need data from these files.
 
 **Modes.** The options given choose the mode:
 
 | Mode | Options | What happens |
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json` and the Seed data-group root. |
-| Scripts | `--scripts-zip` | `ownerMapping.js`, `structureMapping.js`, `layoutMapping.js`, `utilityMapping.js` and then `data_extractor.js` run with `input.html` (or `input.json`) and the seed files in their working directory, and write `data/*.json`. The CLI then stamps `source_http_request` and `request_identifier` on each entity, links entities to `property.json`, and writes the County and Seed data-group roots. |
-| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture; `transform` does not record work, see [`package --record-work`](#recording-what-a-handler-mapped). |
+| Scripts | `--scripts-zip` | `ownerMapping.js`, `structureMapping.js`, `layoutMapping.js`, `utilityMapping.js` and then `data_extractor.js` run with `input.html` (or `input.json`) and any Seed records in their working directory, and write `data/*.json`. The CLI then stamps `source_http_request` and `request_identifier` on each entity, links entities to `property.json`, and writes the County root and, when both records exist, the Seed root. |
+| Handler | `--transform-zip` | The package's `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (bytes, for a PDF or an image, which `ocr(bytes)` reads; see [Reading scanned documents](#reading-scanned-documents-ocr)) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
 
 **Where the JavaScript runs.** County scripts and handlers run on an embedded JavaScript engine (QuickJS), not on Node. What they get:
 
@@ -320,7 +326,7 @@ It offers the part of Node the published county scripts use, and no more. A scri
 - Modules: `fs` (the sync functions for reading, writing, listing and removing, and `fs/promises` with `readFile`, `writeFile`, `readdir`, `unlink`), `path`, `vm` (`runInNewContext`), `crypto` (`createHash('sha256')`), `http` and `https` (`get`), `cheerio`, `ocr` (see [Reading scanned documents](#reading-scanned-documents-ocr)), and `units` (source-unit paths: `within`, `withinJson`, `path`, `jsonPath`; see [docs/source-units.md](docs/source-units.md)). CommonJS `require` and ES module `import` both work.
 - Globals: `process` (`argv`, `env`, `cwd`, `exit`, `stdout`, `stderr`), `console`, `Buffer` (UTF-8 and hex, and `Buffer.from(text, 'base64')`), `setTimeout`, `clearTimeout`, and `URL` to read a URL's parts and `searchParams` (assigning to a part has no effect).
 - `toLocaleString` on numbers and `localeCompare` give the answers Node gives for `en-US`. There is no `Intl` object, and the `toLocale...` methods of dates throw: build a date's text from its parts.
-- Files: only the working directory, which holds the scripts, the seed files and `input.html` or `input.json`.
+- Files: only the working directory, which holds the scripts, any Seed records and `input.html` or `input.json`.
 - Network: `http.get` and `https.get` only, and nothing with `--offline`.
 - Time: 120 seconds per script; `config.timeoutMs` for a handler.
 
@@ -330,6 +336,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 
 - The output ZIP with a `data/` directory: entity files, relationship files, and one `<schema CID>.json` root per data group.
 - In scripts mode the Seed root and `address_has_parcel.json` are written when `data/address.json` and `data/parcel.json` exist.
+- In handler mode the CLI builds the requested data-group root. You can [hash it independently](#standalone-data-groups). To associate it with a property, include a Seed data group in the same ZIP or directory before hashing.
 
 **Options**
 
@@ -374,8 +381,8 @@ export async function handler({ readCaptureBytes, ocr, writeJson }) {
 - `ocr(bytes)` returns the text of each page, in page order; a blank page is an empty string. It reads PDFs and PNG, JPEG, TIFF, GIF, BMP and WebP images. Other bytes, an HTML page for one, fail with an error naming the formats, never with empty text.
 - `ocr(bytes, { engines: true })` returns each page's text per engine instead: `{ vision, livetext }` on macOS, `{ tesseract }` elsewhere. This is the page shape the mortgage package's `record()` reads.
 - `ocr(bytes, { pages: n })` reads only the first `n` pages (1 to 1000), or every page of a shorter document: a long PDF then costs what its first pages cost. Tesseract still reads every frame of a multi-page image. The mortgage package reads its first 4 pages this way. It combines with `engines`.
-- Limits: a document may have at most 1000 pages, unless `pages` asks for fewer. `ocr` stops at the handler's time limit (`config.timeoutMs`, or `--timeout-ms` for `package`), killing the programs it started.
-- Both are handler arguments in `transform` and in [`package`](#package). County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
+- Limits: a document may have at most 1000 pages, unless `pages` asks for fewer. `ocr` stops at the handler's time limit (`config.timeoutMs`), killing the programs it started.
+- Both are handler arguments in `transform`. County scripts get `ocr` with `require('ocr')` and read the bytes with `fs.readFileSync`.
 - Each document logs its page count, the seconds it took and the engines to stderr: `ocr: 10 pages in 15.80s (vision, livetext)`.
 
 **The engines.** One per platform:
@@ -403,67 +410,7 @@ It prints each page the handler logged, then `ocr: 2 pages in <seconds>s`, and w
 (cd examples/ocr/input && zip -qrX ../input.zip address.json parcel.json captures.json captures/document.pdf)
 ```
 
-### package
-
-**Purpose:** run a Transform v2 `handler.js` in a strict QuickJS sandbox, validate against the lexicon, hash in packed layout (a data group too big for one block stays linked), self-verify the generated CAR, and write the three outputs into `--output-dir` in one process.
-
-**Required inputs**
-
-- `--input-zip <PATH>` or `--input-dir <PATH>`: prepared property input (`parcel.json`, `address.json`, `captures.json`, and `captures/*`). With `--data-group Mortgage`, an input with neither `parcel.json` nor `address.json` is a [Seedless Mortgage group](#seedless-mortgage-groups).
-- `--handler <PATH>`: path to a single `handler.js` file (ESM or CommonJS).
-- `--data-group <LABEL>`: lexicon data-group label the handler builds (for example, `County`).
-- `--output-dir <DIR>`: destination directory for outputs.
-
-**Strict sandbox & guarantees**
-
-- No network (`http`/`https`/`fetch` unavailable even when schemas are online), no filesystem (`fs`/`fs/promises` unavailable), no `globalThis.__host`, and allowlist-only module imports (`cheerio`, `crypto`, `path`, `units`). Handlers get `readCaptureBytes` and `ocr` as arguments, as in [`transform`](#reading-scanned-documents-ocr).
-- Hard timeout (`--timeout-ms`, clamped to `min(--timeout-ms, config.timeoutMs)` with a watchdog thread).
-- Bounded `console.*` buffers (64 KiB) never written to CLI stdout.
-- Bounded handler output: at most `--max-output-files` files (default 100,000) and 16 MiB in total.
-- Immutable Seed handling: `address`, `parcel`, and `address_has_parcel` are pre-loaded from input and reserved; `request_identifier` and default `source_http_request` are stamped in Rust.
-- Seed without an address (`--property-seed`, off by default): an input with no `address.json` gets the lexicon's Seed `property_has_parcel` from its `property.json` and `parcel.json` (the Seed Atlas published for parcels with no situs). `property` and `property_has_parcel` are then reserved too, and the handler reads the property as `input.property` (`input.address` is `null`). Inputs with an `address.json` are unaffected.
-- Seedless Mortgage group (`--data-group Mortgage`, an input with neither `address.json` nor `parcel.json`, no `--property-seed` or `--seed-evidence`): no Seed is staged, the handler gets `input.address` and `input.parcel` as `null` and writes the address the loan secures itself (`address`, `parcel` and `address_has_parcel` are not reserved), and the group is hashed by its own root CID. The `--json` document gives it as `group_cid` in place of `property_cid`, the text report as `Group CID`, and `hash-results.csv` leaves `propertyCid` empty, as [`hash`](#hash) does. Any other data group, or a Mortgage input with only one of the two files, still needs both.
-- When the Seed schema requires sources, put the original capture first in `captures.json` and supply the request as `source_http_request.json` or a GET `sourceUrl` in `captures.json`. Both Seed forms link this first request and document. The target group links the current captures.
-- Use the same `--seed-evidence ./parcel-12345.json` for every group and refresh of a property. Preserve this file with the input. It contains the original request and page, bound to the CID of the address (or property) and parcel Seed. Reusing it for another identity fails. Without it, changing the first capture changes the property CID. Moving from a source-free Seed to a sourced one changes the CID once.
-- Packed where it fits: the data group is written as one [packed](#packed-data-groups) block, or, when that block would pass 1,048,576 bytes, linked (one block per file), as `hash` does; `counts.linked` says which. `layout` stays `"packed"`. Fails with `empty_group` if 0 relationships are emitted.
-- No block over 2 MiB (2,097,152 bytes), the most Kubo's `dag/import` and bitswap take. A linked root that would pass it (it lists every relationship, about 30,000 of them) is [split](#split-data-group-roots), as `hash` does. Any other block over 2 MiB, such as one huge entity, fails the run with `block_too_large`, naming each block.
-
-**Outputs** (written to `--output-dir` only when all stages succeed)
-
-- `property.car`: verified single-property CARv1 archive.
-- `hashed.zip`: deterministic ZIP (`1980-01-01T00:00:00Z` mtime, sorted entries).
-- `hash-results.csv`: data-group CID summary CSV.
-
-**Options**
-
-| Option | Description | Default |
-| --- | --- | --- |
-| `--input-zip <PATH>` | Prepared input ZIP (mutually exclusive with `--input-dir`). | None |
-| `--input-dir <PATH>` | Prepared input directory (mutually exclusive with `--input-zip`). | None |
-| `--handler <PATH>` | Path to `handler.js`. Required. | None |
-| `--data-group <LABEL>` | Data-group label to build. Required. | None |
-| `--output-dir <DIR>` | Output directory for the three artifacts. Required. | None |
-| `--timeout-ms <MS>` | Hard JavaScript execution ceiling (`1..=600000`). | `15000` |
-| `--max-output-files <N>` | Most files (entities and relationships) the handler may write, `1..=1000000`. Also `ELEPHANT_MAX_OUTPUT_FILES`. The 16 MiB output size cap still applies. A parcel of 60,036 files gives a `hashed.zip` of 27.4 MB. | `100000` |
-| `--property-seed` | When the input has no `address.json`, build the Seed from its `property.json` and `parcel.json` (`property_has_parcel`) instead of failing. Inputs with an `address.json` keep the address Seed. | Off |
-| `--embed-captures` | Stage each capture from `captures.json` as an individual `source_document` entity (`identity` when `<= 4 KiB`, deterministic `gzip` + base64 otherwise; a PDF is always `gzip` + base64 of its raw bytes, in parts past 512 KiB, see [Embedding PDF captures](#embedding-pdf-captures)) inside the packed data group, expose stems via `input.capture_documents`, and auto-link `source_http_request_has_source_document` for each capture without a direct request link. A work link alone still needs a request link. | Automatic when required by the Seed or target schema |
-| `--seed-evidence FILE` | Reuse the first validated Seed request and document for this property. If the file is absent, create it after CAR validation. Requires a Seed schema with mandatory sources. | Off |
-| `--record-work` | Record what the handler read with `map` in the work ledger of its capture's `source_document`, linked from every entity mapped. Needs `--embed-captures`. Without it `map` only returns the value. See [Recording what a handler mapped](#recording-what-a-handler-mapped). | Off |
-| `--json` | Emit single `schema_version: 1` JSON document on stdout (`ok: true` exit 0, typed `error_kind` exit 1, `{"error": ...}` exit 2). | Off |
-
-**Example**
-
-```bash
-ELEPHANT_OFFLINE=1 ELEPHANT_SCHEMA_CACHE_DIR=/opt/lexicon \
-  elephant-cli package \
-    --input-zip prepared.zip \
-    --handler handler.js \
-    --data-group County \
-    --output-dir ./out \
-    --json
-```
-
-#### Recording what a handler mapped
+#### Reading values with map
 
 A handler reads a value with `map` and says which field it fills:
 
@@ -479,68 +426,11 @@ export async function handler({ input, map, writeJson, writeRelationship }) {
 - `capture`: a capture name from `captures.json`.
 - `selector`: a CSS selector for an HTML capture (the value is the selection's text, trimmed), or an array of keys
   from the root of a JSON capture (the value is what is there, `undefined` when a key is missing).
-- `{ entity, field, class }`: the output name of the entity the value goes to, its lexicon field, and its class when the
-  name is not the class with `_<n>` suffixes (`geometry_polygon_1` is a `geometry`: pass `class: 'geometry'`).
-
-`map` returns the value. With `--record-work` it also notes the [source units](docs/source-units.md) the selection
-covers, with the same function `units` lists them with (`units.within` for HTML, `units.withinJson` for JSON), so a
-mapped path is written exactly as the strip writes it. After the handler returns, the CLI writes what was mapped into
-the [work ledger](#work-ledgers) of the capture's `source_document`, and `<class>_has_work` from each entity mapped
-to it.
-
-- A selection that covers several units (a table row, a JSON object) maps each of them.
-- `null`, `""`, a missing key or an empty selection holds no unit and records nothing.
-- Every other entity and relationship is what the run writes without the option: the requests still link every
-  capture (`source_http_request_has_source_document`).
-- `map` on an entity the handler never wrote fails the parcel (`Unknown relationship source`).
-- A handler that reads captures itself keeps working; what it reads that way is not recorded.
-
-#### Work ledgers
-
-A work ledger is the `work` of one `source_document`: which of its source units were extracted, which the strip
-kept, and which fed which field of which entity. About 15 KB for a parcel (p50 9.2 KB in Cobb, 14.9 KB in Bexar).
-`package` writes one for each `source_document` with work, from two inputs:
-
-- with `--record-work`, what the handler read with `map` from the document;
-- the strip records Transform's handler wrapper writes after a county handler: `strip_work_extracted_<n>` and
-  `strip_work_retained_<n>`, each `{ stage, source_units }` and linked to the document by `work_has_source_document`.
-  They are the handler's intermediates: `package` always folds them into the ledger, with or without
-  `--record-work` (without it, `labels` is empty), and never writes them. One of another shape fails the parcel.
-
-The ledger links to the document by `work_has_source_document`, and every entity in its `labels` links to it by
-`<class>_has_work`.
-
-```json
-{
-  "version": 1,
-  "source_document": "<cid>",
-  "counts": { "extracted": 475, "retained": 232, "mapped": 173, "mapped_retained": 148 },
-  "labels": { "deed": { "entities": ["<cid>", "<cid>"], "fields": { "book": [88, 114], "deed_type": [null, 67] } } },
-  "paths": { "/html[1]/body[1]/main[1]/section[{2:5}]/div[1]": { "": 1, "/text()[1]": 0 } },
-  "shapes": []
-}
-```
-
-- A path ID is the position of a path among all extracted and mapped paths of the document, sorted by UTF-8 bytes.
-  `labels` has, per class, the entity CIDs sorted and one cell per entity and field: `null`, a path ID, or a sorted
-  list of path IDs.
-- `paths` is a prefix tree of those paths: keys concatenate to a path, `""` ends a path inside the tree, and a
-  terminal is `1` (extracted and retained), `0` (extracted and stripped) or `null` (mapped, never extracted).
-  In a key, `{{` is a literal `{` and `{2:5}` stands for 2, 3 and 4 (`{1,7}` for 1 and 7); `[n]` stands for
-  `shapes[n]`, a subtree the tree holds in more than one place.
-- `counts.mapped` counts distinct mapped paths, `mapped_retained` those of them the strip kept. A mapped path the
-  strip removed is kept as such.
-- The encoding is byte for byte that of the reference encoder in `tests/fixtures/ledger/columns.py`; `version`
-  changes with any rule that changes the bytes. The CLI reads each ledger back before writing it.
-- A ledger whose `paths` nest deeper than 124 levels (a page with text at every level of more than 124 nested
-  elements) fails the parcel: a packed data group that deep does not parse as JSON. So does a source unit of more than
-  1024 steps.
-- The names `work_ledger_<n>`, `work_ledger_<n>_has_source_document` and `<class>_has_work_ledger_<n>_<m>` are the
-  CLI's.
+- `{ entity, field }` identifies the output entity and the lexicon field the value fills.
 
 #### Embedding PDF captures
 
-A capture whose `type` is `pdf` or whose path ends in `.pdf` becomes a `source_document` with
+With `transform --embed-captures`, a capture whose `type` is `pdf` or whose path ends in `.pdf` becomes a `source_document` with
 `content_type: "application/pdf"`, as lexicon PR 236 defines it. Its raw bytes are gzipped
 (deterministic, as for text) and base64-encoded; they are never read as text, so the bytes
 come back exactly.
@@ -565,13 +455,13 @@ holding the gzip of the next 512 KiB of the file, and every part is linked from 
 
 ### validate
 
-**Purpose:** check property outputs, or a county CAR, against the lexicon.
+**Purpose:** check data groups or a county CAR against the lexicon. A Seed is optional.
 
 **Required inputs**
 
-- One property ZIP or directory; or a directory whose children are property ZIPs and directories, one property each (children starting with `.` or `__` are skipped, and two children with the same name stop the run); or a county CAR (any input ending in `.car`).
+- One ZIP or directory of data groups, or a batch directory whose children are ZIPs and directories (children starting with `.` or `__` are skipped, and two children with the same name stop the run); or a county CAR (any input ending in `.car`).
 
-**What is checked for a property**
+**What is checked for a ZIP or directory**
 
 - Every data-group root (a JSON file holding exactly `label` and `relationships`) validates against the schema the lexicon manifest gives its label, following `{"/": "./file.json"}` links to relationship and entity files.
 - Every JSON file is reached by a data group. A file that is not is reported as unused.
@@ -588,7 +478,7 @@ from an HTTP request to its captured source document.
 
 - **integrity:** every block's bytes hash to its CID.
 - **root:** exactly one root, a `CountyIndex` version 1 with a numeric `properties` count and a `shards` array of links.
-- **index:** every shard decodes, the entries add up to `properties`, and every `property_cid`, `group_cid` and `data_groups` link is in the file. An entry holds `property_cid` or `group_cid`, never both; a `group_cid` entry lists exactly that one data group, and it must be a Mortgage group. For such an entry, a finding's `property_cid` column holds the group CID.
+- **index:** every shard decodes, the entries add up to `properties`, and every `property_cid`, `group_cid` and `data_groups` link is in the file. An entry holds `property_cid` or `group_cid`, never both; a `group_cid` entry lists exactly one data group whose root matches `group_cid`. For such an entry, a finding's `property_cid` column holds the group CID.
 - **graph:** every link below the root is in the file.
 - **lexicon:** every data-group root listed in a shard validates against the schema it is keyed by, with links resolved from the CAR. A [packed](#packed-data-groups) root is checked as for a property, its four packing findings included.
 - **orphans:** every block is reachable from the root.
@@ -624,8 +514,8 @@ elephant-cli --json validate county.car | jq .errors
 
 **Required inputs**
 
-- One property ZIP or directory, or a directory of properties (the same rules as [`validate`](#validate)). Each property needs a Seed data group: its CID is the property CID.
-- The one exception is a Seedless Mortgage group: a folder whose only data group is a Mortgage group, such as a loan linked by `loan_has_address` to an address no parcel is known for. It needs no Seed and is keyed by its own root CID, its group CID. See [Seedless Mortgage groups](#seedless-mortgage-groups). Any other data group without a Seed fails the property, as before.
+- A ZIP or directory containing one or more data-group roots and their referenced files, or a batch directory of such inputs.
+- A Seed is optional. With a Seed, its root CID identifies the property. Without one, each [standalone data group](#standalone-data-groups) is identified by its own root CID.
 
 **What happens**
 
@@ -637,10 +527,10 @@ elephant-cli --json validate county.car | jq .errors
 
 **Outputs**
 
-- `--output-zip`: for one property, a ZIP with `<property CID>/<cid>.json` for every block and the property's images. For a directory of properties, a directory that receives one such ZIP per property.
-- `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. A Seedless Mortgage group's row leaves `propertyCid` empty; its group CID is `dataCid`.
-- `--output-car`: the county CAR. Each property's blocks, a shard block after every 5000 properties, and the `CountyIndex` last, as the root.
-- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For one property the report names its `Property CID`, or the `Group CID` of a Seedless Mortgage group; the `--json` document gives it as `property_cid` or `group_cid`, the other `null`.
+- `--output-zip` writes one ZIP per input. Blocks and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, the ZIP holds the CID-named blocks and images at its top level.
+- `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
+- `--output-car`: the county CAR. The blocks of each entry, a shard block after every 5000 entries, and the `CountyIndex` last, as the root.
+- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
 - Unless `--linked`: the `--json` document counts the data groups written packed under `packed` and those that had to stay linked under `not_packed`, Seed data groups left out, and names the first 20 of them under `not_packed_first` (`<property>: <file>`); stderr warns about them.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 
@@ -648,7 +538,7 @@ elephant-cli --json validate county.car | jq .errors
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `<INPUT>` | The property or the directory of properties. | None |
+| `<INPUT>` | ZIP or directory of data groups, or a batch directory. | None |
 | `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. | `hashed-data.zip` |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
@@ -718,23 +608,23 @@ A linked root lists every relationship of its data group, about 70 bytes each. P
 - A part is a dag-json block holding a list of links to relationship blocks: `[{"/": "<relationship CID>"}, ...]`.
 - The longest lists move to parts first, until the root is at most 1,048,576 bytes. A list keeps its canonical order: its first part holds its first links, and each part is at most 1,048,576 bytes.
 - Joining the parts in order gives back the linked root byte for byte. [`validate`](#validate) checks a split root as that linked root, against the same schema, and [`export-tables`](#export-tables) exports the same tables. A part that is missing, is not a list of links or is listed twice is a finding, and so is a split other than the one `hash` writes (a root of at most 2 MiB that has parts, or lists moved in another order), so a data group has one CID.
-- A root up to 2 MiB is never split, so its bytes and CID are those of earlier releases. A Seed root is never split. A root that is split already is written as it is, so `hash` gives the same CIDs for the hashed ZIP that `package` wrote.
+- A root up to 2 MiB is never split, so its bytes and CID are those of earlier releases. A Seed root is never split. `hash` preserves the CIDs of an already split root.
 - Readers that walk a root themselves have to join the parts; elephant-cli releases before this one report a split root as invalid.
 
-#### Seedless Mortgage groups
+#### Standalone data groups
 
-Most archived mortgages print the address of the property they secure but no parcel number. Their Mortgage group links each loan to that address with `loan_has_address`, and has no Seed. Only a Mortgage group may go without a Seed. Since the Mortgage group schema of lexicon PR 236, it requires no parcel or property.
+Any data group can exist on its own. For example, a County group can hold a source document and its request, or a Mortgage group can link a loan to the address it secures with `loan_has_address`. The lexicon schema for the group still applies.
 
-- [`transform`](#transform) runs a Mortgage handler on an input with no `address.json` or `parcel.json`.
-- [`package`](#package) does the same, and writes the group's CAR, hashed ZIP and CSV keyed by its group CID (`group_cid` in `--json`).
-- [`validate`](#validate) checks it like any other data group.
-- [`hash`](#hash) keys it by its own root CID, its group CID, when it is the only data group in its folder. It refuses a folder that holds a Mortgage group with no Seed next to other data groups. CIDs of seeded properties are unchanged.
-- In the county CAR, its shard entry is `{"data_groups": {"<Mortgage schema CID>": <group root>}, "group_cid": <group root>}`; a property's stays `{"data_groups": {...}, "property_cid": <Seed root>}`. One CAR can hold both.
-- [`export-tables`](#export-tables) exports its entities and relationships with a null `property_cid`.
+- Without a Seed, each root gets its own county index entry, even when several roots in the same folder share a schema. The entry has `{"data_groups": {"<schema CID>": {"/": "<root CID>"}}, "group_cid": {"/": "<root CID>"}}`.
+- With a Seed, the groups in that input share one entry keyed by `property_cid`. Put independent groups in a separate input from a Seed to keep them independent.
+- One county CAR can hold both kinds of entries. Its `properties` count includes every entry. The batch report counts input ZIPs and directories.
+- [`export-tables`](#export-tables) leaves `property_cid` null for standalone groups. Older validators that allow only Mortgage groups under `group_cid` need an update before they can accept other standalone groups.
 
 ```bash
-elephant-cli hash ./mortgages --output-zip ./hashed --output-csv hash.csv --output-car county.car
-elephant-cli validate county.car --output-csv errors.csv
+elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip group.zip
+elephant-cli validate group.zip --output-csv errors.csv
+elephant-cli hash group.zip --output-car county.car
+elephant-cli validate county.car --output-csv car-errors.csv
 ```
 
 ##### From PDF to validated CAR on a Mac
@@ -748,13 +638,20 @@ loan/
   captures/document.pdf   the archived document
 ```
 
-No `parcel.json` and no `address.json`: that is what makes it a Seedless Mortgage group. The handler is county-scripts' `dist/mortgage/handler.js` (`npm run build` there; see its README, "Mortgage package"). It OCRs the PDF with Apple Vision and LiveText, which can take minutes, so give it `--timeout-ms 300000`:
+Omit `parcel.json` and `address.json` for a standalone Mortgage group. Put a Mortgage handler
+that reads the captures at the root of `handler.zip` as `handler.js`. For a long scan, the
+handler can export `const config = { timeoutMs: 300000 }` to allow five minutes for OCR.
 
 ```bash
-elephant-cli package --input-dir loan --handler dist/mortgage/handler.js --data-group Mortgage --embed-captures --timeout-ms 300000 --output-dir out
+(cd loan && zip -qrX ../loan.zip captures.json captures)
+elephant-cli transform --input-zip loan.zip --transform-zip handler.zip \
+  --data-group Mortgage --embed-captures --output-zip mortgage.zip
+elephant-cli validate mortgage.zip --output-csv errors.csv
+elephant-cli hash mortgage.zip --output-car mortgage.car
+elephant-cli validate mortgage.car --output-csv car-errors.csv
 ```
 
-`out/` holds `property.car`, `hashed.zip` and `hash-results.csv`, and the report names the `Group CID`. `package` validates every record against the lexicon and verifies the CAR it wrote before it writes anything, so a CAR in `out/` is already validated; `elephant-cli validate out/property.car` checks it again on its own.
+`hash` reports the group CID and writes `hashed-data.zip`, `hash-results.csv` and `mortgage.car`.
 
 ### export-tables
 
@@ -769,7 +666,7 @@ elephant-cli package --input-dir loan --handler dist/mortgage/handler.js --data-
 **Outputs**
 
 - `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` from the index. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
-- A [Seedless Mortgage group](#seedless-mortgage-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
+- A [standalone data group](#standalone-data-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
 - `<output>/tables.car`: one dag-json block, the `CountyTables` document, recording every part by CID, rows and bytes. Part CIDs are UnixFS CIDs as `ipfs add --cid-version 1 --raw-leaves` computes them.
 - `--output-json`: the summary (`output`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`), under the names 1.x gave them.
 - `--json`: the same values under snake_case names (`county_root`, `part_size_bytes`, `exported_at`), with `command` and `input`, like every other command's document.
@@ -929,8 +826,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
 | `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `validate`, `hash`, `transform` | The lexicon manifest; a URL or a local file path. Default `https://lexicon.elephant.xyz/api/manifest`. |
-| `ELEPHANT_OCR_ENGINE` | `transform`, `package` | The engine `ocr()` reads with: `apple` (macOS only, the default there) or `tesseract` (the default elsewhere). See [Reading scanned documents](#reading-scanned-documents-ocr). |
-| `ELEPHANT_MAX_OUTPUT_FILES` | `package` | Most files a handler may write (`--max-output-files`). |
+| `ELEPHANT_OCR_ENGINE` | `transform` | The engine `ocr()` reads with: `apple` (macOS only, the default there) or `tesseract` (the default elsewhere). See [Reading scanned documents](#reading-scanned-documents-ocr). |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |

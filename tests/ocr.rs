@@ -1,4 +1,4 @@
-//! `ocr(bytes)` and `readCaptureBytes(name)` for handlers, in `transform` and in `package`.
+//! `ocr(bytes)` and `readCaptureBytes(name)` for handlers, in `transform`.
 //!
 //! The inputs are those of `examples/ocr`: a two-page scanned PDF (images only, no text layer) and
 //! the second page alone as a PNG. On macOS `ocr` reads with Apple Vision and LiveText, built into
@@ -212,52 +212,6 @@ fn fails_with_a_clear_error_for_bytes_that_are_neither_a_pdf_nor_an_image() {
 }
 
 #[test]
-fn offers_ocr_and_read_capture_bytes_in_the_strict_sandbox_of_package() {
-    if !engine() {
-        return;
-    }
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    input(&scratch);
-    let handler = "export async function handler({ input, readCaptureBytes, ocr, writeJson, writeRelationship }) {\n\
-                     const pages = ocr(readCaptureBytes('document'));\n\
-                     const found = pages[0].match(/Parcel Identification Number: ([0-9-]+)/);\n\
-                     await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier,\n\
-                       property_legal_description_text: `${pages.length} pages, parcel ${found[1]}`, property_type: 'SingleFamily' });\n\
-                     await writeRelationship({ type: 'property_has_address', name: 'relationship_property_address', from: 'property', to: 'address' });\n\
-                   }\n";
-    std::fs::write(scratch.path("handler.js"), handler).unwrap();
-    // OCR of two pages takes more than package's default 15 s on a slow runner (an Intel Mac in CI)
-    let args = [
-        "package",
-        "--input-dir",
-        "input",
-        "--handler",
-        "handler.js",
-        "--data-group",
-        "County",
-        "--output-dir",
-        "out",
-        "--timeout-ms",
-        "120000",
-        "--json",
-    ];
-    let ran = scratch.run(&args);
-    assert_eq!((ran.code, &ran.json()["ok"]), (0, &json!(true)), "{}\n{}", ran.stdout, ran.stderr);
-    assert!(ran.stderr.contains("ocr: 2 pages in "), "{}", ran.stderr);
-    let found = entries(&scratch.path("out/hashed.zip"))
-        .values()
-        .any(|bytes| String::from_utf8_lossy(bytes).contains("2 pages, parcel 012345-0000"));
-    assert!(found, "no output holds the OCR'd parcel number");
-
-    let refused = "export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('notes')); }\n";
-    std::fs::write(scratch.path("handler.js"), refused).unwrap();
-    let ran = scratch.run(&args);
-    assert_eq!((ran.code, &ran.json()["error_kind"]), (1, &json!("script")), "{}", ran.stdout);
-    assert!(ran.json()["message"].as_str().unwrap().contains("ocr needs the bytes of a PDF or an image"), "{}", ran.stdout);
-}
-
-#[test]
 fn keeps_a_blank_page_of_a_tiff_as_an_empty_string() {
     if !engine() {
         return;
@@ -331,7 +285,7 @@ fn running(scratch: &Scratch) -> bool {
 const SLOW: &str = "echo $$ > \"$PIDFILE\"; exec sleep 30";
 
 #[test]
-fn stops_ocr_at_the_handler_time_limit_in_transform_and_package() {
+fn stops_ocr_at_the_handler_time_limit_in_transform() {
     let handler = "export const config = { timeoutMs: 1000 };\n\
                    export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('page-two')); }\n";
 
@@ -346,21 +300,6 @@ fn stops_ocr_at_the_handler_time_limit_in_transform_and_package() {
         .run_with(&["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"], &env);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(began.elapsed().as_secs() < 10, "transform ran {:?}: {}", began.elapsed(), ran.stderr);
-    assert!(!running(&scratch), "tesseract outlived the handler");
-    assert_eq!(left(&scratch), Vec::<String>::new());
-
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    input(&scratch);
-    std::fs::write(scratch.path("handler.js"), handler).unwrap();
-    let env = stand_ins(&scratch, &[("tesseract", SLOW)]);
-    let env: Vec<(&str, &str)> = env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-    let began = std::time::Instant::now();
-    let args =
-        ["package", "--input-dir", "input", "--handler", "handler.js", "--data-group", "County", "--output-dir", "out", "--json"];
-    let ran = scratch.run_with(&args, &env);
-    assert_eq!((ran.code, &ran.json()["error_kind"]), (1, &json!("timeout")), "{}\n{}", ran.stdout, ran.stderr);
-    assert!(began.elapsed().as_secs() < 10, "package ran {:?}: {}", began.elapsed(), ran.stderr);
     assert!(!running(&scratch), "tesseract outlived the handler");
     assert_eq!(left(&scratch), Vec::<String>::new());
 }

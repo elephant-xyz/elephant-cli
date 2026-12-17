@@ -105,6 +105,24 @@ fn writes_a_car_that_validate_accepts() {
 }
 
 #[test]
+fn a_damaged_seed_does_not_turn_a_property_into_standalone_groups() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    std::fs::remove_file(scratch.path("property/seed.json")).unwrap();
+    let schema = "bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu.json";
+    for (name, content) in [("seed.json", "{"), (schema, "{"), (schema, "{}"), ("broken.json", r#"{"label":"Seed"}"#)] {
+        let file = scratch.path("property").join(name);
+        std::fs::write(&file, content).unwrap();
+        let ran = scratch.run(&["hash", "property", "--output-car", "county.car"]);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert!(ran.stderr.contains(name), "{}", ran.stderr);
+        assert!(!scratch.path("county.car").exists());
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
 fn fails_a_property_whose_link_cannot_be_followed() {
     let scratch = Scratch::new();
     scratch.lexicon();
@@ -132,12 +150,13 @@ fn fails_a_property_whose_link_cannot_be_followed() {
 }
 
 #[test]
-fn keeps_going_past_a_property_without_a_seed_and_leaves_it_out_of_the_car() {
+fn keeps_going_past_an_input_without_roots_and_leaves_it_out_of_the_car() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/single/property", "county/good");
     scratch.copy("hash/single/property", "county/bad");
     std::fs::remove_file(scratch.path("county/bad/seed.json")).unwrap();
+    std::fs::remove_file(scratch.path("county/bad/county.json")).unwrap();
     let ran = scratch.run(&[
         "--json",
         "hash",
@@ -176,6 +195,7 @@ fn reports_a_batch_as_a_batch_when_every_property_fails() {
     scratch.lexicon();
     scratch.copy("hash/single/property", "county/only");
     std::fs::remove_file(scratch.path("county/only/seed.json")).unwrap();
+    std::fs::remove_file(scratch.path("county/only/county.json")).unwrap();
     let ran = scratch.run(&["hash", "county", "--output-zip", "hashed", "--output-csv", "hash.csv"]);
     assert_eq!(ran.code, 1, "{}", ran.stderr);
     assert_eq!(ran.stdout, "Properties processed: 1, succeeded: 0, failed: 1\n");

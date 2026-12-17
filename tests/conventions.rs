@@ -63,3 +63,26 @@ fn refuses_schema_options_on_commands_that_read_no_schemas() {
         assert!(ran.stderr.contains("does not apply to"), "{args:?}: {}", ran.stderr);
     }
 }
+
+#[test]
+fn exposes_only_the_supported_commands() {
+    let scratch = Scratch::new();
+    let help = scratch.run(&["--help"]);
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    let commands: Vec<_> = help
+        .stdout
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        commands,
+        ["prepare", "transform", "validate", "hash", "export-tables", "upload", "units", "learn-selectors", "help"]
+    );
+
+    let removed = scratch.run(&["package", "--help"]);
+    assert_eq!(removed.code, 2);
+    assert!(removed.stderr.contains("unrecognized subcommand 'package'"), "{}", removed.stderr);
+}

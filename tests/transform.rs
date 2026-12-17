@@ -398,3 +398,42 @@ fn transform_scripts_mode_embed_captures_stages_and_validates_source_document() 
     let car_valid = scratch.run(&["--json", "validate", "county.car", "--output-csv", "car_errors.csv"]);
     assert_eq!(car_valid.code, 0, "{}", scratch.text("car_errors.csv"));
 }
+
+#[test]
+fn scripts_can_build_a_county_group_without_seed_records() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    zip_of(
+        &[("z.json", r#"{"name":"Example"}"#), ("source_http_request.json", r#"{"url":"https://example.com","method":"GET"}"#)],
+        &scratch.path("input.zip"),
+    );
+    let script = r#"const fs = require('fs');
+      fs.mkdirSync("data");
+      if(JSON.parse(fs.readFileSync("input.json","utf8")).name !== "Example") throw Error("wrong input");
+      fs.writeFileSync("data/property.json", JSON.stringify({parcel_identifier:"12345",property_type:"SingleFamily",property_legal_description_text:null}));"#;
+    zip_of(
+        &[
+            ("ownerMapping.js", ""),
+            ("structureMapping.js", ""),
+            ("layoutMapping.js", ""),
+            ("utilityMapping.js", ""),
+            ("data_extractor.js", script),
+        ],
+        &scratch.path("scripts.zip"),
+    );
+    let ran = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--scripts-zip",
+        "scripts.zip",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(!ran.stderr.contains("Seed"), "{}", ran.stderr);
+    let hashed = scratch.run(&["--json", "hash", "out.zip", "--output-car", "county.car"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    assert!(hashed.json()["group_cid"].is_string());
+}

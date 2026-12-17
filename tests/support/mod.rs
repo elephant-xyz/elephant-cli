@@ -57,6 +57,26 @@ impl Scratch {
         Ran::from(output)
     }
 
+    /// Embed the captures in prepared/ and build a CAR for the table export tests.
+    pub fn embed_captures(&self) {
+        self.copy("transform/scripts-mode/input", "prepared");
+        zip_dir(&self.path("prepared"), &self.path("prepared.zip"));
+        pack("transform/scripts-mode/scripts", &self.path("scripts.zip"));
+        let transformed = self.run(&[
+            "transform",
+            "--input-zip",
+            "prepared.zip",
+            "--scripts-zip",
+            "scripts.zip",
+            "--embed-captures",
+            "--output-zip",
+            "transformed.zip",
+        ]);
+        assert_eq!(transformed.code, 0, "{}", transformed.stderr);
+        let hashed = self.run(&["hash", "transformed.zip", "--output-car", "county.car"]);
+        assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    }
+
     /// The data rows of a CSV the CLI wrote.
     pub fn rows(&self, name: &str) -> Vec<Vec<String>> {
         csv(&self.text(name))
