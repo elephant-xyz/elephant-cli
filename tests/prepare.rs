@@ -261,7 +261,7 @@ fn prepares_a_parcel_without_an_address_and_uses_the_identifier() {
     let scratch = Scratch::new();
     let site = site();
     let request = json!({"url":format!("{}/data",site.url),"method":"POST","body":"x=1","multiValueQueryString":{"id":["42"]}});
-    let parcel = json!({"parcel_identifier":"abc","source_http_request":request});
+    let parcel = json!({"request_identifier":42,"parcel_identifier":"abc","source_http_request":request});
     zip_of(&[("parcel.json", &parcel.to_string())], &scratch.path("request.zip"));
     let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
@@ -273,11 +273,23 @@ fn prepares_a_parcel_without_an_address_and_uses_the_identifier() {
 fn rejects_a_non_text_identifier_before_sending_the_request() {
     let scratch = Scratch::new();
     let site = site();
-    let request = json!({"url":site.url, "method":"GET", "request_identifier":42});
-    zip_of(&[("source_http_request.json", &request.to_string())], &scratch.path("request.zip"));
-    let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
-    assert_eq!(ran.code, 2, "{}", ran.stdout);
-    assert!(ran.stderr.contains("request_identifier in source_http_request.json must be text"), "{}", ran.stderr);
+    let request = json!({"url":site.url, "method":"GET"});
+    let parcel = json!({"request_identifier":42, "source_http_request":request}).to_string();
+    let supplied = json!({"url":site.url, "method":"GET", "request_identifier":42}).to_string();
+    let source = request.to_string();
+    for files in [
+        vec![("parcel.json", parcel.as_str()), ("address.json", "{}")],
+        vec![("parcel.json", parcel.as_str())],
+        vec![("source_http_request.json", &supplied)],
+        vec![("source_http_request.json", &source), ("address.json", r#"{"request_identifier":42}"#)],
+        vec![("source_http_request.json", &source), ("parcel.json", r#"{"parcel_identifier":42}"#)],
+        vec![("source_http_request.json", &source), ("property_seed.json", r#"{"parcel_id":42}"#)],
+    ] {
+        zip_of(&files, &scratch.path("request.zip"));
+        let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
+        assert_eq!(ran.code, 2, "{files:?} {}", ran.stdout);
+        assert!(ran.stderr.contains("request_identifier must be text"), "{}", ran.stderr);
+    }
     assert!(site.requests().is_empty());
 }
 

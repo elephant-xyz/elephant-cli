@@ -451,9 +451,6 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         .filter(|_| standalone)
         .and_then(Value::as_object_mut)
         .and_then(|fields| fields.remove("request_identifier"));
-    if supplied.as_ref().is_some_and(|id| !id.is_null() && !id.is_string()) {
-        return Err("request_identifier in source_http_request.json must be text".into());
-    }
     let request = source_doc
         .iter()
         .chain([&seed["source_http_request"], &address["source_http_request"]])
@@ -462,17 +459,17 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
             Some(name) => format!("{name} missing source_http_request"),
             None => "input ZIP needs source_http_request.json or an embedded source_http_request".to_string(),
         })?;
-    let identifier = [
+    let candidates = [
         seed.get("request_identifier"),
         seed.get("parcel_identifier"),
         seed.get("parcel_id"),
         supplied.as_ref(),
         address.get("request_identifier"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .find(|id| !id.is_empty());
+    ];
+    let identifier = candidates.into_iter().flatten().filter_map(Value::as_str).find(|id| !id.is_empty());
+    if identifier.is_none() && candidates.into_iter().flatten().any(|id| !id.is_null() && !id.is_string()) {
+        return Err("request_identifier must be text".into());
+    }
     if standalone && (supplied.is_some() || !source_doc.as_ref().is_some_and(Value::is_object)) {
         std::fs::write(&source_file, pretty(request))?;
     }
