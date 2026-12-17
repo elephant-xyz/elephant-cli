@@ -278,7 +278,7 @@ fn local_overrides_are_read_each_time_and_are_not_http_verifications() {
     let server = replies(vec![tagged(ok(manifest()), "\"remote\""), ok(manifest())]);
     let env = online(&server.url);
     assert_eq!(scratch.run_with(VALIDATE, &env).code, 0);
-    std::fs::write(scratch.path("local.json"), manifest()).unwrap();
+    std::fs::write(scratch.path("local.json"), [manifest(), vec![b' ']].concat()).unwrap();
     let local = online("local.json");
     assert_eq!(scratch.run_with(VALIDATE, &local).code, 0);
     std::fs::write(scratch.path("local.json"), "broken").unwrap();
@@ -355,4 +355,64 @@ fn an_invalid_interval_stops_an_online_lookup_before_it_contacts_the_server() {
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("ELEPHANT_SCHEMA_REFRESH_MINUTES"), "{}", ran.stderr);
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn cache_write_failures_never_hide_the_lookup_result() {
+    let scratch = prepared();
+    let server = replies(vec![ok(manifest()), ok(manifest()), status(502)]);
+    let env = online(&server.url);
+    // Blocking each path with a directory also works when tests run as root.
+    let lock = scratch.path("schemas/manifest.lock");
+    let file = scratch.path("schemas/manifest.json");
+    std::fs::create_dir(&lock).unwrap();
+    let ran = scratch.run_with(VALIDATE, &env);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stderr.contains("warning") && ran.stderr.contains("manifest.lock"), "{}", ran.stderr);
+    assert!(!file.exists());
+    std::fs::remove_dir(lock).unwrap();
+
+    std::fs::create_dir(&file).unwrap();
+    std::fs::create_dir(scratch.path(META)).unwrap();
+    std::fs::write(scratch.path("local.json"), manifest()).unwrap();
+    for vars in [online("local.json"), env] {
+        let ran = scratch.run_with(VALIDATE, &vars);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert!(ran.stderr.contains("warning") && ran.stderr.contains("manifest.json"), "{}", ran.stderr);
+        assert!(file.is_dir());
+    }
+    let ran = scratch.run_with(VALIDATE, &env);
+    assert_eq!(ran.code, 2);
+    assert!(ran.stderr.contains("502") && ran.stderr.contains("manifest.meta.json"), "{}", ran.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_writes_respect_the_umask_and_existing_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = prepared();
+    let server = serve(|_| ok(manifest()));
+    let env = online(&server.url);
+    let file = scratch.path("schemas/manifest.json");
+    let reference = scratch.path("regular");
+    std::fs::write(&reference, "").unwrap();
+    let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o666;
+    assert_eq!(scratch.run_with(VALIDATE, &env).code, 0);
+    assert_eq!(mode(&file), mode(&reference));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    age(&scratch, 3600, 3600);
+    assert_eq!(scratch.run_with(VALIDATE, &env).code, 0);
+    assert_eq!(mode(&file), 0o600);
+}
+
+#[test]
+fn label_lookups_ignore_unrelated_manifest_entry_types() {
+    let scratch = prepared();
+    let mut next: Value = serde_json::from_slice(&manifest()).unwrap();
+    next["extra"] = json!({"type": "newType"});
+    next["unrelated"] = json!({"type": "class", "ipfsCid": "broken"});
+    let server = replies(vec![ok(next.to_string())]);
+    let ran = scratch.run_with(VALIDATE, &online(&server.url));
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(scratch.run(VALIDATE).code, 0);
 }

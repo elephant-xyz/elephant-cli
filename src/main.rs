@@ -334,6 +334,24 @@ struct Done {
     passed: bool,
 }
 
+/// Stage an atomic replacement alongside the destination, respecting its permissions and the umask.
+fn temporary(output: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match output.symlink_metadata() {
+            Ok(meta) => meta.permissions().mode() & 0o666,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o666,
+            Err(e) => return Err(e),
+        };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    builder.tempfile_in(parent)
+}
+
 /// Run `work` on every item, on `threads` threads; the results keep the order of the items.
 pub fn spread<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let work = &work;

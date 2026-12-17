@@ -27,8 +27,7 @@ pub fn manifest_url() -> String {
 /// Publish complete files only. Other processes can read the cache without locking.
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let failed = |error| format!("cannot write {}: {error}", path.display());
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+    let mut temp = crate::temporary(path).map_err(failed)?;
     temp.write_all(bytes).map_err(failed)?;
     temp.persist(path).map_err(|error| failed(error.error))?;
     Ok(())
@@ -110,7 +109,6 @@ impl Schemas {
             return Err("Invalid JSON schema: not an object".to_string());
         }
         if !file.exists() {
-            let _ = std::fs::create_dir_all(&self.dir);
             let _ = store(&file, &bytes);
         }
         self.known.insert(cid.to_string(), schema.clone());

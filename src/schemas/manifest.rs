@@ -34,13 +34,11 @@ fn digest(bytes: &[u8]) -> String {
 fn parse(bytes: &[u8]) -> Result<Value, String> {
     let manifest: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let entries = manifest.as_object().ok_or("expected an object of schema names")?;
-    if !entries.values().any(|entry| entry["type"] == "dataGroup") {
+    let mut groups = entries.iter().filter(|(_, entry)| entry["type"] == "dataGroup").peekable();
+    if groups.peek().is_none() {
         return Err("schema manifest contains no data groups".into());
     }
-    for (name, entry) in entries {
-        if name.trim().is_empty() || !matches!(entry["type"].as_str(), Some("dataGroup" | "class" | "relationship")) {
-            return Err(format!("invalid schema manifest entry {name:?}"));
-        }
+    for (name, entry) in groups {
         let cid = entry["ipfsCid"].as_str().ok_or_else(|| format!("missing ipfsCid for {name}"))?;
         Cid::try_from(cid).map_err(|error| format!("invalid ipfsCid for {name}: {error}"))?;
     }
@@ -82,13 +80,17 @@ impl Check {
     }
 
     /// Only a valid 200 or a conditional 304 renews the verification.
-    fn refresh(&mut self, url: &str, file: &Path, cached: Option<Value>) -> Result<Value, String> {
+    fn refresh(&mut self, url: &str, file: Option<&Path>, cached: Option<Value>) -> Result<Value, String> {
         let response = fetch(url, cached.as_ref().and(self.etag.as_deref()));
         self.last_attempt = now();
         let manifest = match response {
             Ok(Response::Modified(bytes, tag)) => {
                 let manifest = parse(&bytes)?;
-                store(file, &bytes)?;
+                let Some(file) = file else { return Ok(manifest) };
+                if let Err(error) = store(file, &bytes) {
+                    eprintln!("warning: {error}");
+                    return Ok(manifest);
+                }
                 self.source = digest(url.as_bytes());
                 self.sha256 = Some(digest(&bytes));
                 self.etag = tag;
@@ -103,7 +105,7 @@ impl Check {
             }
             Err(error) if transient(&error) => {
                 // Failure at a different URL leaves the verified copy and its retry time intact.
-                let manifest = cached.ok_or_else(|| format!("{error}. No verified schema manifest in {}", file.display()))?;
+                let manifest = cached.ok_or_else(|| format!("{error}. No verified schema manifest for this URL"))?;
                 let age = self
                     .age()
                     .ok_or_else(|| format!("{error}. The cached schema manifest was not verified in the last 24 hours"))?;
@@ -187,15 +189,10 @@ pub(super) fn load(dir: &Path, offline: bool) -> Result<Value, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         let bytes = fs::read(&url).map_err(|error| format!("{url}: {error}"))?;
         let manifest = parse(&bytes).map_err(|error| format!("{url}: {error}"))?;
-        let _lock = lock(dir)?;
-        // A local copy is available offline but carries no HTTP verification.
-        let meta = dir.join("manifest.meta.json");
-        if let Err(error) = fs::remove_file(&meta) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("cannot remove {}: {error}", meta.display()));
-            }
+        // Only identical bytes can still match a previous HTTP verification.
+        if let Err(error) = store(&file, &bytes) {
+            eprintln!("warning: {error}");
         }
-        store(&file, &bytes)?;
         return Ok(manifest);
     }
 
@@ -206,13 +203,16 @@ pub(super) fn load(dir: &Path, offline: bool) -> Result<Value, String> {
         return Ok(manifest);
     }
 
-    let _lock = lock(dir)?;
+    let lock = lock(dir).inspect_err(|error| eprintln!("warning: {error}")).ok();
     let mut check = Check::read(dir);
     let cached = match check.cached(dir, &source) {
         Some(manifest) if check.reusable(refresh) => return Ok(manifest),
         cached => cached,
     };
-    let result = check.refresh(&url, &file, cached);
-    check.save(dir)?;
+    let Some(_lock) = lock else { return check.refresh(&url, None, cached) };
+    let result = check.refresh(&url, Some(&file), cached);
+    if let Err(error) = check.save(dir) {
+        eprintln!("warning: {error}");
+    }
     result
 }

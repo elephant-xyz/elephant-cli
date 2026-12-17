@@ -184,7 +184,7 @@ elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --ou
 elephant-cli validate transformed.zip --output-csv errors.csv
 ```
 
-One process refreshes at a time. `manifest.meta.json` records the last attempt and last successful check in Unix seconds, the ETag when available, and hashes of the URL and manifest bytes. On expiry, the CLI sends the ETag in `If-None-Match`. HTTP `304` verifies the existing copy again.
+One process refreshes at a time. `manifest.meta.json` records the last attempt and last successful check in Unix seconds, the ETag when available, and hashes of the URL and manifest bytes. On expiry, the CLI sends the ETag in `If-None-Match`. HTTP `304` verifies the existing copy again. If the CLI cannot lock or write the cache, it warns and still uses a successful response for the current run.
 
 If a check times out or returns a transient error such as HTTP `502`, the CLI warns on stderr and uses the verified copy for up to **24 hours from the last success**. It waits one minute before retrying. The 24-hour limit also applies to longer refresh intervals. A missing, damaged, unverified or over-age copy requires an immediate successful check. Invalid responses and permanent errors fail the lookup.
 
