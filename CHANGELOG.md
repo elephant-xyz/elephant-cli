@@ -1,3 +1,15 @@
+# [2.5.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.4.0...v2.5.0) (2026-12-17)
+
+### BREAKING CHANGES
+
+* **Removed `package`** ([#312](https://github.com/elephant-xyz/elephant-cli/pull/312)). Run `transform`, `validate` and `hash` in sequence. Review handler permissions before migrating. The strict sandbox, work ledger, `--record-work`, `--seed-evidence` and `--property-seed` have no direct replacements.
+* **Intel Macs** no longer receive a prebuilt `x86_64-apple-darwin` binary ([#309](https://github.com/elephant-xyz/elephant-cli/pull/309)). The macOS download targets Apple silicon.
+
+### Features
+
+* **Prepare workflows** ([#311](https://github.com/elephant-xyz/elephant-cli/pull/311)). `prepare list` writes one JSON record per line for an inclusive date range. `prepare fetch` takes one record or a request ZIP and saves named captures with their source requests. Both commands run once, use HTTP directly and can attach to a running browser over CDP or WebDriver BiDi. They replace the output only on success.
+* **Standalone data groups** ([#312](https://github.com/elephant-xyz/elephant-cli/pull/312)). A Seed is optional for every data group, including County. Without a Seed, each root gets its own `group_cid` and exported rows have a null `property_cid`. Upgrade pinned validators before publishing standalone groups beyond Mortgage. Pipelines that require a property should check for a populated `property_cid`.
+
 # [2.4.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.3.0...v2.4.0) (2026-12-16)
 
 ### Features
