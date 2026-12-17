@@ -513,3 +513,53 @@ fn expired_collector_setup_cannot_navigate_a_borrowed_tab() {
     assert!(commands.iter().any(|c| c["method"] == "session.unsubscribe"));
     assert!(!commands.iter().any(|c| c["method"] == "browsingContext.navigate"));
 }
+
+#[test]
+fn bidi_no_content_responses_have_empty_bodies_without_a_collector_read() {
+    for status in [204, 205] {
+        let (url, calls) = endpoint(move |call| match call["method"].as_str().unwrap() {
+            "session.subscribe" => json!({"subscription":"sub"}),
+            "network.addDataCollector" => json!({"collector":"ours"}),
+            "browsingContext.navigate" => json!({"noReply":true,"events":[
+                {"method":"network.responseStarted","params":{"navigation":"n","context":"mine","response":{
+                    "url":"https://example.org/","status":status,"headers":[{"name":"X-Test","value":{"type":"string","value":"none"}}]
+                }}}
+            ]}),
+            _ => json!({}),
+        });
+        let dir = Scratch::new();
+        let ran = support::browser::list(
+            &dir,
+            "const r = await page.goto('https://example.org/', {timeoutMs:500}); return [{status:r.status,header:r.headers['x-test'],body:r.text()}];",
+            &["--bidi-url", &url, "--target-id", "mine"],
+        );
+        let commands = calls.join().unwrap();
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(
+            serde_json::from_str::<Value>(&dir.text("rows.jsonl")).unwrap(),
+            json!({"status":status,"header":"none","body":""})
+        );
+        assert!(!commands.iter().any(|c| c["method"] == "network.getData"));
+    }
+}
+
+#[test]
+fn chrome_no_content_responses_skip_readiness_and_have_empty_bodies() {
+    let Some(chrome) = support::browser::Chrome::start() else { return };
+    let site = support::http::serve(|request| support::http::status(if request.path == "/reset" { 205 } else { 204 }));
+    let dir = Scratch::new();
+    let ran = support::browser::list(
+        &dir,
+        &r#"const statuses = []
+        for (const path of ['/empty', '/reset']) {
+            const r = await page.goto('SITE' + path, {waitForWebSocket:'frame',timeoutMs:2000})
+            if (r.body.length) throw Error('Expected empty response')
+            statuses.push(r.status)
+        }
+        return [{statuses}]"#
+            .replace("SITE", &site.url),
+        &["--cdp-url", &chrome.url],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(serde_json::from_str::<Value>(&dir.text("rows.jsonl")).unwrap(), json!({"statuses":[204,205]}));
+}

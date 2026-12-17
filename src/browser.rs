@@ -243,13 +243,13 @@ impl Browser {
                 continue;
             };
             if message["id"] != command["id"] {
-                // BiDi waits for all subresources before replying. A document
-                // rate limit already identifies the navigation we must stop.
+                // No-content responses can abort navigation without a completion
+                // event. A rate limit also needs no further body or subresource wait.
                 if method == "browsingContext.navigate"
                     && matches!(message["method"].as_str(), Some("network.responseStarted" | "network.responseCompleted"))
                     && message["params"]["context"] == command["params"]["context"]
                     && message["params"]["navigation"].is_string()
-                    && message["params"]["response"]["status"].as_f64() == Some(429.0)
+                    && matches!(message["params"]["response"]["status"].as_f64(), Some(204.0 | 205.0 | 429.0))
                 {
                     let navigation = json!({"navigation":message["params"]["navigation"]});
                     self.events.push(message);

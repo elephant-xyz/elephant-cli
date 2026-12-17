@@ -134,7 +134,9 @@ impl Page {
         }
         let status = reply["status"].as_f64().ok_or("missing document status")? as u16;
         let mut result = json!({"url":reply["url"],"status":status,"headers":headers});
-        if status != 429 {
+        if matches!(status, 204 | 205) {
+            result["encoded"] = json!("");
+        } else if status != 429 {
             match read() {
                 Ok(bytes) => result["encoded"] = Value::String(bytes),
                 Err(error) => result["bodyError"] = json!(error.to_string()),
