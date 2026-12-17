@@ -118,6 +118,15 @@ impl Scratch {
     /// Fill the schema cache with the linked source_document lexicon snapshot.
     pub fn lexicon_source_document(&self) {
         self.copy("lexicon-source-document", "schemas");
+        self.ledger_schema();
+    }
+
+    // The County and Mortgage snapshots predate ledger v1. Overlay just the published work schema
+    // (bafkreidjrhm5qdailrsg4bxvea56q56lfcuipsr3pkppmri5dw7klfmgqi) in the scratch cache.
+    pub fn ledger_schema(&self) {
+        let manifest: Value = serde_json::from_str(&self.text("schemas/manifest.json")).unwrap();
+        let work = manifest["work"]["ipfsCid"].as_str().unwrap();
+        std::fs::copy(fixtures().join("ledger/work.json"), self.path(&format!("schemas/{work}.json"))).unwrap();
     }
 }
 

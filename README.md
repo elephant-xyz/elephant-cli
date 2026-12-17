@@ -484,7 +484,7 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip`. | `County` |
-| `--embed-captures` | Write one [source archive](#embedding-source-captures) and one individual `source_document` per capture. Link each document to its source request. Requires `--transform-zip`. | Off |
+| `--embed-captures` | Write a [source archive](#embedding-source-captures), an individual `source_document` and a [work ledger](#work-ledgers) for each capture. Link each document to its source request. Requires `--transform-zip`. | Off |
 
 **Examples**
 
@@ -492,8 +492,8 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 # Seed records from a seed.csv
 elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 
-# A handler package
-elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip
+# A handler package with source archives and work ledgers
+elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip
 ```
 
 The CLI sends handler logs to stderr. On failure, it reports the reason and up to 60 lines from the end of the handler’s stderr. A timeout reports the time limit instead.
@@ -559,7 +559,46 @@ export async function handler({ input, map, writeJson, writeRelationship }) {
 - `capture`: a capture name from `captures.json`.
 - `selector`: a CSS selector for an HTML capture (the value is the selection's text, trimmed), or an array of keys
   from the root of a JSON capture (the value is what is there, `undefined` when a key is missing).
-- `{ entity, field }` identifies the output entity and the lexicon field the value fills.
+- `entity` is the exact name passed to `writeJson`, and `field` is a top-level key of that output. You can
+  call `map` before writing it. With embedding enabled, a mapped unit whose target is missing fails the transform.
+- The class defaults to the entity name without trailing numeric suffixes (`tax_2025_1` becomes `tax`).
+  Supply `{ entity: 'site', class: 'lot', field: 'lot_area_sqft' }` for a custom name. The data group must
+  declare the corresponding relationship, here `lot_has_work`.
+
+#### Work ledgers
+
+`transform --embed-captures` automatically writes one version 1 `work` entity per embedded document.
+Use a current schema cache with the ledger version of `work`. Each mapped entity links to its ledger by
+`<class>_has_work`. Each ledger links to its document by `work_has_source_document` and stores the document
+CID that `hash` will produce after resolving the archive link. Without embedding, `map` only returns the value.
+
+To get field coverage, replace direct reads of individual values with `map` as above. A CSS selection
+records its nonblank source text nodes. A JSON selection records all scalar units under the selected key,
+so select the leaf you use. Missing keys, empty strings and nulls contribute no paths. The CLI records
+the target you declare, even if you later transform or discard the returned value. It cannot infer which
+fields came from `readCapture`, `readCaptureBytes`, OCR or other direct reads.
+
+Each ledger counts distinct [source-unit paths](docs/source-units.md) within its document.
+
+| Count | Meaning |
+| --- | --- |
+| `extracted` | HTML or JSON units, including those the handler never reads |
+| `retained` | Extracted units kept after stripping boilerplate. By default all are kept. |
+| `mapped` | Paths selected by `map` for at least one output field, counted once across repeated reads, fields and entities |
+| `mapped_retained` | Mapped paths that were retained |
+
+Divide `mapped_retained` by `retained` for coverage when `retained` is positive. Direct reads alone leave
+both mapping counts at zero. PDFs and other formats without a unit extractor get an empty ledger, as
+does malformed JSON, which also produces a warning. With zero retained units, coverage is undefined.
+
+The ledger's `labels` group sorted entity CIDs and field columns by class. A field cell holds a path ID,
+several IDs, or null for an entity with no mapping to that field. IDs start at zero in UTF-8 byte order
+over the paths expanded from `paths` and `shapes`. See [source units](docs/source-units.md#work-ledgers)
+for the encoding and how to supply strip results.
+
+The CLI owns `work_ledger_<n>` and its relationship outputs. Remove manual ledger writes for embedded
+documents. Rebuilding a group with ledgers changes its CID and adds to the 2 MiB packed group limit.
+Existing CARs and uploads stay unchanged.
 
 #### Embedding source captures
 

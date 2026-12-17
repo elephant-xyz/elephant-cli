@@ -80,7 +80,16 @@ enum Field {
     Other,
 }
 
-impl Work<'_> {
+/// Resolve the local links exactly as hash will before naming an entity in a work ledger.
+pub fn entity_cid(property: &Property, name: &str) -> Result<String, String> {
+    Work::new(property, &BTreeMap::new()).file(&format!("{name}.json"), "")
+}
+
+impl<'a> Work<'a> {
+    fn new(property: &'a Property, parsed: &'a BTreeMap<String, Value>) -> Self {
+        Self { property, parsed, blocks: BTreeMap::new(), archives: BTreeMap::new(), open: Vec::new(), done: HashMap::new() }
+    }
+
     /// The CID a pointer to a file resolves to; a JSON file becomes a block.
     fn file(&mut self, pointer: &str, folder: &str) -> Result<String, String> {
         let name = format!("{folder}{}", pointer.strip_prefix("./").unwrap_or(pointer));
@@ -206,14 +215,8 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
         // A root that came packed is written as it is. It has to be final:
         // resolving a pointer inside an entity would change the entity under the CID it is filed by.
         let ready = value.get("entities").is_some();
-        let mut work = Work {
-            property,
-            parsed: &found.parsed,
-            blocks: BTreeMap::new(),
-            archives: BTreeMap::new(),
-            open: vec![name.clone()],
-            done: HashMap::new(),
-        };
+        let mut work = Work::new(property, &found.parsed);
+        work.open.push(name.clone());
         let resolved = work.resolve(value, Field::Document, "").and_then(|resolved| match ready && resolved != *value {
             true => Err("a packed root has to be final, and this one holds a file pointer or an ipfs_url to resolve".to_string()),
             false => Ok(resolved),

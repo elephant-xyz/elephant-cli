@@ -2,7 +2,7 @@
 
 A **source unit** is one value a captured county page holds. Its **path** names it. The strip story counts the units
 a page has (extracted) and keeps those that are not boilerplate (retained); the mapping story records the unit each
-lexicon field came from (mapped). Coverage is mapped ÷ retained, so both must write the same string for the same unit.
+lexicon field came from (mapped). Coverage is the share of retained paths that were mapped, so both must write the same string for the same unit.
 This document fixes that string.
 
 One implementation, `assets/units.js`, gives the paths. `elephant-cli units` and `learn-selectors` run it, and transform
@@ -67,6 +67,39 @@ learned part's path *and* value, so a value that differs at a learned path is ke
 - JSON: every sample (threshold 1), always. A value most records share, such as `homestead: false`, is still data.
 
 The selector set is the JSON file it writes: `{ "kind", "samples", "threshold", "parts": [{ "path", "value" }] }`.
+
+## Work ledgers
+
+`transform --embed-captures` lists the units of each HTML and JSON capture and keeps all of them by default.
+The capture type or file extension determines the extractor. A CSS `map` reads only text, so content
+attributes count toward extraction but do not get credit for a text read. For JSON, use an array of keys
+and zero-based indices. Selecting an object or array maps the whole subtree.
+
+A handler that already strips boilerplate can supply its results with the existing strip records. For example,
+given the `parts` of a selector set for the capture named `account`, run this inside the handler with a unique
+numeric suffix per capture. An empty retained list means the strip kept nothing.
+
+```js
+const { units } = require('units').strip(await readCapture('account'), parts);
+for (const stage of ['extracted', 'retained']) {
+  const from = `strip_work_${stage}_1`;
+  const source_units = units.filter(u => stage === 'extracted' || u.kept).map(u => u.path);
+  await writeJson(from, { stage, source_units });
+  await writeRelationship({
+    type: 'work_has_source_document', name: `rel_${from}`, from, to: input.capture_documents.account,
+  });
+}
+```
+
+The CLI folds those records into the ledger and omits the intermediate files. Extracted paths must exist
+in the capture. Retained paths must be extracted. A read of a stripped path increases `mapped` and leaves
+`mapped_retained` unchanged.
+
+In version 1, concatenate keys from the root of `paths` to each terminal. A terminal of `1` means retained,
+`0` means stripped, and `null` means mapped but absent from the supplied extracted list. An empty key marks
+a path ending at a branch. An array `[n]` expands to `shapes[n]` at that prefix. In keys, `{{` represents
+a literal opening brace and `{1,4:7}` expands to 1, 4, 5 and 6. Expand successive groups in all combinations.
+Sort the resulting paths by UTF-8 bytes for the zero-based IDs in `labels`.
 
 ## Not covered yet
 
