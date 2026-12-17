@@ -115,11 +115,6 @@ impl Scratch {
         self.copy("lexicon-source-class", "schemas");
     }
 
-    /// Fill the schema cache with a snapshot of today's lexicon (County, with `property_has_location`).
-    pub fn lexicon_county(&self) {
-        self.copy("lexicon-county", "schemas");
-    }
-
     /// Fill the schema cache with the linked source_document lexicon snapshot.
     pub fn lexicon_source_document(&self) {
         self.copy("lexicon-source-document", "schemas");

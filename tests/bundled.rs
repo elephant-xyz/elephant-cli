@@ -5,7 +5,7 @@
 //! What is built in follows the merged repository, so these run against tests/fixtures/cli-configurations
 //! through `ELEPHANT_CLI_CONFIGURATIONS`. They use Osceola's appraiser scripts: `list` turns the parcel IDs
 //! given in `--params` into rows without the network, and `transform` reads a parcel record, here with a
-//! made-up address and parcel ID.
+//! made-up address and parcel ID. The transform test checks its output against today's lexicon, online.
 
 mod support;
 
@@ -17,6 +17,27 @@ const LOCAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cli-con
 /// Run the CLI with the test scripts in place of the built-in ones.
 fn run(scratch: &Scratch, args: &[&str]) -> support::Ran {
     scratch.run_with(args, &[("ELEPHANT_CLI_CONFIGURATIONS", LOCAL)])
+}
+
+/// As `run`, online, so the lexicon is today's from lexicon.elephant.xyz (into an empty cache), not a
+/// snapshot. The lexicon sometimes answers 50x for a moment: such a run is tried again, up to five times.
+fn live(scratch: &Scratch, args: &[&str]) -> support::Ran {
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", LOCAL), ("ELEPHANT_OFFLINE", "0")];
+    let busy = |ran: &support::Ran| {
+        ran.code != 0
+            && ["status: 50", "status code 50", " 502", " 503", " 504"]
+                .iter()
+                .any(|text| ran.stderr.contains(text) || ran.stdout.contains(text))
+    };
+    let mut ran = scratch.run_with(args, &env);
+    for _ in 0..4 {
+        if !busy(&ran) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        ran = scratch.run_with(args, &env);
+    }
+    ran
 }
 
 const COUNTY: [&str; 8] =
@@ -67,11 +88,10 @@ fn prepare(scratch: &Scratch, operation: &str, name: &[&str], params: Option<Val
 #[test]
 fn transforms_with_the_script_built_in_at_its_folder() {
     let scratch = Scratch::new();
-    scratch.lexicon_county();
     parcel_input(&scratch);
-    let mut name = COUNTY.to_vec();
-    name.push("--embed-captures");
-    let ran = transform(&scratch, &name, "out.zip");
+    let mut args = vec!["transform", "--input-zip", "prepared.zip", "--output-zip", "out.zip", "--json", "--embed-captures"];
+    args.extend(COUNTY);
+    let ran = live(&scratch, &args);
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
     let script = &ran.json()["script"];
     assert_eq!(
@@ -85,7 +105,7 @@ fn transforms_with_the_script_built_in_at_its_folder() {
     let (_, bytes) = files.iter().find(|(name, _)| name.ends_with("/property.json")).expect("no property.json");
     let property: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!((&property["parcel_identifier"], &property["property_type"]), (&json!(PARCEL), &json!("SingleFamily")));
-    let checked = run(&scratch, &["validate", "out.zip"]);
+    let checked = live(&scratch, &["validate", "out.zip"]);
     assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, checked.stderr);
 }
 
