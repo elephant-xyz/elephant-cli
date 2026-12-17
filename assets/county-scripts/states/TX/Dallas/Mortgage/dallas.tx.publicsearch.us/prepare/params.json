@@ -1,0 +1,11 @@
+{
+  "county": "dallas",
+  "docTypes": [
+    "DT",
+    "CORR DT",
+    "D/T & ASGMT",
+    "MTG",
+    "MDT",
+    "MORTGAGE"
+  ]
+}

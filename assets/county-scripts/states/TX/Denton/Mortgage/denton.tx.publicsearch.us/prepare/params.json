@@ -1,0 +1,11 @@
+{
+  "county": "denton",
+  "docTypes": [
+    "DT",
+    "MTG",
+    "MDT",
+    "ASSUMED MORTGAG",
+    "COLLATERAL MTG",
+    "AMENDED MORTGAG"
+  ]
+}

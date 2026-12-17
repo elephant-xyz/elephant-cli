@@ -146,7 +146,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip\n  elephant-cli transform --county duval-fl --data-group Mortgage --input-zip prepared.zip --output-zip mortgage.zip\n\nWith --county, the handler bundled into the binary for that county and --data-group runs; an unknown\ncounty or data group lists what is bundled. A data group with one script per source platform picks it by captures.json's sourceUrl.\nA receipt.json for another county's FIPS is refused."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --output-zip transformed.zip\n  elephant-cli transform --state FL --county Hillsborough --data-group Mortgage --source publicaccess.hillsclerk.com \\\n    --input-zip prepared.zip --embed-captures --output-zip mortgage.zip\n\nWith --state, --county, --data-group and --source, the handler bundled into the binary at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs; a name that matches no bundled folder lists those bundled there."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -158,9 +158,15 @@ struct Transform {
     /// Transform v2 handler package
     #[arg(long, value_name = "PATH")]
     transform_zip: Option<PathBuf>,
-    /// Run the handler bundled for this county (a slug such as duval-fl) and --data-group
-    #[arg(long, value_name = "SLUG", requires = "data_group", conflicts_with_all = ["transform_zip", "transform_version"])]
+    /// Run the bundled handler for this state (such as TX), with --county, --data-group and --source
+    #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"], conflicts_with_all = ["transform_zip", "transform_version"])]
+    state: Option<String>,
+    /// County of the bundled handler (such as Bexar), with --state
+    #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
+    /// Source host of the bundled handler (such as aca-prod.accela.com), with --state
+    #[arg(long, value_name = "HOST", requires = "state")]
+    source: Option<String>,
     /// Accepted for compatibility: `2` with --transform-zip
     #[arg(long, value_name = "VERSION")]
     transform_version: Option<String>,
@@ -671,17 +677,14 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
-    // --county: the bundled handler, picked by captures.json's sourceUrl when the data group has several,
-    // checked against the input's receipt, and written where --transform-zip would name it
-    let found = match (&args.county, &args.data_group) {
-        (Some(county), Some(group)) => {
-            let url = scripts::source_url(scripts::in_zip(&args.input_zip, "captures.json")?);
-            let found = scripts::find(county, "transform", group, url.as_deref())?;
-            found.check(scripts::in_zip(&args.input_zip, "captures/receipt.json")?)?;
-            Some(found)
+    // --state --county --data-group --source: the bundled handler, written where --transform-zip would name it
+    let found = match (&args.state, &args.county, &args.data_group, &args.source) {
+        (Some(state), Some(county), Some(group), Some(source)) => {
+            Some(scripts::find(&scripts::Name { state, county, group, source }, "transform")?)
         }
         _ => None,
     };
+    let label = found.as_ref().map(scripts::Found::group);
     let script = property::Work::new("county-script")?;
     let package = match &found {
         Some(found) => Some(found.zip(&script.0)?),
@@ -693,17 +696,18 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         Some(other) => return Err(format!("--transform-version {other} is not supported; only 2 is").into()),
     }
     if args.data_group.is_some() && package.is_none() {
-        return Err("--data-group applies to --transform-zip or --county only".into());
+        return Err("--data-group applies to --transform-zip or --state only".into());
     }
     if args.embed_captures && package.is_none() {
-        return Err("--embed-captures applies to --transform-zip or --county only".into());
+        return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
         package: package.as_deref(),
-        group: args.data_group.as_deref(),
+        // a bundled script runs under its folder's data group (as the lexicon spells the label), not the flag's spelling
+        group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
     };
     let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;

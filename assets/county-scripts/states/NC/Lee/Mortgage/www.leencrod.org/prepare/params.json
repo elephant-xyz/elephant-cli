@@ -1,0 +1,10 @@
+{
+  "county": "lee",
+  "docTypes": [
+    "D T",
+    "MTG",
+    "DT&SA",
+    "DT&AS"
+  ],
+  "adaptiveViewerWait": false
+}

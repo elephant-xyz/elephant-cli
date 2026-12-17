@@ -1,0 +1,8 @@
+{
+  "county": "chatham",
+  "docTypes": [
+    "D-T",
+    "MTG"
+  ],
+  "adaptiveViewerWait": true
+}

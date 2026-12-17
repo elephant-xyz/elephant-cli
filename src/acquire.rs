@@ -51,14 +51,20 @@ pub enum Operation {
 #[derive(Args)]
 pub struct Workflow {
     /// Workflow ZIP with handler.js at its root
-    #[arg(long, required_unless_present = "county", conflicts_with = "county")]
+    #[arg(long, required_unless_present = "state", conflicts_with = "state")]
     prepare_zip: Option<PathBuf>,
-    /// Run the workflow bundled for this county (a slug such as bexar-tx) and --data-group
-    #[arg(long, value_name = "SLUG", requires = "data_group")]
+    /// Run the bundled workflow for this state (such as TX), with --county, --data-group and --source
+    #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"])]
+    state: Option<String>,
+    /// County of the bundled workflow (such as Bexar), with --state
+    #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
-    /// Label of the data group the bundled workflow prepares (with --county)
-    #[arg(long, value_name = "LABEL", requires = "county")]
+    /// Data group the bundled workflow prepares (such as Property_Improvement), with --state
+    #[arg(long, value_name = "LABEL", requires = "state")]
     data_group: Option<String>,
+    /// Source host of the bundled workflow (such as aca-prod.accela.com), with --state
+    #[arg(long, value_name = "HOST", requires = "state")]
+    source: Option<String>,
     /// File containing a JSON object of workflow parameters
     #[arg(long, value_name = "PATH")]
     params: Option<PathBuf>,
@@ -113,8 +119,8 @@ impl Operation {
         };
         let mut report = json!({"command":"prepare","operation":action,"input":input});
         // a workflow bundled for --county: name what ran, as a failed run's report too
-        if let (Some(county), Some(group)) = (&workflow.county, &workflow.data_group) {
-            if let Ok(found) = crate::scripts::find(county, "prepare", group, None) {
+        if let Some(name) = workflow.name() {
+            if let Ok(found) = crate::scripts::find(&name, "prepare") {
                 report["script"] = found.describe();
             }
         }
@@ -192,17 +198,17 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
             (workflow, "list", json!({"from":from,"to":to}), output_jsonl)
         }
     };
-    // --county: the bundled workflow, written where --prepare-zip would name it, and its default params,
+    // --state --county --data-group --source: the bundled workflow, written where --prepare-zip would name it, and its default params,
     // which the caller's --params override key by key
-    let bundled = match (&workflow.county, &workflow.data_group) {
-        (Some(county), Some(group)) => Some(crate::scripts::find(county, "prepare", group, None)?),
+    let bundled = match workflow.name() {
+        Some(name) => Some(crate::scripts::find(&name, "prepare")?),
         _ => None,
     };
     let script = Work::new("county-script")?;
     let package = match (&bundled, &workflow.prepare_zip) {
         (Some(found), _) => found.zip(&script.0)?,
         (None, Some(path)) => path.clone(),
-        (None, None) => return Err("one of --prepare-zip or --county is required".into()),
+        (None, None) => return Err("one of --prepare-zip or --state is required".into()),
     };
     let given = match &workflow.params {
         Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
@@ -266,6 +272,14 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
 }
 
 impl Workflow {
+    /// The bundled workflow the four flags name, when --state is given (clap requires the other three with it).
+    fn name(&self) -> Option<crate::scripts::Name<'_>> {
+        match (&self.state, &self.county, &self.data_group, &self.source) {
+            (Some(state), Some(county), Some(group), Some(source)) => Some(crate::scripts::Name { state, county, group, source }),
+            _ => None,
+        }
+    }
+
     fn execute(
         &self,
         package: &Path,

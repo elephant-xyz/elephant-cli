@@ -1,8 +1,9 @@
-//! `--county <slug> --data-group <label>`: prepare and transform run the county script bundled into the
-//! binary (assets/county-scripts), so no workflow or handler ZIP is passed.
+//! `--state --county --data-group --source`: prepare and transform run the script bundled into the binary
+//! at states/<STATE>/<County>/<Data_group>/<source>/<step>/ (assets/county-scripts, one commit of
+//! elephant-xyz/cli-configurations), so no workflow or handler ZIP is passed.
 //!
 //! The Mortgage input is text the node has OCR'd already (`pages`), with made-up people and places from
-//! county-scripts' own tests, so no OCR engine is needed.
+//! the Mortgage package's own tests, so no OCR engine is needed.
 
 mod support;
 
@@ -15,16 +16,14 @@ fn lock() -> Value {
     serde_json::from_str(LOCK).unwrap()
 }
 
-/// The lock's entry for one county source's `command` script for `group`.
-fn pinned(county: &str, source: &str, group: &str, command: &str) -> Value {
-    lock()["counties"][county]["sources"][source]["groups"][group][command].clone()
+/// The bundled script at a folder path, and its sha256 in the lock.
+fn bundled(path: &str) -> (String, Value) {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/county-scripts").join(path);
+    (std::fs::read_to_string(file).unwrap(), lock()["files"][path].clone())
 }
 
-/// The bundled bytes of a script the lock pins, as text.
-fn bundled(script: &Value) -> String {
-    let file = format!("assets/county-scripts/{}.js", script["sha256"].as_str().unwrap());
-    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap()
-}
+const DUVAL: [&str; 8] = ["--state", "FL", "--county", "Duval", "--data-group", "Mortgage", "--source", "or.duvalclerk.com"];
+const DUVAL_TRANSFORM: &str = "states/FL/Duval/Mortgage/or.duvalclerk.com/transform/handler.js";
 
 fn scratch() -> Scratch {
     let scratch = Scratch::new();
@@ -82,53 +81,37 @@ fn loan(output: &std::path::Path) -> Value {
     serde_json::from_slice(bytes).unwrap()
 }
 
+/// `transform` with the four flags and the rest of the arguments.
+fn transform(scratch: &Scratch, name: &[&str], output: &str) -> support::Ran {
+    let mut args = vec!["transform", "--input-zip", "prepared.zip", "--output-zip", output, "--json"];
+    args.extend(name);
+    scratch.run(&args)
+}
+
 #[test]
-fn transforms_a_mortgage_with_the_package_bundled_for_the_county() {
+fn transforms_a_mortgage_with_the_script_bundled_at_its_folder() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
-    let args = [
-        "transform",
-        "--county",
-        "duval-fl",
-        "--data-group",
-        "Mortgage",
-        "--input-zip",
-        "prepared.zip",
-        "--output-zip",
-        "out.zip",
-        "--json",
-    ];
-    let ran = scratch.run(&args);
+    let ran = transform(&scratch, &DUVAL, "out.zip");
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
     let script = &ran.json()["script"];
-    let pinned = pinned("duval-fl", "or.duvalclerk.com", "Mortgage", "transform");
+    let (_, sha256) = bundled(DUVAL_TRANSFORM);
     assert_eq!(
-        (&script["county"], &script["command"], &script["data_group"], &script["source"]),
-        (&json!("duval-fl"), &json!("transform"), &json!("Mortgage"), &json!("or.duvalclerk.com"))
+        (&script["state"], &script["county"], &script["data_group"], &script["source"], &script["step"]),
+        (&json!("FL"), &json!("Duval"), &json!("Mortgage"), &json!("or.duvalclerk.com"), &json!("transform"))
     );
-    assert_eq!((&script["commit"], &script["sha256"]), (&lock()["commit"], &pinned["sha256"]));
-    assert_eq!(script["path"], json!("shared/mortgage"));
+    assert_eq!((&script["path"], &script["sha256"], &script["commit"]), (&json!(DUVAL_TRANSFORM), &sha256, &lock()["commit"]));
+    assert_eq!(script["repository"], json!("elephant-xyz/cli-configurations"));
     assert_eq!(loan(&scratch.path("out.zip"))["loan_amount"], json!(325000));
 }
 
 #[test]
-fn writes_what_passing_the_same_package_by_hand_writes() {
+fn writes_what_passing_the_same_script_by_hand_writes() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
-    std::fs::create_dir_all(scratch.path("handler")).unwrap();
-    let mortgage = bundled(&pinned("duval-fl", "or.duvalclerk.com", "Mortgage", "transform"));
-    zip_of(&[("handler.js", mortgage.as_str())], &scratch.path("mortgage.zip"));
-    let bundled = scratch.run(&[
-        "transform",
-        "--county",
-        "duval-fl",
-        "--data-group",
-        "Mortgage",
-        "--input-zip",
-        "prepared.zip",
-        "--output-zip",
-        "bundled.zip",
-    ]);
+    let (script, _) = bundled(DUVAL_TRANSFORM);
+    zip_of(&[("handler.js", script.as_str())], &scratch.path("mortgage.zip"));
+    let named = transform(&scratch, &DUVAL, "named.zip");
     let passed = scratch.run(&[
         "transform",
         "--transform-zip",
@@ -140,89 +123,62 @@ fn writes_what_passing_the_same_package_by_hand_writes() {
         "--output-zip",
         "passed.zip",
     ]);
-    assert_eq!((bundled.code, passed.code), (0, 0), "{}\n{}", bundled.stderr, passed.stderr);
-    assert_eq!(entries(&scratch.path("bundled.zip")), entries(&scratch.path("passed.zip")));
+    assert_eq!((named.code, passed.code), (0, 0), "{}\n{}", named.stderr, passed.stderr);
+    assert_eq!(entries(&scratch.path("named.zip")), entries(&scratch.path("passed.zip")));
 }
 
 #[test]
-fn refuses_an_unknown_county_and_names_the_bundled_ones() {
+fn matches_each_folder_in_any_case_with_spaces_for_underscores() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
-    let ran = scratch.run(&[
-        "transform",
-        "--county",
-        "duval",
-        "--data-group",
-        "Mortgage",
-        "--input-zip",
-        "prepared.zip",
-        "--output-zip",
-        "out.zip",
-    ]);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("unknown county \"duval\"") && ran.stderr.contains("duval-fl"), "{}", ran.stderr);
+    let name = ["--state", "fl", "--county", "DUVAL", "--data-group", "mortgage", "--source", "OR.DUVALCLERK.COM"];
+    let ran = transform(&scratch, &name, "out.zip");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json()["script"]["path"], json!(DUVAL_TRANSFORM));
 }
 
 #[test]
-fn refuses_a_data_group_the_county_has_no_script_for() {
+fn refuses_a_name_no_folder_matches_and_lists_the_bundled_ones() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
-    let ran = scratch.run(&[
-        "transform",
-        "--county",
-        "duval-fl",
-        "--data-group",
-        "Lot",
-        "--input-zip",
-        "prepared.zip",
-        "--output-zip",
-        "out.zip",
-    ]);
+    let county = ["--state", "TX", "--county", "Harris", "--data-group", "Mortgage", "--source", "x.example.gov"];
+    let ran = transform(&scratch, &county, "out.zip");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("duval-fl has no transform script for data group \"Lot\"; it has: Mortgage"), "{}", ran.stderr);
-}
-
-#[test]
-fn refuses_a_receipt_from_another_county() {
-    let scratch = scratch();
-    mortgage_input(&scratch, "48201");
-    let ran = scratch.run(&[
-        "transform",
-        "--county",
-        "duval-fl",
-        "--data-group",
-        "Mortgage",
-        "--input-zip",
-        "prepared.zip",
-        "--output-zip",
-        "out.zip",
-    ]);
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("receipt.json is for FIPS 48201, but duval-fl is FIPS 12031"), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("no bundled county \"Harris\" in TX; bundled: Bexar, Collin, Dallas, Denton, Tarrant"),
+        "{}",
+        ran.stderr
+    );
+    let source = ["--state", "FL", "--county", "Duval", "--data-group", "Mortgage", "--source", "duvalclerk.com"];
+    let ran = transform(&scratch, &source, "out.zip");
+    assert!(
+        ran.stderr.contains("no bundled source \"duvalclerk.com\" in FL/Duval/Mortgage; bundled: or.duvalclerk.com"),
+        "{}",
+        ran.stderr
+    );
     assert!(!scratch.path("out.zip").exists());
 }
 
 #[test]
-fn refuses_a_county_with_a_script_argument() {
+fn needs_all_four_flags() {
     let scratch = scratch();
     mortgage_input(&scratch, "12031");
-    let mortgage = bundled(&pinned("duval-fl", "or.duvalclerk.com", "Mortgage", "transform"));
-    zip_of(&[("handler.js", mortgage.as_str())], &scratch.path("mortgage.zip"));
-    let ran = scratch.run(&[
-        "transform",
-        "--county",
-        "duval-fl",
-        "--data-group",
-        "Mortgage",
-        "--transform-zip",
-        "mortgage.zip",
-        "--input-zip",
-        "prepared.zip",
-        "--output-zip",
-        "out.zip",
-    ]);
+    let ran = transform(&scratch, &DUVAL[..6], "out.zip");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("--county") && ran.stderr.contains("--transform-zip"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("--source"), "{}", ran.stderr);
+}
+
+#[test]
+fn refuses_a_named_script_with_a_script_argument() {
+    let scratch = scratch();
+    mortgage_input(&scratch, "12031");
+    let (script, _) = bundled(DUVAL_TRANSFORM);
+    zip_of(&[("handler.js", script.as_str())], &scratch.path("mortgage.zip"));
+    let mut args = DUVAL.to_vec();
+    args.extend(["--transform-zip", "mortgage.zip"]);
+    let ran = transform(&scratch, &args, "out.zip");
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("--state") && ran.stderr.contains("--transform-zip"), "{}", ran.stderr);
 }
 
 /// A prepared Property Improvement input as BuildSA's prepare workflow writes it, with no Seed: one day's
@@ -237,38 +193,22 @@ fn permit_input(scratch: &Scratch) {
         "sourceUrl": "https://aca-prod.accela.com/COSA/Export2CSV.ashx?flag=0",
         "captures": [{ "name": "permits", "path": "captures/permits.csv" }] })
     .to_string();
-    zip_of(&[("captures.json", captures.as_str()), ("captures/permits.csv", csv)], &scratch.path("permits.zip"));
+    zip_of(&[("captures.json", captures.as_str()), ("captures/permits.csv", csv)], &scratch.path("prepared.zip"));
 }
 
-fn permit_scratch() -> Scratch {
-    let scratch = Scratch::new();
-    scratch.lexicon_v2();
-    scratch
-}
-
-const PERMITS: [&str; 10] = [
-    "transform",
-    "--county",
-    "bexar-tx",
-    "--data-group",
-    "Property Improvement",
-    "--input-zip",
-    "permits.zip",
-    "--output-zip",
-    "pi.zip",
-    "--json",
-];
+const BEXAR_PERMITS: [&str; 8] =
+    ["--state", "TX", "--county", "Bexar", "--data-group", "Property Improvement", "--source", "aca-prod.accela.com"];
 
 #[test]
-fn transforms_a_permit_with_the_script_bundled_for_its_source() {
-    let scratch = permit_scratch();
+fn transforms_a_permit_with_the_script_bundled_at_its_folder() {
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
     permit_input(&scratch);
-    let ran = scratch.run(&PERMITS);
+    let ran = transform(&scratch, &BEXAR_PERMITS, "pi.zip");
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
-    let script = &ran.json()["script"];
     assert_eq!(
-        (&script["data_group"], &script["source"], &script["source_url"]),
-        (&json!("Property Improvement"), &json!("aca-prod.accela.com_COSA"), &json!("https://aca-prod.accela.com/COSA/"))
+        ran.json()["script"]["path"],
+        json!("states/TX/Bexar/Property_Improvement/aca-prod.accela.com/transform/handler.js")
     );
     let files = entries(&scratch.path("pi.zip"));
     let written = |name: &str| -> Value {
@@ -278,33 +218,17 @@ fn transforms_a_permit_with_the_script_bundled_for_its_source() {
     assert_eq!(written("/property_improvement.json")["permit_number"], json!("MEP-PLM-PMT26-00000001"));
     assert_eq!(written("/address.json")["postal_code"], json!("78201"));
     assert!(!files.keys().any(|name| name.ends_with("/parcel.json")), "no Seed is written");
+    let (_, root) = files
+        .iter()
+        .find(|(_, bytes)| serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.get("label").is_some()))
+        .expect("no root");
+    assert_eq!(serde_json::from_slice::<Value>(root).unwrap()["label"], json!("Property Improvement"));
 }
 
-#[test]
-fn writes_what_passing_the_bundled_permit_script_by_hand_writes() {
-    let scratch = permit_scratch();
-    permit_input(&scratch);
-    let script = bundled(&pinned("bexar-tx", "aca-prod.accela.com_COSA", "Property Improvement", "transform"));
-    zip_of(&[("handler.js", script.as_str())], &scratch.path("accela.zip"));
-    let bundled = scratch.run(&PERMITS[..9]);
-    let passed = scratch.run(&[
-        "transform",
-        "--transform-zip",
-        "accela.zip",
-        "--data-group",
-        "Property Improvement",
-        "--input-zip",
-        "permits.zip",
-        "--output-zip",
-        "passed.zip",
-    ]);
-    assert_eq!((bundled.code, passed.code), (0, 0), "{}\n{}", bundled.stderr, passed.stderr);
-    assert_eq!(entries(&scratch.path("pi.zip")), entries(&scratch.path("passed.zip")));
-}
-
-/// `prepare <operation> --county <slug> --data-group <label>` with the rest of the arguments.
-fn prepare(scratch: &Scratch, operation: &str, county: &str, group: &str, params: Option<Value>) -> support::Ran {
-    let mut args = vec!["prepare", operation, "--county", county, "--data-group", group, "--json"];
+/// `prepare <operation>` with the four flags and the rest of the arguments.
+fn prepare(scratch: &Scratch, operation: &str, name: &[&str], params: Option<Value>) -> support::Ran {
+    let mut args = vec!["prepare", operation, "--json"];
+    args.extend(name);
     match operation {
         "list" => args.extend(["--from", "2026-01-02", "--to", "2026-01-02", "--output-jsonl", "rows.jsonl"]),
         _ => args.extend(["--input", "row.json", "--output-zip", "out.zip"]),
@@ -316,24 +240,27 @@ fn prepare(scratch: &Scratch, operation: &str, county: &str, group: &str, params
     scratch.run(&args)
 }
 
+const VANCE: [&str; 8] = ["--state", "NC", "--county", "Vance", "--data-group", "Mortgage", "--source", "www.vancencrod.org"];
+
 #[test]
-fn prepares_with_the_workflow_bundled_for_the_county_and_its_default_params() {
-    // Logan serves five counties with one script. Told the county and its document types by the CLI and
+fn prepares_with_the_workflow_bundled_at_its_folder_and_its_default_params() {
+    // The Logan recorder serves five counties. Told the county and its document types by its params.json and
     // approved by the caller, it gets as far as needing a browser.
     let scratch = Scratch::new();
-    let ran = prepare(&scratch, "list", "vance-nc", "Mortgage", Some(json!({ "disclaimerApproved": true })));
+    let ran = prepare(&scratch, "list", &VANCE, Some(json!({ "disclaimerApproved": true })));
     assert_ne!(ran.code, 0, "{}", ran.stdout);
     let report = ran.json();
     assert!(report["error"].as_str().unwrap().contains("Logan needs a browser"), "{report}");
-    let pinned = pinned("vance-nc", "www.vancencrod.org", "Mortgage", "prepare");
-    assert_eq!((&report["script"]["county"], &report["script"]["command"]), (&json!("vance-nc"), &json!("prepare")));
-    assert_eq!((&report["script"]["commit"], &report["script"]["sha256"]), (&lock()["commit"], &pinned["sha256"]));
+    let path = "states/NC/Vance/Mortgage/www.vancencrod.org/prepare/handler.js";
+    let (_, sha256) = bundled(path);
+    assert_eq!((&report["script"]["path"], &report["script"]["step"]), (&json!(path), &json!("prepare")));
+    assert_eq!((&report["script"]["commit"], &report["script"]["sha256"]), (&lock()["commit"], &sha256));
 }
 
 #[test]
 fn leaves_an_operator_approval_to_the_caller() {
     let scratch = Scratch::new();
-    let ran = prepare(&scratch, "list", "vance-nc", "Mortgage", None);
+    let ran = prepare(&scratch, "list", &VANCE, None);
     assert_ne!(ran.code, 0, "{}", ran.stdout);
     assert!(ran.json()["error"].as_str().unwrap().contains("Logan requires an approved county"), "{}", ran.stdout);
 }
@@ -342,63 +269,49 @@ fn leaves_an_operator_approval_to_the_caller() {
 fn lets_the_callers_params_override_the_bundled_defaults() {
     let scratch = Scratch::new();
     let params = json!({ "disclaimerApproved": true, "docTypes": ["MTG"] });
-    let ran = prepare(&scratch, "list", "vance-nc", "Mortgage", Some(params));
+    let ran = prepare(&scratch, "list", &VANCE, Some(params));
     assert_ne!(ran.code, 0, "{}", ran.stdout);
     assert!(ran.json()["error"].as_str().unwrap().contains("Expected one Logan date and all approved types"), "{}", ran.stdout);
 }
 
 #[test]
-fn fetches_with_the_workflow_bundled_for_the_county() {
+fn fetches_with_the_workflow_bundled_at_its_folder() {
     // Texas PublicSearch asks for the browser it needs to open the document.
     let scratch = Scratch::new();
     std::fs::write(scratch.path("row.json"), json!({ "request_identifier": "bexar-or:1", "instrument": "1" }).to_string())
         .unwrap();
-    let ran = prepare(&scratch, "fetch", "bexar-tx", "Mortgage", None);
+    let name = ["--state", "TX", "--county", "Bexar", "--data-group", "Mortgage", "--source", "bexar.tx.publicsearch.us"];
+    let ran = prepare(&scratch, "fetch", &name, None);
     assert_ne!(ran.code, 0, "{}", ran.stdout);
-    assert_eq!(ran.json()["script"]["path"], json!("shared/texas-publicsearch/prepare.js"), "{}", ran.stdout);
+    assert_eq!(
+        ran.json()["script"]["path"],
+        json!("states/TX/Bexar/Mortgage/bexar.tx.publicsearch.us/prepare/handler.js"),
+        "{}",
+        ran.stdout
+    );
     assert!(!scratch.path("out.zip").exists());
 }
 
 #[test]
-fn refuses_to_prepare_a_data_group_the_county_has_no_workflow_for() {
+fn refuses_to_prepare_a_data_group_the_county_has_no_folder_for() {
     let scratch = Scratch::new();
-    let ran = prepare(&scratch, "list", "bexar-tx", "County", None);
+    let name = ["--state", "TX", "--county", "Bexar", "--data-group", "County", "--source", "x.example.gov"];
+    let ran = prepare(&scratch, "list", &name, None);
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert!(
-        ran.stderr.contains("bexar-tx has no prepare script for data group \"County\"; it has: Mortgage, Property Improvement"),
+        ran.stderr.contains("no bundled data group \"County\" in TX/Bexar; bundled: Mortgage, Property_Improvement"),
         "{}",
         ran.stderr
     );
 }
 
 #[test]
-fn refuses_to_prepare_an_unknown_county() {
-    let scratch = Scratch::new();
-    let ran = prepare(&scratch, "list", "harris-tx", "Mortgage", None);
-    assert_eq!(ran.code, 2, "{}", ran.stdout);
-    assert!(ran.stderr.contains("unknown county \"harris-tx\"") && ran.stderr.contains("bexar-tx"), "{}", ran.stderr);
-}
-
-#[test]
-fn refuses_a_county_with_a_workflow_zip() {
+fn refuses_a_named_workflow_with_a_workflow_zip() {
     let scratch = Scratch::new();
     zip_of(&[("handler.js", "export async function list() { return [] }")], &scratch.path("flow.zip"));
-    let ran = scratch.run(&[
-        "prepare",
-        "list",
-        "--county",
-        "bexar-tx",
-        "--data-group",
-        "Mortgage",
-        "--prepare-zip",
-        "flow.zip",
-        "--from",
-        "2026-01-02",
-        "--to",
-        "2026-01-02",
-        "--output-jsonl",
-        "rows.jsonl",
-    ]);
+    let mut name = VANCE.to_vec();
+    name.extend(["--prepare-zip", "flow.zip"]);
+    let ran = prepare(&scratch, "list", &name, None);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("--county") && ran.stderr.contains("--prepare-zip"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("--state") && ran.stderr.contains("--prepare-zip"), "{}", ran.stderr);
 }

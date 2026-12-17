@@ -1,0 +1,8 @@
+{
+  "county": "hoke",
+  "docTypes": [
+    "DT",
+    "MTG"
+  ],
+  "adaptiveViewerWait": true
+}
