@@ -4,7 +4,7 @@
 //!
 //! Bytes and CIDs are those elephant-cli 1.x produced: links
 //! `{"/": "./file.json"}` become `{"/": "<cid>"}` depth first, JSON is
-//! canonicalised (see `canonical`), and the CAR holds each property's blocks
+//! canonicalised (see `canonical`), and the CAR holds each packed block
 //! right before the shard block that lists it. Each eligible data group
 //! becomes one block (see `packed`).
 
@@ -21,11 +21,12 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tempfile::NamedTempFile;
 
 /// The Seed data group schema elephant-cli 1.x hard-coded, next to the manifest's `Seed`.
 const SEED: &str = "bafkreif7ywbjxu3s6jfi6ginvmsufeux3cd5eujuivg2y7tmqt2qk4rsoe";
 const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
-/// Properties per shard block of the county index.
+/// Records per shard of the data-group index.
 const SHARD: usize = 5000;
 /// Packing failures that a run names; a county may have one per property.
 const NAMED: usize = 20;
@@ -34,18 +35,19 @@ fn image(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| IMAGES.contains(&extension.to_lowercase().as_str()))
 }
 
-/// A property and its groups, or one standalone group keyed by its own root CID.
+/// One independent record. Seed entries only participate in the ZIP and CSV.
 struct Entry {
+    schema: String,
     cid: String,
-    seeded: bool,
-    /// Schema CID, root CID, file name. The Seed comes first when present.
-    groups: Vec<(String, String, String)>,
+    file: String,
+    seed: bool,
     blocks: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
 struct Hashed {
     entries: Vec<Entry>,
+    property_cid: Option<String>,
     /// Roots that could not be hashed: file name and reason.
     errors: Vec<(String, String)>,
     /// Data groups written packed.
@@ -159,13 +161,10 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
     if let Some((name, _)) = found.roots.iter().find(|(name, cid)| seeded(cid) && found.parsed[name].get("entities").is_some()) {
         return Err(format!("Property CID could not be determined: the Seed data group in {name} is packed"));
     }
-    let mut hashed = Hashed::default();
-    let mut owner = position.map(|first| Entry {
-        cid: crate::canonical::cid(&found.parsed[&found.roots[first].0]).to_string(),
-        seeded: true,
-        groups: Vec::new(),
-        blocks: BTreeMap::new(),
-    });
+    let mut hashed = Hashed {
+        property_cid: position.map(|first| crate::canonical::cid(&found.parsed[&found.roots[first].0]).to_string()),
+        ..Hashed::default()
+    };
     let order = position.into_iter().chain((0..found.roots.len()).filter(|at| Some(*at) != position));
     for at in order {
         let (name, group) = &found.roots[at];
@@ -208,27 +207,20 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
             hashed.packed += 1;
             cid
         };
-        let group = (group.clone(), cid.clone(), name.clone());
-        if let Some(entry) = &mut owner {
-            if Some(at) == position {
-                entry.cid = cid;
-            }
-            entry.blocks.append(&mut work.blocks);
-            entry.groups.push(group);
-            continue;
+        if Some(at) == position {
+            hashed.property_cid = Some(cid.clone());
         }
-        // Each standalone group travels with its own blocks, even across a shard boundary.
-        hashed.entries.push(Entry { cid, seeded: false, groups: vec![group], blocks: work.blocks });
+        hashed.entries.push(Entry { schema: group.clone(), cid, file: name.clone(), seed: seeded(group), blocks: work.blocks });
     }
-    hashed.entries.extend(owner);
     Ok(hashed)
 }
 
 /// Only a single index entry has a common CID for the ZIP's wrapping folder.
 /// Multiple standalone groups share a flat set of CID-named blocks, readable by Property::open.
 fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> {
-    let prefix = match hashed.entries.as_slice() {
-        [entry] => format!("{}/", entry.cid),
+    let prefix = match (&hashed.property_cid, hashed.entries.as_slice()) {
+        (Some(cid), _) => format!("{cid}/"),
+        (_, [entry]) => format!("{}/", entry.cid),
         _ => String::new(),
     };
     let mut entries: BTreeMap<String, Cow<'_, [u8]>> = hashed
@@ -260,14 +252,14 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
     std::fs::write(file, bytes).map_err(|error| failed(&error))
 }
 
-/// A county CAR being written: each property's blocks, a shard block after
-/// every `SHARD` properties, and the county index last.
+/// Publish only after all records have agreed on a single schema.
 struct Archive {
     path: PathBuf,
-    out: BufWriter<File>,
+    out: BufWriter<NamedTempFile>,
+    schema: Option<String>,
     pending: Vec<String>,
     shards: Vec<String>,
-    properties: u64,
+    count: u64,
     blocks: u64,
 }
 
@@ -280,10 +272,12 @@ impl Archive {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let mut out = BufWriter::new(File::create(path).map_err(|error| format!("cannot write {}: {error}", path.display()))?);
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut out =
+            BufWriter::new(NamedTempFile::new_in(dir).map_err(|error| format!("cannot write {}: {error}", path.display()))?);
         // The root is only known at the end: a placeholder of the same length holds its place.
         out.write_all(&car::header(&[cids::of(cids::DAG_JSON, b"{}")]))?;
-        Ok(Archive { path: path.to_path_buf(), out, pending: Vec::new(), shards: Vec::new(), properties: 0, blocks: 0 })
+        Ok(Archive { path: path.to_path_buf(), out, pending: Vec::new(), shards: Vec::new(), schema: None, count: 0, blocks: 0 })
     }
 
     fn put(&mut self, json: String) -> Result<String, Fail> {
@@ -294,28 +288,25 @@ impl Archive {
     }
 
     fn shard(&mut self) -> Result<(), Fail> {
-        let shard = self.put(format!("{{\"properties\":[{}]}}", self.pending.join(",")))?;
+        let shard = self.put(format!("{{\"groups\":[{}]}}", self.pending.join(",")))?;
         self.shards.push(shard);
         self.pending.clear();
         Ok(())
     }
 
-    /// Append a property's blocks, in CID order, and list it in the current shard.
-    fn add(&mut self, hashed: &Entry) -> Result<(), Fail> {
-        for (cid, bytes) in &hashed.blocks {
-            car::put(&mut self.out, &cid::Cid::try_from(cid.as_str())?, bytes)?;
-            self.blocks += 1;
+    fn add(&mut self, schema: &str, cid: &str, bytes: &[u8]) -> Result<(), Fail> {
+        let first = self.schema.get_or_insert_with(|| schema.to_owned());
+        if first != schema {
+            return Err(format!(
+                "{}: a CAR can contain only one data-group schema, found {first} and {schema}",
+                self.path.display()
+            )
+            .into());
         }
-        // One entry per schema; of two roots with the same schema the later file wins.
-        let groups: BTreeMap<&str, &str> = hashed.groups.iter().map(|(group, cid, _)| (group.as_str(), cid.as_str())).collect();
-        let listed: Vec<String> = groups.iter().map(|(group, cid)| format!("\"{group}\":{}", linked(cid))).collect();
-        // A property is listed by its property CID, a standalone group by its own root CID.
-        let key = match hashed.seeded {
-            true => "property_cid",
-            false => "group_cid",
-        };
-        self.pending.push(format!("{{\"data_groups\":{{{}}},\"{key}\":{}}}", listed.join(","), linked(&hashed.cid)));
-        self.properties += 1;
+        car::put(&mut self.out, &cid::Cid::try_from(cid)?, bytes)?;
+        self.blocks += 1;
+        self.pending.push(linked(cid));
+        self.count += 1;
         if self.pending.len() == SHARD {
             self.shard()?;
         }
@@ -329,21 +320,21 @@ impl Archive {
             self.shard()?;
         }
         let shards: Vec<String> = self.shards.iter().map(|shard| linked(shard)).collect();
+        let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
         let root = self.put(format!(
-            "{{\"label\":\"CountyIndex\",\"properties\":{},\"shards\":[{}],\"version\":1}}",
-            self.properties,
+            "{{\"count\":{},\"label\":\"DataGroupIndex\",\"schema\":\"{schema}\",\"shards\":[{}],\"version\":2}}",
+            self.count,
             shards.join(",")
         ))?;
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&car::header(&[cid::Cid::try_from(root.as_str())?]))?;
         self.out.flush()?;
+        self.out
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .persist(&self.path)
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
         Ok((self.blocks, root))
-    }
-
-    /// Remove the unfinished file.
-    pub fn abort(self) {
-        drop(self.out);
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -433,9 +424,6 @@ pub fn run(
             let hashed = match result {
                 Ok(hashed) => hashed,
                 Err(reason) if single => {
-                    if let Some(archive) = archive {
-                        archive.abort();
-                    }
                     drop(csv);
                     let _ = std::fs::remove_file(output_csv);
                     return Err(reason.into());
@@ -446,21 +434,21 @@ pub fn run(
                     continue;
                 }
             };
+            let owner = hashed.property_cid.as_deref().unwrap_or_default();
+            outcome.groups += hashed.entries.len();
             for entry in hashed.entries {
-                let owner = if entry.seeded { entry.cid.as_str() } else { "" };
-                for (group, cid, file) in &entry.groups {
-                    writeln!(csv, "{owner},{group},{cid},{file},")?;
+                let Entry { schema, cid, file, seed, blocks } = entry;
+                writeln!(csv, "{owner},{schema},{cid},{file},")?;
+                if let Some(archive) = archive.as_mut().filter(|_| !seed) {
+                    let bytes = blocks.get(&cid).ok_or_else(|| format!("missing packed block {cid} for {file}"))?;
+                    archive.add(&schema, &cid, bytes)?;
                 }
-                if let Some(archive) = archive.as_mut() {
-                    archive.add(&entry)?;
+                if single && hashed.property_cid.is_none() {
+                    outcome.group_cids.push(cid);
                 }
-                outcome.groups += entry.groups.len();
-                if single {
-                    match entry.seeded {
-                        true => outcome.property_cid = Some(entry.cid),
-                        false => outcome.group_cids.push(entry.cid),
-                    }
-                }
+            }
+            if single {
+                outcome.property_cid = hashed.property_cid;
             }
             outcome.packed += hashed.packed;
             outcome.left += hashed.left.len();
@@ -473,7 +461,7 @@ pub fn run(
         }
     }
     csv.flush()?;
-    if let Some(archive) = archive {
+    if let Some(archive) = archive.filter(|a| a.count > 0 || outcome.failed.is_empty()) {
         outcome.car = Some(archive.close()?);
     }
     Ok(outcome)

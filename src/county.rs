@@ -1,7 +1,7 @@
 //! `validate <county.car>`: prove a county archive before its root is registered.
 //!
 //! Six checks: block bytes hash to their CIDs (integrity), the single root is
-//! a `CountyIndex` (root), every shard entry resolves (index), every link
+//! a `DataGroupIndex` or legacy `CountyIndex` (root), every shard entry resolves (index), every link
 //! below the root resolves (graph), every data group validates against its
 //! schema (lexicon), and every block is reachable from the root (orphans).
 //!
@@ -13,7 +13,7 @@
 //! right after. A link that leaves those two segments is looked up in an
 //! index of the whole file, built on first use; that is the slow path.
 
-use crate::car::{Car, Place};
+use crate::car::{Car, Index, Place};
 use crate::cids::{DAG_JSON, RAW};
 use crate::lexicon::{self, Group, Lexicon};
 use crate::packed;
@@ -215,6 +215,7 @@ fn property(
     item: &Value,
     entry: Option<&Entry>,
     times: usize,
+    packed_only: bool,
 ) -> Checked {
     let mut found = Checked::default();
     let mut seen = HashSet::new();
@@ -253,6 +254,9 @@ fn property(
         };
         below.clear();
         links(&value, &mut below);
+        if packed_only && (bytes.len() > packed::LIMIT || !below.is_empty() || !crate::cids::dag_json(&value)) {
+            found.flagged.push((cid, "packed record must be DAG-JSON up to 2 MiB without extra links".to_string()));
+        }
         stack.extend(below.iter().map(|to| (*to, cid)));
         values.insert(cid, value);
     }
@@ -293,6 +297,10 @@ fn property(
                 found.rows.push(row("lexicon", message.to_string()));
                 continue;
             };
+            if packed_only && !value["entities"].is_object() {
+                found.rows.push(row("lexicon", "DataGroupIndex requires a packed data group".into()));
+                continue;
+            }
             let group = &groups[schema];
             let (packing, checked) = packed::validate(group, value, &source);
             found.rows.extend(packing.into_iter().map(|(path, message)| row(&path, message)));
@@ -319,6 +327,7 @@ fn property(
 
 /// What the main thread keeps across the whole file.
 struct Check<'a> {
+    schema: Option<String>,
     report: &'a mut Report,
     errors: [u64; 6],
     twins: &'a HashSet<Cid>,
@@ -436,6 +445,21 @@ impl Check<'_> {
 
     /// Read one shard's entries, reporting every malformed piece under index.
     fn entries(&mut self, view: &View, shard: &Cid, body: Option<&Value>) -> Result<Vec<Option<Entry>>, Fail> {
+        if let Some(schema) = self.schema.clone() {
+            let groups = match Index::groups(body.unwrap_or(&Value::Null)) {
+                Ok(groups) => groups,
+                Err(message) => {
+                    self.note(INDEX, &shard.to_string(), message.to_owned())?;
+                    return Ok(Vec::new());
+                }
+            };
+            let mut entries = Vec::with_capacity(groups.len());
+            for data in groups {
+                self.resolve(view, &data, shard, Some((&data.to_string(), &schema)))?;
+                entries.push(Some(Entry { property: data, groups: vec![(schema.clone(), data)] }));
+            }
+            return Ok(entries);
+        }
         let Some(listed) = body.and_then(|body| body.get("properties")).and_then(Value::as_array) else {
             self.note(INDEX, &shard.to_string(), "shard must decode to {\"properties\": [...]}".to_string())?;
             return Ok(Vec::new());
@@ -516,11 +540,14 @@ impl Check<'_> {
             }
         }
         let groups = &groups;
-        let items = body.as_ref().and_then(|body| body.get("properties")).and_then(Value::as_array);
+        let field = if self.schema.is_some() { "groups" } else { "properties" };
+        let items = body.as_ref().and_then(|body| body.get(field)).and_then(Value::as_array);
         let listed = items.map_or(&[][..], Vec::as_slice);
         // Last entry first: the order of one depth-first walk from the shard block.
         let work: Vec<(&Value, Option<&Entry>)> = listed.iter().zip(entries.iter().map(Option::as_ref)).rev().collect();
-        let checked = crate::spread(&work, threads, |(item, entry)| property(groups, view, cid, item, *entry, times));
+        let checked = crate::spread(&work, threads, |(item, entry)| {
+            property(groups, view, cid, item, *entry, times, self.schema.is_some())
+        });
         let mut seen = HashSet::new();
         for found in checked {
             for (to, from) in found.dangling {
@@ -546,7 +573,7 @@ impl Check<'_> {
         if items.is_some() {
             let mut other = Vec::new();
             for (key, field) in body.as_ref().and_then(Value::as_object).into_iter().flatten() {
-                if key != "properties" {
+                if key != field {
                     links(field, &mut other);
                 }
             }
@@ -598,6 +625,17 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, check: &mut Check) -> Result<Option
         check.note(ROOT, &root.to_string(), message.to_string())?;
         return Ok(None);
     };
+    if index["label"] == "DataGroupIndex" {
+        let index = match Index::read(&index) {
+            Ok(index) => index,
+            Err(message) => {
+                check.note(ROOT, &root.to_string(), message.to_string())?;
+                return Ok(None);
+            }
+        };
+        check.schema = Some(index.schema);
+        return Ok(Some(Head { root, shards: index.shards.into_iter().map(Some).collect(), declared: Some(index.count as f64) }));
+    }
     let listed = index.get("shards").and_then(Value::as_array);
     let shards: Vec<Option<Cid>> = listed.into_iter().flatten().map(link).collect();
     let declared = index.get("properties").and_then(Value::as_f64);
@@ -673,6 +711,7 @@ pub fn validate(
         far: HashSet::new(),
         loose: HashSet::new(),
         candidates: Vec::new(),
+        schema: None,
         properties: 0,
         groups: 0,
         archives: HashSet::new(),
@@ -735,7 +774,11 @@ pub fn validate(
         check.note(
             INDEX,
             &head.root.to_string(),
-            format!("index declares {declared} properties but shards hold {}", check.properties),
+            format!(
+                "index declares {declared} {} but shards hold {}",
+                if check.schema.is_some() { "groups" } else { "properties" },
+                check.properties
+            ),
         )?;
     }
     for cid in std::mem::take(&mut check.order) {

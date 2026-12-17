@@ -219,3 +219,42 @@ pub fn put(out: &mut impl Write, cid: &Cid, bytes: &[u8]) -> Result<(), Fail> {
     out.write_all(bytes)?;
     Ok(())
 }
+
+/// DataGroupIndex v2 has a single schema for all shards. Its schema CID is
+/// metadata, not a link to another block in the archive.
+pub struct Index {
+    pub schema: String,
+    pub count: u64,
+    pub shards: Vec<Cid>,
+}
+
+fn pointers(value: &serde_json::Value) -> Option<Vec<Cid>> {
+    let items = value.as_array().filter(|items| !items.is_empty())?;
+    items
+        .iter()
+        .map(|item| {
+            let fields = item.as_object().filter(|fields| fields.len() == 1)?;
+            Cid::try_from(fields.get("/")?.as_str()?).ok().filter(|cid| cid.codec() == crate::cids::DAG_JSON)
+        })
+        .collect()
+}
+
+impl Index {
+    pub fn read(root: &serde_json::Value) -> Result<Self, &'static str> {
+        if root["version"] != 2 || root.as_object().is_none_or(|fields| fields.len() != 5) {
+            return Err("expected a DataGroupIndex with version 2 and only label, version, schema, count and shards");
+        }
+        let schema = root["schema"].as_str().filter(|text| crate::cids::parses(text)).ok_or("schema must be a CID string")?;
+        let count = root["count"].as_u64().filter(|count| *count > 0).ok_or("count must be a positive integer")?;
+        let shards = pointers(&root["shards"]).ok_or("shards must be a nonempty array of DAG-JSON links")?;
+        Ok(Self { schema: schema.to_owned(), count, shards })
+    }
+
+    pub fn groups(shard: &serde_json::Value) -> Result<Vec<Cid>, &'static str> {
+        shard
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| pointers(fields.get("groups")?))
+            .ok_or("a shard must contain only groups, a nonempty array of DAG-JSON links")
+    }
+}
