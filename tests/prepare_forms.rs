@@ -197,3 +197,26 @@ fn a_missing_identifier_cannot_be_serialized_away_before_submission() {
         json!({"submitted":false,"parcel":"old"}),
     );
 }
+
+#[test]
+fn a_multi_select_cannot_submit_additional_document_types() {
+    check(
+        r#"
+        await page.evaluate(() => {
+            document.body.innerHTML = '<form><select multiple name=kind><option>Deed<option>Mortgage</select></form>'
+            const select = document.querySelector('select')
+            select.onchange = () => { select.options[1].selected = true }
+            window.submitted = false
+            document.addEventListener('submit', e => { e.preventDefault(); window.submitted = true })
+        })
+        try {
+            await page.submitForm('form', {fields: {kind: 'Deed'}})
+        } catch (e) {
+            if (!e.message.includes('kind')) throw e
+            return [{submitted: await page.evaluate('window.submitted')}]
+        }
+        throw Error('Unexpected additional document type')
+    "#,
+        json!({"submitted":false}),
+    );
+}

@@ -41,6 +41,10 @@
       if (control.matches('select') && !control.options[control.selectedIndex]?.matches(':enabled')) {
         throw Error(`No available option for ${name}`);
       }
+      // A multi-select's value reports only its first selected option.
+      if (control.matches('select[multiple]') && Array.from(control.options).filter(option => option.selected).length !== 1) {
+        throw Error(`Expected one selected option for ${name}`);
+      }
       // Reject silently cleared dates, clamped ranges and other changed filters.
       const expected = control.matches('textarea') ? value.replace(/\r\n?/g, '\n') : value;
       if (control.value !== expected) throw Error(`Invalid value for ${name}`);
