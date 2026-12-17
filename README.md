@@ -13,6 +13,10 @@
 - [Workflow](#workflow)
 - [Commands](#commands)
   - [prepare](#prepare)
+    - [List and fetch records](#list-and-fetch-records)
+    - [Write a prepare workflow](#write-a-prepare-workflow)
+    - [Attach a browser](#attach-a-browser)
+    - [Legacy ZIP and CSV usage](#legacy-zip-and-csv-usage)
   - [transform](#transform)
   - [validate](#validate)
   - [hash](#hash)
@@ -34,7 +38,7 @@ A county dataset moves through six steps. Each step is one command; the output o
 
 | Step | Command | Input | Output |
 | --- | --- | --- | --- |
-| 1 | [`prepare`](#prepare) | A ZIP naming the request | The input ZIP plus the fetched source content |
+| 1 | [`prepare`](#prepare) | A workflow and a date range, one JSON record or a request ZIP | A JSONL listing or a prepared ZIP with named captures |
 | 2 | [`transform`](#transform) | The prepared ZIP and county scripts or a handler package | A ZIP of lexicon data-group files |
 | 3 | [`validate`](#validate) | Property outputs, or a county CAR | A CSV of findings |
 | 4 | [`hash`](#hash) | A directory of property outputs | Hashed ZIPs, a CSV of CIDs and a county CAR |
@@ -80,7 +84,7 @@ curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$vers
 cargo install --git https://github.com/elephant-xyz/elephant-cli --locked
 ```
 
-The browser mechanisms of `prepare` also need the obscura headless browser. Download it from <https://github.com/h4ckf0r0day/obscura/releases> and put `obscura` on your `PATH`. Nothing else needs it.
+`prepare list` and `prepare fetch` run with HTTP alone or [attach to a running browser](#attach-a-browser). Only the legacy browser flows launch obscura. To use those flows locally, download [obscura](https://github.com/h4ckf0r0day/obscura/releases) and put it on your `PATH`.
 
 ### AWS Lambda
 
@@ -128,7 +132,7 @@ There is no library to import: a function in any language ships the static binar
    };
    ```
 
-For the browser mechanisms of `prepare`, ship obscura's `no-render` build (`obscura-<arch>-linux-no-render.tar.gz`): it runs on Lambda's glibc 2.34, and the full build needs 2.35. Put its two files, `obscura` and `obscura-worker` (about 115 MB), in a layer or in the image, and name the first in `OBSCURA_BIN`.
+For legacy `prepare` flows that launch obscura, ship its `no-render` build (`obscura-<arch>-linux-no-render.tar.gz`). It runs on Lambda's glibc 2.34, and the full build needs 2.35. Put its two files, `obscura` and `obscura-worker` (about 115 MB), in a layer or in the image, and name the first in `OBSCURA_BIN`.
 
 ## Conventions
 
@@ -188,7 +192,101 @@ input.zip ─prepare──▶ prepared.zip ──transform──▶ transformed.
 
 ### prepare
 
-**Purpose:** fetch source content and add it to the input ZIP.
+Run one workflow for an inclusive date range or for a single record. Each command exits after writing its result. The caller chooses which records to fetch and when to retry. Both commands require a workflow ZIP, even for a single API call. Neither starts a browser or a worker.
+
+#### List and fetch records
+
+```bash
+# Search one date range. Each line in rows.jsonl is an independent record.
+elephant-cli prepare list --prepare-zip workflow.zip \
+  --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json
+
+# Choose one record from a nonempty result.
+sed -n '1p' rows.jsonl > record.json
+elephant-cli prepare fetch --prepare-zip workflow.zip \
+  --input record.json --output-zip prepared.zip --json
+
+# Alternatively, start with a request ZIP containing only source_http_request.json.
+elephant-cli prepare fetch --prepare-zip workflow.zip \
+  --input request.zip --output-zip prepared.zip --json
+
+# Use a transform handler to build a standalone County group from either result.
+elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip \
+  --data-group County --embed-captures --output-zip county.zip
+elephant-cli validate county.zip
+elephant-cli hash county.zip --output-car county.car
+elephant-cli validate county.car
+```
+
+- `list` takes two calendar dates in `YYYY-MM-DD` format. It writes one JSON object per line to `--output-jsonl`. If a row includes `request_identifier`, supply it as a string. An empty file is a valid result. With `--json`, check `count` (rows written), `portal_total`, `listed_count`, `truncated` and `gaps` before treating a range as complete. The workflow reports coverage and handles pagination.
+- `fetch` takes a file containing one JSON object or a request ZIP. Parcel and address records are optional. The prepared ZIP can feed a [standalone data group](#standalone-data-groups) such as County or Mortgage. Include a Seed data group in the transformed input to hash it as a property.
+- The CLI keeps the input ZIP's files, adds the new files under `captures/` and extends `captures.json`. It rejects a capture that would overwrite an existing name or path. Each capture records its own request. For a single capture with no prior manifest or request file, the CLI also writes `source_http_request.json`.
+- The output file is replaced only on success. A failed workflow leaves an existing result intact. Browser actions and HTTP requests can still have side effects. With `--json`, stdout holds one report and workflow logs go to stderr. An HTTP 429 stops the workflow with `error_kind` set to `rate_limited` and, when available, `retry_after_seconds` or the original `retry_after` date. A deadline failure reports `timeout`.
+
+Both commands accept these options.
+
+| Option | Description |
+| --- | --- |
+| `--prepare-zip <PATH>` | Required. A ZIP with a self-contained `handler.js` at its root. |
+| `--params <PATH>` | JSON object passed to the workflow. Defaults to `{}`. |
+| `--cdp-url <WS_URL>` | Attach to the browser-level Chrome DevTools Protocol WebSocket. |
+| `--bidi-url <WS_URL>` | Attach to an existing WebDriver BiDi session WebSocket. |
+| `--target-id <ID>` | Reuse an existing CDP target or BiDi browsing context and leave it open. Requires one endpoint. |
+| `--timeout-ms <N>` | Workflow deadline in milliseconds. Defaults to `300000`. |
+| `--json` | Print a JSON report with `command`, `operation`, `input` and the result or error. Place this flag before `prepare` or after `list` or `fetch`. |
+
+Each input ZIP can have up to 256 entries and at most 64 MiB of data both compressed and expanded. Use regular files with unique relative paths.
+
+#### Write a prepare workflow
+
+Export the function for each operation you need. This example assumes the search API returns a JSON array of objects with a `url` field. Replace the example endpoint and adapt the row mapping to your source.
+
+```js
+export async function list({ from, to, tools }) {
+  const response = await tools.http.get(
+    `https://county.example.com/records?from=${from}&to=${to}`
+  );
+  if (response.status !== 200) throw Error(`Search failed with HTTP ${response.status}`);
+  return response.json();
+}
+
+export async function fetch({ input, tools }) {
+  const response = await tools.http.get(input.url);
+  await tools.capture.save('detail', response);
+}
+```
+
+Save this as `handler.js` and run `zip workflow.zip handler.js`. The CLI runs the script in QuickJS. Bundle any local helpers into that file. Run only trusted workflows with access to your network or browser.
+
+- `list({ from, to, params, tools })` returns an array or an object with `rows` and optional `portal_total`, `listed_count`, `truncated` and `gaps` (an array of strings). Counts default to `null`, `truncated` to `false` and `gaps` to `[]`. The CLI also accepts `portalTotal` and `listedCount`.
+- `fetch({ input, params, tools })` receives a JSON record directly. For a ZIP it receives `parcel`, `address`, `property`, `request_identifier`, `source_http_request` and `url`. Missing fields are `null`. Supply identifiers as strings.
+- A ZIP containing just `source_http_request.json` is enough. The CLI checks that file first, then the request in the parcel, then the address. Use `await tools.http.request(input.source_http_request)` to replay it. A workflow can also build the request from a parcel or address alone. Both ZIP interfaces use the same [record names and identifier priority](#legacy-zip-and-csv-usage). When either record is missing, the CLI moves an identifier from the request file into the manifest and keeps the request separate.
+- `tools.http.get(url)` and `tools.http.request({ url, method, headers, multiValueQueryString, json, body })` support GET and POST. For POST supply either `json` or a string `body`. An `application/json` POST must contain an object or array. The CLI validates it before sending and records it as `json` in the Capture Manifest. Responses expose `status`, `headers`, `body` (bytes), `text()` and `json()`. Cookies persist within one invocation and are separate from browser cookies. Redirects are returned to the workflow. Use `tools.cheerio.load(response.text())` to parse HTML and `tools.logger.info(...)` to log.
+- A fetch must save at least one capture. Use `await tools.capture.save(name, response)` for a successful HTTP response. Names must be unique and use lowercase letters, digits and single hyphens between words. The CLI preserves response bytes. Request URLs, query parameters, POST bodies and input ZIP files can contain sensitive data. Review them before publishing.
+- When you run [transform](#transform) with `--transform-zip` and `--embed-captures`, the CLI links each document to its recorded request unless the handler already linked it. This applies to every part of a large PDF. Use text or PDF captures for embedding. Other binary files can be read with `readCaptureBytes`.
+
+#### Attach a browser
+
+Pass one `ws://` endpoint to either operation to supply `tools.page`. Without an endpoint the CLI omits `page` from `tools`. The CLI opens a temporary tab and closes it on completion unless you supply `--target-id`. The caller owns the browser and its session.
+
+```bash
+elephant-cli prepare fetch --prepare-zip browser.zip --input request.zip \
+  --output-zip prepared.zip --cdp-url "$CDP_WS_URL"
+```
+
+A browser workflow can use `goto`, `evaluate`, `click`, `waitForSelector`, `url` and `content` alongside the HTTP tools. Pass a function to `evaluate` for portability across browsers. BiDi accepts a string only if it is a single expression. This fetch saves the rendered HTML after the parcel details appear.
+
+```js
+export async function fetch({ input, tools }) {
+  await tools.page.goto(input.url);
+  await tools.page.waitForSelector('#details');
+  await tools.capture.html('property-detail');
+}
+```
+
+#### Legacy ZIP and CSV usage
+
+The original `prepare` syntax adds fetched content to a request ZIP or processes rows from a CSV. Its browser settings and flow packages apply only to this syntax. For a file named `list` or `fetch`, use `./list` or `./fetch` to distinguish it from the subcommand.
 
 **Required inputs**
 
@@ -214,7 +312,7 @@ For ZIP inputs, an identifier is optional unless a flow template uses it. `prepa
 | 5 | `--use-browser` and the request is a GET | Loads the page in the browser. | `<request_identifier>.html` |
 | 6 | Otherwise | Sends the request as one HTTP request. | `<request_identifier>.html` or `.json` |
 
-Mechanisms 1, 4 and 5 use the obscura browser. `prepare` starts `obscura serve` itself and stops it when done.
+Mechanisms 1, 4 and 5 start `obscura serve` and stop it when done unless you supply a running browser with `--cdp-url`.
 
 **Outputs**
 
@@ -830,7 +928,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
-| `OBSCURA_BIN`, `ELEPHANT_CDP_URL` | `prepare` | The obscura binary to start, or a running browser to attach to. |
+| `OBSCURA_BIN`, `ELEPHANT_CDP_URL` | Legacy `prepare` | The obscura binary to start, or a running browser to attach to. |
 | `OBSCURA_ALLOW_PRIVATE_NETWORK` | `prepare` | `1` lets obscura reach loopback and private addresses. |
 | `ELEPHANT_ORANGE_API` | `prepare` | Base URL of the Orange County API, for testing. |
 
@@ -860,7 +958,7 @@ What changed:
 | `transform` scripts | The four mapping scripts run at once; links in a data-group root array follow directory order, which varies | They run one after another (`ownerMapping`, `structureMapping`, `layoutMapping`, `utilityMapping`, then `data_extractor`); links follow file-name order. CIDs after `hash` are the same |
 | `transform` handlers | `--transform-version 2` required; no npm packages | `--transform-zip` alone is enough; `cheerio` can be imported |
 | `prepare` flows | doT templates; the built-in `SEARCH_BY_PARCEL_ID` flow | Only `{{=it.<name>}}` is filled; write the flow as a `--browser-flow-file` (`--browser-flow-template` and `--browser-flow-parameters` are gone) |
-| `prepare` browser | Bundled Chromium through Puppeteer | The obscura browser, installed separately; `--no-headless` is gone |
+| `prepare` browser | Bundled Chromium through Puppeteer | `list` and `fetch` can attach through CDP or WebDriver BiDi. Legacy flows can launch obscura. |
 | `prepare --input-csv` | With a multi-request flow or a browser flow | With a multi-request flow only |
 | `prepare` captures | Cleaned and formatted with Prettier | Cleaned, not reformatted |
 | Browser Flow v2 `page` | The whole Puppeteer `Page` | The methods listed under [prepare](#prepare) |

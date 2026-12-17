@@ -9,6 +9,8 @@
 //!   input, network failure).
 //! - Nothing prompts, nothing needs a terminal.
 
+mod acquire;
+mod attached;
 mod browser;
 mod canonical;
 mod capture;
@@ -70,7 +72,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch source content with optional parcel and address records
+    /// List records by date or fetch source content with optional parcel and address records
     Prepare(Prepare),
     /// Turn prepared source content into lexicon data-group files with county scripts or a handler ZIP
     Transform(Transform),
@@ -90,14 +92,17 @@ enum Command {
 
 #[derive(Args)]
 #[command(
-    after_help = "A ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first mechanism that applies answers the request:\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nBrowser mechanisms need the obscura headless browser (https://github.com/h4ckf0r0day/obscura):\n`obscura` on PATH, --browser/OBSCURA_BIN, or --cdp-url/ELEPHANT_CDP_URL for a running browser.\n\nExamples:\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    args_conflicts_with_subcommands = true,
+    after_help = "Use prepare list or prepare fetch with a workflow ZIP. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --cdp-url or --bidi-url to give the workflow a page in a running browser.\nRun prepare list --help or prepare fetch --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
+    #[command(subcommand)]
+    operation: Option<Box<acquire::Operation>>,
     /// ZIP with source_http_request.json or a request embedded in a parcel or address record
     input_zip: Option<PathBuf>,
     /// ZIP to write with the input files and fetched content
     #[arg(long, value_name = "PATH")]
-    output_zip: PathBuf,
+    output_zip: Option<PathBuf>,
     /// A CSV with a request_identifier column, one output file per row (with --multi-request-flow-file)
     #[arg(long, value_name = "PATH")]
     input_csv: Option<PathBuf>,
@@ -715,6 +720,10 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
 }
 
 fn prepare(args: &Prepare) -> Result<Done, Fail> {
+    if let Some(operation) = &args.operation {
+        return acquire::run(operation);
+    }
+    let output = args.output_zip.as_deref().ok_or("--output-zip is required")?;
     match (args.browser_flow_version.as_deref(), &args.browser_flow_zip) {
         (Some("2"), None) => return Err("--browser-flow-zip is required for browser flow v2".into()),
         (Some(other), _) if other != "2" => {
@@ -728,7 +737,7 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
     let options = prepare::Options {
         input: args.input_zip.as_deref(),
         csv: args.input_csv.as_deref(),
-        output: &args.output_zip,
+        output,
         multi: args.multi_request_flow_file.as_deref(),
         flow: args.browser_flow_file.as_deref(),
         package: args.browser_flow_zip.as_deref(),
@@ -743,10 +752,10 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
         "Prepare finished ({})\n  Files written:  {}\n  Output ZIP:     {}\n",
         done.mechanism,
         done.files.len(),
-        args.output_zip.display()
+        output.display()
     );
     Ok(Done {
-        json: json!({ "command": "prepare", "mechanism": done.mechanism, "output_zip": args.output_zip, "files": done.files }),
+        json: json!({ "command": "prepare", "mechanism": done.mechanism, "output_zip": output, "files": done.files }),
         text,
         passed: true,
     })
@@ -883,7 +892,11 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("error: {error}");
             if cli.json {
-                say(&format!("{}\n", json!({ "error": error.to_string() })));
+                let report = match &cli.command {
+                    Command::Prepare(Prepare { operation: Some(operation), .. }) => operation.failure(&error),
+                    _ => json!({ "error": error.to_string() }),
+                };
+                say(&format!("{report}\n"));
             }
             ExitCode::from(2)
         }

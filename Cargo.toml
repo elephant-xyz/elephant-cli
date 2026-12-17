@@ -12,6 +12,7 @@ name = "elephant-cli"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
 cid = "0.11"
 csv = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -28,8 +29,9 @@ ryu-js = "1"
 # turns it on as well, so naming it changes no build; it is named because hashing depends on it.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
+tempfile = { version = "3", default-features = false }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-ureq = "3"
+ureq = { version = "3", features = ["cookies"] }
 url = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

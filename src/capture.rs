@@ -172,6 +172,8 @@ pub struct Staged {
     pub by_name: BTreeMap<String, String>,
     /// Entity stems in manifest order, every part of a capture in order.
     pub stems: Vec<String>,
+    /// Indices into stems, grouped by source request. Older manifests use the shared default.
+    requests: BTreeMap<Option<String>, Vec<usize>>,
 }
 
 /// Read a capture at its relative path in the prepared input.
@@ -196,11 +198,13 @@ pub fn stage_manifest(
     let mut used: HashSet<String> = reserved.iter().chain(entities.iter()).cloned().collect();
     let mut by_name = BTreeMap::new();
     let mut stems = Vec::with_capacity(listed.len());
+    let mut requests = BTreeMap::new();
     for entry in listed {
         let name = entry["name"].as_str().ok_or_else(|| "captures.json entry is missing a string \"name\"".to_string())?;
         let path = entry["path"].as_str().ok_or_else(|| format!("Capture \"{name}\" is missing a string \"path\""))?;
         let declared = entry["type"].as_str();
         let bytes = read(input, path)?;
+        let parts = requests.entry(entry.get("request").map(stringify)).or_insert_with(Vec::new);
         for doc in encode_individual(name, declared, path, &bytes)? {
             let stem = entity_stem(doc["name"].as_str().unwrap_or(name), &mut used);
             std::fs::write(data.join(format!("{stem}.json")), stringify(&doc))
@@ -208,10 +212,11 @@ pub fn stage_manifest(
             reserved.insert(stem.clone());
             entities.insert(stem.clone());
             by_name.entry(name.to_string()).or_insert_with(|| stem.clone());
+            parts.push(stems.len());
             stems.push(stem);
         }
     }
-    Ok(Staged { by_name, stems })
+    Ok(Staged { by_name, stems, requests })
 }
 
 fn target_stem(data: &Path, rel_file: &str, end: &str) -> Option<String> {
@@ -273,8 +278,7 @@ pub fn autolink(
         }
     }
 
-    let unlinked: Vec<&String> = staged.stems.iter().filter(|stem| !linked_docs.contains(stem.as_str())).collect();
-    if unlinked.is_empty() {
+    if staged.stems.iter().all(|stem| linked_docs.contains(stem)) {
         return Ok(());
     }
 
@@ -286,41 +290,50 @@ pub fn autolink(
         ));
     }
 
-    // 3. Find or stage the source_http_request entity to link from.
+    // A capture's request applies to every part. Only captures without one inherit
+    // the handler's requests or the input's default.
     let mut used: HashSet<String> = written.iter().chain(entities.iter()).cloned().collect();
-    if request_stems.is_empty() {
-        let request_doc = match input_source_request {
-            Some(doc) => doc.clone(),
-            None => {
-                let raw_url = captures["sourceUrl"].as_str().ok_or_else(|| {
-                    "Cannot auto-link embedded captures: handler emitted no source_http_request, input has no source_http_request.json, and captures.json has no sourceUrl".to_string()
-                })?;
-                source_request_from_url(raw_url)?
-            }
+    for (i, (request, parts)) in staged.requests.iter().enumerate() {
+        let unlinked: Vec<_> = parts.iter().map(|&i| &staged.stems[i]).filter(|stem| !linked_docs.contains(*stem)).collect();
+        if unlinked.is_empty() {
+            continue;
+        }
+        let sources = if request.is_none() && !request_stems.is_empty() {
+            std::mem::take(&mut request_stems)
+        } else {
+            let body = match (request, input_source_request) {
+                (Some(body), _) => body.clone(),
+                (None, Some(doc)) => stringify(doc),
+                (None, None) => {
+                    let raw_url = captures["sourceUrl"].as_str().ok_or_else(|| {
+                        "Cannot auto-link embedded captures: handler emitted no source_http_request, input has no source_http_request.json, and captures.json has no sourceUrl".to_string()
+                    })?;
+                    stringify(&source_request_from_url(raw_url)?)
+                }
+            };
+            let base = if request.is_none() { "source_http_request".to_string() } else { format!("source_http_request_{i}") };
+            let req_stem = unique_rel_stem(&base, &mut used);
+            std::fs::write(data.join(format!("{req_stem}.json")), body)
+                .map_err(|error| format!("Failed writing staged {req_stem}.json: {error}"))?;
+            written.insert(req_stem.clone());
+            entities.insert(req_stem.clone());
+            vec![req_stem]
         };
-        let req_stem = unique_rel_stem("source_http_request", &mut used);
-        std::fs::write(data.join(format!("{req_stem}.json")), stringify(&request_doc))
-            .map_err(|error| format!("Failed writing staged {req_stem}.json: {error}"))?;
-        written.insert(req_stem.clone());
-        entities.insert(req_stem.clone());
-        request_stems.push(req_stem);
-    }
-
-    // 4. Emit source_http_request_has_source_document relationships.
-    for req_stem in &request_stems {
-        for doc_stem in &unlinked {
-            let rel_stem = unique_rel_stem(&format!("rel_{req_stem}_has_{doc_stem}"), &mut used);
-            let rel_file = format!("{rel_stem}.json");
-            let body = json!({
-                "from": { "/": format!("./{req_stem}.json") },
-                "to": { "/": format!("./{doc_stem}.json") },
-            });
-            std::fs::write(data.join(&rel_file), stringify(&body))
-                .map_err(|error| format!("Failed writing staged relationship {rel_file}: {error}"))?;
-            written.insert(rel_stem);
-            match relations.iter_mut().find(|(known, _)| known == rel_key) {
-                Some((_, files)) => files.push(rel_file),
-                None => relations.push((rel_key.to_string(), vec![rel_file])),
+        for req_stem in sources {
+            for doc_stem in &unlinked {
+                let rel_stem = unique_rel_stem(&format!("rel_{req_stem}_has_{doc_stem}"), &mut used);
+                let rel_file = format!("{rel_stem}.json");
+                let body = json!({
+                    "from": { "/": format!("./{req_stem}.json") },
+                    "to": { "/": format!("./{doc_stem}.json") },
+                });
+                std::fs::write(data.join(&rel_file), stringify(&body))
+                    .map_err(|error| format!("Failed writing staged relationship {rel_file}: {error}"))?;
+                written.insert(rel_stem);
+                match relations.iter_mut().find(|(known, _)| known == rel_key) {
+                    Some((_, files)) => files.push(rel_file),
+                    None => relations.push((rel_key.to_string(), vec![rel_file])),
+                }
             }
         }
     }

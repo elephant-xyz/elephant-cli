@@ -74,6 +74,10 @@ fn pack(dir: &Path, output: &Path) -> Result<Vec<String>, Fail> {
         std::fs::create_dir_all(parent)?;
     }
     let file = std::fs::File::create(output).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    write_zip(dir, file)
+}
+
+pub fn write_zip(dir: &Path, file: impl Write + std::io::Seek) -> Result<Vec<String>, Fail> {
     let mut writer = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut files = Vec::new();
@@ -420,6 +424,78 @@ fn rows(options: &Options, work: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Resolve request metadata once for both ZIP interfaces. A workflow can also
+/// construct the request itself using just a parcel or address.
+pub fn record(dir: &Path, workflow: bool) -> Result<Value, Fail> {
+    let exists = |name: &str| dir.join(name).is_file();
+    let parcel = ["parcel.json", "property_seed.json"].into_iter().find(|name| exists(name));
+    let seed = parcel.map(|name| load(&dir.join(name))).transpose()?.unwrap_or(Value::Null);
+    let address = ["address.json", "unnormalized_address.json"]
+        .into_iter()
+        .filter(|name| exists(name))
+        .find_map(|name| load(&dir.join(name)).ok())
+        .unwrap_or(Value::Null);
+    let standalone = seed.is_null() || address.is_null();
+    let source_file = dir.join("source_http_request.json");
+    let mut source_doc = if source_file.is_file() { Some(load(&source_file)?) } else { None };
+    // Keep an optional identifier in the capture manifest, outside the lexicon request object.
+    let supplied = source_doc
+        .as_mut()
+        .filter(|_| standalone)
+        .and_then(Value::as_object_mut)
+        .and_then(|fields| fields.remove("request_identifier"));
+    let request = source_doc
+        .iter()
+        .chain([&seed["source_http_request"], &address["source_http_request"]])
+        .find(|doc| doc.is_object())
+        .unwrap_or(&Value::Null);
+    if request.is_null() && (!workflow || (seed.is_null() && address.is_null())) {
+        return Err(match parcel {
+            Some(name) => format!("{name} missing source_http_request"),
+            None => "input ZIP needs source_http_request.json or an embedded source_http_request".to_string(),
+        }
+        .into());
+    }
+    let candidates = [
+        seed.get("request_identifier"),
+        seed.get("parcel_identifier"),
+        seed.get("parcel_id"),
+        supplied.as_ref(),
+        address.get("request_identifier"),
+    ];
+    let identifier = candidates.into_iter().flatten().filter_map(Value::as_str).find(|id| !id.is_empty());
+    if identifier.is_none() && candidates.into_iter().flatten().any(|id| !id.is_null() && !id.is_string()) {
+        return Err("request_identifier must be text".into());
+    }
+    if !request.is_null() && standalone && (supplied.is_some() || !source_doc.as_ref().is_some_and(Value::is_object)) {
+        std::fs::write(&source_file, pretty(request))?;
+    }
+    Ok(json!({
+        "request_identifier": identifier,
+        "source_http_request": request,
+        "parcel": seed,
+        "address": address,
+    }))
+}
+
+/// Extend the input manifest without changing its existing captures or their default source.
+pub fn append(dir: &Path, identifier: Option<&str>, source: Option<&str>, additions: Vec<Value>) -> Result<(), Fail> {
+    let path = dir.join("captures.json");
+    let mut manifest = if path.is_file() { load(&path)? } else { json!({"version": 2, "sourceUrl": source, "captures": []}) };
+    if manifest.is_object() && manifest["request_identifier"].is_null() {
+        manifest["request_identifier"] = json!(identifier);
+    }
+    let captures =
+        manifest.get_mut("captures").and_then(Value::as_array_mut).ok_or("captures.json must contain a captures array")?;
+    for addition in additions {
+        if captures.iter().any(|entry| entry["name"] == addition["name"] || entry["path"] == addition["path"]) {
+            return Err(format!("captures.json already lists a capture named {} or its path", addition["name"]).into());
+        }
+        captures.push(addition);
+    }
+    Ok(std::fs::write(path, pretty(&manifest))?)
+}
+
 pub fn run(options: &Options) -> Result<Done, Fail> {
     let work = Work::new("prepare")?;
     if options.csv.is_some() && options.input.is_some() {
@@ -435,55 +511,16 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     let input = options.input.ok_or("Either provide an input ZIP or use --input-csv")?;
     unzip(input, &work.0)?;
     let exists = |name: &str| work.0.join(name).is_file();
-    let parcel = ["parcel.json", "property_seed.json"].into_iter().find(|name| exists(name));
-    let seed = parcel.map(|name| load(&work.0.join(name))).transpose()?.unwrap_or(Value::Null);
-    let address = ["address.json", "unnormalized_address.json"]
-        .into_iter()
-        .filter(|name| exists(name))
-        .find_map(|name| load(&work.0.join(name)).ok())
-        .unwrap_or(Value::Null);
-    let standalone = parcel.is_none() || address.is_null();
     let source_file = work.0.join("source_http_request.json");
-    let mut source_doc = if source_file.is_file() { Some(load(&source_file)?) } else { None };
-    // Keep an optional identifier in the capture manifest, outside the lexicon request object.
-    let supplied = source_doc
-        .as_mut()
-        .filter(|_| standalone)
-        .and_then(Value::as_object_mut)
-        .and_then(|fields| fields.remove("request_identifier"));
-    let request = source_doc
-        .iter()
-        .chain([&seed["source_http_request"], &address["source_http_request"]])
-        .find(|doc| doc.is_object())
-        .ok_or_else(|| match parcel {
-            Some(name) => format!("{name} missing source_http_request"),
-            None => "input ZIP needs source_http_request.json or an embedded source_http_request".to_string(),
-        })?;
-    let candidates = [
-        seed.get("request_identifier"),
-        seed.get("parcel_identifier"),
-        seed.get("parcel_id"),
-        supplied.as_ref(),
-        address.get("request_identifier"),
-    ];
-    let identifier = candidates.into_iter().flatten().filter_map(Value::as_str).find(|id| !id.is_empty());
-    if identifier.is_none() && candidates.into_iter().flatten().any(|id| !id.is_null() && !id.is_string()) {
-        return Err("request_identifier must be text".into());
-    }
-    if standalone && (supplied.is_some() || !source_doc.as_ref().is_some_and(Value::is_object)) {
-        std::fs::write(&source_file, pretty(request))?;
-    }
-    let county = |key: &str| address[key] == "Orange";
+    let mut input = record(&work.0, false)?;
+    let request = &input["source_http_request"];
+    let identifier = input["request_identifier"].as_str();
+    let standalone = input["parcel"].is_null() || input["address"].is_null();
+    let county = |key: &str| input["address"][key] == "Orange";
 
     if let Some(package) = options.package {
+        input["url"] = json!(address(request)?.as_str());
         let mut browser = Browser::start(&options.launch)?;
-        let input = json!({
-            "request_identifier": identifier,
-            "url": self::address(request)?.as_str(),
-            "source_http_request": request,
-            "parcel": seed,
-            "address": address,
-        });
         flow::package(&mut browser, package, &work.0, &input)?;
         return Ok(Done { mechanism: "browser-flow-v2", files: pack(&work.0, options.output)? });
     }
@@ -512,26 +549,8 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         if exists(&file) || file == "captures.json" {
             return Err(format!("capture would overwrite {file} in the input ZIP").into());
         }
-        let path = work.0.join("captures.json");
-        let mut manifest = if path.is_file() {
-            load(&path)?
-        } else {
-            json!({
-                "version": 2,
-                "sourceUrl": fetched.landed.as_deref().or_else(|| request["url"].as_str()),
-                "captures": []
-            })
-        };
-        if manifest.is_object() && manifest["request_identifier"].is_null() {
-            manifest["request_identifier"] = json!(identifier);
-        }
-        let captures =
-            manifest.get_mut("captures").and_then(Value::as_array_mut).ok_or("captures.json must contain a captures array")?;
-        if captures.iter().any(|entry| entry["name"] == "capture") {
-            return Err("captures.json already lists a capture named capture".into());
-        }
-        captures.push(json!({ "name": "capture", "path": file, "type": kind }));
-        std::fs::write(path, pretty(&manifest))?;
+        let source = fetched.landed.as_deref().or_else(|| request["url"].as_str());
+        append(&work.0, identifier, source, vec![json!({ "name": "capture", "path": file, "type": kind })])?;
     }
     std::fs::write(work.0.join(file), &fetched.content)?;
     // After a browser flow, record the page it landed on cleanly in source_http_request.json

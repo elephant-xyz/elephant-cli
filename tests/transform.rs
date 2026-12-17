@@ -295,6 +295,60 @@ fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
 }
 
 #[test]
+fn links_each_capture_and_all_its_parts_to_their_own_request() {
+    let scratch = Scratch::new();
+    scratch.copy("lexicon-pdf-source-document", "schemas");
+    scratch.copy("transform/v2/input", "input");
+    let detail = json!({"method":"GET", "url":"https://assessor.example.com/property"});
+    let deed = json!({"method":"POST", "url":"https://recorder.example.com/deed",
+        "headers":{"content-type":"application/json"}, "json":{"instrument":"456"}});
+    let manifest = json!({"version":2,"captures":[
+        {"name":"property-detail","path":"captures/property-detail.html","request":detail},
+        {"name":"deed","path":"captures/deed.pdf","request":deed}
+    ]});
+    std::fs::write(scratch.path("input/captures.json"), manifest.to_string()).unwrap();
+    std::fs::write(scratch.path("input/captures/deed.pdf"), vec![0xff; 512 * 1024 + 1]).unwrap();
+    support::zip_dir(&scratch.path("input"), &scratch.path("input.zip"));
+    pack("transform/v2/handler", &scratch.path("handler.zip"));
+    let ran = scratch.run(&[
+        "--json",
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        "handler.zip",
+        "--data-group",
+        "County",
+        "--embed-captures",
+        "--output-zip",
+        "out.zip",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let files = entries(&scratch.path("out.zip"));
+    let load = |link: &serde_json::Value| -> serde_json::Value {
+        serde_json::from_slice(&files[&link["/"].as_str().unwrap().replacen("./", "data/", 1)]).unwrap()
+    };
+    let county = files
+        .values()
+        .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+        .find(|doc| doc["label"] == "County")
+        .unwrap();
+    let links = county["relationships"]["source_http_request_has_source_document"].as_array().unwrap();
+    let mut actual = Vec::new();
+    for link in links {
+        let edge = load(link);
+        actual.push((load(&edge["to"])["name"].as_str().unwrap().to_owned(), load(&edge["from"])));
+    }
+    actual.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        actual,
+        [("deed#part-1-of-2".into(), deed.clone()), ("deed#part-2-of-2".into(), deed), ("property-detail".into(), detail)]
+    );
+    let checked = scratch.run(&["--json", "validate", "out.zip", "--output-csv", "errors.csv"]);
+    assert_eq!(checked.code, 0, "{}", scratch.text("errors.csv"));
+}
+
+#[test]
 fn transform_scripts_mode_embed_captures_stages_and_validates_source_document() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();

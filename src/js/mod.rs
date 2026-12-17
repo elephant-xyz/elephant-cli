@@ -92,6 +92,8 @@ pub struct Failed {
     /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline.
     pub code: i32,
     pub timed_out: bool,
+    /// Byte boundary between script diagnostics and the exception appended to stderr.
+    pub log_bytes: usize,
     pub stdout: String,
     pub stderr: String,
 }
@@ -283,11 +285,12 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
     let limit = Rc::new(Cell::new(Instant::now() + sandbox.timeout));
     let failed = |code: i32, timed_out: bool, text: String| {
         let mut out = out.borrow_mut();
+        let log_bytes = out.stderr.len();
         if !text.is_empty() {
             out.stderr.push_str(&text);
             out.stderr.push('\n');
         }
-        Failed { code, timed_out, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
+        Failed { code, timed_out, log_bytes, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
     let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
     let runtime = Runtime::new().map_err(broken)?;
