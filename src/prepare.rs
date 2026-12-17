@@ -1,5 +1,4 @@
-//! `prepare`: fetch the source content for one parcel and add it to the seed
-//! ZIP, ready for `transform`.
+//! `prepare`: add fetched content to the input ZIP, ready for `transform`.
 //!
 //! The ZIP names the request, optionally with parcel records.
 //! One of these mechanisms answers it, the first that
@@ -452,18 +451,14 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         .filter(|_| standalone)
         .and_then(Value::as_object_mut)
         .and_then(|fields| fields.remove("request_identifier"));
-    let request = match &source_doc {
-        Some(doc) if doc.is_object() => doc,
-        _ if seed["source_http_request"].is_object() => &seed["source_http_request"],
-        _ if address["source_http_request"].is_object() => &address["source_http_request"],
-        _ => {
-            return Err(match parcel {
-                Some(name) => format!("{name} missing source_http_request"),
-                None => "input ZIP needs source_http_request.json or an embedded source_http_request".to_string(),
-            }
-            .into())
-        }
-    };
+    let request = source_doc
+        .iter()
+        .chain([&seed["source_http_request"], &address["source_http_request"]])
+        .find(|doc| doc.is_object())
+        .ok_or_else(|| match parcel {
+            Some(name) => format!("{name} missing source_http_request"),
+            None => "input ZIP needs source_http_request.json or an embedded source_http_request".to_string(),
+        })?;
     let identifier = [
         seed.get("request_identifier"),
         seed.get("parcel_identifier"),
@@ -475,10 +470,7 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     .flatten()
     .filter_map(Value::as_str)
     .find(|id| !id.is_empty());
-    if identifier.is_some_and(|id| id.contains(['/', '\\', '\0'])) {
-        return Err("request_identifier must be a file name without path separators".into());
-    }
-    if supplied.is_some() {
+    if standalone && (supplied.is_some() || !source_doc.as_ref().is_some_and(Value::is_object)) {
         std::fs::write(&source_file, pretty(request))?;
     }
     let county = |key: &str| address[key] == "Orange";
@@ -494,6 +486,9 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         });
         flow::package(&mut browser, package, &work.0, &input)?;
         return Ok(Done { mechanism: "browser-flow-v2", files: pack(&work.0, options.output)? });
+    }
+    if identifier.is_some_and(|id| id.contains(['/', '\\', '\0'])) {
+        return Err("request_identifier must be a file name without path separators".into());
     }
     let workflow = options.flow.map(flow::load).transpose()?;
     let (mechanism, fetched) = match (options.multi, workflow, identifier) {
@@ -523,11 +518,13 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         } else {
             json!({
                 "version": 2,
-                "request_identifier": identifier,
                 "sourceUrl": fetched.landed.as_deref().or_else(|| request["url"].as_str()),
                 "captures": []
             })
         };
+        if manifest.is_object() && manifest["request_identifier"].is_null() {
+            manifest["request_identifier"] = json!(identifier);
+        }
         let captures =
             manifest.get_mut("captures").and_then(Value::as_array_mut).ok_or("captures.json must contain a captures array")?;
         if captures.iter().any(|entry| entry["name"] == "capture") {
@@ -541,7 +538,7 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     // (or update legacy seed files when no standalone source_http_request.json was provided).
     if let Some(landed) = fetched.landed.as_deref().filter(|_| mechanism == "browser-flow") {
         let request = landing(landed)?;
-        if source_doc.is_some() {
+        if source_file.is_file() {
             std::fs::write(&source_file, pretty(&request))?;
         } else {
             for name in SEEDS.into_iter().filter(|name| exists(name)) {

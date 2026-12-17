@@ -213,8 +213,8 @@ Mechanisms 1, 4 and 5 use the obscura browser. `prepare` starts `obscura serve` 
 **Outputs**
 
 - The output ZIP contains the input files and the fetched content. The output filename uses the request identifier, falling back to `capture` when none is supplied.
-- When either the parcel or address record is absent, `prepare` lists the fetched file in `captures.json` under the name `capture`. Existing capture names must be distinct from `capture`. A Transform v2 handler reads it with `await readCapture('capture')`. An optional `request_identifier` in the standalone request moves to the manifest. Browser Flow v2 keeps the capture names its handler supplies.
-- After a browser flow (mechanism 4) the seed files point at the page the flow ended on: `source_http_request` becomes that page's URL and the original request moves to `entry_http_request`.
+- When either the parcel or address record is absent, `prepare` saves the full request in `source_http_request.json` and lists the fetched file in `captures.json` under the name `capture`. Existing capture names must be distinct from `capture`. A Transform v2 handler reads it with `await readCapture('capture')`. An optional `request_identifier` in the standalone request moves to the manifest. Browser Flow v2 keeps the capture names its handler supplies.
+- After a browser flow (mechanism 4), `source_http_request.json` points to the landing page. If the request exists only in a complete pair of seed files, the CLI updates their embedded requests and saves the original as `entry_http_request`.
 - Captured HTML from mechanisms 1 and 4 is cleaned: scripts, styles and inline styles are removed. Mechanisms 5 and 6 keep the content as received.
 
 **Options**
@@ -524,7 +524,7 @@ elephant-cli --json validate county.car | jq .errors
 - `--output-zip` writes one ZIP per input. Blocks and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, the ZIP holds the CID-named blocks and images at its top level.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: the county CAR. The blocks of each entry, a shard block after every 5000 entries, and the `CountyIndex` last, as the root.
-- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. For several standalone groups it adds `group_cids` in file name order. Unused singular fields are `null`.
+- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
 - Unless `--linked`: the `--json` document counts the data groups written packed under `packed` and those that had to stay linked under `not_packed`, Seed data groups left out, and names the first 20 of them under `not_packed_first` (`<property>: <file>`); stderr warns about them.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 

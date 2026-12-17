@@ -90,7 +90,7 @@ enum Command {
 
 #[derive(Args)]
 #[command(
-    after_help = "A ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare lists the response as 'capture' in captures.json. The filename defaults to capture.html or capture.json.\nSupply request_identifier for flow templates that use it.\n\nThe first mechanism that applies answers the request:\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nBrowser mechanisms need the obscura headless browser (https://github.com/h4ckf0r0day/obscura):\n`obscura` on PATH, --browser/OBSCURA_BIN, or --cdp-url/ELEPHANT_CDP_URL for a running browser.\n\nExamples:\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "A ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply request_identifier for flow templates that use it.\n\nThe first mechanism that applies answers the request:\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nBrowser mechanisms need the obscura headless browser (https://github.com/h4ckf0r0day/obscura):\n`obscura` on PATH, --browser/OBSCURA_BIN, or --cdp-url/ELEPHANT_CDP_URL for a running browser.\n\nExamples:\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
     /// ZIP with source_http_request.json or a request embedded in a parcel or address record
@@ -230,7 +230,7 @@ struct ExportTables {
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid,\ngroup_cid or, for multiple standalone groups, group_cids. Their ZIP has no wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. --linked writes every data group as one block\nper file, with the CIDs elephant-cli gave before packing. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "A Seed is optional. With a Seed, its root identifies the property. Without one, each group gets its own\nindex entry and the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. The Seed data group, a data group whose relationships or\nentities hold other links, and one over 1,048,576 bytes stay linked. --linked writes every data group as one block\nper file, with the CIDs elephant-cli gave before packing. validate and export-tables read both layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --linked --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -510,7 +510,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         let first = outcome.first.join(", ");
         eprintln!("warning: {} data groups could not be packed and stay linked: {first}{rest}", outcome.left);
     }
-    let mut json = json!({
+    let json = json!({
         "command": "hash",
         "input": args.input,
         "kind": if batch { "batch" } else { "property" },
@@ -524,14 +524,12 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         "not_packed": outcome.left,
         "not_packed_first": outcome.first,
         "property_cid": outcome.property_cid,
+        "group_cids": outcome.group_cids,
         "group_cid": match outcome.group_cids.as_slice() { [cid] => Some(cid), _ => None },
         "output_zip": args.output_zip,
         "output_csv": args.output_csv,
         "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),
     });
-    if outcome.group_cids.len() > 1 {
-        json["group_cids"] = json!(outcome.group_cids);
-    }
     Ok(Done { json, text, passed: outcome.failed.is_empty() })
 }
 
@@ -857,29 +855,6 @@ fn say(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
-/// Keep JSON argument errors short and strip temporary paths.
-fn argument_error(text: &str) -> String {
-    static TEMP_PATH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"/(?:private/)?(?:tmp|var/folders)/[^\s'`,:)\x22]+").expect("valid temp path regex")
-    });
-    let mut cleaned = TEMP_PATH_RE.replace_all(text, "<temp>").into_owned();
-    let tmp = std::env::temp_dir();
-    let tmp_str = tmp.to_string_lossy();
-    if !tmp_str.is_empty() {
-        let with_slash = if tmp_str.ends_with('/') { tmp_str.into_owned() } else { format!("{tmp_str}/") };
-        cleaned = cleaned.replace(&with_slash, "");
-    }
-    let trimmed = cleaned.trim();
-    if trimmed.len() <= 1024 {
-        return trimmed.to_string();
-    }
-    let mut end = 1024;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &trimmed[..end])
-}
-
 fn main() -> ExitCode {
     let json_flag = std::env::args_os().any(|arg| arg == "--json");
     let matches = match Cli::command().try_get_matches() {
@@ -889,7 +864,7 @@ fn main() -> ExitCode {
                 let message = error.render().to_string();
                 eprint!("{message}");
                 let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
-                say(&format!("{}\n", json!({ "error": argument_error(raw) })));
+                say(&format!("{}\n", json!({ "error": raw })));
                 return ExitCode::from(2);
             }
             error.exit();

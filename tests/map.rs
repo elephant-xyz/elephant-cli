@@ -50,7 +50,7 @@ export async function handler({ input, readCapture, writeJson, writeRelationship
 
 fn prepared() -> Scratch {
     let scratch = Scratch::new();
-    scratch.copy("lexicon-work", "schemas");
+    scratch.lexicon_source_document();
     scratch.copy("transform/v2/input", "prepared");
     std::fs::write(
         scratch.path("prepared/captures/account.json"),
@@ -100,7 +100,6 @@ fn map_reads_the_same_values_as_cheerio_and_json_parse() {
     let property: Value = serde_json::from_slice(&files["data/property.json"]).unwrap();
     assert_eq!(property["zoning"], "R-1");
     assert_eq!(property["property_legal_description_text"], "LOT 1 BLOCK 2 EXAMPLE SUBDIVISION");
-    assert!(!files.keys().any(|name| name.contains("work")), "{:?}", files.keys());
 }
 
 /// A selector a script builds from an element it holds (`#id` and `>` child steps, as Cobb's does) is walked down

@@ -221,6 +221,20 @@ fn says_how_to_get_the_browser_when_it_is_missing() {
 }
 
 #[test]
+fn only_checks_path_separators_when_the_identifier_names_a_file() {
+    let scratch = Scratch::new();
+    let site = site();
+    let parcel = json!({"request_identifier":"12/34","source_http_request":{"url":site.url}});
+    zip_of(&[("parcel.json", &parcel.to_string()), ("address.json", "{}")], &scratch.path("seed.zip"));
+    let args = ["prepare", "seed.zip", "--output-zip", "out.zip"];
+    let ran = scratch.run(&args);
+    assert!(ran.stderr.contains("path separators"), "{}", ran.stderr);
+    let ran =
+        scratch.run_with(&[&args[..], &["--browser-flow-zip", "flow.zip"]].concat(), &[("OBSCURA_BIN", "/nonexistent/obscura")]);
+    assert!(ran.stderr.contains("the obscura browser was not found"), "{}", ran.stderr);
+}
+
+#[test]
 fn prepares_a_standalone_request_for_a_handler() {
     let scratch = Scratch::new();
     let site = site();
@@ -246,11 +260,13 @@ fn prepares_a_standalone_request_for_a_handler() {
 fn prepares_a_parcel_without_an_address_and_uses_the_identifier() {
     let scratch = Scratch::new();
     let site = site();
-    let parcel = json!({"parcel_identifier":"abc","source_http_request":{"url":format!("{}/data",site.url),"method":"GET"}});
+    let request = json!({"url":format!("{}/data",site.url),"method":"POST","body":"x=1","multiValueQueryString":{"id":["42"]}});
+    let parcel = json!({"parcel_identifier":"abc","source_http_request":request});
     zip_of(&[("parcel.json", &parcel.to_string())], &scratch.path("request.zip"));
     let ran = scratch.run(&["prepare", "request.zip", "--output-zip", "out.zip"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(text(&scratch, "abc.json").contains("/data"));
+    assert!(text(&scratch, "abc.json").contains("/data?id=42"));
+    assert_eq!(serde_json::from_str::<Value>(&text(&scratch, "source_http_request.json")).unwrap(), request);
 }
 
 #[test]
@@ -276,7 +292,7 @@ fn fills_request_templates_only_with_real_identifiers() {
 fn preserves_existing_captures_when_preparing_a_request() {
     let scratch = Scratch::new();
     let site = site();
-    let request = json!({"url":format!("{}/html",site.url),"method":"GET"});
+    let request = json!({"url":format!("{}/html",site.url),"method":"GET","request_identifier":"doc-42"});
     let manifest = json!({"version":2,"captures":[{"name":"earlier","path":"earlier.html","type":"html"}]});
     zip_of(
         &[
@@ -290,5 +306,7 @@ fn preserves_existing_captures_when_preparing_a_request() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let saved: Value = serde_json::from_str(&text(&scratch, "captures.json")).unwrap();
     assert_eq!(saved["captures"][0], manifest["captures"][0]);
-    assert_eq!(saved["captures"][1]["path"], "capture.html");
+    assert_eq!(saved["captures"][1]["path"], "doc-42.html");
+    assert_eq!(saved["request_identifier"], "doc-42");
+    assert!(!text(&scratch, "source_http_request.json").contains("request_identifier"));
 }

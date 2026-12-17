@@ -412,12 +412,23 @@ pub fn run(start: Start<'_>, sandbox: &Sandbox, bridge: Option<Bridge<'_>>) -> R
     Ok(ran)
 }
 
-fn install_common_host<'js>(
+/// Install the host functions and the Node built-ins; returns the host object.
+fn build<'js>(
     ctx: &Ctx<'js>,
-    host: &Object<'js>,
-    started: Instant,
+    sandbox: &Sandbox,
+    out: &Rc<RefCell<Ran>>,
+    exit: &Rc<Cell<Option<i32>>>,
     limit: &Rc<Cell<Instant>>,
-) -> rquickjs::Result<()> {
+    bridge: &Rc<RefCell<Option<Bridge<'static>>>>,
+    start: &Start<'_>,
+) -> rquickjs::Result<Object<'js>> {
+    let host = Object::new(ctx.clone())?;
+    let entry = match start {
+        Start::Script(file) | Start::Call { file, .. } => file.to_string_lossy().into_owned(),
+    };
+    host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
+    host.set("entry", entry)?;
+    let started = Instant::now();
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
     host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
@@ -498,26 +509,6 @@ fn install_common_host<'js>(
             Some(parts.to_string())
         })?,
     )?;
-    Ok(())
-}
-
-/// Install the host functions and the Node built-ins; returns the host object.
-fn build<'js>(
-    ctx: &Ctx<'js>,
-    sandbox: &Sandbox,
-    out: &Rc<RefCell<Ran>>,
-    exit: &Rc<Cell<Option<i32>>>,
-    limit: &Rc<Cell<Instant>>,
-    bridge: &Rc<RefCell<Option<Bridge<'static>>>>,
-    start: &Start<'_>,
-) -> rquickjs::Result<Object<'js>> {
-    let host = Object::new(ctx.clone())?;
-    let entry = match start {
-        Start::Script(file) | Start::Call { file, .. } => file.to_string_lossy().into_owned(),
-    };
-    host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
-    host.set("entry", entry)?;
-    install_common_host(ctx, &host, Instant::now(), limit)?;
     let streams = out.clone();
     host.set(
         "print",

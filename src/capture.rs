@@ -237,7 +237,7 @@ fn unique_rel_stem(base: &str, used: &mut HashSet<String>) -> String {
 
 const SOURCE_LINK: &str = "source_http_request_has_source_document";
 
-/// Work records describe what was read. They cannot stand in for a request link.
+/// Link each embedded source document the handler left unlinked to its source request.
 #[allow(clippy::too_many_arguments)]
 pub fn autolink(
     staged: &Staged,

@@ -105,6 +105,27 @@ fn writes_a_car_that_validate_accepts() {
 }
 
 #[test]
+fn a_damaged_seed_does_not_turn_a_property_into_standalone_groups() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    std::fs::remove_file(scratch.path("property/seed.json")).unwrap();
+    for (name, content) in [
+        ("seed.json", "{"),
+        ("bafkreibhurphpjdq33ysit57jtzmdldgngepsdbsw4vm7esawth2ezgaxu.json", "{"),
+        ("broken.json", r#"{"label":"Seed"}"#),
+    ] {
+        let file = scratch.path("property").join(name);
+        std::fs::write(&file, content).unwrap();
+        let ran = scratch.run(&["hash", "property", "--output-car", "county.car"]);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert!(ran.stderr.contains(name), "{}", ran.stderr);
+        assert!(!scratch.path("county.car").exists());
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
 fn fails_a_property_whose_link_cannot_be_followed() {
     let scratch = Scratch::new();
     scratch.lexicon();

@@ -44,6 +44,7 @@ fn hashes_a_seedless_group_by_its_own_root_cid_into_a_car_validate_accepts() {
     let summary = ran.json();
     let group = summary["group_cid"].as_str().expect("group_cid").to_string();
     assert_eq!(summary["property_cid"], Value::Null);
+    assert_eq!(summary["group_cids"], json!([group]));
     assert_eq!(
         entries("county.car", &scratch),
         vec![json!({ "data_groups": { MORTGAGE: { "/": group } }, "group_cid": { "/": group } })]

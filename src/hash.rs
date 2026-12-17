@@ -34,7 +34,7 @@ fn image(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| IMAGES.contains(&extension.to_lowercase().as_str()))
 }
 
-/// A property and its groups, or one independent group keyed by its own root CID.
+/// A property and its groups, or one standalone group keyed by its own root CID.
 struct Entry {
     cid: String,
     seeded: bool,
@@ -62,7 +62,7 @@ struct Work<'a> {
     /// The files being hashed, outermost first, to stop a cycle of links.
     open: Vec<String>,
     /// The CID of every JSON file already hashed, by name: a file many relationships link to (a capture's
-    /// `source_document`, linked from every work record mapped from it) is read and hashed once.
+    /// `source_document`, linked from multiple requests) is read and hashed once.
     done: HashMap<String, String>,
 }
 
@@ -145,6 +145,19 @@ fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result
     let seed = shared.lock().expect("shared state").schemas.group("Seed")?;
     let seeded = |cid: &String| cid == SEED || Some(cid) == seed.as_ref();
     let position = found.roots.iter().position(|(_, cid)| seeded(cid));
+    // A damaged Seed must not silently change the identity of every other group.
+    if position.is_none() {
+        for name in &found.names {
+            let stem = name.strip_suffix(".json").unwrap_or(name);
+            let damaged = match found.parsed.get(name) {
+                Some(value) => value["label"] == "Seed",
+                None => stem.eq_ignore_ascii_case("seed") || stem == SEED || Some(stem) == seed.as_deref(),
+            };
+            if damaged {
+                return Err(format!("Cannot read the Seed data group in {name}"));
+            }
+        }
+    }
     // The CID of the linked Seed root is the property CID: a packed one would give the property another.
     if let Some((name, _)) = found.roots.iter().find(|(name, cid)| seeded(cid) && found.parsed[name].get("entities").is_some()) {
         return Err(format!("Property CID could not be determined: the Seed data group in {name} is packed"));
@@ -214,7 +227,7 @@ fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result
             entry.groups.push(group);
             continue;
         }
-        // Each independent group travels with its own blocks, even across a shard boundary.
+        // Each standalone group travels with its own blocks, even across a shard boundary.
         hashed.entries.push(Entry { cid, seeded: false, groups: vec![group], blocks: work.blocks });
     }
     hashed.entries.extend(owner);
@@ -222,7 +235,7 @@ fn property(property: &Property, shared: &Mutex<Shared>, packed: bool) -> Result
 }
 
 /// Only a single index entry has a common CID for the ZIP's wrapping folder.
-/// Multiple independent groups share a flat set of CID-named blocks, readable by Property::open.
+/// Multiple standalone groups share a flat set of CID-named blocks, readable by Property::open.
 fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> {
     let prefix = match hashed.entries.as_slice() {
         [entry] => format!("{}/", entry.cid),
@@ -307,7 +320,7 @@ impl Archive {
         // One entry per schema; of two roots with the same schema the later file wins.
         let groups: BTreeMap<&str, &str> = hashed.groups.iter().map(|(group, cid, _)| (group.as_str(), cid.as_str())).collect();
         let listed: Vec<String> = groups.iter().map(|(group, cid)| format!("\"{group}\":{}", linked(cid))).collect();
-        // A property is listed by its property CID, an independent group by its own root CID.
+        // A property is listed by its property CID, a standalone group by its own root CID.
         let key = match hashed.seeded {
             true => "property_cid",
             false => "group_cid",
