@@ -581,8 +581,6 @@ Each capture gets one `source_document` and one adjacent `.tar.gz` file, even fo
 text file or a multi-page PDF. The document keeps the capture name and original MIME type.
 For example, the transformed ZIP can contain this record and `source_document_mortgage.tar.gz`.
 
-The [packed group limit](#packed-data-groups) applies to all embedded parts together. If the group exceeds 2 MiB after encoding, `hash` fails for that group.
-
 ```json
 {
   "name": "mortgage",

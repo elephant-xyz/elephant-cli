@@ -61,7 +61,6 @@ struct Work<'a> {
     property: &'a Property,
     /// The files directly in the property that parse, already parsed by `scan`.
     parsed: &'a BTreeMap<String, Value>,
-    follow_cids: bool,
     blocks: BTreeMap<String, Vec<u8>>,
     archives: BTreeMap<String, Vec<u8>>,
     /// The files being hashed, outermost first, to stop a cycle of links.
@@ -134,13 +133,10 @@ impl Work<'_> {
             Value::Object(fields) => {
                 if let (1, Some(Value::String(pointer))) = (fields.len(), fields.get("/")) {
                     if cids::parses(pointer) {
-                        // A hashed ZIP can already have a link to a relationship
-                        // or entity. Follow its CID-named JSON down to the archive.
-                        if self.follow_cids {
-                            let name = format!("{pointer}.json");
-                            if self.parsed.contains_key(&name) && self.file(&name, "")? != *pointer {
-                                return Err(format!("{name} does not match its CID"));
-                            }
+                        // Rehashing a ZIP must retain the blocks the Seed links to.
+                        let name = format!("{pointer}.json");
+                        if self.parsed.contains_key(&name) && self.file(&name, "")? != *pointer {
+                            return Err(format!("{name} does not match its CID"));
                         }
                         return Ok(value.clone());
                     }
@@ -197,8 +193,6 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
     if let Some((name, _)) = found.roots.iter().find(|(name, cid)| seeded(cid) && found.parsed[name].get("entities").is_some()) {
         return Err(format!("Property CID could not be determined: the Seed data group in {name} is packed"));
     }
-    // A hashed ZIP with sources needs its links followed again to include the UnixFS blocks.
-    let follow_cids = found.parsed.values().flat_map(archive::documents).any(archive::individual);
     let mut hashed = Hashed::default();
     let mut owner = position.map(|first| Entry {
         cid: crate::canonical::cid(&found.parsed[&found.roots[first].0]).to_string(),
@@ -217,7 +211,6 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
         let mut work = Work {
             property,
             parsed: &found.parsed,
-            follow_cids,
             blocks: BTreeMap::new(),
             archives: BTreeMap::new(),
             open: vec![name.clone()],
