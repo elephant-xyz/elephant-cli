@@ -86,13 +86,14 @@ pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, String>
 /// Validate one property. `Err` means it could not be checked at all.
 pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, String> {
     let Scan { names, mut parsed, roots } = scan(property, shared)?;
-    let mut rows = Vec::new();
     // The lexicon checks the published link. Resolve local archive paths without writing back.
-    for (name, value) in &mut parsed {
+    let archives = |name: &str, value: &mut Value| {
+        let mut rows = Vec::new();
         let mut resolved = None;
         for doc in archive::documents(value).filter(|doc| archive::individual(doc)) {
             let Some(pointer) = canonical::link(&doc["content"]) else { continue };
-            let checked = archive::local(property, pointer, "").and_then(|(cid, bytes)| {
+            let folder = name.rfind('/').map_or("", |at| &name[..=at]);
+            let checked = archive::local(property, pointer, folder).and_then(|(cid, bytes)| {
                 if archive::individual(value) {
                     resolved = Some(cid);
                 }
@@ -105,7 +106,9 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         if let Some(cid) = resolved {
             value["content"]["/"] = Value::String(cid);
         }
-    }
+        rows
+    };
+    let mut rows: Vec<_> = parsed.iter_mut().flat_map(|(name, value)| archives(name, value)).collect();
     // A part of a split root (see `split`) is a file of the property, by pointer or by CID.
     let part = |pointer: &str| -> Option<(&String, &Value)> {
         let name = pointer.strip_prefix("./").unwrap_or(pointer);
@@ -175,9 +178,15 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
                 .into_owned(),
             None => return Err(format!("Invalid IPLD link: {pointer}")),
         };
-        Ok(Cow::Owned(
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
-        ))
+        let mut value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        // Nested ZIP files are read on demand, outside the top-level scan.
+        if cid.is_none() {
+            if let Some(error) = archives(&name, &mut value).into_iter().next() {
+                return Err(format!("{name}: {}", error.message));
+            }
+        }
+        Ok(Cow::Owned(value))
     };
     let mut packing: Vec<Row> = splitting
         .into_iter()

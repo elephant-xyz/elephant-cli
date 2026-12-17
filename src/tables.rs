@@ -426,17 +426,16 @@ fn extract_source(
     sources: &mut HashSet<PathBuf>,
     view: &ShardView<'_>,
 ) -> Result<(), Fail> {
-    let name = block["name"].as_str().ok_or("missing source name")?;
-    let mime = block["content_type"].as_str().ok_or("missing content_type")?;
     let bytes = unixfs::read(root, |key| view.bytes(key))?;
     let mut raw = Vec::new();
-    crate::archive::decode(crate::archive::filename(name, mime)?, &bytes, &mut raw)?;
-    if mime != capture::PDF {
+    crate::archive::decode(crate::archive::member(block)?, &bytes, &mut raw)?;
+    if block["content_type"] != capture::PDF {
         let text = String::from_utf8(raw).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         block["content"] = Value::String(text);
         block["content_encoding"] = Value::String("identity".into());
         return Ok(());
     }
+    let name = block["name"].as_str().ok_or("missing source name")?;
     // A capture name is free text: keep it to a safe file name inside the property's directory.
     let safe: String =
         name.chars().map(|letter| if letter.is_ascii_alphanumeric() || "._-".contains(letter) { letter } else { '_' }).collect();

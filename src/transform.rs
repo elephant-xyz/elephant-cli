@@ -579,8 +579,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     std::fs::create_dir_all(&data)?;
     let mut reserved: HashSet<String> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
-    let staged_captures =
-        if embed_captures { Some(capture::stage_manifest(&captures, &input, &data, &mut reserved)?) } else { None };
+    let staged_captures = embed_captures.then(|| capture::stage_manifest(&captures, &input, &data, &mut reserved)).transpose()?;
     let mut entities = reserved.clone();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut timeout = 120_000u64;

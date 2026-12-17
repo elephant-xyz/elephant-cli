@@ -328,6 +328,25 @@ fn archived_loan(member: &str) -> Scratch {
 }
 
 #[test]
+fn resolves_an_archive_beside_a_nested_source_document() {
+    let scratch = archived_loan("receipt.json");
+    let loan = scratch.path("loan");
+    std::fs::create_dir(loan.join("nested")).unwrap();
+    for name in ["source_document.json", "source.tar.gz"] {
+        std::fs::rename(loan.join(name), loan.join("nested").join(name)).unwrap();
+    }
+    let relation = json!({"from":{"/":"./source_http_request.json"},"to":{"/":"./nested/source_document.json"}});
+    std::fs::write(loan.join("relationship_source_http_request_has_source_document.json"), relation.to_string()).unwrap();
+    support::zip_dir(&loan, &scratch.path("loan.zip"));
+    let hashed = scratch.run(&["hash", "loan.zip", "--output-car", "loan.car"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    for file in ["loan.car", "loan.zip"] {
+        let checked = scratch.run(&["validate", file, "--output-csv", "issues.csv"]);
+        assert_eq!(checked.code, 0, "{file}: {}", scratch.text("issues.csv"));
+    }
+}
+
+#[test]
 fn validates_the_archive_member_before_hashing() {
     let scratch = archived_loan("wrong.json");
     let checked = scratch.run(&["validate", "loan", "--output-csv", "issues.csv"]);

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 pub const MAX_ARCHIVE_BYTES: usize = 256 << 20;
 const MAX_SOURCE_BYTES: usize = 255 << 20;
 
-pub fn filename(name: &str, mime: &str) -> Result<&'static str, String> {
+fn filename(name: &str, mime: &str) -> Result<&'static str, String> {
     Ok(match mime {
         "application/pdf" => "document.pdf",
         "application/json" if matches!(name, "receipt" | "receipt.json") => "receipt.json",

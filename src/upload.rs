@@ -7,7 +7,7 @@
 //! it must equal the one `tables.car` records.
 
 use crate::car::{self, Car, Place};
-use crate::cids::{DAG_JSON, RAW};
+use crate::cids::DAG_JSON;
 use crate::property::Work;
 use crate::report::now;
 use crate::Fail;
@@ -190,15 +190,11 @@ fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Pl
 fn sources(car: &Car) -> Result<(), Fail> {
     for entry in car.blocks() {
         let (cid, place) = entry?;
-        let bytes = car.bytes(place);
-        let value = match cid.codec() {
-            DAG_JSON => serde_json::from_slice::<Value>(bytes).map_err(|e| format!("{cid}: {e}"))?,
-            // The legacy encoder used raw for some JSON entities as well as binary data.
-            RAW if bytes.trim_ascii_start().starts_with(b"{") => {
-                let Ok(value) = serde_json::from_slice(bytes) else { continue };
-                value
-            }
-            _ => continue,
+        // Raw blocks can hold JSON entities as well as binary data.
+        let value = match serde_json::from_slice::<Value>(car.bytes(place)) {
+            Ok(value) => value,
+            Err(error) if cid.codec() == DAG_JSON => return Err(format!("{cid}: {error}").into()),
+            Err(_) => continue,
         };
         for doc in crate::archive::documents(&value) {
             crate::archive::require_link(doc).map_err(|error| format!("{cid}: {error}"))?;
