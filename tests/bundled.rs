@@ -158,25 +158,20 @@ fn refuses_a_name_no_folder_matches_and_lists_the_built_in_ones() {
     let name = ["--state", "FL", "--county", "Harris", "--data-group", "County", "--source", "x.example.gov"];
     let ran = transform(&scratch, &name, "out.zip");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("no built-in county \"Harris\" in FL; built in: Osceola, Pasco"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("has no county \"Harris\" in FL; it has: Osceola, Pasco"), "{}", ran.stderr);
     let name = ["--state", "FL", "--county", "Osceola", "--data-group", "County", "--source", "property-appraiser.org"];
     let ran = transform(&scratch, &name, "out.zip");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(
-        ran.stderr.contains(
-            "no built-in source \"property-appraiser.org\" in FL/Osceola/County; built in: search.property-appraiser.org"
-        ),
+        ran.stderr
+            .contains("has no source \"property-appraiser.org\" in FL/Osceola/County; it has: search.property-appraiser.org"),
         "{}",
         ran.stderr
     );
     let name = ["--state", "FL", "--county", "Osceola", "--data-group", "HOA", "--source", "x.example.gov"];
     let ran = prepare(&scratch, "list", &name, None);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(
-        ran.stderr.contains("no built-in data group \"HOA\" in FL/Osceola; built in: County, Sales_History"),
-        "{}",
-        ran.stderr
-    );
+    assert!(ran.stderr.contains("has no data group \"HOA\" in FL/Osceola; it has: County, Sales_History"), "{}", ran.stderr);
     assert!(!scratch.path("out.zip").exists());
 }
 
@@ -213,7 +208,7 @@ fn skips_an_empty_placeholder() {
     let name = ["--state", "TX", "--county", "Duval", "--data-group", "County", "--source", "services9.arcgis.com"];
     let ran = prepare(&scratch, "list", &name, None);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("no built-in state \"TX\"; built in: FL"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("has no state \"TX\"; it has: FL"), "{}", ran.stderr);
 }
 
 #[test]
@@ -242,5 +237,5 @@ fn says_when_nothing_is_built_in_at_a_level() {
         &[("ELEPHANT_CLI_CONFIGURATIONS", scratch.path("empty").to_str().unwrap())],
     );
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("no built-in state \"FL\"; built in: none"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("has no state \"FL\"; it has: none"), "{}", ran.stderr);
 }
