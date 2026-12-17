@@ -91,11 +91,8 @@ fn tagged(mut reply: Reply, tag: &str) -> Reply {
 #[test]
 fn expiry_revalidates_and_304_renews_the_manifest() {
     let scratch = prepared();
-    let server = serve(|request| match request.header("if-none-match") {
-        Some("W/\"first\"") => tagged(status(304), "\"second\""),
-        Some("\"second\"") => ok(manifest()),
-        _ => tagged(ok(manifest()), "W/\"first\""),
-    });
+    let first = "W/\"first\"";
+    let server = replies(vec![tagged(ok(manifest()), first), tagged(status(304), first), ok(manifest()), ok(manifest())]);
     let env = online(&server.url);
     let check = |minutes: Option<&str>| {
         let mut vars = env.to_vec();
@@ -111,12 +108,12 @@ fn expiry_revalidates_and_304_renews_the_manifest() {
     assert_eq!(server.requests().len(), 1);
     check(Some("10"));
     assert_eq!(server.requests().len(), 2);
-    assert_eq!(server.requests()[1].header("if-none-match"), Some("W/\"first\""));
+    assert_eq!(server.requests()[1].header("if-none-match"), Some(first));
     check(Some("10"));
     assert_eq!(server.requests().len(), 2, "304 should restore freshness");
     age(&scratch, 15 * 60, 15 * 60);
     check(None);
-    assert_eq!(server.requests()[2].header("if-none-match"), Some("\"second\""));
+    assert_eq!(server.requests()[2].header("if-none-match"), Some(first));
     check(Some("0"));
     assert_eq!(server.requests().len(), 4);
     assert_eq!(server.requests()[3].header("if-none-match"), None, "200 without ETag clears it");
@@ -415,4 +412,19 @@ fn label_lookups_ignore_unrelated_manifest_entry_types() {
     let ran = scratch.run_with(VALIDATE, &online(&server.url));
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(scratch.run(VALIDATE).code, 0);
+}
+
+#[test]
+fn conflicting_etag_on_304_requires_a_full_response() {
+    let scratch = prepared();
+    let server = replies(vec![tagged(ok(manifest()), "\"first\""), tagged(status(304), "\"second\""), ok(manifest())]);
+    let env = online(&server.url);
+    assert_eq!(scratch.run_with(VALIDATE, &env).code, 0);
+    age(&scratch, 3600, 3600);
+    assert_eq!(scratch.run_with(VALIDATE, &env).code, 0);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].header("if-none-match"), Some("\"first\""));
+    assert_eq!(requests[2].header("if-none-match"), None);
+    assert!(metadata(&scratch)["etag"].is_null());
 }

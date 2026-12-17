@@ -84,7 +84,7 @@ impl Check {
         let response = fetch(url, cached.as_ref().and(self.etag.as_deref()));
         self.last_attempt = now();
         let manifest = match response {
-            Ok(Response::Modified(bytes, tag)) => {
+            Ok(Some((bytes, tag))) => {
                 let manifest = parse(&bytes)?;
                 let Some(file) = file else { return Ok(manifest) };
                 if let Err(error) = store(file, &bytes) {
@@ -96,13 +96,7 @@ impl Check {
                 self.etag = tag;
                 manifest
             }
-            Ok(Response::NotModified(tag)) => {
-                let manifest = cached.ok_or("HTTP 304 without a cached manifest")?;
-                if tag.is_some() {
-                    self.etag = tag;
-                }
-                manifest
-            }
+            Ok(None) => cached.ok_or("HTTP 304 without a cached manifest")?,
             Err(error) if transient(&error) => {
                 // Failure at a different URL leaves the verified copy and its retry time intact.
                 let manifest = cached.ok_or_else(|| format!("{error}. No verified schema manifest for this URL"))?;
@@ -132,17 +126,15 @@ fn interval() -> Result<u64, String> {
     Ok(minutes.saturating_mul(60))
 }
 
-enum Response {
-    Modified(Vec<u8>, Option<String>),
-    NotModified(Option<String>),
-}
-
 fn transient(error: &ureq::Error) -> bool {
     use ureq::Error::*;
     matches!(error, StatusCode(408 | 429 | 500..=599) | Timeout(_) | Io(_) | HostNotFound | ConnectionFailed)
 }
 
-fn fetch(url: &str, etag: Option<&str>) -> Result<Response, ureq::Error> {
+type Download = (Vec<u8>, Option<String>);
+
+/// None means the server revalidated the ETag we sent.
+fn fetch(url: &str, etag: Option<&str>) -> Result<Option<Download>, ureq::Error> {
     let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).build().new_agent();
     // A wildcard would verify only that a resource exists. Accept a single
     // strong or weak entity tag, including when reading cached metadata.
@@ -159,10 +151,15 @@ fn fetch(url: &str, etag: Option<&str>) -> Result<Response, ureq::Error> {
         request = request.header("if-none-match", tag);
     }
     let mut response = request.call()?;
-    let tag = response.headers().get("etag").and_then(|h| h.to_str().ok()).filter(valid).map(str::to_owned);
+    let tag = response.headers().get("etag");
     match response.status().as_u16() {
-        304 if etag.is_some() => Ok(Response::NotModified(tag)),
-        200 => Ok(Response::Modified(response.body_mut().with_config().limit(64 << 20).read_to_vec()?, tag)),
+        // A conflicting validator cannot renew the cached bytes. Retry once without a condition.
+        304 if etag.is_some() && tag.is_some_and(|h| h.to_str().ok() != etag) => fetch(url, None),
+        304 if etag.is_some() => Ok(None),
+        200 => {
+            let tag = tag.and_then(|h| h.to_str().ok()).filter(valid).map(str::to_owned);
+            Ok(Some((response.body_mut().with_config().limit(64 << 20).read_to_vec()?, tag)))
+        }
         status => Err(ureq::Error::StatusCode(status)),
     }
 }
