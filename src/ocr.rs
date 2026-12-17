@@ -5,10 +5,13 @@
 //! time, stopping the reader at the handler's deadline.
 
 use serde_json::{Map, Value};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The macOS reader, built by build.rs from src/mac-ocr.swift.
+const READER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mac-ocr"));
 /// The most pages one document may have.
 const PAGES: usize = 1000;
 /// How often a running program is checked against the deadline.
@@ -93,30 +96,6 @@ pub fn pages(bytes: &[u8], limit: Option<usize>, deadline: Instant) -> Result<Ve
     let scratch = crate::property::Work::new("ocr").map_err(|error| format!("ocr: {error}"))?;
     let source = scratch.0.join(if kind == "pdf" { "document.pdf" } else { "image" });
     std::fs::write(&source, bytes).map_err(|error| format!("ocr: cannot write {}: {error}", source.display()))?;
-    let pages = apple(&source, kind, limit, &scratch.0, deadline)?;
-    let used: Vec<&str> = pages.first().map(|page| page.keys().map(String::as_str).collect()).unwrap_or_default();
-    eprintln!(
-        "ocr: {} {} in {:.2}s ({})",
-        pages.len(),
-        if pages.len() == 1 { "page" } else { "pages" },
-        began.elapsed().as_secs_f64(),
-        used.join(", ")
-    );
-    Ok(pages)
-}
-
-/// The macOS reader, built by build.rs from src/mac-ocr.swift.
-const READER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mac-ocr"));
-
-/// Apple Vision's text and, when it works for every page, LiveText's.
-fn apple(
-    source: &Path,
-    kind: &str,
-    limit: Option<usize>,
-    scratch: &Path,
-    deadline: Instant,
-) -> Result<Vec<Map<String, Value>>, String> {
-    use std::os::unix::fs::PermissionsExt;
     // written once per build, named for its contents, under the user's cache directory
     let digest = <sha2::Sha256 as sha2::Digest>::digest(READER);
     let name: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
@@ -132,7 +111,7 @@ fn apple(
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(fail)?;
         std::fs::rename(&staged, &reader).map_err(fail)?;
     }
-    let counted_text = program(Command::new(&reader).arg("--count").arg(source), &scratch.join("count.txt"), deadline)?;
+    let counted_text = program(Command::new(&reader).arg("--count").arg(&source), &scratch.0.join("count.txt"), deadline)?;
     let what = if kind == "pdf" { "PDF" } else { "image" };
     let count = counted_text.trim().parse::<usize>().map_err(|_| format!("ocr: could not count the {what}'s pages"))?;
     let count = counted(count, limit, what)?;
@@ -143,8 +122,8 @@ fn apple(
     for first in (1..=count).step_by(step) {
         let wanted: Vec<String> = (first..=(first + step - 1).min(count)).map(|page| page.to_string()).collect();
         let mut command = Command::new(&reader);
-        command.args(["--pages", &wanted.join(",")]).arg(source);
-        let answer = program(&mut command, &scratch.join(format!("read-{first}.json")), deadline)?;
+        command.args(["--pages", &wanted.join(",")]).arg(&source);
+        let answer = program(&mut command, &scratch.0.join(format!("read-{first}.json")), deadline)?;
         let answer: Value =
             serde_json::from_str(&answer).map_err(|error| format!("ocr: the macOS reader answered no JSON: {error}"))?;
         live &= answer["livetext"] == Value::Bool(true);
@@ -159,6 +138,14 @@ fn apple(
     if !live {
         pages.iter_mut().for_each(|page| drop(page.remove("livetext")));
     }
+    let used: Vec<&str> = pages.first().map(|page| page.keys().map(String::as_str).collect()).unwrap_or_default();
+    eprintln!(
+        "ocr: {} {} in {:.2}s ({})",
+        pages.len(),
+        if pages.len() == 1 { "page" } else { "pages" },
+        began.elapsed().as_secs_f64(),
+        used.join(", ")
+    );
     Ok(pages)
 }
 
