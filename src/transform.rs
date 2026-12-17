@@ -454,7 +454,9 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 }
                 let bytes = capture::read(&input, path)?;
                 let text = String::from_utf8_lossy(&bytes);
-                if mime == "text/plain" && !text.trim_start().starts_with(['<', '[', '{']) {
+                // JavaScript's whitespace check also skips the byte order mark.
+                let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                if mime == "text/plain" && !start.starts_with(['<', '[', '{']) {
                     return Ok(Value::Null);
                 }
                 Ok(json!(text))

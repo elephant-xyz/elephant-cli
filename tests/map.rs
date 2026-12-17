@@ -351,6 +351,8 @@ fn map_and_extraction_agree_even_when_the_manifest_misidentifies_a_page() {
             })
             .collect::<std::collections::BTreeMap<_, _>>()
     };
+    let page = scratch.text("prepared/captures/property-detail.html");
+    std::fs::write(scratch.path("prepared/captures/property-detail.html"), format!("\u{feff}{page}")).unwrap();
     let expected = coverage(embedded(&scratch, MAPPED));
     for (html, json) in [("page.json", "page.html"), ("detail.aspx", "account")] {
         let captures = json!({"captures":[{"name":"property-detail","path":html},{"name":"account","path":json}]});
