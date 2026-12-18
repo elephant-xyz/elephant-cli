@@ -1,3 +1,20 @@
+# [2.10.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.9.0...v2.10.0) (2026-12-18)
+
+### BREAKING CHANGES
+
+* **OCR needs Apple silicon** ([#329](https://github.com/elephant-xyz/elephant-cli/pull/329)). `ocr()` runs only on macOS on Apple silicon. Elsewhere, including Linux, AWS Lambda and Intel Macs, an uncaught OCR call makes `transform` exit 2 with `ocr requires macOS on Apple silicon`. Handlers can still import the module and read capture bytes on every platform. The CLI no longer reads `ELEPHANT_OCR_ENGINE`, and per-engine results no longer include a `tesseract` field.
+
+### Features
+
+* **County scripts at run time** ([#332](https://github.com/elephant-xyz/elephant-cli/pull/332)). `--state`, `--county`, `--data-group` and `--source` now read the script from [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations) `main` when the command runs, not when the CLI is built. A script merged there reaches the next run with no rebuild or release. Each commit is downloaded once into `~/.elephant-cli/cli-configurations/<commit>/`. Offline (`--offline` or `ELEPHANT_OFFLINE=1`), or when GitHub does not answer, the CLI runs the commit it last saw. Set `ELEPHANT_CLI_CONFIGURATIONS_REF` to run another branch, tag or commit, and `GITHUB_TOKEN` to raise GitHub's limit of 60 unauthenticated requests an hour. The JSON `script` names the commit that ran.
+
+### Upgrade notes
+
+* The first `prepare` or `transform` run with a built-in script needs network access to GitHub. With nothing downloaded and no network, it exits 2.
+* Merging into cli-configurations now goes live at once. Test a cli-configurations PR end to end before merging it.
+* Building from source no longer needs Git or network access: `build.rs` no longer embeds scripts, and `cli-configurations.commit` is gone.
+* Run OCR transforms, such as most Mortgage scripts, on Apple silicon Macs.
+
 # [2.9.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.8.0...v2.9.0) (2026-12-18)
 
 ### Features
