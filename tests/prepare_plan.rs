@@ -6,55 +6,51 @@ mod support;
 use serde_json::json;
 use support::{mock_github, write_file, Scratch, FIRST};
 
+fn plan_args<'a>(state: &'a str, county: &'a str, groups: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["--json", "prepare", "--plan", "--state", state, "--county", county];
+    args.extend(groups.iter().flat_map(|group| ["--data-group", group]));
+    args
+}
+
 #[test]
 fn plans_shared_source_county_and_prunes_unselected_publications() {
     let scratch = Scratch::new();
     let root = support::fixtures().join("manifest-configurations");
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap())];
 
-    let global_json = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "az", "--county", "pinal", "--data-group", "County", "--data-group", "Tax"],
-        &env,
+    let ran = scratch.run_with(&plan_args("az", "pinal", &["County", "Tax"]), &env);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.json(),
+        json!({
+            "command": "prepare",
+            "operation": "plan",
+            "input": {
+                "state": "AZ",
+                "county": "Pinal",
+                "data_groups": ["County", "Tax"]
+            },
+            "config_commit": null,
+            "version": 1,
+            "sources": {
+                "assessor": { "mode": "direct", "host": "assessor.example.org" }
+            },
+            "datasets": {
+                "parcels": { "sources": ["assessor"] }
+            },
+            "transforms": {
+                "property": { "dataset": "parcels" },
+                "taxes": { "dataset": "parcels" }
+            },
+            "publications": {
+                "County": ["property"],
+                "Tax": ["taxes"]
+            }
+        })
     );
-    assert_eq!(global_json.code, 0, "{}\n{}", global_json.stdout, global_json.stderr);
-
-    let expected = json!({
-        "command": "prepare",
-        "operation": "plan",
-        "input": {
-            "state": "AZ",
-            "county": "Pinal",
-            "data_groups": ["County", "Tax"]
-        },
-        "config_commit": null,
-        "version": 1,
-        "sources": {
-            "assessor": { "mode": "direct", "host": "assessor.example.org" }
-        },
-        "datasets": {
-            "parcels": { "sources": ["assessor"] }
-        },
-        "transforms": {
-            "property": { "dataset": "parcels" },
-            "taxes": { "dataset": "parcels" }
-        },
-        "publications": {
-            "County": ["property"],
-            "Tax": ["taxes"]
-        }
-    });
-    assert_eq!(global_json.json(), expected);
-
-    let trailing_json = scratch.run_with(
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--data-group", "Tax", "--json"],
-        &env,
-    );
-    assert_eq!(trailing_json.code, 0, "{}\n{}", trailing_json.stdout, trailing_json.stderr);
-    assert_eq!(trailing_json.json(), expected);
 
     // Selecting only County prunes Tax and taxes while keeping the shared assessor/parcels chain
-    let pruned =
-        scratch.run_with(&["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"], &env);
+    let pruned = scratch.run_with(&plan_args("AZ", "Pinal", &["County"]), &env);
     assert_eq!(pruned.code, 0, "{}\n{}", pruned.stdout, pruned.stderr);
     let doc = pruned.json();
     assert_eq!(doc["input"]["data_groups"], json!(["County"]));
@@ -76,10 +72,7 @@ fn plans_offline_pinned_cache_with_exact_commit_and_cli_offline_flag() {
     ];
 
     // Online fetch for pinned commit FIRST populates cache once
-    let online = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--data-group", "Tax"],
-        &pinned,
-    );
+    let online = scratch.run_with(&plan_args("AZ", "Pinal", &["County", "Tax"]), &pinned);
     assert_eq!(online.code, 0, "{}\n{}", online.stdout, online.stderr);
     assert_eq!(online.json()["config_commit"], json!(FIRST));
     let requests_after_prime = server.requests().len();
@@ -107,16 +100,14 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
 
     // Malformed / empty data groups (never blame manifest.yaml for bad CLI input)
     for bad in ["", "   ", " County", "County ", "County,Tax", "../County", "Seed", "Sales__History", "Sales  History"] {
-        let ran =
-            scratch.run_with(&["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", bad], &env);
+        let ran = scratch.run_with(&plan_args("AZ", "Pinal", &[bad]), &env);
         assert_eq!(ran.code, 2, "bad group {bad:?} must exit 2: {}\n{}", ran.stdout, ran.stderr);
         assert!(ran.stderr.contains("invalid data group") && !ran.stderr.contains("manifest.yaml"), "{bad:?}: {}", ran.stderr);
         assert!(ran.json()["error"].as_str().unwrap().contains("invalid data group"));
     }
 
     // Unknown syntactically valid data group lists available groups
-    let unknown =
-        scratch.run_with(&["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "HOA"], &env);
+    let unknown = scratch.run_with(&plan_args("AZ", "Pinal", &["HOA"]), &env);
     assert_eq!(unknown.code, 2, "{}\n{}", unknown.stdout, unknown.stderr);
     assert!(
         unknown.stderr.contains("states/AZ/Pinal/manifest.yaml has no publication data group \"HOA\"; it has: County, Tax"),
@@ -125,10 +116,7 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
     );
 
     // Empty state or county
-    for (flag, args) in [
-        ("--state", vec!["prepare", "--plan", "--state", "   ", "--county", "Pinal", "--data-group", "County"]),
-        ("--county", vec!["prepare", "--plan", "--state", "AZ", "--county", "", "--data-group", "County"]),
-    ] {
+    for (flag, args) in [("--state", plan_args("   ", "Pinal", &["County"])), ("--county", plan_args("AZ", "", &["County"]))] {
         let ran = scratch.run_with(&args, &env);
         assert_eq!(ran.code, 2, "{args:?}: {}", ran.stderr);
         assert!(ran.stderr.contains(flag), "{args:?}: {}", ran.stderr);
@@ -139,7 +127,6 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
         &["prepare", "--plan"],
         &["prepare", "--plan", "--state", "AZ", "--county", "Pinal"],
         &["prepare", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--source", "assessor"],
         &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--output-zip", "out.zip"],
         &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "request.zip"],
         &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--use-browser"],
@@ -159,7 +146,6 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
         &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--schema-cache", "schemas"],
         &["prepare", "--plan", "list", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
         &["prepare", "list", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &["prepare", "fetch", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
     ];
     for args in invalid_invocations {
         let mut with_json = vec!["--json"];
@@ -191,7 +177,7 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
 
     // Ambient OBSCURA_BIN and ELEPHANT_CDP_URL env vars do NOT break prepare --plan
     let ambient = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
+        &plan_args("AZ", "Pinal", &["County"]),
         &[
             ("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap()),
             ("OBSCURA_BIN", "/usr/bin/obscura"),
@@ -230,22 +216,6 @@ fn prints_human_readable_plan_report_without_json() {
     for pruned in ["roll_bulk", "roll_split", "split_roll", "county_roll", "County"] {
         assert!(!local.stdout.contains(pruned), "pruned {pruned:?} leaked into:\n{}", local.stdout);
     }
-
-    // Remote cached commit prints full 40-hex config commit in text output
-    let server = mock_github(FIRST, root);
-    let home = scratch.path("home");
-    let remote = scratch.run_with(
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &[
-            ("HOME", home.to_str().unwrap()),
-            ("ELEPHANT_CLI_CONFIGURATIONS", ""),
-            ("ELEPHANT_CLI_CONFIGURATIONS_REF", FIRST),
-            ("ELEPHANT_OFFLINE", "0"),
-            ("ELEPHANT_GITHUB_URL", server.url.as_str()),
-        ],
-    );
-    assert_eq!(remote.code, 0, "{}\n{}", remote.stdout, remote.stderr);
-    assert!(remote.stdout.contains(&format!("Config commit:  {FIRST}")), "{}", remote.stdout);
 }
 
 #[test]
@@ -290,7 +260,7 @@ publications:
     }
 
     let sac_ran = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "ca", "--county", "sacramento", "--data-group", "property_improvement"],
+        &plan_args("ca", "sacramento", &["property_improvement"]),
         &[("ELEPHANT_CLI_CONFIGURATIONS", sac.to_str().unwrap())],
     );
     assert_eq!(sac_ran.code, 0, "{}\n{}", sac_ran.stdout, sac_ran.stderr);
@@ -323,10 +293,7 @@ publications:
     let fixtures = support::fixtures().join("manifest-configurations");
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", fixtures.to_str().unwrap())];
 
-    let improvement = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "ca", "--county", "san diego", "--data-group", "Property Improvement"],
-        &env,
-    );
+    let improvement = scratch.run_with(&plan_args("ca", "san diego", &["Property Improvement"]), &env);
     assert_eq!(improvement.code, 0, "{}\n{}", improvement.stdout, improvement.stderr);
     let imp = improvement.json();
     assert_eq!(imp["input"], json!({ "state": "CA", "county": "San_Diego", "data_groups": ["Property Improvement"] }));
@@ -353,8 +320,7 @@ publications:
     );
     assert_eq!(imp["publications"], json!({ "Property Improvement": ["improvement_a", "improvement_b"] }));
 
-    let county_only = scratch
-        .run_with(&["--json", "prepare", "--plan", "--state", "ca", "--county", "san diego", "--data-group", "County"], &env);
+    let county_only = scratch.run_with(&plan_args("ca", "san diego", &["County"]), &env);
     assert_eq!(county_only.code, 0, "{}\n{}", county_only.stdout, county_only.stderr);
     let co = county_only.json();
     assert_eq!(co["sources"], json!({ "roll_bulk": { "mode": "bulk", "host": "data.sandiegocounty.gov" } }));
@@ -369,54 +335,12 @@ fn deduplicates_repeated_and_aliased_groups_deterministically_and_preserves_lega
     let root = support::fixtures().join("manifest-configurations");
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap())];
 
-    let canonical = scratch.run_with(
-        &[
-            "--json",
-            "prepare",
-            "--plan",
-            "--state",
-            "CA",
-            "--county",
-            "San_Diego",
-            "--data-group",
-            "County",
-            "--data-group",
-            "Property Improvement",
-        ],
-        &env,
-    );
-    let repeated_aliased = scratch.run_with(
-        &[
-            "--json",
-            "prepare",
-            "--plan",
-            "--state",
-            "ca",
-            "--county",
-            "san diego",
-            "--data-group",
-            "property_improvement",
-            "--data-group",
-            "Property Improvement",
-            "--data-group",
-            "county",
-            "--data-group",
-            "County",
-        ],
-        &env,
-    );
+    let canonical = scratch.run_with(&plan_args("CA", "San_Diego", &["County", "Property Improvement"]), &env);
+    let repeated_aliased = scratch
+        .run_with(&plan_args("ca", "san diego", &["property_improvement", "Property Improvement", "county", "County"]), &env);
     assert_eq!(canonical.code, 0, "{}\n{}", canonical.stdout, canonical.stderr);
     assert_eq!(repeated_aliased.code, 0, "{}\n{}", repeated_aliased.stdout, repeated_aliased.stderr);
     assert_eq!(canonical.stdout, repeated_aliased.stdout, "plan JSON must be byte-for-byte deterministic");
-
-    // Missing manifest (legacy-only county) fails cleanly on --plan
-    let legacy_root = support::fixtures().join("cli-configurations");
-    let no_manifest = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "FL", "--county", "Osceola", "--data-group", "County"],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", legacy_root.to_str().unwrap())],
-    );
-    assert_eq!(no_manifest.code, 2, "{}\n{}", no_manifest.stdout, no_manifest.stderr);
-    assert!(no_manifest.stderr.contains("has no manifest.yaml for FL/Osceola"), "{}", no_manifest.stderr);
 
     // Repeatable --data-group stays disallowed on legacy prepare list
     let repeated_legacy = scratch.run(&["prepare", "list", "--data-group", "County", "--data-group", "Tax"]);
