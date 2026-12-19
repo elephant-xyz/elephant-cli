@@ -1065,7 +1065,7 @@ elephant-cli hash sales.zip --output-car sales.car
 - **Parameters.** `--params` goes to the script as given: parcel IDs, and operator approvals such as `{"disclaimerApproved": true}`, which you pass yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
 - **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit` (the full commit that ran), `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
 - **Updating.** Merge the script in cli-configurations. The next run on every machine uses it, so test a cli-configurations pull request end to end before merging it.
-- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch) to run its scripts instead; nothing is downloaded. Setting both `ELEPHANT_CLI_CONFIGURATIONS` and `ELEPHANT_CLI_CONFIGURATIONS_REF` exits `2`. The legacy JSON `script` reports that path and the commit `local`; manifest loaders report `commit: null` so a local checkout never claims a commit SHA.
+- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch) to run its scripts instead; nothing is downloaded. Setting both `ELEPHANT_CLI_CONFIGURATIONS` and `ELEPHANT_CLI_CONFIGURATIONS_REF` exits `2`. The JSON `script` then reports that path and the commit `local`.
 
 ## Publish a County
 

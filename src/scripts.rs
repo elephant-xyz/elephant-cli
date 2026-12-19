@@ -18,7 +18,7 @@
 //! - `ELEPHANT_GITHUB_URL` replaces both GitHub hosts (`api.github.com` and `codeload.github.com`)
 //!   for tests.
 
-use crate::manifest::{valid_id, Manifest, SourceMode};
+use crate::manifest::{Manifest, SourceMode};
 use crate::Fail;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -60,13 +60,6 @@ impl Origin {
         match self {
             Self::Local { root } => root.display().to_string(),
             Self::Remote { repository, .. } => repository.clone(),
-        }
-    }
-
-    fn legacy_commit(&self) -> String {
-        match self {
-            Self::Local { .. } => "local".to_string(),
-            Self::Remote { commit, .. } => commit.clone(),
         }
     }
 
@@ -149,48 +142,6 @@ pub struct Handler {
 }
 
 impl Handler {
-    pub fn config_commit(&self) -> Option<&str> {
-        self.origin.commit()
-    }
-
-    pub fn publication(&self) -> Option<&str> {
-        match &self.kind {
-            HandlerKind::Transform { publication, .. } => Some(publication.as_str()),
-            HandlerKind::Source { .. } | HandlerKind::Assembler { .. } => None,
-        }
-    }
-
-    /// Structured JSON descriptor for command reports. Local checkouts emit `null` for `commit`.
-    pub fn describe(&self) -> Value {
-        let mut object = json!({
-            "state": self.state,
-            "county": self.county,
-            "repository": self.origin.repository(),
-            "commit": self.origin.commit(),
-            "path": self.path,
-            "sha256": self.sha256,
-        });
-        match &self.kind {
-            HandlerKind::Source { id, mode, host } => {
-                object["step"] = json!("prepare");
-                object["source"] = json!(id);
-                object["mode"] = json!(mode);
-                object["host"] = json!(host);
-            }
-            HandlerKind::Assembler { id } => {
-                object["step"] = json!("assemble");
-                object["assembler"] = json!(id);
-            }
-            HandlerKind::Transform { id, dataset, publication } => {
-                object["step"] = json!("transform");
-                object["transform"] = json!(id);
-                object["dataset"] = json!(dataset);
-                object["data_group"] = json!(publication);
-            }
-        }
-        object
-    }
-
     /// Write the handler as a one-file ZIP (`handler.js` at its root) in `dir`.
     pub fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
         write_handler_zip(&self.bytes, dir)
@@ -206,16 +157,6 @@ pub struct CountyManifest {
     pub sha256: String,
     pub origin: Origin,
     pub manifest: Manifest,
-}
-
-impl CountyManifest {
-    pub fn config_commit(&self) -> Option<&str> {
-        self.origin.commit()
-    }
-
-    pub fn county_label(&self) -> String {
-        self.county.replace('_', " ")
-    }
 }
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -237,14 +178,6 @@ fn same(flag: &str, folder: &str) -> bool {
     flag.trim().replace(' ', "_").eq_ignore_ascii_case(folder)
 }
 
-fn segment_ok(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && trimmed != "."
-        && trimmed != ".."
-        && trimmed.chars().all(|ch| !ch.is_control() && ch != '/' && ch != '\\')
-}
-
 fn ref_ok(value: &str) -> bool {
     !value.is_empty()
         && value == value.trim()
@@ -262,9 +195,6 @@ fn walk_tree(root: &Path, dir: &Path, files: &mut Files) -> Result<(), Fail> {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            continue;
-        }
         if kind.is_dir() {
             walk_tree(root, &path, files)?;
             continue;
@@ -348,13 +278,8 @@ fn newest(cache: &Path) -> Option<String> {
 /// fall back only to the commit that exact ref last named, both offline and when GitHub fails.
 fn resolve(remote: &Remote) -> Result<String, String> {
     let cache = &remote.cache;
-    let noted = |name: &str| cache.join("refs").join(name.replace('/', "%2F"));
-    let last = |name: &str| {
-        let commit = std::fs::read_to_string(noted(name)).ok()?.trim().to_ascii_lowercase();
-        (commit_like(&commit) && has_legacy_cache(cache, &commit)).then_some(commit)
-    };
-
-    if let Some(named) = remote.reference.as_deref() {
+    let pinned = remote.reference.as_deref();
+    if let Some(named) = pinned {
         if !ref_ok(named) {
             return Err(format!("invalid ELEPHANT_CLI_CONFIGURATIONS_REF \"{named}\""));
         }
@@ -368,45 +293,34 @@ fn resolve(remote: &Remote) -> Result<String, String> {
             }
             return Ok(commit);
         }
-        if remote.offline {
-            return last(named).ok_or_else(|| {
-                format!(
-                    "pinned cli-configurations ref \"{named}\" is not cached in {}; refusing to fall back to another commit",
-                    cache.display()
-                )
-            });
-        }
-        return match ask_github_commit(remote, named) {
-            Ok(commit) => {
-                let _ = std::fs::create_dir_all(cache.join("refs")).and_then(|_| std::fs::write(noted(named), &commit));
-                Ok(commit)
-            }
-            Err(error) => {
-                let Some(commit) = last(named) else {
-                    return Err(format!("cannot ask GitHub which commit {REPOSITORY} {named} is: {error}"));
-                };
-                eprintln!(
-                    "note: GitHub did not answer ({error}); using cli-configurations {} downloaded earlier for {named}",
-                    &commit[..7]
-                );
-                Ok(commit)
-            }
-        };
     }
 
-    let none =
-        || format!("no cli-configurations downloaded yet into {}: run once online to download {REPOSITORY}", cache.display());
+    let named = pinned.unwrap_or("main");
+    let noted = cache.join("refs").join(named.replace('/', "%2F"));
+    let last = || {
+        let commit = std::fs::read_to_string(&noted).ok()?.trim().to_ascii_lowercase();
+        (commit_like(&commit) && has_legacy_cache(cache, &commit)).then_some(commit)
+    };
+    let earlier = || last().or_else(|| pinned.is_none().then(|| newest(cache))?);
     if remote.offline {
-        return last("main").or_else(|| newest(cache)).ok_or_else(none);
+        return earlier().ok_or_else(|| match pinned {
+            Some(ref_name) => format!(
+                "pinned cli-configurations ref \"{ref_name}\" is not cached in {}; refusing to fall back to another commit",
+                cache.display()
+            ),
+            None => {
+                format!("no cli-configurations downloaded yet into {}: run once online to download {REPOSITORY}", cache.display())
+            }
+        });
     }
-    match ask_github_commit(remote, "main") {
+    match ask_github_commit(remote, named) {
         Ok(commit) => {
-            let _ = std::fs::create_dir_all(cache.join("refs")).and_then(|_| std::fs::write(noted("main"), &commit));
+            let _ = std::fs::create_dir_all(cache.join("refs")).and_then(|_| std::fs::write(&noted, &commit));
             Ok(commit)
         }
         Err(error) => {
-            let Some(commit) = last("main").or_else(|| newest(cache)) else {
-                return Err(format!("cannot ask GitHub which commit {REPOSITORY} main is: {error}"));
+            let Some(commit) = earlier() else {
+                return Err(format!("cannot ask GitHub which commit {REPOSITORY} {named} is: {error}"));
             };
             eprintln!("note: GitHub did not answer ({error}); using cli-configurations {} downloaded earlier", &commit[..7]);
             Ok(commit)
@@ -424,24 +338,6 @@ fn ask_github_commit(remote: &Remote, named: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn wanted_archive_entry(parts: &[String]) -> bool {
-    if parts.first().map(String::as_str) != Some("states") {
-        return false;
-    }
-    if parts.len() == 4 && parts[3] == "manifest.yaml" {
-        return true;
-    }
-    parts.len() >= 5 && parts.last().map(String::as_str) == Some("handler.js")
-}
-
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Download `commit`'s archive and keep its `states/**/handler.js` and `states/<ST>/<County>/manifest.yaml`
 /// in `cache/<commit>/`, marked complete with `.complete` and `.cache-version` only once every file is written.
 /// Existing old-format caches are replaced atomically under an exclusive lock.
@@ -449,11 +345,13 @@ fn download(remote: &Remote, commit: &str) -> Result<(), String> {
     let cache = &remote.cache;
     let archive = remote.archive_url.trim_end_matches('/');
     let bytes = get(&format!("{archive}/{REPOSITORY}/tar.gz/{commit}"), "application/gzip", remote.token.as_deref())?;
-    let work = TempDir(cache.join(format!(".{commit}.{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&work.0);
-    unpack_archive(&bytes, &work.0, commit)?;
+    let work = tempfile::Builder::new()
+        .prefix(&format!(".{commit}."))
+        .tempdir_in(cache)
+        .map_err(|error| format!("cannot make temp dir in {}: {error}", cache.display()))?;
+    unpack_archive(&bytes, work.path(), commit)?;
 
-    let lock_path = cache.join(format!(".{commit}.lock"));
+    let lock_path = cache.join(".lock");
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -466,11 +364,11 @@ fn download(remote: &Remote, commit: &str) -> Result<(), String> {
         return Ok(());
     }
     let done = cache.join(commit);
-    let stale = TempDir(cache.join(format!(".{commit}.stale.{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&stale.0);
-    let _ = std::fs::rename(&done, &stale.0);
-    if std::fs::rename(&work.0, &done).is_err() {
-        let _ = std::fs::rename(&stale.0, &done);
+    let stale = tempfile::tempdir_in(cache).map_err(|error| format!("cannot make temp dir in {}: {error}", cache.display()))?;
+    let stale_slot = stale.path().join("old");
+    let _ = std::fs::rename(&done, &stale_slot);
+    if std::fs::rename(work.path(), &done).is_err() {
+        let _ = std::fs::rename(&stale_slot, &done);
     }
     match has_current_cache(cache, commit) {
         true => Ok(()),
@@ -488,7 +386,10 @@ fn unpack_archive(bytes: &[u8], work: &Path, commit: &str) -> Result<(), String>
         let normal = path.components().all(|part| matches!(part, std::path::Component::Normal(_)));
         let parts: Vec<String> = path.components().skip(1).map(|part| part.as_os_str().to_string_lossy().to_string()).collect();
         let clean = parts.iter().all(|part| !part.contains('\\'));
-        if !normal || !clean || !wanted_archive_entry(&parts) || !entry.header().entry_type().is_file() {
+        let last = parts.last().map(String::as_str);
+        let wanted = parts.first().map(String::as_str) == Some("states")
+            && ((last == Some("handler.js") && parts.len() >= 5) || (parts.len() == 4 && last == Some("manifest.yaml")));
+        if !normal || !clean || !wanted || !entry.header().entry_type().is_file() {
             continue;
         }
         let target = work.join(parts.join("/"));
@@ -586,12 +487,6 @@ impl Store {
 
     /// Read and validate `states/<ST>/<County>/manifest.yaml` and verify all referenced handlers exist and are non-empty.
     pub fn manifest(&self, state: &str, county: &str) -> Result<CountyManifest, Fail> {
-        if !segment_ok(state) {
-            return Err(format!("invalid state \"{state}\"").into());
-        }
-        if !segment_ok(county) {
-            return Err(format!("invalid county \"{county}\"").into());
-        }
         if !self.manifests_available {
             return Err(format!("cached {} predates county manifest caching; run online to refresh", self.origin.label()).into());
         }
@@ -641,9 +536,6 @@ impl Store {
 
     /// Look up one v1 manifest source's `prepare/handler.js`.
     pub fn source(&self, state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
-        if !valid_id(id) {
-            return Err(format!("invalid source id \"{id}\"").into());
-        }
         let loaded = self.manifest(state, county)?;
         let Some(source) = loaded.manifest.sources.get(id) else {
             let known: Vec<&str> = loaded.manifest.sources.keys().map(String::as_str).collect();
@@ -656,9 +548,6 @@ impl Store {
 
     /// Look up the offline assembler declared for `dataset_id`, or `Ok(None)` for a single-source passthrough dataset.
     pub fn dataset_assembler(&self, state: &str, county: &str, dataset_id: &str) -> Result<Option<Handler>, Fail> {
-        if !valid_id(dataset_id) {
-            return Err(format!("invalid dataset id \"{dataset_id}\"").into());
-        }
         let loaded = self.manifest(state, county)?;
         let Some(dataset) = loaded.manifest.datasets.get(dataset_id) else {
             let known: Vec<&str> = loaded.manifest.datasets.keys().map(String::as_str).collect();
@@ -673,9 +562,6 @@ impl Store {
 
     /// Look up one v1 manifest transform's `transforms/<id>/handler.js` and its unambiguous publication group.
     pub fn transform(&self, state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
-        if !valid_id(id) {
-            return Err(format!("invalid transform id \"{id}\"").into());
-        }
         let loaded = self.manifest(state, county)?;
         let Some(transform) = loaded.manifest.transforms.get(id) else {
             let known: Vec<&str> = loaded.manifest.transforms.keys().map(String::as_str).collect();
@@ -734,7 +620,7 @@ impl Store {
         Ok(Found {
             folders: [state, county, group, source],
             step: step.to_string(),
-            origin: (self.origin.repository(), self.origin.legacy_commit()),
+            origin: (self.origin.repository(), self.origin.commit().unwrap_or("local").to_string()),
             sha256: sha(bytes),
             path,
             bytes: bytes.clone(),

@@ -172,7 +172,7 @@ fn reject_unknown(map: &BTreeMap<String, Node>, allowed: &[&str], context: &str)
 }
 
 /// Logical ID: lowercase ASCII starting with a letter, followed by letters, digits, `_`, or `-` (max 64).
-pub fn valid_id(id: &str) -> bool {
+fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
@@ -180,11 +180,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// Valid DNS hostname (at least two dot-separated RFC 1123 labels, non-numeric TLD).
-pub fn valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || !host.is_ascii() || !host.contains('.') {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
+fn valid_hostname(host: &str) -> bool {
     let label_ok = |label: &str| {
         let bytes = label.as_bytes();
         (1..=63).contains(&bytes.len())
@@ -192,10 +188,10 @@ pub fn valid_hostname(host: &str) -> bool {
             && bytes[bytes.len() - 1].is_ascii_alphanumeric()
             && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
     };
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    labels.iter().all(|label| label_ok(label)) && tld.len() >= 2 && tld.bytes().any(|byte| byte.is_ascii_alphabetic())
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(label_ok)
+        && host.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().any(|byte| byte.is_ascii_alphabetic()))
 }
 
 fn canonical_group(group: &str) -> String {

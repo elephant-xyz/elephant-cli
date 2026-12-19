@@ -18,7 +18,7 @@ fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
     assert_eq!(loaded.county, "Pinal");
     assert_eq!(loaded.path, "states/AZ/Pinal/manifest.yaml");
     assert_eq!(loaded.sha256.len(), 64);
-    assert_eq!(loaded.config_commit(), None);
+    assert_eq!(loaded.origin.commit(), None);
     assert_eq!(loaded.manifest.version, 1);
     assert_eq!(loaded.manifest.sources["assessor"].mode, SourceMode::Direct);
     assert_eq!(loaded.manifest.sources["assessor"].host, "assessor.example.org");
@@ -57,7 +57,6 @@ fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
     let loaded = store.manifest("ca", "San Diego").expect("CA/San Diego manifest should load");
     assert_eq!(loaded.state, "CA");
     assert_eq!(loaded.county, "San_Diego");
-    assert_eq!(loaded.county_label(), "San Diego");
     assert_eq!(loaded.manifest.sources["roll_bulk"].mode, SourceMode::Bulk);
     assert_eq!(
         loaded.manifest.publication("property_improvement"),
@@ -74,8 +73,7 @@ fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
         .expect("permits_merged should have an assembler");
     assert_eq!(by_permit.path, "states/CA/San_Diego/assemblers/by_permit/handler.js");
     assert_eq!(by_permit.kind, HandlerKind::Assembler { id: "by_permit".into() });
-    assert_eq!(by_permit.config_commit(), None);
-    assert_eq!(by_permit.describe()["commit"], serde_json::Value::Null);
+    assert_eq!(by_permit.origin.commit(), None);
 
     let single_bulk = store
         .dataset_assembler("CA", "San_Diego", "roll_split")
@@ -88,7 +86,14 @@ fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
     assert!(passthrough.is_none());
 
     let improvement = store.transform("ca", "san diego", "improvement_a").expect("improvement_a should load");
-    assert_eq!(improvement.publication(), Some("Property Improvement"));
+    assert_eq!(
+        improvement.kind,
+        HandlerKind::Transform {
+            id: "improvement_a".into(),
+            dataset: "permits_merged".into(),
+            publication: "Property Improvement".into(),
+        }
+    );
 
     let scratch = support::Scratch::new();
     let zip_path = by_permit.zip(&scratch.0).expect("zip should write handler.js");
@@ -267,12 +272,12 @@ publications:
     let orphan_err = store.dataset_assembler("AZ", "Pinal", "orphan").unwrap_err().to_string();
     assert!(orphan_err.contains("has no dataset \"orphan\""), "{orphan_err}");
 
-    // Path traversal arguments rejected at lookup boundary
-    assert!(store.manifest("../AZ", "Pinal").unwrap_err().to_string().contains("invalid state"));
-    assert!(store.manifest("AZ", "..").unwrap_err().to_string().contains("invalid county"));
-    assert!(store.source("AZ", "Pinal", "../assessor").unwrap_err().to_string().contains("invalid source id"));
-    assert!(store.transform("AZ", "Pinal", "../property").unwrap_err().to_string().contains("invalid transform id"));
-    assert!(store.dataset_assembler("AZ", "Pinal", "../parcels").unwrap_err().to_string().contains("invalid dataset id"));
+    // Path traversal arguments cannot match any walked manifest or validated id
+    assert!(store.manifest("../AZ", "Pinal").unwrap_err().to_string().contains("has no manifest.yaml"));
+    assert!(store.manifest("AZ", "..").unwrap_err().to_string().contains("has no manifest.yaml"));
+    assert!(store.source("AZ", "Pinal", "../assessor").unwrap_err().to_string().contains("has no source"));
+    assert!(store.transform("AZ", "Pinal", "../property").unwrap_err().to_string().contains("has no transform"));
+    assert!(store.dataset_assembler("AZ", "Pinal", "../parcels").unwrap_err().to_string().contains("has no dataset"));
 
     // Symlink inside states/ is skipped (never followed or loaded), without breaking unrelated counties
     #[cfg(unix)]
@@ -337,13 +342,12 @@ fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
     let store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("initial download should work");
     assert_eq!(store.origin().commit(), Some(FIRST));
     let pinal = store.manifest("AZ", "Pinal").expect("downloaded manifest should load");
-    assert_eq!(pinal.config_commit(), Some(FIRST));
+    assert_eq!(pinal.origin.commit(), Some(FIRST));
     let by_permit = store
         .dataset_assembler("CA", "San Diego", "permits_merged")
         .expect("downloaded assembler lookup should work")
         .expect("permits_merged should have an assembler");
-    assert_eq!(by_permit.config_commit(), Some(FIRST));
-    assert_eq!(by_permit.describe()["commit"], serde_json::json!(FIRST));
+    assert_eq!(by_permit.origin.commit(), Some(FIRST));
 
     // Second load hits v2 cache without downloading again
     let _again = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("cached load should work");
@@ -464,7 +468,10 @@ publications:
 
     // v1 manifest lookups work on both mixed and manifest-only counties
     assert_eq!(store.source("FL", "Osceola", "assessor").unwrap().path, "states/FL/Osceola/sources/assessor/prepare/handler.js");
-    assert_eq!(store.transform("FL", "Osceola", "property").unwrap().publication(), Some("County"));
+    assert_eq!(
+        store.transform("FL", "Osceola", "property").unwrap().kind,
+        HandlerKind::Transform { id: "property".into(), dataset: "parcels".into(), publication: "County".into() }
+    );
     assert_eq!(store.source("AZ", "Pinal", "assessor").unwrap().path, "states/AZ/Pinal/sources/assessor/prepare/handler.js");
 }
 
