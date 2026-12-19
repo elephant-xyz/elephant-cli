@@ -14,6 +14,7 @@
 - [Workflow](#workflow)
 - [Commands](#commands)
   - [prepare](#prepare)
+    - [Plan a county manifest](#plan-a-county-manifest)
     - [List and fetch records](#list-and-fetch-records)
     - [Write a prepare workflow](#write-a-prepare-workflow)
     - [Attach a browser](#attach-a-browser)
@@ -214,7 +215,30 @@ input.zip ─prepare──▶ prepared.zip ──transform──▶ transformed.
 
 ### prepare
 
-Run one workflow for an inclusive date range or for a single record. Each command exits after writing its result. The caller chooses which records to fetch and when to retry. Both commands require a workflow ZIP, even for a single API call. Neither starts a browser or a worker.
+Plan a county manifest into the minimal dependency graph for selected data groups, or run one workflow for an inclusive date range or a single record. Each command exits after writing its result. The caller chooses which records to fetch and when to retry. Neither `list` nor `fetch` starts a browser or a worker.
+
+#### Plan a county manifest
+
+Resolve a county's v1 `manifest.yaml` in `elephant-xyz/cli-configurations` (or a local checkout via `ELEPHANT_CLI_CONFIGURATIONS`) into only the transitive `sources`, `datasets`, `transforms` and `publications` needed for the requested data groups. Planning validates the manifest and checks that all referenced handlers exist, without executing handlers or fetching source pages.
+
+```bash
+elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json
+elephant-cli --json prepare --plan --state ca --county "san diego" --data-group "Property Improvement"
+```
+
+- **Required inputs:** `--plan`, `--state <STATE>`, `--county <COUNTY>` and at least one `--data-group <LABEL>` (repeatable on `--plan` only).
+- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), and the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape.
+- **Matching and determinism:** `--state` and `--county` match folder names case-insensitively with spaces or `_`. Repeated or aliased `--data-group` selectors (case, spaces or `_`) are deduplicated into canonical sorted publication names; unknown, empty or malformed data groups exit `2`.
+- **Offline and pinning:** Pin one revision with `ELEPHANT_CLI_CONFIGURATIONS_REF`; add `--offline` (or `ELEPHANT_OFFLINE=1`) to read only the cached revision with no network call.
+
+| Option | Description |
+| --- | --- |
+| `--plan` | Resolve the county manifest into the pruned dependency graph for the requested data groups. Conflicts with execution options and `list`/`fetch`. |
+| `--state <STATE>` | State folder of the county manifest (such as `AZ`). Required with `--plan`. |
+| `--county <COUNTY>` | County folder of the county manifest (such as `Pinal` or `"san diego"`). Required with `--plan`. |
+| `--data-group <LABEL>` | Publication data group to include (such as `County` or `"Sales History"`). Repeatable; at least one is required with `--plan`. |
+| `--offline` | Read only the cached configuration revision (`ELEPHANT_OFFLINE=1` also enables this). |
+| `--json` | Print one JSON plan document on stdout. Place before `prepare` or after `--plan`. |
 
 #### List and fetch records
 
@@ -1102,7 +1126,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | Variable | Used by | Effect |
 | --- | --- | --- |
 | `ELEPHANT_SCHEMA_CACHE_DIR` | `transform`, `validate`, `hash`, `export-tables` | The schema cache directory (`--schema-cache`). |
-| `ELEPHANT_OFFLINE` | `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
+| `ELEPHANT_OFFLINE` | `prepare --plan`, `transform`, `validate`, `hash`, `export-tables` | `1` is `--offline`. |
 | `ELEPHANT_SCHEMA_MANIFEST_URL` | `transform`, `validate`, `hash`, `export-tables` | Lexicon manifest URL or local file path. Defaults to `https://lexicon.elephant.xyz/api/manifest`. Table export records it in Parquet metadata. |
 | `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |

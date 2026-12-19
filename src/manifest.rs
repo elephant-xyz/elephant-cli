@@ -2,6 +2,7 @@
 
 use crate::Fail;
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 const MAX_YAML_DEPTH: usize = 32;
@@ -15,26 +16,38 @@ pub struct Manifest {
     pub publications: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SourceMode {
     Direct,
     List,
     Bulk,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl SourceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::List => "list",
+            Self::Bulk => "bulk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Source {
     pub mode: SourceMode,
     pub host: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Dataset {
     pub sources: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub assemble: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Transform {
     pub dataset: String,
 }
@@ -365,5 +378,24 @@ impl Manifest {
             .iter()
             .find(|(_, transforms)| transforms.iter().any(|id| id == transform_id))
             .map(|(group, _)| group.as_str())
+    }
+
+    /// Return the transitive dependency subgraph for the requested publication `groups`.
+    pub fn select(&self, path: &str, groups: &[String]) -> Result<Self, Fail> {
+        let mut plan = Self { publications: BTreeMap::new(), ..self.clone() };
+        for raw in groups {
+            if !valid_group_name(&raw.replace('_', " ")) {
+                return Err(format!("invalid data group \"{raw}\"").into());
+            }
+            let Some((name, ids)) = self.publication(raw) else {
+                let known: Vec<&str> = self.publications.keys().map(String::as_str).collect();
+                return Err(format!("{path} has no publication data group \"{raw}\"; it has: {}", known.join(", ")).into());
+            };
+            plan.publications.insert(name.to_string(), ids.to_vec());
+        }
+        plan.transforms.retain(|id, _| plan.publications.values().flatten().any(|used| used == id));
+        plan.datasets.retain(|id, _| plan.transforms.values().any(|transform| transform.dataset == *id));
+        plan.sources.retain(|id, _| plan.datasets.values().any(|dataset| dataset.sources.contains(id)));
+        Ok(plan)
     }
 }
