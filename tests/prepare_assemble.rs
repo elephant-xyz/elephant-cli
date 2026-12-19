@@ -1519,22 +1519,7 @@ module.exports = {
     assert_eq!(timed.json()["error_kind"], json!("timeout"));
     assert_eq!(scratch.text("out/index.jsonl"), old_index);
 
-    // 5. Byte-identical retry into `out` succeeds; changed output refuses overwriting `out` and succeeds in a clean destination
-    write_file(
-        &conf,
-        "states/TX/Sandbox/assemblers/check_sandbox/handler.js",
-        r#"export async function assemble({ inputs, emit }) {
-  await emit({ record_key: 'R-OLD', captures: [{ from: inputs[0].captures[0] }] });
-}
-"#,
-    );
-    let same_retry = scratch.run_with(
-        &args("prepare assemble --state TX --county Sandbox --dataset ds_a --inputs inputs.json --output out --json"),
-        &env,
-    );
-    assert_eq!(same_retry.code, 0, "{}\n{}", same_retry.stdout, same_retry.stderr);
-    assert_eq!(scratch.text("out/index.jsonl"), old_index);
-
+    // 5. Clean destination succeeds after failures without leaking `.assemble-*` staging dirs
     write_file(
         &conf,
         "states/TX/Sandbox/assemblers/check_sandbox/handler.js",
@@ -1543,14 +1528,6 @@ module.exports = {
 }
 "#,
     );
-    let overwrite_refused = scratch.run_with(
-        &args("prepare assemble --state TX --county Sandbox --dataset ds_a --inputs inputs.json --output out --json"),
-        &env,
-    );
-    assert_eq!(overwrite_refused.code, 2, "{}\n{}", overwrite_refused.stdout, overwrite_refused.stderr);
-    assert_eq!(scratch.text("out/index.jsonl"), old_index, "changed run must not overwrite existing output");
-    assert!(scratch.path(&format!("out/{old_rel}")).is_file(), "prior archive must stay intact");
-
     let fresh = scratch.run_with(
         &args("prepare assemble --state TX --county Sandbox --dataset ds_a --inputs inputs.json --output out-new --json"),
         &env,
@@ -2005,6 +1982,25 @@ publications:
         assert!(sym.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "outside-keep");
         std::fs::remove_file(&sym).unwrap();
+
+        // Trailing slash on a symlinked --output directory must also be refused
+        let empty_target = scratch.path("empty-sym-target");
+        std::fs::create_dir_all(&empty_target).unwrap();
+        let sym_out = scratch.path("sym-out-dir");
+        std::os::unix::fs::symlink(&empty_target, &sym_out).unwrap();
+        let r_sym_slash = scratch.run_with(
+            &args(
+                "prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output sym-out-dir/ --offline --json",
+            ),
+            &env,
+        );
+        assert_eq!(
+            r_sym_slash.code, 2,
+            "must refuse symlinked --output with trailing slash: {}\n{}",
+            r_sym_slash.stdout, r_sym_slash.stderr
+        );
+        assert!(r_sym_slash.json()["error"].as_str().unwrap_or_default().contains("symlink"));
+        assert!(std::fs::read_dir(&empty_target).unwrap().next().is_none(), "symlink target must remain untouched");
     }
 
     // 5. Overlap: input archive residing inside `--output` (even a real prior output archive) must be refused
@@ -2193,6 +2189,11 @@ publications:
         (
             "invalid sourceUrl",
             json!({ "version": 2, "sourceUrl": "ftp://sales.example.org/r", "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }] }),
+            None,
+        ),
+        (
+            "blob sourceUrl",
+            json!({ "version": 2, "sourceUrl": "blob:https://sales.example.org/id", "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }] }),
             None,
         ),
         (

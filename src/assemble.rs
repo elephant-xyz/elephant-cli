@@ -970,10 +970,11 @@ fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
 /// Verify `--output` is safe to target: must not exist yet, be an empty directory,
 /// or be a strictly validated prior assembly output (verified byte-identical at publish time).
 fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
-    if output.as_os_str().is_empty() || output == Path::new(".") || output == Path::new("/") || output.file_name().is_none() {
+    let normalized: PathBuf = output.components().collect();
+    if normalized.file_name().is_none() {
         return Err("--output must name a subdirectory path, not '.', '..', or '/'".into());
     }
-    match output.symlink_metadata() {
+    match normalized.symlink_metadata() {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!("refusing to write through symlink {}", output.display()).into());
@@ -981,12 +982,12 @@ fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
             if !meta.is_dir() {
                 return Err(format!("--output {} exists and is not a directory", output.display()).into());
             }
-            verify_existing_output_clean(output)?;
+            verify_existing_output_clean(&normalized)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("cannot inspect --output {}: {error}", output.display()).into()),
     }
-    let abs = std::path::absolute(output).map_err(|error| format!("invalid --output {}: {error}", output.display()))?;
+    let abs = std::path::absolute(&normalized).map_err(|error| format!("invalid --output {}: {error}", output.display()))?;
     let parent = abs.parent().ok_or_else(|| format!("--output {} must have a parent directory", output.display()))?.to_path_buf();
     Ok((abs, parent))
 }
@@ -1004,7 +1005,7 @@ fn check_output_overlap(
     let out_canon = output_abs.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", display.display()))?;
     let check_path = |path: &Path| -> Result<(), Fail> {
         let canon = path.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
-        if canon == out_canon || canon.starts_with(&out_canon) || out_canon.starts_with(&canon) {
+        if canon.starts_with(&out_canon) {
             return Err(
                 format!("refusing to use --output {}: overlaps with input path {}", display.display(), path.display()).into()
             );
@@ -1152,10 +1153,10 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
         let (source_url, source_url_request) = match captures_doc.get("sourceUrl") {
             None | Some(Value::Null) => (None, None),
             Some(Value::String(url)) => {
+                validate_http_url(url, &format!("inputs[{idx}] \"{}\" captures.json sourceUrl", item.archive))?;
                 let derived = capture::source_request_from_url(url).map_err(|error| {
                     format!("inputs[{idx}] \"{}\" has invalid captures.json sourceUrl: {error}", item.archive)
                 })?;
-                validate_source_http_request(&derived, &format!("inputs[{idx}] \"{}\" captures.json sourceUrl", item.archive))?;
                 (Some(url.clone()), Some(derived))
             }
             _ => return Err(format!("inputs[{idx}] \"{}\" captures.json sourceUrl must be a string", item.archive)),
@@ -1255,43 +1256,37 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
 
 fn mime_for_token(token: &str) -> Option<&'static str> {
     match token.trim().to_ascii_lowercase().as_str() {
-        "html" | "htm" | "text/html" => Some("text/html"),
-        "json" | "ndjson" | "application/json" => Some("application/json"),
-        "csv" | "text/csv" => Some("text/csv"),
-        "tsv" | "text/tab-separated-values" => Some("text/tab-separated-values"),
-        "xml" | "text/xml" | "application/xml" => Some("text/xml"),
-        "txt" | "text" | "text/plain" => Some("text/plain"),
-        "pdf" | "application/pdf" => Some("application/pdf"),
         "png" | "image/png" => Some("image/png"),
         "jpg" | "jpeg" | "image/jpeg" => Some("image/jpeg"),
         "zip" | "application/zip" => Some("application/zip"),
         "gz" | "gzip" | "application/gzip" => Some("application/gzip"),
         "bin" | "application/octet-stream" => Some("application/octet-stream"),
-        _ => None,
+        other => capture::kind(other).map(|(_, mime)| mime),
     }
 }
 
 fn raw_content_type(declared_content_type: Option<&str>, declared_type: Option<&str>, path: &str) -> String {
-    if let Some(explicit) = declared_content_type.map(str::trim).filter(|s| !s.is_empty()) {
-        return explicit.to_string();
+    declared_content_type
+        .map(str::to_string)
+        .or_else(|| {
+            let lower = declared_type?.trim().to_ascii_lowercase();
+            (!lower.is_empty() && lower != "bin" && lower != "application/octet-stream")
+                .then(|| mime_for_token(&lower).map(str::to_string).or_else(|| lower.contains('/').then_some(lower)))
+                .flatten()
+        })
+        .or_else(|| path.rsplit_once('.').and_then(|(_, ext)| mime_for_token(ext)).map(str::to_string))
+        .unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+fn validate_http_url(raw_url: &str, context: &str) -> Result<(), String> {
+    if raw_url.is_empty() || raw_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{context} requires a valid http(s) url string"));
     }
-    if let Some(declared) = declared_type.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = declared.to_ascii_lowercase();
-        if lower != "bin" && lower != "application/octet-stream" {
-            if let Some(mime) = mime_for_token(&lower) {
-                return mime.to_string();
-            }
-            if lower.contains('/') {
-                return lower;
-            }
-        }
+    let parsed = url::Url::parse(raw_url).map_err(|error| format!("{context} has invalid url \"{raw_url}\": {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{context} url \"{raw_url}\" must use http or https with a host"));
     }
-    if let Some((_, ext)) = path.rsplit_once('.') {
-        if let Some(mime) = mime_for_token(ext) {
-            return mime.to_string();
-        }
-    }
-    "application/octet-stream".to_string()
+    Ok(())
 }
 
 fn validate_source_http_request(val: &Value, context: &str) -> Result<(), String> {
@@ -1306,15 +1301,9 @@ fn validate_source_http_request(val: &Value, context: &str) -> Result<(), String
         .and_then(Value::as_str)
         .filter(|m| matches!(*m, "GET" | "POST" | "PUT" | "PATCH"))
         .ok_or_else(|| format!("{context} requires method GET, POST, PUT, or PATCH"))?;
-    let raw_url = obj
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|u| !u.is_empty() && !u.chars().any(|c| c.is_whitespace() || c.is_control()))
-        .ok_or_else(|| format!("{context} requires a valid http(s) url string"))?;
-    let parsed = url::Url::parse(raw_url).map_err(|error| format!("{context} has invalid url \"{raw_url}\": {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
-        return Err(format!("{context} url \"{raw_url}\" must use http or https with a host"));
-    }
+    let raw_url =
+        obj.get("url").and_then(Value::as_str).ok_or_else(|| format!("{context} requires a valid http(s) url string"))?;
+    validate_http_url(raw_url, context)?;
     if let Some(query) = obj.get("multiValueQueryString") {
         let map = query.as_object().ok_or_else(|| format!("{context}.multiValueQueryString must be a JSON object"))?;
         for (k, v) in map {
@@ -1396,80 +1385,24 @@ fn validate_extract_provenance(prov_obj: &Map<String, Value>) -> Result<Map<Stri
     Ok(target)
 }
 
-fn files_identical(a: &Path, b: &Path) -> Result<bool, std::io::Error> {
-    let meta_a = a.symlink_metadata()?;
-    let meta_b = b.symlink_metadata()?;
-    if meta_a.file_type().is_symlink() || meta_b.file_type().is_symlink() || !meta_a.is_file() || !meta_b.is_file() {
+fn dirs_identical(stage: &Path, existing: &Path) -> Result<bool, Fail> {
+    let list = |dir: &Path| -> std::io::Result<BTreeMap<_, _>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                Ok((entry.file_name(), (ft.is_dir(), ft.is_file())))
+            })
+            .collect()
+    };
+    let entries = list(stage)?;
+    if entries != list(existing)? {
         return Ok(false);
     }
-    if meta_a.len() != meta_b.len() {
-        return Ok(false);
-    }
-    let mut fa = File::open(a)?;
-    let mut fb = File::open(b)?;
-    let mut buf_a = [0u8; 64 * 1024];
-    let mut buf_b = [0u8; 64 * 1024];
-    loop {
-        let na = fa.read(&mut buf_a)?;
-        if na == 0 {
-            return Ok(fb.read(&mut buf_b[..1])? == 0);
-        }
-        let mut read_b = 0usize;
-        while read_b < na {
-            let nb = fb.read(&mut buf_b[read_b..na])?;
-            if nb == 0 {
-                return Ok(false);
-            }
-            read_b += nb;
-        }
-        if buf_a[..na] != buf_b[..na] {
-            return Ok(false);
-        }
-    }
-}
-
-fn dirs_identical(stage: &Path, existing: &Path) -> Result<bool, std::io::Error> {
-    let stage_meta = stage.symlink_metadata()?;
-    let existing_meta = existing.symlink_metadata()?;
-    if stage_meta.file_type().is_symlink()
-        || existing_meta.file_type().is_symlink()
-        || !stage_meta.is_dir()
-        || !existing_meta.is_dir()
-    {
-        return Ok(false);
-    }
-    let mut stage_entries = HashMap::new();
-    for entry in std::fs::read_dir(stage)? {
-        let entry = entry?;
-        stage_entries.insert(entry.file_name(), entry.file_type()?);
-    }
-    let mut existing_entries = HashMap::new();
-    for entry in std::fs::read_dir(existing)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            return Ok(false);
-        }
-        existing_entries.insert(entry.file_name(), ft);
-    }
-    if stage_entries.len() != existing_entries.len() {
-        return Ok(false);
-    }
-    for (name, stage_ft) in stage_entries {
-        let Some(existing_ft) = existing_entries.get(&name) else {
-            return Ok(false);
-        };
-        let stage_path = stage.join(&name);
-        let existing_path = existing.join(&name);
-        if stage_ft.is_dir() {
-            if !existing_ft.is_dir() || !dirs_identical(&stage_path, &existing_path)? {
-                return Ok(false);
-            }
-        } else if stage_ft.is_file() {
-            if !existing_ft.is_file() || !files_identical(&stage_path, &existing_path)? {
-                return Ok(false);
-            }
-        } else {
+    for (name, (is_dir, is_file)) in entries {
+        let (s, e) = (stage.join(&name), existing.join(&name));
+        let same = if is_dir { dirs_identical(&s, &e)? } else { is_file && sha256_file(&s)? == sha256_file(&e)? };
+        if !same {
             return Ok(false);
         }
     }
@@ -1479,7 +1412,7 @@ fn dirs_identical(stage: &Path, existing: &Path) -> Result<bool, std::io::Error>
 /// Publish staged assembly output safely without ever recursively deleting preexisting user data:
 /// - Atomic single `rename` when `--output` does not exist yet (or is an empty directory on POSIX).
 /// - When `--output` already exists and is non-empty, succeed if and only if its full directory tree
-///   (excluding symlinks and extra files) is byte-for-byte identical to the staged output; otherwise
+///   (with no symlinks or extra files) is byte-for-byte identical to the staged output; otherwise
 ///   fail closed leaving `--output` untouched.
 fn publish_dir(stage_dir: tempfile::TempDir, output_abs: &Path, display: &Path) -> Result<(), Fail> {
     match std::fs::rename(stage_dir.path(), output_abs) {
