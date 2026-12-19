@@ -39,7 +39,6 @@ pub struct Transform {
     pub dataset: String,
 }
 
-#[derive(Debug)]
 enum Node {
     Scalar(String, ScalarStyle),
     Seq(Vec<Node>),
@@ -145,6 +144,10 @@ fn as_str<'a>(node: &'a Node, context: &str) -> Result<&'a str, Fail> {
     }
 }
 
+fn text<'a>(fields: &'a BTreeMap<String, Node>, key: &str, owner: &str) -> Result<&'a str, Fail> {
+    as_str(fields.get(key).ok_or_else(|| format!("{owner} is missing \"{key}\""))?, &format!("{owner} {key}"))
+}
+
 fn reject_unknown(map: &BTreeMap<String, Node>, allowed: &[&str], context: &str) -> Result<(), Fail> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -209,26 +212,18 @@ impl Manifest {
             if !valid_id(id) {
                 return Err(format!("invalid source id \"{id}\"").into());
             }
-            let fields = as_map(node, &format!("source \"{id}\""))?;
-            reject_unknown(fields, &["mode", "host"], &format!("source \"{id}\""))?;
-            let mode_text = as_str(
-                fields.get("mode").ok_or(format!("source \"{id}\" is missing \"mode\""))?,
-                &format!("source \"{id}\" mode"),
-            )?;
-            let mode = match mode_text {
+            let owner = format!("source \"{id}\"");
+            let fields = as_map(node, &owner)?;
+            reject_unknown(fields, &["mode", "host"], &owner)?;
+            let mode = match text(fields, "mode", &owner)? {
                 "direct" => SourceMode::Direct,
                 "list" => SourceMode::List,
                 "bulk" => SourceMode::Bulk,
-                other => {
-                    return Err(format!("source \"{id}\" has unsupported mode \"{other}\"; expected direct, list, or bulk").into())
-                }
+                other => return Err(format!("{owner} has unsupported mode \"{other}\"; expected direct, list, or bulk").into()),
             };
-            let host = as_str(
-                fields.get("host").ok_or(format!("source \"{id}\" is missing \"host\""))?,
-                &format!("source \"{id}\" host"),
-            )?;
+            let host = text(fields, "host", &owner)?;
             if !valid_hostname(host) {
-                return Err(format!("source \"{id}\" has invalid hostname \"{host}\"").into());
+                return Err(format!("{owner} has invalid hostname \"{host}\"").into());
             }
             sources.insert(id.clone(), Source { mode, host: host.to_string() });
         }
@@ -282,12 +277,10 @@ impl Manifest {
             if !valid_id(id) {
                 return Err(format!("invalid transform id \"{id}\"").into());
             }
-            let fields = as_map(node, &format!("transform \"{id}\""))?;
-            reject_unknown(fields, &["dataset"], &format!("transform \"{id}\""))?;
-            let dataset_id = as_str(
-                fields.get("dataset").ok_or(format!("transform \"{id}\" is missing \"dataset\""))?,
-                &format!("transform \"{id}\" dataset"),
-            )?;
+            let owner = format!("transform \"{id}\"");
+            let fields = as_map(node, &owner)?;
+            reject_unknown(fields, &["dataset"], &owner)?;
+            let dataset_id = text(fields, "dataset", &owner)?;
             if !datasets.contains_key(dataset_id) {
                 return Err(format!("transform \"{id}\" references unknown dataset \"{dataset_id}\"").into());
             }
@@ -299,15 +292,13 @@ impl Manifest {
         if publications_map.is_empty() {
             return Err("manifest publications must not be empty".into());
         }
-        let mut publications = BTreeMap::new();
-        let mut seen_groups: BTreeMap<String, String> = BTreeMap::new();
+        let mut publications: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut owners: BTreeMap<String, String> = BTreeMap::new();
         for (group, node) in publications_map {
             if !valid_group_name(group) {
                 return Err(format!("invalid publication data group \"{group}\"").into());
             }
-            let norm = canonical_group(group);
-            if let Some(existing) = seen_groups.insert(norm, group.clone()) {
+            if let Some(existing) = publications.keys().find(|known| canonical_group(known) == canonical_group(group)) {
                 return Err(format!("ambiguous publication data groups \"{existing}\" and \"{group}\"").into());
             }
             let items = as_seq(node, &format!("publication \"{group}\""))?;

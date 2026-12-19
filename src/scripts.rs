@@ -86,15 +86,15 @@ impl Remote {
     /// `ELEPHANT_OFFLINE`, `ELEPHANT_GITHUB_URL`, `GITHUB_TOKEN`).
     pub fn from_env() -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let (api_url, archive_url) = hosts();
+        let url = std::env::var("ELEPHANT_GITHUB_URL").ok().filter(|url| !url.is_empty());
         let reference = std::env::var("ELEPHANT_CLI_CONFIGURATIONS_REF").ok().filter(|name| !name.is_empty());
         let token = std::env::var("GITHUB_TOKEN").ok();
         Self {
             cache: home.join(".elephant-cli").join("cli-configurations"),
             reference,
             offline: offline_now(),
-            api_url,
-            archive_url,
+            api_url: url.clone().unwrap_or_else(|| "https://api.github.com".to_string()),
+            archive_url: url.unwrap_or_else(|| "https://codeload.github.com".to_string()),
             token,
         }
     }
@@ -184,7 +184,9 @@ fn ref_ok(value: &str) -> bool {
         && !value.starts_with('/')
         && !value.ends_with('/')
         && value.bytes().all(|byte| {
-            !byte.is_ascii_control() && !byte.is_ascii_whitespace() && !matches!(byte, b'\\' | b'?' | b'#' | b'~' | b'^' | b':')
+            !byte.is_ascii_control()
+                && !byte.is_ascii_whitespace()
+                && !matches!(byte, b'\\' | b'?' | b'#' | b'~' | b'^' | b':' | b'%')
         })
 }
 
@@ -234,14 +236,6 @@ fn get(url: &str, accept: &str, token: Option<&str>) -> Result<Vec<u8>, String> 
     };
     let mut response = request.call().map_err(|error| error.to_string())?;
     response.body_mut().with_config().limit(MAX_ARCHIVE_BYTES).read_to_vec().map_err(|error| error.to_string())
-}
-
-/// GitHub's API and archive hosts, or `ELEPHANT_GITHUB_URL` for both.
-fn hosts() -> (String, String) {
-    match std::env::var("ELEPHANT_GITHUB_URL") {
-        Ok(url) if !url.is_empty() => (url.clone(), url),
-        _ => ("https://api.github.com".to_string(), "https://codeload.github.com".to_string()),
-    }
 }
 
 fn commit_like(text: &str) -> bool {
@@ -412,9 +406,6 @@ fn ensure_cached(remote: &Remote, commit: &str) -> Result<bool, Fail> {
         return Ok(true);
     }
     if remote.offline {
-        if !has_legacy_cache(cache, commit) {
-            return Err(format!("cli-configurations {commit} is not cached in {}", cache.display()).into());
-        }
         return Ok(false);
     }
     let Err(error) = download(remote, commit) else {
