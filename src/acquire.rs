@@ -637,8 +637,9 @@ fn stream_download(
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
         return Err(RateLimit(retry_after).into());
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status} for {raw_url}").into());
+    // Bulk GETs never request ranges. A partial body cannot stand in for the source file.
+    if status != 200 || response.headers().contains_key("content-range") {
+        return Err(format!("Expected a complete download, got HTTP {status} for {raw_url}").into());
     }
     let mime = response
         .body()

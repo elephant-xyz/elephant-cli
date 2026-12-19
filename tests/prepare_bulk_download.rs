@@ -660,6 +660,8 @@ fn bulk_download_rejects_empty_truncated_non_2xx_and_over_limit_without_leaving_
             };
             let reply = match path.as_str() {
                 "/empty-200" => "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "/partial-206" => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/100\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+                "/range-200" => "HTTP/1.1 200 OK\r\nContent-Range: bytes 0-2/100\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
                 "/no-content-204" => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
                 "/status-404" => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
                 "/status-500" => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror",
@@ -693,9 +695,17 @@ fn bulk_download_rejects_empty_truncated_non_2xx_and_over_limit_without_leaving_
     let sentinel = b"existing-zip-must-remain";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
 
-    for path in
-        ["/empty-200", "/no-content-204", "/status-404", "/status-500", "/truncated-cl", "/truncated-chunked", "/over-2gib"]
-    {
+    for path in [
+        "/partial-206",
+        "/range-200",
+        "/empty-200",
+        "/no-content-204",
+        "/status-404",
+        "/status-500",
+        "/truncated-cl",
+        "/truncated-chunked",
+        "/over-2gib",
+    ] {
         std::fs::write(dir.path("row.json"), json!({ "url": format!("{base_url}{path}") }).to_string()).unwrap();
         let ran = fetch(&dir, &conf, "ErrorTest", "bulk", "row.json", "out.zip", &[]);
         assert_eq!(ran.code, 2, "case {path} must fail:\n{}", ran.stdout);
