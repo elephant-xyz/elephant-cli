@@ -78,7 +78,7 @@ fn pack(dir: &Path, output: &Path) -> Result<Vec<String>, Fail> {
 }
 
 pub fn write_zip(dir: &Path, file: impl Write + std::io::Seek) -> Result<Vec<String>, Fail> {
-    let mut writer = zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, file));
+    let mut writer = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut files = Vec::new();
     tree(dir, "", &mut files);
@@ -87,7 +87,7 @@ pub fn write_zip(dir: &Path, file: impl Write + std::io::Seek) -> Result<Vec<Str
         writer.start_file(name.as_str(), options)?;
         std::io::copy(&mut input, &mut writer)?;
     }
-    writer.finish()?.flush()?;
+    writer.finish()?;
     Ok(files)
 }
 

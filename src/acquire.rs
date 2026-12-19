@@ -7,7 +7,6 @@ use crate::{
 use cid::multibase::Base;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -252,12 +251,11 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         None => json!({}),
     };
     let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
-    let bulk_download = action == "fetch"
-        && matches!(
-            &bundled,
-            Some(ConfigScript::Manifest(handler))
-                if matches!(handler.kind, crate::scripts::HandlerKind::Source { mode: elephant_cli::manifest::SourceMode::Bulk, .. })
-        );
+    let bulk_download = matches!(
+        &bundled,
+        Some(ConfigScript::Manifest(handler))
+            if matches!(handler.kind, crate::scripts::HandlerKind::Source { mode: elephant_cli::manifest::SourceMode::Bulk, .. })
+    );
 
     let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0, bulk_download)?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
@@ -338,7 +336,11 @@ impl Workflow {
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let mut captures = Vec::new();
         let mut source_url = None;
-        let prior_names = prior_capture_names(prepared);
+        let prior = load(&prepared.join("captures.json")).unwrap_or_default();
+        let taken = |name: &str, saved: &[Value]| {
+            !flow::kebab(name)
+                || prior["captures"].as_array().into_iter().flatten().chain(saved).any(|entry| entry["name"] == name)
+        };
         let mut remaining_bulk_bytes = BULK_DOWNLOAD_LIMIT;
         let endpoint = self.cdp_url.as_ref().or(self.bidi_url.as_ref());
         let mut page = endpoint
@@ -388,10 +390,7 @@ impl Workflow {
                 }
                 "save" => {
                     let name = args[0].as_str().unwrap_or_default();
-                    if !flow::kebab(name)
-                        || prior_names.contains(name)
-                        || captures.iter().any(|entry: &Value| entry["name"] == name)
-                    {
+                    if taken(name, &captures) {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let reply = &args[1];
@@ -428,10 +427,7 @@ impl Workflow {
                         return Err("tools.capture.download is only available for manifest mode: bulk prepare fetch".into());
                     }
                     let name = args[0].as_str().unwrap_or_default();
-                    if !flow::kebab(name)
-                        || prior_names.contains(name)
-                        || captures.iter().any(|entry: &Value| entry["name"] == name)
-                    {
+                    if taken(name, &captures) {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let url = download_url(&args[1])?;
@@ -601,29 +597,6 @@ fn capture_kind(mime: Option<&str>) -> &'static str {
     }
 }
 
-fn prior_capture_names(prepared: &Path) -> HashSet<String> {
-    load(&prepared.join("captures.json"))
-        .ok()
-        .and_then(|doc| doc["captures"].as_array().cloned())
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
-        .collect()
-}
-
-fn raw_mime(header: Option<&str>) -> String {
-    let Some(raw) = header else {
-        return "application/octet-stream".to_string();
-    };
-    let media = raw.split_once(';').map_or(raw, |(head, _)| head).trim().to_ascii_lowercase();
-    let valid = media.split_once('/').is_some_and(|(kind, sub)| !kind.is_empty() && !sub.is_empty() && !sub.contains('/'))
-        && !media.chars().any(|c| c.is_whitespace() || c.is_control());
-    if valid {
-        return media;
-    }
-    "application/octet-stream".to_string()
-}
-
 fn download_url(spec: &Value) -> Result<String, String> {
     let obj = spec.as_object().ok_or("tools.capture.download requires an options object with only { url }")?;
     if let Some(extra) = obj.keys().find(|key| key.as_str() != "url") {
@@ -667,10 +640,18 @@ fn stream_download(
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status} for {raw_url}").into());
     }
-    let mime = raw_mime(response.headers().get("content-type").and_then(|v| v.to_str().ok()));
+    let mime = response
+        .body()
+        .mime_type()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| {
+            m.split_once('/').is_some_and(|(k, s)| !k.is_empty() && !s.is_empty() && !s.contains('/'))
+                && !m.contains(char::is_whitespace)
+        })
+        .unwrap_or_else(|| "application/octet-stream".into());
     let kind = capture_kind(Some(&mime));
     let path = format!("captures/{name}.{kind}");
-    if response.headers().get("content-encoding").is_none() && response.body().content_length().is_some_and(|len| len > limit) {
+    if response.body().content_length().is_some_and(|len| len > limit) {
         return Err(format!("Bulk download exceeds {limit}-byte limit").into());
     }
     let captures_dir = prepared.join("captures");
