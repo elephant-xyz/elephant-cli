@@ -381,37 +381,21 @@ impl Manifest {
     }
 
     /// Return the transitive dependency subgraph for the requested publication `groups`.
-    pub fn select<S: AsRef<str>>(&self, groups: &[S]) -> Result<Self, Fail> {
-        if groups.is_empty() {
-            return Err("at least one data group is required".into());
-        }
-        let mut sources = BTreeMap::new();
-        let mut datasets = BTreeMap::new();
-        let mut transforms = BTreeMap::new();
-        let mut publications = BTreeMap::new();
-        for group in groups {
-            let raw = group.as_ref();
+    pub fn select(&self, path: &str, groups: &[String]) -> Result<Self, Fail> {
+        let mut plan = Self { publications: BTreeMap::new(), ..self.clone() };
+        for raw in groups {
             if !valid_group_name(&raw.replace('_', " ")) {
                 return Err(format!("invalid data group \"{raw}\"").into());
             }
-            let Some((name, transform_ids)) = self.publication(raw) else {
+            let Some((name, ids)) = self.publication(raw) else {
                 let known: Vec<&str> = self.publications.keys().map(String::as_str).collect();
-                return Err(format!("has no publication data group \"{raw}\"; it has: {}", known.join(", ")).into());
+                return Err(format!("{path} has no publication data group \"{raw}\"; it has: {}", known.join(", ")).into());
             };
-            publications.insert(name.to_string(), transform_ids.to_vec());
-            for transform_id in transform_ids {
-                let transform =
-                    self.transforms.get(transform_id).ok_or_else(|| format!("unknown transform \"{transform_id}\""))?;
-                transforms.insert(transform_id.clone(), transform.clone());
-                let dataset =
-                    self.datasets.get(&transform.dataset).ok_or_else(|| format!("unknown dataset \"{}\"", transform.dataset))?;
-                datasets.insert(transform.dataset.clone(), dataset.clone());
-                for source_id in &dataset.sources {
-                    let source = self.sources.get(source_id).ok_or_else(|| format!("unknown source \"{source_id}\""))?;
-                    sources.insert(source_id.clone(), source.clone());
-                }
-            }
+            plan.publications.insert(name.to_string(), ids.to_vec());
         }
-        Ok(Self { version: self.version, sources, datasets, transforms, publications })
+        plan.transforms.retain(|id, _| plan.publications.values().flatten().any(|used| used == id));
+        plan.datasets.retain(|id, _| plan.transforms.values().any(|transform| transform.dataset == *id));
+        plan.sources.retain(|id, _| plan.datasets.values().any(|dataset| dataset.sources.contains(id)));
+        Ok(plan)
     }
 }

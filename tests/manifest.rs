@@ -4,7 +4,8 @@ mod support;
 
 use elephant_cli::manifest::{Manifest, SourceMode};
 use elephant_cli::scripts::{HandlerKind, Name, Origin, Remote, Store};
-use support::http::{ok, serve, status, Reply, Request, Server};
+use support::http::{ok, serve, status, Reply, Request};
+use support::{mock_github, tar_gz_from_dir, write_file, FIRST, REPO, SECOND};
 
 const MINIMAL_MANIFEST: &str = "\
 version: 1
@@ -111,12 +112,6 @@ fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
     let zip_path = by_permit.zip(&scratch.0).expect("zip should write handler.js");
     let files = support::entries(&zip_path);
     assert_eq!(files.get("handler.js").map(Vec::as_slice), Some(by_permit.bytes.as_slice()));
-}
-
-fn write_file(base: &std::path::Path, rel: &str, contents: &str) {
-    let path = base.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
 }
 
 fn minimal_county(scratch: &support::Scratch, yaml: &str) -> std::path::PathBuf {
@@ -452,34 +447,6 @@ fn rejects_symlinked_states_root_and_enforces_handler_path_boundaries() {
     std::os::unix::fs::symlink(&outside_transforms, &transforms_dir).unwrap();
     let store = Store::from_local(&root).unwrap();
     assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("transforms/property/handler.js"));
-}
-
-const REPO: &str = "elephant-xyz/cli-configurations";
-const FIRST: &str = "1111111111111111111111111111111111111111";
-const SECOND: &str = "2222222222222222222222222222222222222222";
-
-fn tar_gz_from_dir(commit: &str, dir: &std::path::Path) -> Vec<u8> {
-    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut tar = tar::Builder::new(gz);
-    tar.append_dir_all(format!("cli-configurations-{commit}"), dir).unwrap();
-    tar.into_inner().unwrap().finish().unwrap()
-}
-
-fn mock_github(head: &'static str, dir: std::path::PathBuf) -> Server {
-    serve(move |request: &Request| -> Reply {
-        if request.path == format!("/repos/{REPO}/commits/main") {
-            return ok(head);
-        }
-        for commit in [FIRST, SECOND] {
-            if request.path == format!("/repos/{REPO}/commits/{commit}") {
-                return ok(commit);
-            }
-            if request.path == format!("/{REPO}/tar.gz/{commit}") {
-                return ok(tar_gz_from_dir(commit, &dir));
-            }
-        }
-        status(404)
-    })
 }
 
 fn remote_opts(cache: std::path::PathBuf, url: &str, reference: Option<&str>, offline: bool) -> Remote {

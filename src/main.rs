@@ -70,7 +70,7 @@ struct Cli {
     /// On transient errors, warn and reuse a copy verified within 24 hours, retrying after one minute.
     #[arg(long, global = true, verbatim_doc_comment, value_name = "DIR", env = "ELEPHANT_SCHEMA_CACHE_DIR")]
     schema_cache: Option<PathBuf>,
-    /// Read only cached schemas and manifest regardless of age, and keep transform handlers off the network
+    /// Read only cached schemas and county configurations regardless of age, and keep transform handlers off the network
     #[arg(long, global = true, env = "ELEPHANT_OFFLINE", value_parser = clap::builder::BoolishValueParser::new())]
     offline: bool,
     #[command(subcommand)]
@@ -799,7 +799,7 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
     let state = args.state.as_deref().map(str::trim).filter(|value| !value.is_empty()).ok_or("--state must not be empty")?;
     let county = args.county.as_deref().map(str::trim).filter(|value| !value.is_empty()).ok_or("--county must not be empty")?;
     let loaded = scripts::available()?.manifest(state, county)?;
-    let selected = loaded.manifest.select(&args.data_group).map_err(|error| format!("{}: {error}", loaded.path))?;
+    let selected = loaded.manifest.select(&loaded.path, &args.data_group)?;
     let data_groups: Vec<&str> = selected.publications.keys().map(String::as_str).collect();
     let json = json!({
         "command": "prepare",
@@ -830,10 +830,8 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
     }
     text += &format!("  Datasets ({}):\n", selected.datasets.len());
     for (id, dataset) in &selected.datasets {
-        match &dataset.assemble {
-            Some(assembler) => text += &format!("    {id} <- {} (assemble: {assembler})\n", dataset.sources.join(", ")),
-            None => text += &format!("    {id} <- {}\n", dataset.sources.join(", ")),
-        }
+        let assemble = dataset.assemble.as_ref().map(|id| format!(" (assemble: {id})")).unwrap_or_default();
+        text += &format!("    {id} <- {}{assemble}\n", dataset.sources.join(", "));
     }
     text += &format!("  Transforms ({}):\n", selected.transforms.len());
     for (id, transform) in &selected.transforms {
@@ -852,6 +850,9 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
     }
     if args.plan {
         return plan(args);
+    }
+    if args.state.is_some() || args.county.is_some() || !args.data_group.is_empty() {
+        return Err("--state, --county and --data-group require --plan".into());
     }
     let output = args.output_zip.as_deref().ok_or("--output-zip is required")?;
     match (args.browser_flow_version.as_deref(), &args.browser_flow_zip) {
