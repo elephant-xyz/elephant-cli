@@ -2,12 +2,11 @@
 
 use crate::Fail;
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const MAX_YAML_DEPTH: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub version: u32,
     pub sources: BTreeMap<String, Source>,
@@ -16,28 +15,26 @@ pub struct Manifest {
     pub publications: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceMode {
     Direct,
     List,
     Bulk,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub mode: SourceMode,
     pub host: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dataset {
     pub sources: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub assemble: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transform {
     pub dataset: String,
 }
@@ -62,28 +59,14 @@ fn plain_non_string(text: &str, style: ScalarStyle) -> bool {
 fn parse_yaml(yaml: &str) -> Result<Node, Fail> {
     let events: Vec<(Event<'_>, Span)> =
         Parser::new_from_str(yaml).collect::<Result<_, _>>().map_err(|error| format!("invalid YAML: {error}"))?;
-    let mut at = 0usize;
-    let expect = |at: &mut usize| -> Result<&Event<'_>, Fail> {
-        let (event, _) = events.get(*at).ok_or("unexpected end of YAML stream")?;
-        *at += 1;
-        Ok(event)
-    };
-    if !matches!(expect(&mut at)?, Event::StreamStart) {
-        return Err("expected YAML stream start".into());
+    if !matches!(events.get(1), Some((Event::DocumentStart(_), _))) {
+        return Err("manifest is empty".into());
     }
-    match expect(&mut at)? {
-        Event::StreamEnd => return Err("manifest is empty".into()),
-        Event::DocumentStart(_) => {}
-        other => return Err(format!("unexpected YAML event: {other:?}").into()),
-    }
+    let mut at = 2;
     let root = read_node(&events, &mut at, 0)?;
-    if !matches!(expect(&mut at)?, Event::DocumentEnd) {
-        return Err("expected YAML document end".into());
-    }
-    match expect(&mut at)? {
-        Event::StreamEnd => Ok(root),
-        Event::DocumentStart(_) => Err("manifest must contain a single YAML document".into()),
-        other => Err(format!("unexpected trailing YAML event: {other:?}").into()),
+    match events.get(at + 1) {
+        Some((Event::StreamEnd, _)) => Ok(root),
+        _ => Err("manifest must contain a single YAML document".into()),
     }
 }
 
@@ -200,8 +183,6 @@ fn canonical_group(group: &str) -> String {
 
 fn valid_group_name(group: &str) -> bool {
     group == group.trim()
-        && !group.contains("  ")
-        && !group.contains("__")
         && group.bytes().any(|byte| byte.is_ascii_alphabetic())
         && group.chars().all(|ch| !ch.is_control() && ch != '/' && ch != '\\' && (!ch.is_whitespace() || ch == ' '))
 }
@@ -268,13 +249,12 @@ impl Manifest {
                 return Err(format!("dataset \"{id}\" sources must not be empty").into());
             }
             let mut dataset_sources = Vec::with_capacity(source_nodes.len());
-            let mut seen_sources = BTreeSet::new();
             for item in source_nodes {
                 let source_id = as_str(item, &format!("dataset \"{id}\" source"))?;
                 if !sources.contains_key(source_id) {
                     return Err(format!("dataset \"{id}\" references unknown source \"{source_id}\"").into());
                 }
-                if !seen_sources.insert(source_id.to_string()) {
+                if dataset_sources.iter().any(|known| known == source_id) {
                     return Err(format!("dataset \"{id}\" lists duplicate source \"{source_id}\"").into());
                 }
                 dataset_sources.push(source_id.to_string());
@@ -335,13 +315,12 @@ impl Manifest {
                 return Err(format!("publication \"{group}\" must list at least one transform").into());
             }
             let mut list = Vec::with_capacity(items.len());
-            let mut seen_in_group = BTreeSet::new();
             for item in items {
                 let transform_id = as_str(item, &format!("publication \"{group}\" transform"))?;
                 if !transforms.contains_key(transform_id) {
                     return Err(format!("publication \"{group}\" references unknown transform \"{transform_id}\"").into());
                 }
-                if !seen_in_group.insert(transform_id.to_string()) {
+                if list.iter().any(|known| known == transform_id) {
                     return Err(format!("publication \"{group}\" lists duplicate transform \"{transform_id}\"").into());
                 }
                 if let Some(other) = owners.insert(transform_id.to_string(), group.clone()) {

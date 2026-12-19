@@ -72,7 +72,6 @@ impl Origin {
 }
 
 /// Settings for loading a remote `cli-configurations` snapshot into a local cache directory.
-#[derive(Debug, Clone)]
 pub struct Remote {
     pub cache: PathBuf,
     pub reference: Option<String>,
@@ -89,7 +88,7 @@ impl Remote {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let (api_url, archive_url) = hosts();
         let reference = std::env::var("ELEPHANT_CLI_CONFIGURATIONS_REF").ok().filter(|name| !name.is_empty());
-        let token = std::env::var("GITHUB_TOKEN").ok().filter(|value| !value.is_empty());
+        let token = std::env::var("GITHUB_TOKEN").ok();
         Self {
             cache: home.join(".elephant-cli").join("cli-configurations"),
             reference,
@@ -190,13 +189,14 @@ fn ref_ok(value: &str) -> bool {
 }
 
 /// Collect every non-empty `handler.js` and every `manifest.yaml` under `dir`, skipping symlinks.
-fn walk_tree(root: &Path, dir: &Path, files: &mut Files) -> Result<(), Fail> {
+fn walk_tree(root: &Path, dir: &Path) -> Result<Files, Fail> {
+    let mut files = Files::new();
     for entry in std::fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            walk_tree(root, &path, files)?;
+            files.extend(walk_tree(root, &path)?);
             continue;
         }
         if !kind.is_file() {
@@ -215,7 +215,7 @@ fn walk_tree(root: &Path, dir: &Path, files: &mut Files) -> Result<(), Fail> {
         let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         files.insert(relative, bytes);
     }
-    Ok(())
+    Ok(files)
 }
 
 /// `--offline` or `ELEPHANT_OFFLINE` (as clap reads it: `1`, `true`, `yes`, `on`).
@@ -239,7 +239,7 @@ fn get(url: &str, accept: &str, token: Option<&str>) -> Result<Vec<u8>, String> 
 /// GitHub's API and archive hosts, or `ELEPHANT_GITHUB_URL` for both.
 fn hosts() -> (String, String) {
     match std::env::var("ELEPHANT_GITHUB_URL") {
-        Ok(url) if !url.is_empty() => (url.trim_end_matches('/').to_string(), url.trim_end_matches('/').to_string()),
+        Ok(url) if !url.is_empty() => (url.clone(), url),
         _ => ("https://api.github.com".to_string(), "https://codeload.github.com".to_string()),
     }
 }
@@ -388,7 +388,7 @@ fn unpack_archive(bytes: &[u8], work: &Path, commit: &str) -> Result<(), String>
         let clean = parts.iter().all(|part| !part.contains('\\'));
         let last = parts.last().map(String::as_str);
         let wanted = parts.first().map(String::as_str) == Some("states")
-            && ((last == Some("handler.js") && parts.len() >= 5) || (parts.len() == 4 && last == Some("manifest.yaml")));
+            && (last == Some("handler.js") || (parts.len() == 4 && last == Some("manifest.yaml")));
         if !normal || !clean || !wanted || !entry.header().entry_type().is_file() {
             continue;
         }
@@ -431,8 +431,7 @@ impl Store {
     /// Load configurations from a local checkout directory.
     pub fn from_local(root: impl AsRef<Path>) -> Result<Self, Fail> {
         let root = root.as_ref().to_path_buf();
-        let mut files = Files::new();
-        walk_tree(&root, &root.join("states"), &mut files)?;
+        let files = walk_tree(&root, &root.join("states"))?;
         Ok(Self { origin: Origin::Local { root }, files, manifests_available: true })
     }
 
@@ -443,22 +442,21 @@ impl Store {
         let commit = resolve(remote)?;
         let manifests_available = ensure_cached(remote, &commit)?;
         let root = cache.join(&commit);
-        let mut files = Files::new();
-        walk_tree(&root, &root.join("states"), &mut files)?;
+        let files = walk_tree(&root, &root.join("states"))?;
         Ok(Self { origin: Origin::Remote { repository: REPOSITORY.to_string(), commit }, files, manifests_available })
     }
 
     /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
     pub fn load() -> Result<Self, Fail> {
         let local_dir = std::env::var("ELEPHANT_CLI_CONFIGURATIONS").ok().filter(|dir| !dir.is_empty());
-        let remote_ref = std::env::var("ELEPHANT_CLI_CONFIGURATIONS_REF").ok().filter(|name| !name.is_empty());
-        if local_dir.is_some() && remote_ref.is_some() {
+        let remote = Remote::from_env();
+        if local_dir.is_some() && remote.reference.is_some() {
             return Err("cannot set both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF".into());
         }
         if let Some(dir) = local_dir {
             return Self::from_local(dir);
         }
-        Self::from_remote(&Remote::from_env())
+        Self::from_remote(&remote)
     }
 
     pub fn origin(&self) -> &Origin {
@@ -490,18 +488,19 @@ impl Store {
         if !self.manifests_available {
             return Err(format!("cached {} predates county manifest caching; run online to refresh", self.origin.label()).into());
         }
-        let mut matches: Vec<(&str, &str, &str, &[u8])> = Vec::new();
-        for (path, bytes) in &self.files {
-            let parts: Vec<&str> = path.split('/').collect();
-            if parts.len() == 4
-                && parts[0] == "states"
-                && parts[3] == "manifest.yaml"
-                && same(state, parts[1])
-                && same(county, parts[2])
-            {
-                matches.push((parts[1], parts[2], path.as_str(), bytes.as_slice()));
-            }
-        }
+        let matches: Vec<(&str, &str, &str, &[u8])> = self
+            .files
+            .iter()
+            .filter_map(|(path, bytes)| {
+                let parts: Vec<&str> = path.split('/').collect();
+                match parts.as_slice() {
+                    ["states", st, co, "manifest.yaml"] if same(state, st) && same(county, co) => {
+                        Some((*st, *co, path.as_str(), bytes.as_slice()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         if matches.is_empty() {
             return Err(format!("{} has no manifest.yaml for {state}/{county}", self.origin.label()).into());
         }
