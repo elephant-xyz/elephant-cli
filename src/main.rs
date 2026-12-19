@@ -31,7 +31,6 @@ mod prepare;
 mod property;
 mod report;
 mod schemas;
-mod scripts;
 mod split;
 mod tables;
 mod transform;
@@ -48,7 +47,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub type Fail = Box<dyn std::error::Error + Send + Sync>;
+pub use elephant_cli::{scripts, Fail};
 
 /// Every binary uses mimalloc, and QuickJS in it does too (`rust-alloc` in
 /// Cargo.toml), so all targets run and are tested with one allocator. The

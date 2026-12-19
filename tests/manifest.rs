@@ -1,0 +1,599 @@
+//! County manifest v1 reader, validation, handler lookup, caching, and exact revision pinning.
+
+mod support;
+
+use elephant_cli::manifest::SourceMode;
+use elephant_cli::scripts::{HandlerKind, Name, Origin, Remote, Store};
+use support::http::{ok, serve, status, Reply, Request, Server};
+
+#[test]
+fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
+    let root = support::fixtures().join("manifest-configurations");
+    let store = Store::from_local(&root).expect("local manifest configurations should load");
+    assert_eq!(store.origin(), &Origin::Local { root: root.clone() });
+    assert_eq!(store.origin().commit(), None, "local checkout must not claim a false revision");
+
+    let loaded = store.manifest("az", "pinal").expect("AZ/Pinal manifest should load");
+    assert_eq!(loaded.state, "AZ");
+    assert_eq!(loaded.county, "Pinal");
+    assert_eq!(loaded.path, "states/AZ/Pinal/manifest.yaml");
+    assert_eq!(loaded.sha256.len(), 64);
+    assert_eq!(loaded.config_commit(), None);
+    assert_eq!(loaded.manifest.version, 1);
+    assert_eq!(loaded.manifest.sources["assessor"].mode, SourceMode::Direct);
+    assert_eq!(loaded.manifest.sources["assessor"].host, "assessor.example.org");
+    assert_eq!(loaded.manifest.datasets["parcels"].sources, vec!["assessor"]);
+    assert_eq!(loaded.manifest.datasets["parcels"].assemble, None);
+    assert_eq!(loaded.manifest.transforms["property"].dataset, "parcels");
+    assert_eq!(loaded.manifest.publications["County"], vec!["property"]);
+    assert_eq!(loaded.manifest.publications["Tax"], vec!["taxes"]);
+
+    let source = store.source("AZ", "Pinal", "assessor").expect("assessor source handler should load");
+    assert_eq!(source.path, "states/AZ/Pinal/sources/assessor/prepare/handler.js");
+    assert_eq!(
+        source.kind,
+        HandlerKind::Source { id: "assessor".into(), mode: SourceMode::Direct, host: "assessor.example.org".into() }
+    );
+    assert!(std::str::from_utf8(&source.bytes).unwrap().contains("export async function fetch"));
+
+    let property = store.transform("AZ", "Pinal", "property").expect("property transform should load");
+    assert_eq!(property.path, "states/AZ/Pinal/transforms/property/handler.js");
+    assert_eq!(
+        property.kind,
+        HandlerKind::Transform { id: "property".into(), dataset: "parcels".into(), publication: "County".into() }
+    );
+    assert!(std::str::from_utf8(&property.bytes).unwrap().contains("County"));
+
+    let taxes = store.transform("az", "PINAL", "taxes").expect("taxes transform should load");
+    assert_eq!(taxes.path, "states/AZ/Pinal/transforms/taxes/handler.js");
+    assert_eq!(taxes.kind, HandlerKind::Transform { id: "taxes".into(), dataset: "parcels".into(), publication: "Tax".into() });
+}
+
+#[test]
+fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
+    let root = support::fixtures().join("manifest-configurations");
+    let store = Store::from_local(&root).expect("local manifest configurations should load");
+
+    let loaded = store.manifest("ca", "San Diego").expect("CA/San Diego manifest should load");
+    assert_eq!(loaded.state, "CA");
+    assert_eq!(loaded.county, "San_Diego");
+    assert_eq!(loaded.county_label(), "San Diego");
+    assert_eq!(loaded.manifest.sources["roll_bulk"].mode, SourceMode::Bulk);
+    assert_eq!(
+        loaded.manifest.publication("property_improvement"),
+        Some(("Property Improvement", ["improvement_a".to_string(), "improvement_b".to_string()].as_slice()))
+    );
+    assert_eq!(
+        loaded.manifest.publication("Property Improvement"),
+        Some(("Property Improvement", ["improvement_a".to_string(), "improvement_b".to_string()].as_slice()))
+    );
+
+    let by_permit = store.assembler("CA", "San Diego", "by_permit").expect("by_permit assembler should load");
+    assert_eq!(by_permit.path, "states/CA/San_Diego/assemblers/by_permit/handler.js");
+    assert_eq!(by_permit.kind, HandlerKind::Assembler { id: "by_permit".into() });
+    assert_eq!(by_permit.config_commit(), None);
+    assert_eq!(by_permit.describe()["commit"], serde_json::Value::Null);
+
+    let from_dataset = store
+        .dataset_assembler("CA", "San_Diego", "permits_merged")
+        .expect("dataset assembler lookup should succeed")
+        .expect("permits_merged should have an assembler");
+    assert_eq!(from_dataset.path, by_permit.path);
+    assert_eq!(from_dataset.sha256, by_permit.sha256);
+
+    let single_bulk = store
+        .dataset_assembler("CA", "San_Diego", "roll_split")
+        .expect("single-source bulk assembler lookup should succeed")
+        .expect("roll_split should have split_roll assembler");
+    assert_eq!(single_bulk.kind, HandlerKind::Assembler { id: "split_roll".into() });
+
+    let passthrough =
+        store.dataset_assembler("CA", "San_Diego", "permits_direct").expect("passthrough dataset should return None");
+    assert!(passthrough.is_none());
+
+    let improvement = store.transform("ca", "san diego", "improvement_a").expect("improvement_a should load");
+    assert_eq!(improvement.publication(), Some("Property Improvement"));
+
+    let scratch = support::Scratch::new();
+    let zip_path = by_permit.zip(&scratch.0).expect("zip should write handler.js");
+    let files = support::entries(&zip_path);
+    assert_eq!(files.get("handler.js").map(Vec::as_slice), Some(by_permit.bytes.as_slice()));
+}
+
+fn write_file(base: &std::path::Path, rel: &str, contents: &str) {
+    let path = base.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+fn minimal_county(scratch: &support::Scratch, yaml: &str) -> std::path::PathBuf {
+    let root = scratch.path("conf");
+    write_file(&root, "states/AZ/Pinal/manifest.yaml", yaml);
+    write_file(&root, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&root, "states/AZ/Pinal/transforms/property/handler.js", "export async function handler() {}\n");
+    write_file(&root, "states/AZ/Pinal/transforms/taxes/handler.js", "export async function handler() {}\n");
+    root
+}
+
+#[test]
+fn rejects_malformed_manifests_unknown_dependencies_and_ambiguous_bindings() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("empty", "   \n# comment only\n", "empty"),
+        ("malformed yaml", "version: [1, 2\n", "invalid YAML"),
+        (
+            "multi document",
+            "---\nversion: 1\n---\nversion: 1\n",
+            "single YAML document",
+        ),
+        (
+            "anchors and aliases",
+            "version: 1\nsources:\n  assessor: &src {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "anchors",
+        ),
+        (
+            "duplicate yaml key",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\n  assessor: {mode: list, host: other.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "duplicate key",
+        ),
+        (
+            "unsupported version",
+            "version: 2\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "unsupported manifest version 2",
+        ),
+        (
+            "string version",
+            "version: \"1\"\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "integer",
+        ),
+        (
+            "unknown top-level field",
+            "version: 1\nextra: true\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "unknown field \"extra\"",
+        ),
+        (
+            "invalid source id uppercase",
+            "version: 1\nsources:\n  Assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [Assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "invalid source id",
+        ),
+        (
+            "invalid source id path traversal",
+            "version: 1\nsources:\n  \"../evil\": {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [\"../evil\"]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "invalid source id",
+        ),
+        (
+            "invalid source mode",
+            "version: 1\nsources:\n  assessor: {mode: stream, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "unsupported mode",
+        ),
+        (
+            "host is bare id not hostname",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "invalid hostname",
+        ),
+        (
+            "host is url not hostname",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: \"https://assessor.example.org\"}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "invalid hostname",
+        ),
+        (
+            "unknown source in dataset",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [missing_src]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "unknown source \"missing_src\"",
+        ),
+        (
+            "duplicate source in dataset",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor, assessor], assemble: merge}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "duplicate source \"assessor\"",
+        ),
+        (
+            "multi-source dataset requires assemble",
+            "version: 1\nsources:\n  a: {mode: list, host: a.example.org}\n  b: {mode: list, host: b.example.org}\ndatasets:\n  parcels: {sources: [a, b]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "requires an assemble handler",
+        ),
+        (
+            "boolean assemble rejected",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor], assemble: false}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "string",
+        ),
+        (
+            "unknown dataset in transform",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: nope}\npublications:\n  County: [property]\n",
+            "unknown dataset \"nope\"",
+        ),
+        (
+            "unknown transform in publication",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property, ghost]\n",
+            "unknown transform \"ghost\"",
+        ),
+        (
+            "duplicate transform in publication",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property, property]\n",
+            "duplicate transform \"property\"",
+        ),
+        (
+            "transform in two publications",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\npublications:\n  County: [property]\n  Tax: [property]\n",
+            "multiple publications",
+        ),
+        (
+            "unbound transform",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\n  taxes: {dataset: parcels}\npublications:\n  County: [property]\n",
+            "not bound to any publication",
+        ),
+        (
+            "colliding publication names",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\n  taxes: {dataset: parcels}\npublications:\n  Sales History: [property]\n  Sales_History: [taxes]\n",
+            "ambiguous publication",
+        ),
+    ];
+
+    for (label, yaml, expected) in cases {
+        let scratch = support::Scratch::new();
+        let root = minimal_county(&scratch, yaml);
+        let store = Store::from_local(&root).expect("tree read should succeed");
+        let error = store.manifest("AZ", "Pinal").expect_err(&format!("case '{label}' must fail validation")).to_string();
+        assert!(error.contains(expected), "case '{label}' error '{error}' did not contain '{expected}'");
+    }
+}
+
+#[test]
+fn rejects_missing_or_empty_handlers_path_traversal_and_stray_assemblers() {
+    let valid_yaml = "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor], assemble: by_parcel}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+";
+
+    // Missing assembler handler file
+    let scratch = support::Scratch::new();
+    let root = minimal_county(&scratch, valid_yaml);
+    let store = Store::from_local(&root).unwrap();
+    let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
+    assert!(error.contains("assemblers/by_parcel/handler.js"), "{error}");
+
+    // Whitespace-only placeholder handler file is rejected
+    write_file(&root, "states/AZ/Pinal/assemblers/by_parcel/handler.js", "   \n\t\n");
+    let store = Store::from_local(&root).unwrap();
+    let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
+    assert!(error.contains("assemblers/by_parcel/handler.js"), "{error}");
+
+    // Valid assembler + stray unreferenced assembler on disk
+    write_file(&root, "states/AZ/Pinal/assemblers/by_parcel/handler.js", "export async function assemble() {}\n");
+    write_file(&root, "states/AZ/Pinal/assemblers/orphan/handler.js", "export async function assemble() {}\n");
+    let store = Store::from_local(&root).unwrap();
+    assert!(store.manifest("AZ", "Pinal").is_ok());
+    let orphan_err = store.assembler("AZ", "Pinal", "orphan").unwrap_err().to_string();
+    assert!(orphan_err.contains("has no assembler \"orphan\""), "{orphan_err}");
+
+    // Path traversal arguments rejected at lookup boundary
+    assert!(store.manifest("../AZ", "Pinal").unwrap_err().to_string().contains("invalid state"));
+    assert!(store.manifest("AZ", "..").unwrap_err().to_string().contains("invalid county"));
+    assert!(store.source("AZ", "Pinal", "../assessor").unwrap_err().to_string().contains("invalid source id"));
+    assert!(store.transform("AZ", "Pinal", "../property").unwrap_err().to_string().contains("invalid transform id"));
+    assert!(store.assembler("AZ", "Pinal", "../by_parcel").unwrap_err().to_string().contains("invalid assembler id"));
+    assert!(store.dataset_assembler("AZ", "Pinal", "../parcels").unwrap_err().to_string().contains("invalid dataset id"));
+
+    // Symlink inside states/ is refused
+    #[cfg(unix)]
+    {
+        let scratch = support::Scratch::new();
+        let root = minimal_county(&scratch, valid_yaml);
+        let outside = scratch.path("outside.js");
+        std::fs::write(&outside, "export async function assemble() {}\n").unwrap();
+        let link_dir = root.join("states/AZ/Pinal/assemblers/by_parcel");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, link_dir.join("handler.js")).unwrap();
+        let error = Store::from_local(&root).unwrap_err().to_string();
+        assert!(error.contains("symlink"), "{error}");
+    }
+}
+
+const REPO: &str = "elephant-xyz/cli-configurations";
+const FIRST: &str = "1111111111111111111111111111111111111111";
+const SECOND: &str = "2222222222222222222222222222222222222222";
+
+fn tar_gz_from_dir(commit: &str, dir: &std::path::Path) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    tar.append_dir_all(format!("cli-configurations-{commit}"), dir).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn mock_github(head: &'static str, dir: std::path::PathBuf) -> Server {
+    serve(move |request: &Request| -> Reply {
+        if request.path == format!("/repos/{REPO}/commits/main") {
+            return ok(head);
+        }
+        for commit in [FIRST, SECOND] {
+            if request.path == format!("/repos/{REPO}/commits/{commit}") {
+                return ok(commit);
+            }
+            if request.path == format!("/{REPO}/tar.gz/{commit}") {
+                return ok(tar_gz_from_dir(commit, &dir));
+            }
+        }
+        status(404)
+    })
+}
+
+fn remote_opts(cache: std::path::PathBuf, url: &str, reference: Option<&str>, offline: bool) -> Remote {
+    Remote {
+        cache,
+        reference: reference.map(str::to_string),
+        offline,
+        api_url: url.to_string(),
+        archive_url: url.to_string(),
+        token: None,
+    }
+}
+
+#[test]
+fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
+    let scratch = support::Scratch::new();
+    let tree = scratch.path("repo");
+    // Combine manifest fixtures + one legacy handler into a real archive tree
+    write_file(
+        &tree,
+        "states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js",
+        "export async function list() { return []; }\n",
+    );
+    let manifest_fixtures = support::fixtures().join("manifest-configurations/states");
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dst = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dst);
+            } else {
+                std::fs::copy(entry.path(), dst).unwrap();
+            }
+        }
+    }
+    copy_dir(&manifest_fixtures, &tree.join("states"));
+
+    let server = mock_github(FIRST, tree);
+    let cache = scratch.path("cache");
+    let store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("initial download should work");
+    assert_eq!(store.origin().commit(), Some(FIRST));
+    let pinal = store.manifest("AZ", "Pinal").expect("downloaded manifest should load");
+    assert_eq!(pinal.config_commit(), Some(FIRST));
+    let by_permit = store.assembler("CA", "San Diego", "by_permit").expect("downloaded assembler should load");
+    assert_eq!(by_permit.config_commit(), Some(FIRST));
+    assert_eq!(by_permit.describe()["commit"], serde_json::json!(FIRST));
+
+    // Second load hits v2 cache without downloading again
+    let _again = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("cached load should work");
+    let downloads = || server.requests().iter().filter(|req| req.path.contains("/tar.gz/")).count();
+    assert_eq!(downloads(), 1, "v2 cache must not re-download");
+
+    // Old cache (handlers-only, .complete only, no manifest.yaml, no v2 cache marker)
+    let old_cache = scratch.path("old-cache");
+    write_file(
+        &old_cache,
+        &format!("{FIRST}/states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js"),
+        "export async function list() { return []; }\n",
+    );
+    write_file(&old_cache, &format!("{FIRST}/.complete"), FIRST);
+
+    // Offline against old cache: legacy lookup works, manifest lookup refuses cleanly with upgrade hint
+    let offline_old = Store::from_remote(&remote_opts(old_cache.clone(), &server.url, Some(FIRST), true))
+        .expect("offline old cache should load for legacy scripts");
+    let legacy = offline_old
+        .find(&Name { state: "FL", county: "Osceola", group: "County", source: "search.property-appraiser.org" }, "prepare")
+        .expect("legacy script should still resolve from old cache");
+    assert_eq!(legacy.describe()["commit"], serde_json::json!(FIRST));
+    let old_err = offline_old.manifest("AZ", "Pinal").unwrap_err().to_string();
+    assert!(old_err.contains("predates") || old_err.contains("refresh"), "{old_err}");
+
+    // Online against old cache: detects old cache, re-downloads once, replaces atomically, loads manifest
+    let before = downloads();
+    let upgraded = Store::from_remote(&remote_opts(old_cache.clone(), &server.url, Some(FIRST), false))
+        .expect("online load should upgrade old cache");
+    assert_eq!(downloads(), before + 1, "old cache must trigger one refresh download");
+    assert!(upgraded.manifest("AZ", "Pinal").is_ok());
+
+    // Subsequent online load uses upgraded cache without downloading again
+    let _after = Store::from_remote(&remote_opts(old_cache, &server.url, Some(FIRST), false)).unwrap();
+    assert_eq!(downloads(), before + 1, "upgraded cache must not re-download");
+}
+
+#[test]
+fn legacy_selectors_stay_isolated_from_v1_manifest_folders() {
+    let scratch = support::Scratch::new();
+    let root = scratch.path("mixed");
+    write_file(
+        &root,
+        "states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js",
+        "export async function list() { return []; }\n",
+    );
+    write_file(
+        &root,
+        "states/FL/Osceola/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor: {mode: direct, host: search.property-appraiser.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+",
+    );
+    write_file(
+        &root,
+        "states/FL/Osceola/sources/assessor/prepare/handler.js",
+        "export async function fetch() { return { v1: true }; }\n",
+    );
+    write_file(
+        &root,
+        "states/FL/Osceola/transforms/property/handler.js",
+        "export async function handler() { return { v1: true }; }\n",
+    );
+    write_file(
+        &root,
+        "states/AZ/Pinal/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+",
+    );
+    write_file(&root, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&root, "states/AZ/Pinal/transforms/property/handler.js", "export async function handler() {}\n");
+
+    let store = Store::from_local(&root).unwrap();
+
+    // Legacy lookup works on Osceola's legacy script
+    let legacy = store
+        .find(&Name { state: "FL", county: "Osceola", group: "County", source: "search.property-appraiser.org" }, "prepare")
+        .expect("legacy script must remain accessible alongside v1 manifest");
+    assert_eq!(
+        legacy.describe()["path"],
+        serde_json::json!("states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js")
+    );
+
+    // v1 `sources/` folder must NOT be exposed as a legacy data group
+    let leaked = store
+        .find(&Name { state: "FL", county: "Osceola", group: "sources", source: "assessor" }, "prepare")
+        .err()
+        .expect("v1 sources/ folder must not match legacy selector")
+        .to_string();
+    assert!(leaked.contains("has no data group \"sources\""), "{leaked}");
+    assert!(leaked.contains("it has: County"), "{leaked}");
+    assert!(!leaked.contains("it has: County, sources"), "{leaked}");
+
+    // Manifest-only county (AZ/Pinal) must not appear in legacy state listing
+    let az_legacy = store
+        .find(&Name { state: "AZ", county: "Pinal", group: "County", source: "assessor.example.org" }, "prepare")
+        .err()
+        .expect("manifest-only county must not match legacy selector")
+        .to_string();
+    assert!(az_legacy.contains("has no state \"AZ\"; it has: FL"), "{az_legacy}");
+
+    // v1 manifest lookups work on both mixed and manifest-only counties
+    assert_eq!(store.source("FL", "Osceola", "assessor").unwrap().path, "states/FL/Osceola/sources/assessor/prepare/handler.js");
+    assert_eq!(store.transform("FL", "Osceola", "property").unwrap().publication(), Some("County"));
+    assert_eq!(store.source("AZ", "Pinal", "assessor").unwrap().path, "states/AZ/Pinal/sources/assessor/prepare/handler.js");
+}
+
+#[test]
+fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
+    let scratch = support::Scratch::new();
+    let tree = support::fixtures().join("manifest-configurations");
+    let server = mock_github(FIRST, tree);
+    let down = serve(|_: &Request| status(503));
+    let cache = scratch.path("cache");
+
+    // Populate cache with FIRST (v2) via main
+    let first_store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).unwrap();
+    assert_eq!(first_store.origin().commit(), Some(FIRST));
+
+    // Exact pin to uncached SECOND offline must fail and never load FIRST
+    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some(SECOND), true)).unwrap_err().to_string();
+    assert!(err.contains(SECOND), "{err}");
+    assert!(err.contains("refusing to fall back"), "{err}");
+
+    // Exact pin to uncached SECOND online when GitHub is down must fail and never load FIRST
+    let err = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(SECOND), false)).unwrap_err().to_string();
+    assert!(!err.contains(FIRST), "error must not fall back to FIRST: {err}");
+
+    // Explicit non-SHA ref never fetched before must not fall back to cached FIRST
+    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("release-v1"), true)).unwrap_err().to_string();
+    assert!(err.contains("release-v1") && err.contains("refusing to fall back"), "{err}");
+    assert!(Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false)).is_err());
+
+    // Invalid ref with path traversal is rejected before touching cache or network
+    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("../evil"), true)).unwrap_err().to_string();
+    assert!(err.contains("invalid ELEPHANT_CLI_CONFIGURATIONS_REF"), "{err}");
+
+    // Uppercase hex exact pin matches lowercase cached commit offline without hitting network
+    let upper_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let lower_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hex_tree = support::fixtures().join("manifest-configurations");
+    let hex_server = serve(move |request: &Request| -> Reply {
+        if request.path == format!("/{REPO}/tar.gz/{lower_hex}") {
+            return ok(tar_gz_from_dir(lower_hex, &hex_tree));
+        }
+        status(404)
+    });
+    let downloaded = Store::from_remote(&remote_opts(cache.clone(), &hex_server.url, Some(upper_hex), false)).unwrap();
+    assert_eq!(downloaded.origin().commit(), Some(lower_hex));
+    let offline_upper = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(upper_hex), true)).unwrap();
+    assert_eq!(offline_upper.origin().commit(), Some(lower_hex));
+    assert!(offline_upper.manifest("AZ", "Pinal").is_ok());
+
+    // Old cache for pinned FIRST + v2 cache for SECOND: pinned FIRST offline cannot fall back to SECOND
+    let mixed_cache = scratch.path("mixed-cache");
+    let _second = Store::from_remote(&remote_opts(mixed_cache.clone(), &server.url, Some(SECOND), false)).unwrap();
+    write_file(&mixed_cache, "refs/main", SECOND);
+    write_file(
+        &mixed_cache,
+        &format!("{FIRST}/states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js"),
+        "export async function list() { return []; }\n",
+    );
+    write_file(&mixed_cache, &format!("{FIRST}/.complete"), FIRST);
+
+    let pinned_old = Store::from_remote(&remote_opts(mixed_cache.clone(), &down.url, Some(FIRST), true)).unwrap();
+    assert_eq!(pinned_old.origin().commit(), Some(FIRST));
+    let err = pinned_old.manifest("AZ", "Pinal").unwrap_err().to_string();
+    assert!(err.contains("predates"), "{err}");
+
+    // Online pinned to old FIRST when GitHub is down must fail rather than load SECOND
+    assert!(Store::from_remote(&remote_opts(mixed_cache, &down.url, Some(FIRST), false)).is_err());
+}
+
+#[test]
+fn rejects_unknown_lookup_ids_missing_manifest_and_unsafe_tar_entries() {
+    let root = support::fixtures().join("manifest-configurations");
+    let store = Store::from_local(&root).unwrap();
+
+    let src_err = store.source("AZ", "Pinal", "unknown_src").unwrap_err().to_string();
+    assert!(src_err.contains("has no source \"unknown_src\"") && src_err.contains("assessor"), "{src_err}");
+
+    let tf_err = store.transform("AZ", "Pinal", "unknown_tf").unwrap_err().to_string();
+    assert!(tf_err.contains("has no transform \"unknown_tf\"") && tf_err.contains("property"), "{tf_err}");
+
+    let ds_err = store.dataset_assembler("AZ", "Pinal", "unknown_ds").unwrap_err().to_string();
+    assert!(ds_err.contains("has no dataset \"unknown_ds\"") && ds_err.contains("parcels"), "{ds_err}");
+
+    let missing_county = store.manifest("FL", "Osceola").unwrap_err().to_string();
+    assert!(missing_county.contains("has no manifest.yaml for FL/Osceola"), "{missing_county}");
+
+    // Archive with duplicate manifest entry is rejected rather than silently overwritten
+    let scratch = support::Scratch::new();
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    let body = b"version: 1\n";
+    for _ in 0..2 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, format!("cli-configurations-{FIRST}/states/AZ/Pinal/manifest.yaml"), &body[..]).unwrap();
+    }
+    let dup_bytes = tar.into_inner().unwrap().finish().unwrap();
+    let dup_server = serve(move |request: &Request| -> Reply {
+        if request.path == format!("/{REPO}/tar.gz/{FIRST}") {
+            return ok(dup_bytes.clone());
+        }
+        status(404)
+    });
+    let err =
+        Store::from_remote(&remote_opts(scratch.path("cache"), &dup_server.url, Some(FIRST), false)).unwrap_err().to_string();
+    assert!(err.contains("cannot unpack") || err.contains("exists"), "{err}");
+}
