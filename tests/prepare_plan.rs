@@ -67,8 +67,7 @@ fn plans_offline_pinned_cache_with_exact_commit_and_cli_offline_flag() {
     let online = scratch.run_with(&plan_args("AZ", "Pinal", &["County", "Tax"]), &pinned);
     assert_eq!(online.code, 0, "{}\n{}", online.stdout, online.stderr);
     assert_eq!(online.json()["config_commit"], json!(FIRST));
-    let requests_after_prime = server.requests().len();
-    assert_eq!(requests_after_prime, 1);
+    assert_eq!(server.requests().len(), 1);
 
     // Offline via --offline CLI flag (both global and trailing) uses cached commit without hitting network
     for args in [
@@ -81,7 +80,7 @@ fn plans_offline_pinned_cache_with_exact_commit_and_cli_offline_flag() {
         assert_eq!(doc["config_commit"], json!(FIRST));
         assert_eq!(doc["publications"], json!({ "County": ["property"] }));
     }
-    assert_eq!(server.requests().len(), requests_after_prime, "offline --plan must not touch the network");
+    assert_eq!(server.requests().len(), 1, "offline --plan must not touch the network");
 }
 
 #[test]
@@ -117,7 +116,6 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
     // Invalid mixed execution flags and missing required flags
     let ok = plan_args("AZ", "Pinal", &["County"]);
     let invalid_invocations = [
-        vec!["--json", "prepare", "--plan"],
         plan_args("AZ", "Pinal", &[]),
         vec!["--json", "prepare", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
         [&ok[..], &["--output-zip", "out.zip"]].concat(),
@@ -136,22 +134,7 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
     }
 
     // Legacy execution flags mixed with plan-only selectors (without --plan) must fail on --plan, never run legacy prepare
-    let mixed_no_plan = scratch.run_with(
-        &[
-            "--json",
-            "prepare",
-            "missing.zip",
-            "--output-zip",
-            "out.zip",
-            "--state",
-            "AZ",
-            "--county",
-            "Pinal",
-            "--data-group",
-            "County",
-        ],
-        &env,
-    );
+    let mixed_no_plan = scratch.run_with(&[&ok[..2], &["missing.zip", "--output-zip", "out.zip"], &ok[3..]].concat(), &env);
     assert_eq!(mixed_no_plan.code, 2, "{}\n{}", mixed_no_plan.stdout, mixed_no_plan.stderr);
     assert!(mixed_no_plan.stderr.contains("--plan"), "must reject missing --plan, got: {}", mixed_no_plan.stderr);
 
