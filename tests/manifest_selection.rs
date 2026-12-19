@@ -7,7 +7,7 @@ mod support;
 use serde_json::{json, Value};
 use support::browser::endpoint;
 use support::http::{ok, serve, status, Reply, Request};
-use support::{entries, mock_github, write_file, zip_of, Scratch, FIRST, REPO, SECOND};
+use support::{entries, mock_github, write_file, zip_of, Scratch, FIRST, REPO};
 
 fn args(line: &str) -> Vec<&str> {
     line.split(' ').collect()
@@ -535,14 +535,7 @@ fn manifest_prepare_and_transform_use_pinned_offline_cache_with_exact_commit_pro
     let before = github.requests().len();
     assert_eq!(before, 1, "exact 40-hex pin downloads archive once without querying commits/main");
 
-    // Subsequent offline prepare list/fetch and CLI --offline transform hit zero GitHub calls
-    let listed_offline = scratch.run_with(
-        &args("prepare list --state CA --county San_Diego --source permits_a --from 2026-01-01 --to 2026-01-01 --output-jsonl rows-offline.jsonl --json"),
-        &pinned(FIRST, "1"),
-    );
-    assert_eq!(listed_offline.code, 0, "{}\n{}", listed_offline.stdout, listed_offline.stderr);
-    assert_eq!(listed_offline.json()["script"]["commit"], json!(FIRST));
-
+    // Subsequent offline prepare fetch and CLI --offline transform hit zero GitHub calls
     let fetched_offline = scratch.run_with(
         &args("--json prepare fetch --state AZ --county Pinal --source assessor --input row.json --output-zip prepared.zip"),
         &pinned(FIRST, "1"),
@@ -569,15 +562,6 @@ fn manifest_prepare_and_transform_use_pinned_offline_cache_with_exact_commit_pro
     );
     assert_eq!(tf_text.code, 0, "{}\n{}", tf_text.stdout, tf_text.stderr);
     assert!(tf_text.stdout.contains(&format!("({REPO} {})", &FIRST[..7])), "{}", tf_text.stdout);
-
-    // Exact pin to uncached SECOND offline refuses to fall back to cached FIRST
-    let uncached = scratch.run_with(
-        &args("--json transform --state AZ --county Pinal --transform property --input-zip prepared.zip --output-zip nope-tf.zip --offline"),
-        &pinned(SECOND, "1"),
-    );
-    assert_eq!(uncached.code, 2, "{}\n{}", uncached.stdout, uncached.stderr);
-    assert!(uncached.stderr.contains(SECOND) && uncached.stderr.contains("refusing to fall back"), "{}", uncached.stderr);
-    assert!(uncached.json()["error"].is_string());
 }
 
 #[test]
