@@ -186,12 +186,8 @@ publications:
     assert_eq!(seen.lock().unwrap().len(), 1, "must fetch exactly once without re-fetching");
     assert_eq!(seen.lock().unwrap()[0].path, "/bulk/roll.zip?year=2026&part=1&part=2");
 
-    let mut prepared_zip = zip::ZipArchive::new(File::open(dir.path("prepared.zip")).unwrap()).unwrap();
-    let cap_manifest: Value = {
-        let mut s = String::new();
-        prepared_zip.by_name("captures.json").unwrap().read_to_string(&mut s).unwrap();
-        serde_json::from_str(&s).unwrap()
-    };
+    let files = entries(&dir.path("prepared.zip"));
+    let cap_manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
     let expected_req = json!({
         "method": "GET",
         "url": format!("{base_url}/bulk/roll.zip"),
@@ -205,14 +201,9 @@ publications:
     assert_eq!(cap_manifest["captures"][0]["type"], "bin");
     assert_eq!(cap_manifest["captures"][0]["content_type"], "application/zip");
     assert_eq!(cap_manifest["captures"][0]["request"], expected_req);
-    let source_req: Value = {
-        let mut s = String::new();
-        prepared_zip.by_name("source_http_request.json").unwrap().read_to_string(&mut s).unwrap();
-        serde_json::from_str(&s).unwrap()
-    };
-    assert_eq!(source_req, expected_req);
-    assert_eq!(prepared_zip.by_name("captures/roll-archive.bin").unwrap().size(), nested_len);
-    drop(prepared_zip);
+    assert_eq!(serde_json::from_slice::<Value>(&files["source_http_request.json"]).unwrap(), expected_req);
+    assert_eq!(files["captures/roll-archive.bin"].len() as u64, nested_len);
+    drop(files);
 
     std::fs::write(
         dir.path("inputs.json"),
@@ -284,7 +275,6 @@ datasets:
     sources: [list_src]
   d3:
     sources: [bulk_src]
-    assemble: noop
 transforms:
   t1:
     dataset: d1
@@ -324,7 +314,6 @@ export async function fetch({ input, tools }) {
 }
 "#,
     );
-    write_file(&conf, "states/FL/ScopeTest/assemblers/noop/handler.js", "export async function assemble() {}\n");
     for t in ["t1", "t2", "t3"] {
         write_file(&conf, &format!("states/FL/ScopeTest/transforms/{t}/handler.js"), "export async function handler() {}\n");
     }
@@ -411,39 +400,15 @@ sources:
   feeds:
     mode: bulk
     host: feeds.example.org
-  dup_download:
-    mode: bulk
-    host: feeds.example.org
-  dup_mixed:
-    mode: bulk
-    host: feeds.example.org
-  bad_name:
-    mode: bulk
-    host: feeds.example.org
 datasets:
   merged:
     sources: [feeds]
     assemble: merge_feeds
-  d_dup1:
-    sources: [dup_download]
-  d_dup2:
-    sources: [dup_mixed]
-  d_bad:
-    sources: [bad_name]
 transforms:
   t_merged:
     dataset: merged
-  t_1:
-    dataset: d_dup1
-  t_2:
-    dataset: d_dup2
-  t_3:
-    dataset: d_bad
 publications:
   County: [t_merged]
-  Tax: [t_1]
-  Sales History: [t_2]
-  Mortgage: [t_3]
 ",
     );
     write_file(
@@ -456,34 +421,21 @@ publications:
 }
 "#,
     );
-    write_file(
+    write_file(&conf, "states/FL/MultiBulk/transforms/t_merged/handler.js", "export async function handler() {}\n");
+    bulk_county(
         &conf,
-        "states/FL/MultiBulk/sources/dup_download/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  await tools.capture.download('same-name', { url: input.dbfUrl });
-  await tools.capture.download('same-name', { url: input.gzUrl });
-}
-"#,
+        "DupDownload",
+        "export async function fetch({ input, tools }) {\n  await tools.capture.download('same-name', { url: input.dbfUrl });\n  await tools.capture.download('same-name', { url: input.gzUrl });\n}\n",
     );
-    write_file(
+    bulk_county(
         &conf,
-        "states/FL/MultiBulk/sources/dup_mixed/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  const res = await tools.http.get(input.noctUrl);
-  await tools.capture.save('shared-name', res);
-  await tools.capture.download('shared-name', { url: input.dbfUrl });
-}
-"#,
+        "DupMixed",
+        "export async function fetch({ input, tools }) {\n  await tools.capture.save('shared-name', await tools.http.get(input.noctUrl));\n  await tools.capture.download('shared-name', { url: input.dbfUrl });\n}\n",
     );
-    write_file(
+    bulk_county(
         &conf,
-        "states/FL/MultiBulk/sources/bad_name/prepare/handler.js",
-        r#"export async function fetch({ input, params, tools }) {
-  const name = params.name ?? input.badName;
-  const url = input.url ?? input.dbfUrl;
-  await tools.capture.download(name, { url });
-}
-"#,
+        "BadName",
+        "export async function fetch({ input, params, tools }) {\n  await tools.capture.download(params.name ?? input.badName, { url: input.url ?? input.dbfUrl });\n}\n",
     );
     write_file(
         &conf,
@@ -515,9 +467,6 @@ publications:
 }
 "#,
     );
-    for t in ["t_merged", "t_1", "t_2", "t_3"] {
-        write_file(&conf, &format!("states/FL/MultiBulk/transforms/{t}/handler.js"), "export async function handler() {}\n");
-    }
 
     let dbf_url = format!("{base_url}/dbf?feed=dbf&tag=a&tag=b");
     let gz_url = format!("{base_url}/gz?feed=gz");
@@ -567,13 +516,13 @@ publications:
     assert_eq!(first_manifest["captures"][1]["provenance"]["original_request"], expected_dbf_req);
 
     let before = seen.lock().unwrap().len();
-    let dup1 = fetch(&dir, &conf, "MultiBulk", "dup_download", "row.json", "dup1.zip", &[]);
+    let dup1 = fetch(&dir, &conf, "DupDownload", "bulk", "row.json", "dup1.zip", &[]);
     assert_eq!(dup1.code, 2, "{}", dup1.stdout);
     assert_eq!(seen.lock().unwrap().len(), before + 1);
     assert!(!dir.path("dup1.zip").exists());
 
     let before = seen.lock().unwrap().len();
-    let dup2 = fetch(&dir, &conf, "MultiBulk", "dup_mixed", "row.json", "dup2.zip", &[]);
+    let dup2 = fetch(&dir, &conf, "DupMixed", "bulk", "row.json", "dup2.zip", &[]);
     assert_eq!(dup2.code, 2, "{}", dup2.stdout);
     assert_eq!(seen.lock().unwrap().len(), before + 1);
 
@@ -593,8 +542,7 @@ publications:
     );
     std::fs::write(dir.path("prior-params.json"), json!({ "name": "prior-cap" }).to_string()).unwrap();
     let before = seen.lock().unwrap().len();
-    let dup_prior =
-        fetch(&dir, &conf, "MultiBulk", "bad_name", "prior-input.zip", "dup3.zip", &["--params", "prior-params.json"]);
+    let dup_prior = fetch(&dir, &conf, "BadName", "bulk", "prior-input.zip", "dup3.zip", &["--params", "prior-params.json"]);
     assert_eq!(dup_prior.code, 2, "{}", dup_prior.stdout);
     assert!(dup_prior.json()["error"].as_str().unwrap().contains("duplicate"), "{}", dup_prior.stdout);
     assert_eq!(seen.lock().unwrap().len(), before);
@@ -602,7 +550,7 @@ publications:
     for bad in ["Bad_Name", "../escape", "", "a--b", "a/b"] {
         let before = seen.lock().unwrap().len();
         std::fs::write(dir.path("bad-row.json"), json!({ "badName": bad, "dbfUrl": dbf_url }).to_string()).unwrap();
-        let ran = fetch(&dir, &conf, "MultiBulk", "bad_name", "bad-row.json", "bad.zip", &[]);
+        let ran = fetch(&dir, &conf, "BadName", "bulk", "bad-row.json", "bad.zip", &[]);
         assert_eq!(ran.code, 2, "expected invalid name \"{bad}\" to fail:\n{}", ran.stdout);
         assert_eq!(seen.lock().unwrap().len(), before);
     }
@@ -771,41 +719,14 @@ fn bulk_download_rejects_empty_truncated_non_2xx_and_over_limit_without_leaving_
         let _ = stream.write_all(reply.as_bytes());
     });
 
-    write_file(
+    bulk_county(
         &conf,
-        "states/FL/ErrorTest/manifest.yaml",
-        "\
-version: 1
-sources:
-  bulk:
-    mode: bulk
-    host: bulk.example.org
-  recover:
-    mode: bulk
-    host: bulk.example.org
-datasets:
-  d1:
-    sources: [bulk]
-  d2:
-    sources: [recover]
-transforms:
-  t1:
-    dataset: d1
-  t2:
-    dataset: d2
-publications:
-  County: [t1]
-  Tax: [t2]
-",
-    );
-    write_file(
-        &conf,
-        "states/FL/ErrorTest/sources/bulk/prepare/handler.js",
+        "ErrorTest",
         "export async function fetch({ input, tools }) { await tools.capture.download('bad', { url: input.url }); }\n",
     );
-    write_file(
+    bulk_county(
         &conf,
-        "states/FL/ErrorTest/sources/recover/prepare/handler.js",
+        "Recover",
         r#"export async function fetch({ input, tools }) {
   let failed = false;
   try { await tools.capture.download('bad', { url: input.badUrl }); } catch { failed = true; }
@@ -814,8 +735,6 @@ publications:
 }
 "#,
     );
-    write_file(&conf, "states/FL/ErrorTest/transforms/t1/handler.js", "export async function handler() {}\n");
-    write_file(&conf, "states/FL/ErrorTest/transforms/t2/handler.js", "export async function handler() {}\n");
 
     let sentinel = b"existing-zip-must-remain";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
@@ -834,7 +753,7 @@ publications:
         json!({ "badUrl": format!("{base_url}/truncated-cl"), "goodUrl": format!("{base_url}/good") }).to_string(),
     )
     .unwrap();
-    let recovered = fetch(&dir, &conf, "ErrorTest", "recover", "recover.json", "recovered.zip", &[]);
+    let recovered = fetch(&dir, &conf, "Recover", "bulk", "recover.json", "recovered.zip", &[]);
     assert_eq!(recovered.code, 0, "{}\n{}", recovered.stdout, recovered.stderr);
     let files = entries(&dir.path("recovered.zip"));
     assert_eq!(files.len(), 3, "unexpected files: {:?}", files.keys());
