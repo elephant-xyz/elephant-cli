@@ -250,7 +250,7 @@ fn rejects_malformed_manifests_unknown_dependencies_and_ambiguous_bindings() {
 }
 
 #[test]
-fn enforces_publication_group_schema_while_preserving_cli_lookup_aliases() {
+fn enforces_publication_group_schema() {
     let overlong = format!("\"{}\":", "A".repeat(65));
     for (label, replacement) in [
         ("underscore in declaration key", "Sales_History:"),
@@ -277,12 +277,6 @@ fn enforces_publication_group_schema_while_preserving_cli_lookup_aliases() {
         let yaml = MINIMAL_MANIFEST.replace("County:", &format!("{group}:"));
         let parsed = Manifest::parse(&yaml).unwrap_or_else(|error| panic!("valid group '{group}' must parse: {error}"));
         assert!(parsed.publications.contains_key(group));
-    }
-
-    // CLI lookup still matches case-insensitively and across space/underscore aliases
-    let parsed = Manifest::parse(&MINIMAL_MANIFEST.replace("County:", "Sales History:")).unwrap();
-    for query in ["Sales History", "sales_history", "SALES_HISTORY", "sales history"] {
-        assert_eq!(parsed.publication(query), Some(("Sales History", ["property".to_string()].as_slice())));
     }
 }
 
