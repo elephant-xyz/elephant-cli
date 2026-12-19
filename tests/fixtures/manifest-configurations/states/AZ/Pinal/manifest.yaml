@@ -1,0 +1,11 @@
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+  taxes: {dataset: parcels}
+publications:
+  County: [property]
+  Tax: [taxes]

@@ -1,0 +1,30 @@
+version: 1
+sources:
+  permits_a:
+    mode: list
+    host: services1.arcgis.com
+  permits_b:
+    mode: list
+    host: services5.arcgis.com
+  roll_bulk:
+    mode: bulk
+    host: data.sandiegocounty.gov
+datasets:
+  permits_merged:
+    sources: [permits_a, permits_b]
+    assemble: by_permit
+  roll_split:
+    sources: [roll_bulk]
+    assemble: split_roll
+  permits_direct:
+    sources: [permits_a]
+transforms:
+  improvement_a:
+    dataset: permits_merged
+  improvement_b:
+    dataset: permits_direct
+  county_roll:
+    dataset: roll_split
+publications:
+  Property Improvement: [improvement_a, improvement_b]
+  County: [county_roll]

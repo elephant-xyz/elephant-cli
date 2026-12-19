@@ -179,3 +179,34 @@ fn names_the_commit_when_nothing_matches() {
     let expected = format!("{REPO} {} has no county \"Harris\" in FL; it has: Osceola, Pasco", &FIRST[..7]);
     assert!(ran.stderr.contains(&expected), "{}", ran.stderr);
 }
+
+#[test]
+fn pinned_commit_ref_cannot_fall_back_to_a_different_cached_commit() {
+    let scratch = Scratch::new();
+    let server = github(Arc::new(Mutex::new(FIRST.to_string())));
+    // Cache FIRST via main
+    assert_eq!(commit(&list(&scratch, &[("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_GITHUB_URL", server.url.as_str())])), json!(FIRST));
+    // Offline pinned to uncached SECOND must fail (exit 2) and never run FIRST
+    let offline_pinned = list(&scratch, &[("ELEPHANT_OFFLINE", "1"), ("ELEPHANT_CLI_CONFIGURATIONS_REF", SECOND)]);
+    assert_eq!(offline_pinned.code, 2, "{}", offline_pinned.stdout);
+    assert!(offline_pinned.stderr.contains(SECOND), "{}", offline_pinned.stderr);
+
+    // Online pinned to uncached SECOND when GitHub is down must also fail and never run FIRST
+    let down = serve(|_: &Request| status(503));
+    let down_pinned = list(
+        &scratch,
+        &[("ELEPHANT_OFFLINE", "0"), ("ELEPHANT_GITHUB_URL", down.url.as_str()), ("ELEPHANT_CLI_CONFIGURATIONS_REF", SECOND)],
+    );
+    assert_eq!(down_pinned.code, 2, "{}", down_pinned.stdout);
+
+    // Setting both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF is refused
+    let local = support::fixtures().join("cli-configurations");
+    let conflict =
+        list(&scratch, &[("ELEPHANT_CLI_CONFIGURATIONS", local.to_str().unwrap()), ("ELEPHANT_CLI_CONFIGURATIONS_REF", SECOND)]);
+    assert_eq!(conflict.code, 2, "{}", conflict.stdout);
+    assert!(
+        conflict.stderr.contains("ELEPHANT_CLI_CONFIGURATIONS") && conflict.stderr.contains("ELEPHANT_CLI_CONFIGURATIONS_REF"),
+        "{}",
+        conflict.stderr
+    );
+}
