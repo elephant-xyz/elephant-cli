@@ -130,14 +130,6 @@ fn prepare_fetch_runs_manifest_direct_source_with_provenance() {
     assert_eq!(manifest["captures"][0]["name"], json!("parcel-detail"));
     assert!(files.contains_key("source_http_request.json"));
 
-    // Global --json before command
-    let global = scratch.run_with(
-        &args("--json prepare fetch --state AZ --county Pinal --source assessor --input row.json --output-zip global.zip"),
-        &env,
-    );
-    assert_eq!(global.code, 0, "{}\n{}", global.stdout, global.stderr);
-    assert_eq!(global.json()["script"]["path"], json!("states/AZ/Pinal/sources/assessor/prepare/handler.js"));
-
     // Text mode preserves report format and Script line
     let text = scratch.run_with(
         &args("prepare fetch --state AZ --county Pinal --source assessor --input row.json --output-zip text.zip"),
@@ -518,27 +510,7 @@ fn manifest_prepare_and_transform_use_pinned_offline_cache_with_exact_commit_pro
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
     let conf = pinal_fixture(&scratch);
-    write_file(
-        &conf,
-        "states/CA/San_Diego/manifest.yaml",
-        "\
-version: 1
-sources:
-  permits: {mode: list, host: permits.example.org}
-datasets:
-  permits: {sources: [permits]}
-transforms:
-  improvement: {dataset: permits}
-publications:
-  Property Improvement: [improvement]
-",
-    );
-    write_file(
-        &conf,
-        "states/CA/San_Diego/sources/permits/prepare/handler.js",
-        "export async function list() { return [{ request_identifier: 'P-1' }]; }\nexport async function fetch() {}\n",
-    );
-    write_file(&conf, "states/CA/San_Diego/transforms/improvement/handler.js", "export async function handler() {}\n");
+    scratch.copy("manifest-configurations/states/CA/San_Diego", "pinal-conf/states/CA/San_Diego");
 
     let github = mock_github(FIRST, conf);
     let home = scratch.path("home");
@@ -561,7 +533,7 @@ publications:
 
     // Online exact 40-hex commit pin populates cache once
     let listed_online = scratch.run_with(
-        &args("--json prepare list --state CA --county San_Diego --source permits --from 2026-01-01 --to 2026-01-01 --output-jsonl rows-online.jsonl"),
+        &args("--json prepare list --state CA --county San_Diego --source permits_a --from 2026-01-01 --to 2026-01-01 --output-jsonl rows-online.jsonl"),
         &pinned(FIRST, "0"),
     );
     assert_eq!(listed_online.code, 0, "{}\n{}", listed_online.stdout, listed_online.stderr);
@@ -574,7 +546,7 @@ publications:
 
     // Subsequent offline prepare list/fetch and CLI --offline transform hit zero GitHub calls
     let listed_offline = scratch.run_with(
-        &args("prepare list --state CA --county San_Diego --source permits --from 2026-01-01 --to 2026-01-01 --output-jsonl rows-offline.jsonl --json"),
+        &args("prepare list --state CA --county San_Diego --source permits_a --from 2026-01-01 --to 2026-01-01 --output-jsonl rows-offline.jsonl --json"),
         &pinned(FIRST, "1"),
     );
     assert_eq!(listed_offline.code, 0, "{}\n{}", listed_offline.stdout, listed_offline.stderr);

@@ -151,14 +151,12 @@ impl Handler {
             }
             HandlerKind::Assembler { id } => json!({ "assembler": id, "step": "assemble" }),
         };
-        if let Some(map) = doc.as_object_mut() {
-            map.insert("state".into(), json!(self.state));
-            map.insert("county".into(), json!(self.county));
-            map.insert("repository".into(), json!(self.origin.repository()));
-            map.insert("commit".into(), json!(self.origin.commit()));
-            map.insert("path".into(), json!(self.path));
-            map.insert("sha256".into(), json!(self.sha256));
-        }
+        doc["state"] = json!(self.state);
+        doc["county"] = json!(self.county);
+        doc["repository"] = json!(self.origin.repository());
+        doc["commit"] = json!(self.origin.commit());
+        doc["path"] = json!(self.path);
+        doc["sha256"] = json!(self.sha256);
         doc
     }
 
