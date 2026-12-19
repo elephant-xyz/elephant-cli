@@ -196,7 +196,8 @@ impl Loader for Files {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
         if name.starts_with('/') {
-            let source = std::fs::read_to_string(name).map_err(|error| refuse(ctx, &error, "open", name))?;
+            let path = reach(ctx, &self.root, "open", name)?;
+            let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
         // A built-in: its CommonJS exports, re-exported by name.

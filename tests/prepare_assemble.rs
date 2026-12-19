@@ -1276,9 +1276,12 @@ publications:
     std::fs::write(scratch.path("inputs.json"), serde_json::to_vec(&inputs_doc).unwrap()).unwrap();
     let outside_secret = scratch.path("secret.txt");
     std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_FILE").unwrap();
+    let outside_js = scratch.path("secret.js");
+    std::fs::write(&outside_js, "export const secret = 'TOP_SECRET_JS';\n").unwrap();
     std::fs::write(
         scratch.path("params.json"),
-        json!({ "url": site.url, "secret": outside_secret.to_str().unwrap() }).to_string(),
+        json!({ "url": site.url, "secret": outside_secret.to_str().unwrap(), "secret_js": outside_js.to_str().unwrap() })
+            .to_string(),
     )
     .unwrap();
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
@@ -1321,6 +1324,9 @@ module.exports = {
     let readExternalThrew = false;
     try { globalThis.__host.readEntry(params.secret); } catch { readExternalThrew = true; }
     if (!readExternalThrew) throw new Error('readEntry must refuse external files');
+    let importNodeAbsThrew = false;
+    try { await import(`node:${params.secret_js}`); } catch { importNodeAbsThrew = true; }
+    if (!importNodeAbsThrew) throw new Error('import(node:/abs/path) must refuse external files');
     // Safe built-ins (`path`, `crypto`) still work
     const crypto = require('crypto');
     const digest = crypto.createHash('sha256').update('ok').digest('hex');
@@ -1438,6 +1444,20 @@ module.exports = {
               try {
                 await emit({ record_key: 'GOOD-2', sourceHttpRequest: {}, captures: [{ from: inputs[0].captures[0] }] });
               } catch {}
+            }"#,
+            "unknown field",
+        ),
+        (
+            "deferred caught JS-side bad emit after assemble returns must still fail run",
+            r#"const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            async function one(emit, cap, key, extra) {
+              await sleep(5);
+              try { await emit({ record_key: key, captures: [{ from: cap, ...extra }] }); } catch {}
+            }
+            export async function assemble({ inputs, emit }) {
+              const cap = inputs[0].captures[0];
+              one(emit, cap, 'K1', {});
+              one(emit, cap, 'K2', { nmae: 'x' });
             }"#,
             "unknown field",
         ),

@@ -148,7 +148,6 @@
     }
     return spec;
   };
-  let emitFailure = null;
   const emit = async (record) => {
     try {
       if (!record || typeof record !== 'object' || Array.isArray(record)) {
@@ -164,7 +163,7 @@
         captures: record.captures.map(normalizeCapture),
       });
     } catch (error) {
-      emitFailure ??= error;
+      call('emitFailed', String(error?.message ?? error));
       throw error;
     }
   };
@@ -172,7 +171,6 @@
   const handler = module.assemble ?? module.default?.assemble;
   if (typeof handler !== 'function') throw new Error('Assembler handler.js must export assemble');
   const returned = await handler({ dataset, inputs, sources, params, emit, tools });
-  if (emitFailure) throw emitFailure;
   if (returned !== undefined && returned !== null) {
     throw new Error('assemble() must emit records with emit() and return undefined');
   }

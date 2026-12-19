@@ -268,20 +268,14 @@ impl<'a> Session<'a> {
                 .map_err(|error| error.to_string())?;
                 let mut entry = outer.by_name(&cap.path).map_err(|error| format!("missing capture {}: {error}", cap.path))?;
                 let spilled = self.scratch.join(format!("nested-{cap_idx}.zip"));
-                let mut out = File::create_new(&spilled).map_err(|error| format!("cannot stage nested zip: {error}"))?;
+                let mut out = File::create(&spilled).map_err(|error| format!("cannot stage nested zip: {error}"))?;
                 std::io::copy(&mut entry, &mut out)
                     .map_err(|error| format!("cannot read nested zip \"{}\": {error}", cap.name))?;
                 out.flush().map_err(|error| error.to_string())?;
-                let mut inner = zip::ZipArchive::new(File::open(&spilled).map_err(|error| error.to_string())?)
+                let inner = zip::ZipArchive::new(File::open(&spilled).map_err(|error| error.to_string())?)
                     .map_err(|error| format!("capture \"{}\" is not a valid ZIP archive: {error}", cap.name))?;
                 if inner.has_duplicate_names() {
                     return Err(format!("nested ZIP capture \"{}\" contains duplicate member names", cap.name));
-                }
-                for i in 0..inner.len() {
-                    let member = inner.by_index_raw(i).map_err(|error| error.to_string())?;
-                    if member.is_symlink() || member.enclosed_name().is_none() {
-                        return Err(format!("nested ZIP capture \"{}\" contains an unsafe member", cap.name));
-                    }
                 }
                 Ok(slot.insert(spilled).as_path())
             }
@@ -395,8 +389,7 @@ impl<'a> Session<'a> {
                             .to_string(),
                         _ => return Err(format!("captures[{idx}].type must be a string")),
                     };
-                    let mut extra = Map::new();
-                    validate_extract_provenance(prov_obj, &mut extra)?;
+                    let extra = validate_extract_provenance(prov_obj)?;
                     (out_name, out_kind, Payload::Bytes(bytes), extra)
                 }
                 other => return Err(format!("unsupported capture mode \"{other}\"")),
@@ -1049,7 +1042,8 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
     Ok(LoadedInputs { inputs: loaded_inputs, captures: loaded_captures, counts })
 }
 
-fn validate_extract_provenance(prov_obj: &Map<String, Value>, target: &mut Map<String, Value>) -> Result<(), String> {
+fn validate_extract_provenance(prov_obj: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut target = Map::new();
     for (field, value) in prov_obj {
         match field.as_str() {
             "member" | "selector" | "note" => {
@@ -1086,7 +1080,7 @@ fn validate_extract_provenance(prov_obj: &Map<String, Value>, target: &mut Map<S
             other => return Err(format!("unknown provenance field \"{other}\"")),
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 fn publish_dir(stage_dir: tempfile::TempDir, output_abs: &Path, output_parent: &Path, display: &Path) -> Result<(), Fail> {
@@ -1214,6 +1208,9 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
     let mut finished = false;
 
     let mut bridge = |method: &str, arguments: Value| -> Result<Value, String> {
+        if matches!(method, "openLines" | "openChunks") && line_streams.len() + chunk_streams.len() >= MAX_OPEN_STREAMS {
+            return Err(format!("too many open streams (limit {MAX_OPEN_STREAMS}); close finished readers"));
+        }
         match method {
             "context" => Ok(context_payload.clone()),
             "readText" => {
@@ -1250,9 +1247,6 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 Ok(Value::Array(members))
             }
             "openLines" => {
-                if line_streams.len() + chunk_streams.len() >= MAX_OPEN_STREAMS {
-                    return Err(format!("too many open streams (limit {MAX_OPEN_STREAMS}); close finished readers"));
-                }
                 let opts = &arguments[1];
                 let gunzip = opts["gunzip"].as_bool().unwrap_or(false);
                 let encoding = opts["encoding"].as_str().unwrap_or("utf8").to_string();
@@ -1285,9 +1279,6 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 Ok(result)
             }
             "openChunks" => {
-                if line_streams.len() + chunk_streams.len() >= MAX_OPEN_STREAMS {
-                    return Err(format!("too many open streams (limit {MAX_OPEN_STREAMS}); close finished readers"));
-                }
                 let opts = &arguments[1];
                 let gunzip = opts["gunzip"].as_bool().unwrap_or(false);
                 let chunk_bytes = opts["chunkBytes"]
@@ -1375,6 +1366,11 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                     Err(error)
                 }
             },
+            "emitFailed" => {
+                let message = arguments[0].as_str().unwrap_or("emit() failed").to_string();
+                emit_error.get_or_insert(message);
+                Ok(Value::Null)
+            }
             "finish" => {
                 finished = true;
                 Ok(Value::Null)
