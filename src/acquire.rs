@@ -46,6 +46,11 @@ pub enum Operation {
         #[arg(long)]
         output_zip: PathBuf,
     },
+    /// Assemble declared source archives offline into deterministic per-record prepared ZIPs and index.jsonl
+    #[command(
+        after_help = "Runs only for county manifest v1 datasets with an explicit `assemble` handler (single-source passthrough datasets bypass assemble).\nRuns strictly offline with no browser, no schema/network fetch, and no external JS filesystem access.\n\nelephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json"
+    )]
+    Assemble(crate::assemble::Args),
 }
 
 #[derive(Args)]
@@ -92,14 +97,18 @@ impl std::fmt::Display for RateLimit {
 impl std::error::Error for RateLimit {}
 
 impl Operation {
-    fn workflow(&self) -> &Workflow {
+    fn workflow(&self) -> Option<&Workflow> {
         match self {
-            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => workflow,
+            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => Some(workflow),
+            Self::Assemble(_) => None,
         }
     }
 
     pub fn failure(&self, error: &Fail) -> Value {
-        let resolved = self.workflow().resolve().ok().flatten();
+        if let Self::Assemble(args) = self {
+            return crate::assemble::failure(args, error);
+        }
+        let resolved = self.workflow().and_then(|w| w.resolve().ok().flatten());
         let mut report = self.report(resolved.as_ref());
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
@@ -123,6 +132,7 @@ impl Operation {
         let (action, input) = match self {
             Self::Fetch { input, .. } => ("fetch", json!(input)),
             Self::List { from, to, .. } => ("list", json!({"from":from,"to":to})),
+            Self::Assemble(args) => ("assemble", json!(args.inputs)),
         };
         let mut report = json!({"command":"prepare","operation":action,"input":input});
         // a cli-configurations workflow: name what ran, as a failed run's report too
@@ -175,8 +185,11 @@ fn valid_row(row: &Value) -> bool {
 }
 
 pub fn run(operation: &Operation) -> Result<Done, Fail> {
+    if let Operation::Assemble(args) = operation {
+        return crate::assemble::run(args);
+    }
     let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
-    let workflow = operation.workflow();
+    let workflow = operation.workflow().expect("list or fetch");
     // --state --county --source (manifest) or --state --county --data-group --source (legacy):
     // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
     let bundled = workflow.resolve()?;
@@ -224,6 +237,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
             }
             ("list", json!({"from":from,"to":to}), output_jsonl)
         }
+        Operation::Assemble(_) => unreachable!("handled above"),
     };
     let script = Work::new("county-script")?;
     let package = match (&bundled, &workflow.prepare_zip) {
@@ -268,6 +282,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
             report["output_zip"] = json!(output);
             format!("Prepared ZIP: {}\n", output.display())
         }
+        Operation::Assemble(_) => unreachable!("handled above"),
     };
     if Instant::now() >= deadline {
         return Err(crate::browser::Timeout(format!("Workflow timed out after {}ms", workflow.timeout_ms)).into());
@@ -415,6 +430,7 @@ impl Workflow {
             cwd: work.0.clone(),
             timeout: deadline.saturating_duration_since(Instant::now()),
             network: false,
+            ambient: true,
         };
         let ran = js::run(&entry, include_str!("prepare.js"), &sandbox, &mut bridge);
         let outcome = match ran {

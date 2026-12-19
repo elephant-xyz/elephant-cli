@@ -16,6 +16,7 @@
   - [prepare](#prepare)
     - [Plan a county manifest](#plan-a-county-manifest)
     - [List and fetch records](#list-and-fetch-records)
+    - [Assemble datasets offline](#assemble-datasets-offline)
     - [Write a prepare workflow](#write-a-prepare-workflow)
     - [Attach a browser](#attach-a-browser)
     - [Legacy ZIP and CSV usage](#legacy-zip-and-csv-usage)
@@ -191,7 +192,7 @@ If a check times out or returns a transient error such as HTTP `502`, the CLI wa
 
 A local path in `ELEPHANT_SCHEMA_MANIFEST_URL` is read on every online run that needs the manifest. The CLI saves a valid copy for offline use. With `--offline`, the CLI reads only the cache, regardless of age, and needs no write access. Older caches without verification metadata still work offline.
 
-`prepare`, `upload` and `update` reject `--schema-cache` and `--offline` on the command line and ignore their environment variables.
+`prepare` (except `prepare --plan` and `prepare assemble`), `upload` and `update` reject `--schema-cache` and `--offline` on the command line and ignore their environment variables. `prepare --plan` and `prepare assemble` accept `--offline` for cached county configurations and reject `--schema-cache`.
 
 ## Workflow
 
@@ -286,6 +287,35 @@ Both commands accept these options.
 | `--json` | Print a JSON report with `command`, `operation`, `input` and the result or error. Place this flag before `prepare` or after `list` or `fetch`. |
 
 Each input ZIP can have up to 256 entries and at most 64 MiB of data both compressed and expanded. Use regular files with unique relative paths.
+
+#### Assemble datasets offline
+
+Compose prepared source archives for a county manifest v1 dataset that declares an explicit `assemble` handler (`states/<ST>/<County>/assemblers/<id>/handler.js`) into deterministic, single-record prepared ZIPs usable directly by `transform --embed-captures --offline`, plus a streaming `index.jsonl`. Single-source passthrough datasets (no `assemble` field) bypass this command and are rejected if passed to `prepare assemble`.
+
+```bash
+elephant-cli prepare assemble \
+  --state FL --county Duval --dataset parcel_roll_sales \
+  --inputs inputs.json --output ./assembled --offline --json
+```
+
+- **Required inputs:** `--state <STATE>`, `--county <COUNTY>`, `--dataset <ID>` (must declare `assemble` in `manifest.yaml`), `--inputs <PATH>` (strict `version: 1` JSON declaring one or more prepared ZIPs per dataset source), and `--output <DIR>`.
+- **Outputs:** Atomically writes `<output>/index.jsonl` (one JSON record per line with string `record_key`, safe relative `archive` path `records/<2-hex>/<sha256(record_key)>.zip`, `archive_sha256`, `captures`, and contributing `sources`) and one deterministic prepared ZIP per record. Stdout stays bounded: a short text summary, or with `--json` one JSON object containing `command`, `operation` (`"assemble"`), `input`, `config_commit`, `script`, `output_dir`, `index`, `count`, and `sources`.
+- **Offline and sandboxed:** Runs strictly offline with no browser, no schema or network fetch, no `fs`/`http`/`https`/`vm`/`ocr` ambient modules, and no external JS filesystem access. Large captures and nested compressed ZIP/gzip members are accessed through bounded disk-backed streaming readers (`tools.listZipMembers`, `tools.openLines`, `tools.openChunks`) and host-managed disk spill buckets (`tools.createSpillStore`).
+- **Atomic failure safety:** Output is staged into a sibling temporary directory and swapped into `--output` only after the handler completes cleanly. Any invalid input (`exit 1`, `error_kind: "invalid_input"`), handler error, duplicate `record_key`, malformed/unattributed capture, or timeout (`exit 2`, `error_kind: "workflow_failed"` or `"timeout"`) leaves any existing `--output` directory untouched.
+
+| Option | Description |
+| --- | --- |
+| `--state <STATE>` | State folder of the county manifest (such as `FL` or `CA`). |
+| `--county <COUNTY>` | County folder of the county manifest (such as `Duval` or `"san diego"`). |
+| `--dataset <ID>` | Manifest dataset ID with an explicit `assemble` handler. |
+| `--inputs <PATH>` | Strict JSON inputs manifest (`version: 1`) listing prepared archives for every source of the dataset. |
+| `--output <DIR>` | Destination directory for `index.jsonl` and `records/<aa>/<sha256>.zip`. Replaced atomically on success. |
+| `--params <PATH>` | Optional JSON object file passed to the assembler as `params`. Defaults to `{}`. |
+| `--timeout-ms <N>` | Assembly deadline in milliseconds. Defaults to `300000`. |
+| `--offline` | Read only the cached configuration revision (`ELEPHANT_OFFLINE=1` also enables this). |
+| `--json` | Print one bounded JSON report on stdout. Place before `prepare` or after `assemble`. |
+
+See [`docs/prepare-assemble.md`](docs/prepare-assemble.md) for the complete `--inputs` schema, county JS assembler API, streaming/spill examples, output provenance contract, edge behaviors, and limitations.
 
 #### Write a prepare workflow
 

@@ -11,6 +11,7 @@
 
 mod acquire;
 mod archive;
+mod assemble;
 mod attached;
 mod browser;
 mod canonical;
@@ -79,7 +80,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Plan a county manifest, list records by date, or fetch source content with optional parcel and address records
+    /// Plan a county manifest, list records by date, fetch source content, or assemble multi-source/bulk datasets offline
     Prepare(Prepare),
     /// Build lexicon data-group files from prepared captures and a handler ZIP, or from seed.csv
     Transform(Transform),
@@ -102,7 +103,7 @@ enum Command {
 #[derive(Args)]
 #[command(
     args_conflicts_with_subcommands = true,
-    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups without running handlers.\n\nUse prepare list or prepare fetch with a workflow ZIP. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help or prepare fetch --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
     #[command(subcommand)]
@@ -1029,7 +1030,12 @@ fn piped(cli: &Cli) -> bool {
 /// `--offline` or `--schema-cache` given on the command line to a command they cannot apply to.
 fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
     let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
-    let given = |id: &str| typed(matches, id) || matches.subcommand().is_some_and(|(_, inner)| typed(inner, id));
+    let given = |id: &str| {
+        typed(matches, id)
+            || matches
+                .subcommand()
+                .is_some_and(|(_, inner)| typed(inner, id) || inner.subcommand().is_some_and(|(_, leaf)| typed(leaf, id)))
+    };
     if let Command::Prepare(args) = &cli.command {
         if args.plan {
             if let Some((_, inner)) = matches.subcommand() {
@@ -1039,6 +1045,10 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
             }
             return given("schema_cache")
                 .then(|| "--schema-cache does not apply to prepare --plan: it reads no lexicon schemas".to_string());
+        }
+        if matches!(args.operation.as_deref(), Some(acquire::Operation::Assemble(_))) {
+            return given("schema_cache")
+                .then(|| "--schema-cache does not apply to prepare assemble: it reads no lexicon schemas".to_string());
         }
     }
     let name = match &cli.command {

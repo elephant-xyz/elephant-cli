@@ -540,6 +540,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         cwd: work.join("handler"),
         timeout: Duration::from_secs(600),
         network: !schemas.offline(),
+        ambient: true,
     };
     let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
     // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
