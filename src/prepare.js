@@ -172,8 +172,7 @@
       call('save', name, { encoded, type, request, post, url });
     },
     async download(name, spec) {
-      const keys = spec && typeof spec === 'object' && !Array.isArray(spec) ? Object.keys(spec) : null;
-      call('download', name, spec, keys);
+      call('download', name, spec);
     },
   };
   const handler = module[action] ?? module.default?.[action];

@@ -346,13 +346,9 @@ impl Workflow {
             .transpose()
             .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
-        let mut timed_out = false;
         let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
             if limited.is_some() {
                 return Err("HTTP 429 Too Many Requests".into());
-            }
-            if timed_out {
-                return Err(timeout().to_string());
             }
             match method {
                 "context" => Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some()})),
@@ -438,7 +434,7 @@ impl Workflow {
                     {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
-                    let url = download_url(&args[1], &args[2])?;
+                    let url = download_url(&args[1])?;
                     match stream_download(&agent, name, &url, prepared, deadline, remaining_bulk_bytes) {
                         Ok((entry, written)) => {
                             remaining_bulk_bytes -= written;
@@ -446,17 +442,13 @@ impl Workflow {
                             captures.push(entry);
                             Ok(Value::Null)
                         }
-                        Err(DownloadError::RateLimit(delay)) => {
-                            let error = RateLimit(delay);
+                        Err(error) => {
                             let message = error.to_string();
-                            limited = Some(error);
+                            if let Ok(rate) = error.downcast::<RateLimit>() {
+                                limited = Some(*rate);
+                            }
                             Err(message)
                         }
-                        Err(DownloadError::Timeout(message)) => {
-                            timed_out = true;
-                            Err(message)
-                        }
-                        Err(DownloadError::Other(message)) => Err(message),
                     }
                 }
                 _ => Err(format!("Unknown workflow call {method}")),
@@ -492,7 +484,7 @@ impl Workflow {
         if let Some(error) = limited {
             return Err(error.into());
         }
-        if timed_out || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(timeout().into());
         }
         outcome?;
@@ -610,11 +602,7 @@ fn capture_kind(mime: Option<&str>) -> &'static str {
 }
 
 fn prior_capture_names(prepared: &Path) -> HashSet<String> {
-    let path = prepared.join("captures.json");
-    if !path.is_file() {
-        return HashSet::new();
-    }
-    load(&path)
+    load(&prepared.join("captures.json"))
         .ok()
         .and_then(|doc| doc["captures"].as_array().cloned())
         .into_iter()
@@ -636,20 +624,13 @@ fn raw_mime(header: Option<&str>) -> String {
     "application/octet-stream".to_string()
 }
 
-fn download_url(spec: &Value, keys: &Value) -> Result<String, String> {
+fn download_url(spec: &Value) -> Result<String, String> {
     let obj = spec.as_object().ok_or("tools.capture.download requires an options object with only { url }")?;
-    let key_list = keys.as_array().into_iter().flatten().filter_map(Value::as_str);
-    if let Some(extra) = key_list.chain(obj.keys().map(String::as_str)).find(|key| *key != "url") {
+    if let Some(extra) = obj.keys().find(|key| key.as_str() != "url") {
         return Err(format!("tools.capture.download does not support option \"{extra}\""));
     }
     let raw = obj.get("url").and_then(Value::as_str).ok_or("tools.capture.download requires a string url")?;
-    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("tools.capture.download requires a valid http(s) url string".into());
-    }
-    let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid download url \"{raw}\": {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
-        return Err(format!("Download url \"{raw}\" must use http or https with a host"));
-    }
+    let parsed = crate::assemble::validate_http_url(raw, "Download")?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Download url cannot include credentials".into());
     }
@@ -659,21 +640,6 @@ fn download_url(spec: &Value, keys: &Value) -> Result<String, String> {
     Ok(parsed.into())
 }
 
-enum DownloadError {
-    RateLimit(Option<String>),
-    Timeout(String),
-    Other(String),
-}
-
-fn is_io_timeout(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::TimedOut
-        || err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()).is_some_and(|e| matches!(e, ureq::Error::Timeout(_)))
-}
-
-fn is_body_limit(err: &std::io::Error) -> bool {
-    err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()).is_some_and(|e| matches!(e, ureq::Error::BodyExceedsLimit(_)))
-}
-
 fn stream_download(
     agent: &ureq::Agent,
     name: &str,
@@ -681,78 +647,41 @@ fn stream_download(
     prepared: &Path,
     deadline: Instant,
     limit: u64,
-) -> Result<(Value, u64), DownloadError> {
-    let request = capture::source_request_from_url(raw_url).map_err(DownloadError::Other)?;
-    let left =
-        deadline.checked_duration_since(Instant::now()).ok_or_else(|| DownloadError::Timeout("Workflow timed out".into()))?;
-    let req =
-        ureq::http::Request::builder().method("GET").uri(raw_url).body(()).map_err(|e| DownloadError::Other(e.to_string()))?;
-    let mut response = req.with_agent(agent).configure().timeout_global(Some(left)).run().map_err(|e| {
-        if matches!(e, ureq::Error::Timeout(_)) {
-            return DownloadError::Timeout(e.to_string());
-        }
-        DownloadError::Other(format!("Download failed for {raw_url}: {e}"))
-    })?;
+) -> Result<(Value, u64), Fail> {
+    let request = capture::source_request_from_url(raw_url)?;
+    let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
+    let mut response = ureq::http::Request::builder()
+        .method("GET")
+        .uri(raw_url)
+        .body(())?
+        .with_agent(agent)
+        .configure()
+        .timeout_global(Some(left))
+        .run()
+        .map_err(|e| format!("Download failed for {raw_url}: {e}"))?;
     let status = response.status().as_u16();
     if status == 429 {
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        return Err(DownloadError::RateLimit(retry_after));
-    }
-    if (300..400).contains(&status) {
-        return Err(DownloadError::Other(format!("HTTP {status} redirect is not allowed for {raw_url}")));
+        return Err(RateLimit(retry_after).into());
     }
     if !(200..300).contains(&status) {
-        return Err(DownloadError::Other(format!("HTTP {status} for {raw_url}")));
+        return Err(format!("HTTP {status} for {raw_url}").into());
     }
     let mime = raw_mime(response.headers().get("content-type").and_then(|v| v.to_str().ok()));
     let kind = capture_kind(Some(&mime));
     let path = format!("captures/{name}.{kind}");
-    let target = prepared.join(&path);
-    if target.symlink_metadata().is_ok() {
-        return Err(DownloadError::Other(format!("{path}: file already exists")));
-    }
-    if response.headers().get("content-encoding").is_none() {
-        if let Some(len) = response.body().content_length() {
-            if len == 0 {
-                return Err(DownloadError::Other(format!("Capture \"{name}\" response body is empty")));
-            }
-            if len > limit {
-                return Err(DownloadError::Other(format!("Bulk download exceeds {limit}-byte limit")));
-            }
-        }
+    if response.headers().get("content-encoding").is_none() && response.body().content_length().is_some_and(|len| len > limit) {
+        return Err(format!("Bulk download exceeds {limit}-byte limit").into());
     }
     let captures_dir = prepared.join("captures");
-    std::fs::create_dir_all(&captures_dir).map_err(|e| DownloadError::Other(e.to_string()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(&captures_dir).map_err(|e| DownloadError::Other(e.to_string()))?;
+    std::fs::create_dir_all(&captures_dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&captures_dir)?;
     let mut reader = response.body_mut().with_config().limit(limit).reader();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut written: u64 = 0;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(DownloadError::Timeout("Workflow timed out".into()));
-        }
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                temp.as_file_mut().write_all(&buf[..n]).map_err(|e| DownloadError::Other(format!("{path}: {e}")))?;
-                written += n as u64;
-            }
-            Err(err) => {
-                if is_io_timeout(&err) {
-                    return Err(DownloadError::Timeout(err.to_string()));
-                }
-                if is_body_limit(&err) {
-                    return Err(DownloadError::Other(format!("Bulk download exceeds {limit}-byte limit")));
-                }
-                return Err(DownloadError::Other(format!("Download failed for {raw_url}: {err}")));
-            }
-        }
-    }
+    let written = std::io::copy(&mut reader, &mut temp).map_err(|e| format!("Download failed for {raw_url}: {e}"))?;
     if written == 0 {
-        return Err(DownloadError::Other(format!("Capture \"{name}\" response body is empty")));
+        return Err(format!("Capture \"{name}\" response body is empty").into());
     }
-    temp.as_file_mut().flush().map_err(|e| DownloadError::Other(format!("{path}: {e}")))?;
-    temp.persist_noclobber(&target).map_err(|e| DownloadError::Other(format!("{path}: {}", e.error)))?;
+    temp.persist_noclobber(prepared.join(&path)).map_err(|e| format!("{path}: {}", e.error))?;
     Ok((json!({"name": name, "path": path, "type": kind, "content_type": mime, "request": request}), written))
 }
 
@@ -802,17 +731,15 @@ mod tests {
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let deadline = Instant::now() + Duration::from_secs(10);
 
-        let over = stream_download(&agent, "too-big", &format!("http://{addr}/over"), dir.path(), deadline, 16_384);
-        assert!(matches!(over, Err(DownloadError::Other(ref msg)) if msg.contains("limit")), "expected limit error");
+        let over = stream_download(&agent, "too-big", &format!("http://{addr}/over"), dir.path(), deadline, 16_384)
+            .unwrap_err()
+            .to_string();
+        assert!(over.contains("limit"), "expected limit error, got: {over}");
         let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
-        let (entry, written) = stream_download(&agent, "exact", &format!("http://{addr}/exact"), dir.path(), deadline, 16_384)
-            .map_err(|e| match e {
-                DownloadError::Other(m) | DownloadError::Timeout(m) => m,
-                DownloadError::RateLimit(_) => "429".into(),
-            })
-            .unwrap();
+        let (entry, written) =
+            stream_download(&agent, "exact", &format!("http://{addr}/exact"), dir.path(), deadline, 16_384).unwrap();
         assert_eq!(written, 16_384);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");

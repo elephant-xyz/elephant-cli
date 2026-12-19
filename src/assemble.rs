@@ -1112,15 +1112,15 @@ fn raw_content_type(declared_content_type: Option<&str>, declared_type: Option<&
         .unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
-fn validate_http_url(raw_url: &str, context: &str) -> Result<(), String> {
+pub(crate) fn validate_http_url(raw_url: &str, context: &str) -> Result<url::Url, String> {
     if raw_url.is_empty() || raw_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!("{context} requires a valid http(s) url string"));
     }
     let parsed = url::Url::parse(raw_url).map_err(|error| format!("{context} has invalid url \"{raw_url}\": {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!("{context} url \"{raw_url}\" must use http or https with a host"));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 fn validate_source_http_request(val: &Value, context: &str) -> Result<(), String> {

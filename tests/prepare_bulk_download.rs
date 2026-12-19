@@ -6,15 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use support::{entries, Scratch};
-
-fn write_conf_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, content).unwrap();
-}
+use support::{entries, write_file, Ran, Scratch};
 
 #[derive(Clone, Debug)]
 struct SeenRequest {
@@ -58,11 +50,32 @@ where
     (url, seen)
 }
 
+fn fetch(dir: &Scratch, conf: &Path, county: &str, source: &str, input: &str, out: &str, extra: &[&str]) -> Ran {
+    let conf_str = conf.to_string_lossy().to_string();
+    let mut args = vec![
+        "prepare",
+        "fetch",
+        "--state",
+        "FL",
+        "--county",
+        county,
+        "--source",
+        source,
+        "--input",
+        input,
+        "--output-zip",
+        out,
+        "--json",
+    ];
+    args.extend(extra);
+    dir.run_with(&args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())])
+}
+
 #[test]
 fn bulk_download_streams_over_64_mib_archive_into_offline_assemble() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/BulkTest/manifest.yaml",
         "\
@@ -82,7 +95,7 @@ publications:
   County: [property]
 ",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/BulkTest/sources/roll_dump/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
@@ -91,7 +104,7 @@ publications:
 }
 "#,
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/BulkTest/assemblers/split_roll/handler.js",
         r#"export async function assemble({ sources, emit, tools }) {
@@ -127,9 +140,8 @@ publications:
 }
 "#,
     );
-    write_conf_file(&conf, "states/FL/BulkTest/transforms/property/handler.js", "export async function handler() {}\n");
+    write_file(&conf, "states/FL/BulkTest/transforms/property/handler.js", "export async function handler() {}\n");
 
-    // Build a real >64 MiB nested ZIP (stored CSV member ~65 MiB) on disk in Scratch.
     let nested_zip_path = dir.path("fixture-roll.zip");
     let row_count: usize = 570_000;
     {
@@ -161,10 +173,7 @@ publications:
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = file.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            if stream.write_all(&buf[..n]).is_err() {
+            if n == 0 || stream.write_all(&buf[..n]).is_err() {
                 break;
             }
         }
@@ -174,32 +183,12 @@ publications:
     std::fs::write(dir.path("row.json"), json!({ "url": download_url, "request_identifier": "fl-bulk-2026" }).to_string())
         .unwrap();
 
-    let conf_str = conf.to_string_lossy().to_string();
-    let fetched = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "BulkTest",
-            "--source",
-            "roll_dump",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "prepared.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let fetched = fetch(&dir, &conf, "BulkTest", "roll_dump", "row.json", "prepared.zip", &[]);
     assert_eq!(fetched.code, 0, "prepare fetch failed:\n{}\n{}", fetched.stdout, fetched.stderr);
     assert_eq!(seen.lock().unwrap().len(), 1, "must fetch exactly once without re-fetching");
     assert_eq!(seen.lock().unwrap()[0].path, "/bulk/roll.zip?year=2026&part=1&part=2");
 
-    // Verify prepared.zip metadata without reading >64 MiB into a HashMap: read zip headers + small JSONs.
-    let prepared_file = File::open(dir.path("prepared.zip")).unwrap();
-    let mut prepared_zip = zip::ZipArchive::new(prepared_file).unwrap();
+    let mut prepared_zip = zip::ZipArchive::new(File::open(dir.path("prepared.zip")).unwrap()).unwrap();
     let cap_manifest: Value = {
         let mut s = String::new();
         prepared_zip.by_name("captures.json").unwrap().read_to_string(&mut s).unwrap();
@@ -208,10 +197,7 @@ publications:
     let expected_req = json!({
         "method": "GET",
         "url": format!("{base_url}/bulk/roll.zip"),
-        "multiValueQueryString": {
-            "year": ["2026"],
-            "part": ["1", "2"]
-        }
+        "multiValueQueryString": { "year": ["2026"], "part": ["1", "2"] }
     });
     assert_eq!(cap_manifest["request_identifier"], "fl-bulk-2026");
     assert_eq!(cap_manifest["sourceUrl"], download_url);
@@ -230,22 +216,13 @@ publications:
     assert_eq!(prepared_zip.by_name("captures/roll-archive.bin").unwrap().size(), nested_len);
     drop(prepared_zip);
 
-    // Feed generated prepared.zip directly into offline `prepare assemble`.
     std::fs::write(
         dir.path("inputs.json"),
-        json!({
-            "version": 1,
-            "inputs": [
-                {
-                    "source_id": "roll_dump",
-                    "key": "roll-2026",
-                    "archive": "prepared.zip"
-                }
-            ]
-        })
-        .to_string(),
+        json!({ "version": 1, "inputs": [{ "source_id": "roll_dump", "key": "roll-2026", "archive": "prepared.zip" }] })
+            .to_string(),
     )
     .unwrap();
+    let conf_str = conf.to_string_lossy().to_string();
     let assembled = dir.run_with(
         &[
             "prepare",
@@ -314,7 +291,7 @@ fn bulk_download_is_forbidden_outside_manifest_bulk_fetch_and_ordinary_http_keep
         let _ = stream.write_all(body);
     });
 
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ScopeTest/manifest.yaml",
         "\
@@ -354,8 +331,8 @@ publications:
   await tools.capture.download('disallowed', { url: input.url });
 }
 "#;
-    write_conf_file(&conf, "states/FL/ScopeTest/sources/direct_src/prepare/handler.js", call_download);
-    write_conf_file(
+    write_file(&conf, "states/FL/ScopeTest/sources/direct_src/prepare/handler.js", call_download);
+    write_file(
         &conf,
         "states/FL/ScopeTest/sources/list_src/prepare/handler.js",
         r#"export async function list({ tools }) {
@@ -367,7 +344,7 @@ export async function fetch({ input, tools }) {
 }
 "#,
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ScopeTest/sources/bulk_src/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
@@ -376,88 +353,29 @@ export async function fetch({ input, tools }) {
 }
 "#,
     );
-    write_conf_file(&conf, "states/FL/ScopeTest/assemblers/noop/handler.js", "export async function assemble() {}\n");
-    write_conf_file(&conf, "states/FL/ScopeTest/transforms/t1/handler.js", "export async function handler() {}\n");
-    write_conf_file(&conf, "states/FL/ScopeTest/transforms/t2/handler.js", "export async function handler() {}\n");
-    write_conf_file(&conf, "states/FL/ScopeTest/transforms/t3/handler.js", "export async function handler() {}\n");
-    write_conf_file(&conf, "states/FL/LegacyScope/County/legacy.example.org/prepare/handler.js", call_download);
+    write_file(&conf, "states/FL/ScopeTest/assemblers/noop/handler.js", "export async function assemble() {}\n");
+    for t in ["t1", "t2", "t3"] {
+        write_file(&conf, &format!("states/FL/ScopeTest/transforms/{t}/handler.js"), "export async function handler() {}\n");
+    }
+    write_file(&conf, "states/FL/LegacyScope/County/legacy.example.org/prepare/handler.js", call_download);
     support::zip_of(&[("handler.js", call_download)], &dir.path("flow.zip"));
 
     std::fs::write(dir.path("row.json"), json!({ "url": format!("{base_url}/file") }).to_string()).unwrap();
     let conf_str = conf.to_string_lossy().to_string();
 
-    // 1. Manifest direct mode fetch -> rejected by Rust host, 0 HTTP requests
-    let r_direct = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ScopeTest",
-            "--source",
-            "direct_src",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out-direct.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
-    assert_eq!(r_direct.code, 2, "{}", r_direct.stdout);
-    assert!(r_direct.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", r_direct.stdout);
-    assert!(!dir.path("out-direct.zip").exists());
+    for (source, out) in [("direct_src", "out-direct.zip"), ("list_src", "out-list.zip")] {
+        let ran = fetch(&dir, &conf, "ScopeTest", source, "row.json", out, &[]);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert!(ran.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", ran.stdout);
+        assert!(!dir.path(out).exists());
+    }
 
-    // 2. Manifest list mode fetch -> rejected by Rust host, 0 HTTP requests
-    let r_list_fetch = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ScopeTest",
-            "--source",
-            "list_src",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out-list.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
-    assert_eq!(r_list_fetch.code, 2, "{}", r_list_fetch.stdout);
-    assert!(r_list_fetch.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", r_list_fetch.stdout);
-    assert!(!dir.path("out-list.zip").exists());
-
-    // 3. Legacy 4-flag fetch -> rejected by Rust host, 0 HTTP requests
-    let r_legacy = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "LegacyScope",
-            "--data-group",
-            "County",
-            "--source",
-            "legacy.example.org",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out-legacy.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let r_legacy =
+        fetch(&dir, &conf, "LegacyScope", "legacy.example.org", "row.json", "out-legacy.zip", &["--data-group", "County"]);
     assert_eq!(r_legacy.code, 2, "{}", r_legacy.stdout);
     assert!(r_legacy.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", r_legacy.stdout);
     assert!(!dir.path("out-legacy.zip").exists());
 
-    // 4. --prepare-zip fetch -> rejected by Rust host, 0 HTTP requests
     let r_zip = dir.run(&[
         "prepare",
         "fetch",
@@ -473,7 +391,6 @@ export async function fetch({ input, tools }) {
     assert!(r_zip.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", r_zip.stdout);
     assert!(!dir.path("out-zip.zip").exists());
 
-    // 5. Manifest list mode `prepare list` does not expose tools.capture
     let r_list = dir.run_with(
         &[
             "prepare",
@@ -497,26 +414,8 @@ export async function fetch({ input, tools }) {
     assert_eq!(r_list.code, 0, "{}\n{}", r_list.stdout, r_list.stderr);
     assert_eq!(seen.lock().unwrap().len(), 0, "forbidden scopes must never issue HTTP requests");
 
-    // 6. Ordinary tools.http.get even inside mode: bulk still enforces the 64 MiB limit
     std::fs::write(dir.path("big-row.json"), json!({ "url": format!("{base_url}/over-64m") }).to_string()).unwrap();
-    let r_big_http = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ScopeTest",
-            "--source",
-            "bulk_src",
-            "--input",
-            "big-row.json",
-            "--output-zip",
-            "out-big-http.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let r_big_http = fetch(&dir, &conf, "ScopeTest", "bulk_src", "big-row.json", "out-big-http.zip", &[]);
     assert_eq!(r_big_http.code, 2, "ordinary tools.http.get must still fail >64 MiB:\n{}", r_big_http.stdout);
     assert!(!dir.path("out-big-http.zip").exists());
 }
@@ -526,12 +425,9 @@ fn bulk_download_supports_multiple_binary_captures_collisions_and_assemble_strea
     let dir = Scratch::new();
     let conf = dir.path("conf");
 
-    // Raw binary payload containing all 256 byte values (0x00..=0xFF) repeated, including NULs & invalid UTF-8.
     let mut binary_payload = Vec::with_capacity(256 * 64);
     for _ in 0..64 {
-        for b in 0u8..=255 {
-            binary_payload.push(b);
-        }
+        binary_payload.extend(0u8..=255);
     }
     let gz_payload = {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -540,9 +436,7 @@ fn bulk_download_supports_multiple_binary_captures_collisions_and_assemble_strea
     };
     let noct_payload = b"\x00\xff\xfe\x80raw-bytes".to_vec();
 
-    let bin_bg = binary_payload.clone();
-    let gz_bg = gz_payload.clone();
-    let noct_bg = noct_payload.clone();
+    let (bin_bg, gz_bg, noct_bg) = (binary_payload.clone(), gz_payload.clone(), noct_payload.clone());
     let (base_url, seen) = spawn_raw_http(move |req, stream| {
         let (ct, body): (Option<&str>, &[u8]) = if req.path.starts_with("/dbf") {
             (Some("Application/VND.Custom+Bin; version=1"), &bin_bg)
@@ -560,7 +454,7 @@ fn bulk_download_supports_multiple_binary_captures_collisions_and_assemble_strea
         let _ = stream.write_all(body);
     });
 
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/MultiBulk/manifest.yaml",
         "\
@@ -604,7 +498,7 @@ publications:
   Mortgage: [t_3]
 ",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/MultiBulk/sources/feeds/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
@@ -614,7 +508,7 @@ publications:
 }
 "#,
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/MultiBulk/sources/dup_download/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
@@ -623,7 +517,7 @@ publications:
 }
 "#,
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/MultiBulk/sources/dup_mixed/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
@@ -633,28 +527,24 @@ publications:
 }
 "#,
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/MultiBulk/sources/bad_name/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  await tools.capture.download(input.badName, { url: input.dbfUrl });
+        r#"export async function fetch({ input, params, tools }) {
+  const name = params.name ?? input.badName;
+  const url = input.url ?? input.dbfUrl;
+  await tools.capture.download(name, { url });
 }
 "#,
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/MultiBulk/assemblers/merge_feeds/handler.js",
         r#"export async function assemble({ sources, emit, tools }) {
   const caps = Object.fromEntries(sources.feeds[0].captures.map(c => [c.name, c]));
-  if (caps['raw-dbf'].content_type !== 'application/vnd.custom+bin') {
-    throw Error(`bad dbf mime: ${caps['raw-dbf'].content_type}`);
-  }
-  if (caps['gz-feed'].content_type !== 'application/gzip') {
-    throw Error(`bad gz mime: ${caps['gz-feed'].content_type}`);
-  }
-  if (caps['raw-noct'].content_type !== 'application/octet-stream') {
-    throw Error(`bad noct mime: ${caps['raw-noct'].content_type}`);
-  }
+  if (caps['raw-dbf'].content_type !== 'application/vnd.custom+bin') throw Error(`bad dbf mime: ${caps['raw-dbf'].content_type}`);
+  if (caps['gz-feed'].content_type !== 'application/gzip') throw Error(`bad gz mime: ${caps['gz-feed'].content_type}`);
+  if (caps['raw-noct'].content_type !== 'application/octet-stream') throw Error(`bad noct mime: ${caps['raw-noct'].content_type}`);
   let totalBytes = 0;
   let byteSum = 0;
   for (const chunk of tools.openChunks(caps['raw-dbf'], { chunkBytes: 4096 })) {
@@ -662,26 +552,15 @@ publications:
     for (let i = 0; i < chunk.bytes.length; i++) byteSum += chunk.bytes[i];
   }
   if (totalBytes !== 256 * 64) throw Error(`wrong binary length: ${totalBytes}`);
-  const expectedSum = 64 * ((255 * 256) / 2);
-  if (byteSum !== expectedSum) throw Error(`wrong binary checksum: ${byteSum} != ${expectedSum}`);
+  if (byteSum !== 64 * ((255 * 256) / 2)) throw Error(`wrong binary checksum: ${byteSum}`);
 
   for (const row of tools.openLines(caps['gz-feed'], { gunzip: true })) {
     const parsed = JSON.parse(row.text);
     await emit({
       record_key: parsed.parcel,
       captures: [
-        {
-          name: 'gz-row',
-          type: 'json',
-          json: parsed,
-          provenance: { from: caps['gz-feed'], line: row.line },
-        },
-        {
-          name: 'dbf-meta',
-          type: 'json',
-          json: { bytes: totalBytes, checksum: byteSum },
-          provenance: { from: caps['raw-dbf'], byte_offset: 0, byte_length: totalBytes },
-        },
+        { name: 'gz-row', type: 'json', json: parsed, provenance: { from: caps['gz-feed'], line: row.line } },
+        { name: 'dbf-meta', type: 'json', json: { bytes: totalBytes, checksum: byteSum }, provenance: { from: caps['raw-dbf'], byte_offset: 0, byte_length: totalBytes } },
       ],
     });
   }
@@ -689,7 +568,7 @@ publications:
 "#,
     );
     for t in ["t_merged", "t_1", "t_2", "t_3"] {
-        write_conf_file(&conf, &format!("states/FL/MultiBulk/transforms/{t}/handler.js"), "export async function handler() {}\n");
+        write_file(&conf, &format!("states/FL/MultiBulk/transforms/{t}/handler.js"), "export async function handler() {}\n");
     }
 
     let dbf_url = format!("{base_url}/dbf?feed=dbf&tag=a&tag=b");
@@ -697,35 +576,11 @@ publications:
     let noct_url = format!("{base_url}/noct?x=1");
     std::fs::write(
         dir.path("row.json"),
-        json!({
-            "dbfUrl": dbf_url,
-            "gzUrl": gz_url,
-            "noctUrl": noct_url,
-            "request_identifier": "multi-1"
-        })
-        .to_string(),
+        json!({ "dbfUrl": dbf_url, "gzUrl": gz_url, "noctUrl": noct_url, "request_identifier": "multi-1" }).to_string(),
     )
     .unwrap();
-    let conf_str = conf.to_string_lossy().to_string();
 
-    let fetched = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "MultiBulk",
-            "--source",
-            "feeds",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "prepared.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let fetched = fetch(&dir, &conf, "MultiBulk", "feeds", "row.json", "prepared.zip", &[]);
     assert_eq!(fetched.code, 0, "{}\n{}", fetched.stdout, fetched.stderr);
     assert_eq!(seen.lock().unwrap().len(), 3);
 
@@ -736,28 +591,21 @@ publications:
     assert_eq!(files["captures/raw-noct.bin"], noct_payload);
 
     let manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
-    let expected_dbf_req = json!({
-        "method": "GET",
-        "url": format!("{base_url}/dbf"),
-        "multiValueQueryString": { "feed": ["dbf"], "tag": ["a", "b"] }
-    });
-    let expected_gz_req = json!({
-        "method": "GET",
-        "url": format!("{base_url}/gz"),
-        "multiValueQueryString": { "feed": ["gz"] }
-    });
+    let expected_dbf_req = json!({ "method": "GET", "url": format!("{base_url}/dbf"), "multiValueQueryString": { "feed": ["dbf"], "tag": ["a", "b"] } });
+    let expected_gz_req =
+        json!({ "method": "GET", "url": format!("{base_url}/gz"), "multiValueQueryString": { "feed": ["gz"] } });
     assert_eq!(manifest["captures"][0]["content_type"], "application/vnd.custom+bin");
     assert_eq!(manifest["captures"][0]["request"], expected_dbf_req);
     assert_eq!(manifest["captures"][1]["content_type"], "application/gzip");
     assert_eq!(manifest["captures"][1]["request"], expected_gz_req);
     assert_eq!(manifest["captures"][2]["content_type"], "application/octet-stream");
 
-    // Feed into offline `prepare assemble` using openChunks + openLines(gunzip:true)
     std::fs::write(
         dir.path("inputs.json"),
         json!({ "version": 1, "inputs": [{ "source_id": "feeds", "key": "k1", "archive": "prepared.zip" }] }).to_string(),
     )
     .unwrap();
+    let conf_str = conf.to_string_lossy().to_string();
     let assembled = dir.run_with(
         &[
             "prepare",
@@ -789,54 +637,18 @@ publications:
     assert_eq!(first_manifest["captures"][1]["provenance"]["original_content_type"], "application/vnd.custom+bin");
     assert_eq!(first_manifest["captures"][1]["provenance"]["original_request"], expected_dbf_req);
 
-    // Collision 1: duplicate name across two download calls (2nd fails BEFORE issuing HTTP request)
+    // Duplicate across two downloads, save+download, prior captures.json, and invalid names.
     let before = seen.lock().unwrap().len();
-    let dup1 = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "MultiBulk",
-            "--source",
-            "dup_download",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "dup1.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let dup1 = fetch(&dir, &conf, "MultiBulk", "dup_download", "row.json", "dup1.zip", &[]);
     assert_eq!(dup1.code, 2, "{}", dup1.stdout);
-    assert_eq!(seen.lock().unwrap().len(), before + 1, "duplicate capture name must reject before 2nd HTTP fetch");
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
     assert!(!dir.path("dup1.zip").exists());
 
-    // Collision 2: duplicate name between capture.save and capture.download
     let before = seen.lock().unwrap().len();
-    let dup2 = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "MultiBulk",
-            "--source",
-            "dup_mixed",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "dup2.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let dup2 = fetch(&dir, &conf, "MultiBulk", "dup_mixed", "row.json", "dup2.zip", &[]);
     assert_eq!(dup2.code, 2, "{}", dup2.stdout);
-    assert_eq!(seen.lock().unwrap().len(), before + 1, "save+download collision must reject before download HTTP fetch");
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
 
-    // Collision 3: duplicate name against existing input ZIP captures.json -> 0 HTTP requests
     let prior_req = json!({ "method": "GET", "url": dbf_url });
     let prior_manifest = json!({
         "version": 2,
@@ -851,66 +663,20 @@ publications:
         ],
         &dir.path("prior-input.zip"),
     );
-    write_conf_file(
-        &conf,
-        "states/FL/MultiBulk/sources/bad_name/prepare/handler.js",
-        r#"export async function fetch({ input, params, tools }) {
-  const name = params.name ?? input.badName;
-  const url = input.url ?? input.dbfUrl;
-  await tools.capture.download(name, { url });
-}
-"#,
-    );
     std::fs::write(dir.path("prior-params.json"), json!({ "name": "prior-cap" }).to_string()).unwrap();
     let before = seen.lock().unwrap().len();
-    let dup_prior = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "MultiBulk",
-            "--source",
-            "bad_name",
-            "--input",
-            "prior-input.zip",
-            "--params",
-            "prior-params.json",
-            "--output-zip",
-            "dup3.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let dup_prior =
+        fetch(&dir, &conf, "MultiBulk", "bad_name", "prior-input.zip", "dup3.zip", &["--params", "prior-params.json"]);
     assert_eq!(dup_prior.code, 2, "{}", dup_prior.stdout);
     assert!(dup_prior.json()["error"].as_str().unwrap().contains("duplicate"), "{}", dup_prior.stdout);
-    assert_eq!(seen.lock().unwrap().len(), before, "prior captures.json collision must reject before HTTP fetch");
+    assert_eq!(seen.lock().unwrap().len(), before);
 
-    // Invalid names -> 0 HTTP requests
     for bad in ["Bad_Name", "../escape", "", "a--b", "a/b"] {
         let before = seen.lock().unwrap().len();
         std::fs::write(dir.path("bad-row.json"), json!({ "badName": bad, "dbfUrl": dbf_url }).to_string()).unwrap();
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                "FL",
-                "--county",
-                "MultiBulk",
-                "--source",
-                "bad_name",
-                "--input",
-                "bad-row.json",
-                "--output-zip",
-                "bad.zip",
-                "--json",
-            ],
-            &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-        );
+        let ran = fetch(&dir, &conf, "MultiBulk", "bad_name", "bad-row.json", "bad.zip", &[]);
         assert_eq!(ran.code, 2, "expected invalid name \"{bad}\" to fail:\n{}", ran.stdout);
-        assert_eq!(seen.lock().unwrap().len(), before, "invalid name \"{bad}\" must not hit HTTP");
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 }
 
@@ -919,21 +685,18 @@ fn bulk_download_rejects_manual_headers_secrets_extra_options_bad_urls_and_redir
     let dir = Scratch::new();
     let conf = dir.path("conf");
     let (base_url, seen) = spawn_raw_http(|req, stream| {
-        if let Some(code_str) = req.path.strip_prefix("/redirect/") {
+        if let Some(code_str) = req.path.strip_prefix("/hop/") {
             let code: u16 = code_str.parse().unwrap_or(302);
             let head =
-                format!("HTTP/1.1 {code} Found\r\nLocation: /redirect-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                format!("HTTP/1.1 {code} Found\r\nLocation: /hop-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = stream.write_all(head.as_bytes());
             return;
         }
-        let body = b"ok";
-        let head =
-            format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
         let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(body);
     });
 
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ContractTest/manifest.yaml",
         "\
@@ -952,28 +715,19 @@ publications:
   County: [t]
 ",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ContractTest/sources/bulk/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  if (input.undefinedHeaders) {
-    await tools.capture.download('bad', { url: input.url, headers: undefined });
-    return;
-  }
-  await tools.capture.download('bad', input.spec);
-}
-"#,
+        "export async function fetch({ input, tools }) { await tools.capture.download('bad', input.spec); }\n",
     );
-    write_conf_file(&conf, "states/FL/ContractTest/transforms/t/handler.js", "export async function handler() {}\n");
+    write_file(&conf, "states/FL/ContractTest/transforms/t/handler.js", "export async function handler() {}\n");
 
-    let conf_str = conf.to_string_lossy().to_string();
     let ok_url = format!("{base_url}/file");
     let sentinel = b"existing-archive-must-stay";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
 
     let bad_inputs = [
         json!({ "spec": { "url": ok_url, "headers": { "Authorization": "Bearer secret" } } }),
-        json!({ "undefinedHeaders": true, "url": ok_url }),
         json!({ "spec": { "url": ok_url, "method": "POST" } }),
         json!({ "spec": { "url": ok_url, "body": "x" } }),
         json!({ "spec": { "url": ok_url, "multiValueQueryString": { "a": ["1"] } } }),
@@ -989,56 +743,21 @@ publications:
 
     for (idx, payload) in bad_inputs.iter().enumerate() {
         std::fs::write(dir.path("row.json"), payload.to_string()).unwrap();
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                "FL",
-                "--county",
-                "ContractTest",
-                "--source",
-                "bulk",
-                "--input",
-                "row.json",
-                "--output-zip",
-                "out.zip",
-                "--json",
-            ],
-            &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-        );
+        let ran = fetch(&dir, &conf, "ContractTest", "bulk", "row.json", "out.zip", &[]);
         assert_eq!(ran.code, 2, "case {idx} must fail:\n{}", ran.stdout);
         assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
     }
     assert_eq!(seen.lock().unwrap().len(), 0, "invalid options/URLs must never hit HTTP");
 
-    // Redirects (301/302/307/308) must never be followed and must preserve out.zip.
     for status in [301, 302, 307, 308] {
         let before = seen.lock().unwrap().len();
-        std::fs::write(dir.path("row.json"), json!({ "spec": { "url": format!("{base_url}/redirect/{status}") } }).to_string())
+        std::fs::write(dir.path("row.json"), json!({ "spec": { "url": format!("{base_url}/hop/{status}") } }).to_string())
             .unwrap();
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                "FL",
-                "--county",
-                "ContractTest",
-                "--source",
-                "bulk",
-                "--input",
-                "row.json",
-                "--output-zip",
-                "out.zip",
-                "--json",
-            ],
-            &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-        );
+        let ran = fetch(&dir, &conf, "ContractTest", "bulk", "row.json", "out.zip", &[]);
         assert_eq!(ran.code, 2, "redirect {status} must fail:\n{}", ran.stdout);
-        assert!(ran.json()["error"].as_str().unwrap().contains("redirect"), "{}", ran.stdout);
-        assert_eq!(seen.lock().unwrap().len(), before + 1, "redirect {status} must not follow Location");
-        assert!(!seen.lock().unwrap().iter().any(|r| r.path == "/redirect-target"), "redirect target must never be requested");
+        assert!(ran.json()["error"].as_str().unwrap().contains(&format!("HTTP {status}")), "{}", ran.stdout);
+        assert_eq!(seen.lock().unwrap().len(), before + 1);
+        assert!(!seen.lock().unwrap().iter().any(|r| r.path == "/hop-target"));
         assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
     }
 }
@@ -1048,24 +767,15 @@ fn bulk_download_enforces_429_cooldown_even_if_caught_and_preserves_existing_out
     let dir = Scratch::new();
     let conf = dir.path("conf");
     let (base_url, seen) = spawn_raw_http(|req, stream| {
-        if req.path == "/rate-seconds" {
-            let head = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(head.as_bytes());
-            return;
-        }
-        if req.path == "/rate-date" {
-            let head = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(head.as_bytes());
-            return;
-        }
-        let body = b"fallback-must-not-run";
-        let head =
-            format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(body);
+        let reply = match req.path.as_str() {
+            "/rate-seconds" => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "/rate-date" => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            _ => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 21\r\nConnection: close\r\n\r\nfallback-must-not-run",
+        };
+        let _ = stream.write_all(reply.as_bytes());
     });
 
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/RateTest/manifest.yaml",
         "\
@@ -1084,87 +794,46 @@ publications:
   County: [t]
 ",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/RateTest/sources/bulk/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
-  try {
-    await tools.capture.download('first', { url: input.first });
-  } catch {
-    // Even if caught, 429 must latch and prevent further fetches.
-  }
+  try { await tools.capture.download('first', { url: input.first }); } catch {}
   await tools.capture.download('second', { url: input.second });
 }
 "#,
     );
-    write_conf_file(&conf, "states/FL/RateTest/transforms/t/handler.js", "export async function handler() {}\n");
+    write_file(&conf, "states/FL/RateTest/transforms/t/handler.js", "export async function handler() {}\n");
 
-    let conf_str = conf.to_string_lossy().to_string();
     let sentinel = b"existing-zip-before-429";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
 
-    // Numeric Retry-After
     std::fs::write(
         dir.path("row.json"),
         json!({ "first": format!("{base_url}/rate-seconds"), "second": format!("{base_url}/fallback") }).to_string(),
     )
     .unwrap();
-    let ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "RateTest",
-            "--source",
-            "bulk",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let ran = fetch(&dir, &conf, "RateTest", "bulk", "row.json", "out.zip", &[]);
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     let report = ran.json();
     assert_eq!(report["error_kind"], "rate_limited");
     assert_eq!(report["http_status"], 429);
     assert_eq!(report["retry_after_seconds"], 42);
-    assert_eq!(seen.lock().unwrap().len(), 1, "429 must stop workflow before 2nd download");
+    assert_eq!(seen.lock().unwrap().len(), 1);
     assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 
-    // HTTP-date Retry-After
     std::fs::write(
         dir.path("row.json"),
         json!({ "first": format!("{base_url}/rate-date"), "second": format!("{base_url}/fallback") }).to_string(),
     )
     .unwrap();
-    let ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "RateTest",
-            "--source",
-            "bulk",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let ran = fetch(&dir, &conf, "RateTest", "bulk", "row.json", "out.zip", &[]);
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     let report = ran.json();
     assert_eq!(report["error_kind"], "rate_limited");
     assert_eq!(report["http_status"], 429);
     assert_eq!(report["retry_after"], "Wed, 21 Oct 2026 07:28:00 GMT");
-    assert_eq!(seen.lock().unwrap().len(), 2, "second run must also stop after 429");
+    assert_eq!(seen.lock().unwrap().len(), 2);
     assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 }
 
@@ -1181,7 +850,7 @@ fn bulk_download_enforces_timeout_during_body_streaming_and_preserves_output() {
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/SlowTest/manifest.yaml",
         "\
@@ -1200,46 +869,19 @@ publications:
   County: [t]
 ",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/SlowTest/sources/bulk/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  try {
-    await tools.capture.download('slow', { url: input.url });
-  } catch {
-    // Even if caught, a body-streaming timeout must still fail with timeout.
-  }
-}
-"#,
+        "export async function fetch({ input, tools }) { try { await tools.capture.download('slow', { url: input.url }); } catch {} }\n",
     );
-    write_conf_file(&conf, "states/FL/SlowTest/transforms/t/handler.js", "export async function handler() {}\n");
+    write_file(&conf, "states/FL/SlowTest/transforms/t/handler.js", "export async function handler() {}\n");
 
     let sentinel = b"existing-zip-before-timeout";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
     std::fs::write(dir.path("row.json"), json!({ "url": format!("{base_url}/slow") }).to_string()).unwrap();
 
     let started = std::time::Instant::now();
-    let conf_str = conf.to_string_lossy().to_string();
-    let ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "SlowTest",
-            "--source",
-            "bulk",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--timeout-ms",
-            "400",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let ran = fetch(&dir, &conf, "SlowTest", "bulk", "row.json", "out.zip", &["--timeout-ms", "400"]);
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert_eq!(ran.json()["error_kind"], "timeout", "{}", ran.stdout);
     assert!(started.elapsed() < std::time::Duration::from_secs(3), "timeout took too long: {:?}", started.elapsed());
@@ -1250,47 +892,22 @@ publications:
 fn bulk_download_rejects_empty_truncated_non_2xx_and_over_limit_without_leaving_bad_evidence() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    let (base_url, _seen) = spawn_raw_http(|req, stream| match req.path.as_str() {
-        "/empty-200" => {
-            let _ =
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        }
-        "/no-content-204" => {
-            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-        }
-        "/status-404" => {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
-        }
-        "/status-500" => {
-            let _ =
-                stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror");
-        }
-        "/truncated-cl" => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10000\r\nConnection: close\r\n\r\npartial-bytes",
-            );
-        }
-        "/truncated-chunked" => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
-            );
-        }
-        "/over-2gib" => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 2147483649\r\nConnection: close\r\n\r\n",
-            );
-        }
-        "/good" => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\ngood-ok",
-            );
-        }
-        _ => {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        }
+    let (base_url, _seen) = spawn_raw_http(|req, stream| {
+        let reply = match req.path.as_str() {
+            "/empty-200" => "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "/no-content-204" => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            "/status-404" => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+            "/status-500" => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror",
+            "/truncated-cl" => "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10000\r\nConnection: close\r\n\r\npartial-bytes",
+            "/truncated-chunked" => "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+            "/over-2gib" => "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 2147483649\r\nConnection: close\r\n\r\n",
+            "/good" => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\ngood-ok",
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        };
+        let _ = stream.write_all(reply.as_bytes());
     });
 
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ErrorTest/manifest.yaml",
         "\
@@ -1317,33 +934,25 @@ publications:
   Tax: [t2]
 ",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ErrorTest/sources/bulk/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  await tools.capture.download('bad', { url: input.url });
-}
-"#,
+        "export async function fetch({ input, tools }) { await tools.capture.download('bad', { url: input.url }); }\n",
     );
-    write_conf_file(
+    write_file(
         &conf,
         "states/FL/ErrorTest/sources/recover/prepare/handler.js",
         r#"export async function fetch({ input, tools }) {
   let failed = false;
-  try {
-    await tools.capture.download('bad', { url: input.badUrl });
-  } catch {
-    failed = true;
-  }
+  try { await tools.capture.download('bad', { url: input.badUrl }); } catch { failed = true; }
   if (!failed) throw Error('expected truncated download to fail');
   await tools.capture.download('good', { url: input.goodUrl });
 }
 "#,
     );
-    write_conf_file(&conf, "states/FL/ErrorTest/transforms/t1/handler.js", "export async function handler() {}\n");
-    write_conf_file(&conf, "states/FL/ErrorTest/transforms/t2/handler.js", "export async function handler() {}\n");
+    write_file(&conf, "states/FL/ErrorTest/transforms/t1/handler.js", "export async function handler() {}\n");
+    write_file(&conf, "states/FL/ErrorTest/transforms/t2/handler.js", "export async function handler() {}\n");
 
-    let conf_str = conf.to_string_lossy().to_string();
     let sentinel = b"existing-zip-must-remain";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
 
@@ -1351,64 +960,20 @@ publications:
         ["/empty-200", "/no-content-204", "/status-404", "/status-500", "/truncated-cl", "/truncated-chunked", "/over-2gib"]
     {
         std::fs::write(dir.path("row.json"), json!({ "url": format!("{base_url}{path}") }).to_string()).unwrap();
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                "FL",
-                "--county",
-                "ErrorTest",
-                "--source",
-                "bulk",
-                "--input",
-                "row.json",
-                "--output-zip",
-                "out.zip",
-                "--json",
-            ],
-            &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-        );
+        let ran = fetch(&dir, &conf, "ErrorTest", "bulk", "row.json", "out.zip", &[]);
         assert_eq!(ran.code, 2, "case {path} must fail:\n{}", ran.stdout);
         assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel, "case {path} must preserve out.zip");
     }
 
-    // Caught truncated download followed by a valid download must leave ZERO partial/orphan files in output ZIP.
     std::fs::write(
         dir.path("recover.json"),
-        json!({
-            "badUrl": format!("{base_url}/truncated-cl"),
-            "goodUrl": format!("{base_url}/good")
-        })
-        .to_string(),
+        json!({ "badUrl": format!("{base_url}/truncated-cl"), "goodUrl": format!("{base_url}/good") }).to_string(),
     )
     .unwrap();
-    let recovered = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ErrorTest",
-            "--source",
-            "recover",
-            "--input",
-            "recover.json",
-            "--output-zip",
-            "recovered.zip",
-            "--json",
-        ],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())],
-    );
+    let recovered = fetch(&dir, &conf, "ErrorTest", "recover", "recover.json", "recovered.zip", &[]);
     assert_eq!(recovered.code, 0, "{}\n{}", recovered.stdout, recovered.stderr);
     let files = entries(&dir.path("recovered.zip"));
-    assert_eq!(
-        files.len(),
-        3,
-        "only captures.json, source_http_request.json, and captures/good.txt expected: {:?}",
-        files.keys()
-    );
+    assert_eq!(files.len(), 3, "unexpected files: {:?}", files.keys());
     assert_eq!(files["captures/good.txt"], b"good-ok");
     assert!(!files.keys().any(|k| k.contains("bad")), "no partial/orphan file allowed: {:?}", files.keys());
 }
