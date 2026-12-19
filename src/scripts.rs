@@ -144,60 +144,28 @@ impl Handler {
     /// The `script` member of a command's JSON result: exact handler identity and commit provenance.
     /// Local checkouts report `commit: null` rather than a fake SHA.
     pub fn describe(&self) -> Value {
-        let (repository, commit) = (self.origin.repository(), self.origin.commit());
-        match &self.kind {
-            HandlerKind::Source { id, mode, host } => json!({
-                "state": self.state,
-                "county": self.county,
-                "source": id,
-                "mode": mode,
-                "host": host,
-                "step": "prepare",
-                "repository": repository,
-                "commit": commit,
-                "path": self.path,
-                "sha256": self.sha256,
-            }),
-            HandlerKind::Transform { id, dataset, publication } => json!({
-                "state": self.state,
-                "county": self.county,
-                "transform": id,
-                "dataset": dataset,
-                "data_group": publication,
-                "step": "transform",
-                "repository": repository,
-                "commit": commit,
-                "path": self.path,
-                "sha256": self.sha256,
-            }),
-            HandlerKind::Assembler { id } => json!({
-                "state": self.state,
-                "county": self.county,
-                "assembler": id,
-                "step": "assemble",
-                "repository": repository,
-                "commit": commit,
-                "path": self.path,
-                "sha256": self.sha256,
-            }),
+        let mut doc = match &self.kind {
+            HandlerKind::Source { id, mode, host } => json!({ "source": id, "mode": mode, "host": host, "step": "prepare" }),
+            HandlerKind::Transform { id, dataset, publication } => {
+                json!({ "transform": id, "dataset": dataset, "data_group": publication, "step": "transform" })
+            }
+            HandlerKind::Assembler { id } => json!({ "assembler": id, "step": "assemble" }),
+        };
+        if let Some(map) = doc.as_object_mut() {
+            map.insert("state".into(), json!(self.state));
+            map.insert("county".into(), json!(self.county));
+            map.insert("repository".into(), json!(self.origin.repository()));
+            map.insert("commit".into(), json!(self.origin.commit()));
+            map.insert("path".into(), json!(self.path));
+            map.insert("sha256".into(), json!(self.sha256));
         }
+        doc
     }
 
     /// One line for a command's text report.
     pub fn line(&self) -> String {
-        let origin = match &self.origin {
-            Origin::Local { root } => format!("{} local", root.display()),
-            Origin::Remote { repository, commit } => format!("{repository} {}", &commit[..commit.len().min(7)]),
-        };
-        format!("  Script:         {} ({origin})\n", self.path)
-    }
-
-    /// The single manifest-bound publication data group label for a transform handler.
-    pub fn publication(&self) -> Option<&str> {
-        match &self.kind {
-            HandlerKind::Transform { publication, .. } => Some(publication.as_str()),
-            _ => None,
-        }
+        let local = if self.origin.commit().is_none() { " local" } else { "" };
+        format!("  Script:         {} ({}{local})\n", self.path, self.origin.label())
     }
 
     /// Write the handler as a one-file ZIP (`handler.js` at its root) in `dir`.

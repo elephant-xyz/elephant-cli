@@ -180,19 +180,18 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
     // --state --county --source (manifest) or --state --county --data-group --source (legacy):
     // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
     let bundled = workflow.resolve()?;
-    if matches!(operation, Operation::List { .. }) {
-        if let Some(ConfigScript::Manifest(handler)) = &bundled {
-            if let crate::scripts::HandlerKind::Source { id, mode, .. } = &handler.kind {
-                if *mode != elephant_cli::manifest::SourceMode::List {
-                    return Err(format!(
-                        "source \"{id}\" in {}/{} has mode \"{}\"; prepare list requires a list-mode source",
-                        handler.state,
-                        handler.county,
-                        mode.as_str()
-                    )
-                    .into());
-                }
+    if let (Operation::List { .. }, Some(ConfigScript::Manifest(handler))) = (operation, &bundled) {
+        match &handler.kind {
+            crate::scripts::HandlerKind::Source { id, mode, .. } if *mode != elephant_cli::manifest::SourceMode::List => {
+                return Err(format!(
+                    "source \"{id}\" in {}/{} has mode \"{}\"; prepare list requires a list-mode source",
+                    handler.state,
+                    handler.county,
+                    mode.as_str()
+                )
+                .into());
             }
+            _ => {}
         }
     }
     let prepared = Work::new("prepared")?;
@@ -292,7 +291,7 @@ impl Workflow {
         let state = nonempty(state, "--state")?;
         let county = nonempty(county, "--county")?;
         if !elephant_cli::manifest::valid_id(source) {
-            return Err(format!("invalid source id \"{source}\"").into());
+            return Err(format!("invalid source id \"{source}\" (a legacy source host needs --data-group)").into());
         }
         Ok(Some(ConfigScript::Manifest(crate::scripts::available()?.source(state, county, source)?)))
     }

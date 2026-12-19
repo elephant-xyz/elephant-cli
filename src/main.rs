@@ -798,18 +798,17 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         (Some(state), Some(county), Some(group), Some(source), None) => {
             Some(ConfigScript::Legacy(scripts::find(&scripts::Name { state, county, group, source }, "transform")?))
         }
-        (Some(_), Some(_), Some(_), None, None) => return Err("--state with --data-group requires --source".into()),
-        (Some(_), Some(_), None, None, None) => {
+        (Some(_), Some(_), _, None, None) => {
             return Err("--state and --county require either --transform or --data-group and --source".into())
         }
         _ => None,
     };
     let label = match &selected {
         Some(ConfigScript::Legacy(found)) => Some(found.group()),
-        Some(ConfigScript::Manifest(handler)) => {
-            Some(handler.publication().ok_or("manifest transform has no bound publication")?.to_string())
+        Some(ConfigScript::Manifest(scripts::Handler { kind: scripts::HandlerKind::Transform { publication, .. }, .. })) => {
+            Some(publication.clone())
         }
-        None => None,
+        _ => None,
     };
     let script = property::Work::new("county-script")?;
     let package = match &selected {
