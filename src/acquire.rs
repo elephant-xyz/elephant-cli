@@ -691,20 +691,11 @@ mod tests {
                     }
                 }
                 let total: usize = if path == "/exact" { 16_384 } else { 16_385 };
-                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(head.as_bytes());
-                let mut rem = total;
-                while rem > 0 {
-                    let chunk = rem.min(4096);
-                    if stream.write_all(format!("{chunk:x}\r\n").as_bytes()).is_err()
-                        || stream.write_all(&vec![b'x'; chunk]).is_err()
-                        || stream.write_all(b"\r\n").is_err()
-                    {
-                        break;
-                    }
-                    rem -= chunk;
-                }
-                let _ = stream.write_all(b"0\r\n\r\n");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{total:x}\r\n{}\r\n0\r\n\r\n",
+                    "x".repeat(total)
+                );
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
 
