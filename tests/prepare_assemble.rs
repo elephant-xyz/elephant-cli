@@ -418,7 +418,7 @@ publications:
     );
 
     let cases: Vec<(&str, String, &str)> = vec![
-        ("string version", r#"{"version":"1","inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}"#.into(), "version"),
+        ("string version", r#"{"version":"1","inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}"#.into(), "expected u64"),
         ("unknown root field", r#"{"version":1,"extra":true,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}"#.into(), "unknown field"),
         ("duplicate json key", r#"{"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}],"inputs":[{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "duplicate field"),
         ("missing declared source", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}).to_string(), "missing inputs for declared"),
@@ -426,7 +426,7 @@ publications:
         ("duplicate source_id+key", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"assessor","key":"1","archive":"a2.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "duplicate input key"),
         ("duplicate archive for source", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"assessor","key":"2","archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "duplicate input archive"),
         ("numeric key coercion", r#"{"version":1,"inputs":[{"source_id":"assessor","key":123,"archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "expected a string"),
-        ("numeric ref coercion", r#"{"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip","ref":99},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "ref must be a non-empty"),
+        ("numeric ref coercion", r#"{"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip","ref":99},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "expected a string"),
         ("mismatched local config_commit pin", json!({"version":1,"config_commit":"1111111111111111111111111111111111111111","inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "local checkout"),
         ("mismatched archive sha256", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip","sha256":"0000000000000000000000000000000000000000000000000000000000000000"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "sha256"),
         ("parent traversal archive path", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"../a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "parent traversal"),
@@ -1431,6 +1431,16 @@ module.exports = {
             }"#,
             "boom mid-stream",
         ),
+        (
+            "caught bad emit must still fail run",
+            r#"export async function assemble({ inputs, emit }) {
+              await emit({ record_key: 'GOOD-1', captures: [{ from: inputs[0].captures[0] }] });
+              try {
+                await emit({ record_key: 'GOOD-1', captures: [{ from: inputs[0].captures[0] }] });
+              } catch {}
+            }"#,
+            "duplicate emitted record_key",
+        ),
     ];
 
     for (label, handler, expected) in fail_handlers {
@@ -1630,6 +1640,25 @@ publications:
     assert_eq!(mismatch.json()["error_kind"], json!("invalid_input"));
     assert!(mismatch.json()["error"].as_str().unwrap().contains("does not match"));
     assert!(!scratch.path("out-bad").exists());
+
+    // Explicit `"config_commit": null` against a pinned remote commit is also rejected (exit 1)
+    let null_pin = json!({
+        "version": 1,
+        "config_commit": null,
+        "inputs": [
+            { "source_id": "permits_a", "key": "P-0001", "archive": "pa.zip" },
+            { "source_id": "permits_b", "key": "P-0001", "archive": "pb.zip" }
+        ]
+    });
+    std::fs::write(scratch.path("null-pin.json"), serde_json::to_vec(&null_pin).unwrap()).unwrap();
+    let null_mismatch = scratch.run_with(
+        &args("prepare assemble --state CA --county San_Diego --dataset permits_merged --inputs null-pin.json --output out-null-pin --offline --json"),
+        &pinned(support::FIRST, "0"),
+    );
+    assert_eq!(null_mismatch.code, 1, "{}\n{}", null_mismatch.stdout, null_mismatch.stderr);
+    assert_eq!(null_mismatch.json()["error_kind"], json!("invalid_input"));
+    assert!(null_mismatch.json()["error"].as_str().unwrap().contains("config_commit is null"));
+    assert!(!scratch.path("out-null-pin").exists());
 
     // Uncached pin SECOND offline refuses to fall back to FIRST (exit 2)
     let uncached = scratch.run_with(

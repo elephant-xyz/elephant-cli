@@ -11,7 +11,7 @@ use clap::Args as ClapArgs;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -24,10 +24,11 @@ const DEFAULT_MAX_LINE_BYTES: usize = 16 << 20;
 const MAX_LINE_BATCH_BYTES: usize = 4 << 20;
 const DEFAULT_CHUNK_BYTES: usize = 65_536;
 const MAX_CHUNK_BYTES: usize = 4 << 20;
+const BATCH_SIZE: usize = 256;
 const MAX_OPEN_STREAMS: usize = 64;
 const MAX_SPILL_STORES: usize = 4;
 const MAX_SPILL_BUCKETS: usize = 1024;
-const MAX_OPEN_SPILL_WRITERS: usize = 32;
+const MAX_OPEN_SPILL_WRITERS: usize = 16;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -54,11 +55,15 @@ pub struct Args {
     pub timeout_ms: u64,
 }
 
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InputsManifest {
-    version: Value,
-    #[serde(default)]
+    version: u64,
+    #[serde(default, deserialize_with = "present_value")]
     config_commit: Option<Value>,
     inputs: Vec<InputEntry>,
 }
@@ -69,9 +74,8 @@ struct InputEntry {
     source_id: String,
     key: String,
     archive: String,
-    #[serde(rename = "ref", default)]
-    input_ref: Option<Value>,
-    #[serde(default)]
+    #[serde(rename = "ref")]
+    input_ref: Option<String>,
     sha256: Option<String>,
 }
 
@@ -134,7 +138,7 @@ struct CheckedZipStream {
     inner: Box<dyn Read>,
     expected_crc: u32,
     expected_size: u64,
-    crc: u32,
+    crc: flate2::Crc,
     read: u64,
     checked: bool,
 }
@@ -144,7 +148,7 @@ impl Read for CheckedZipStream {
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.read += n as u64;
-            self.crc = crc32_update(self.crc, &buf[..n]);
+            self.crc.update(&buf[..n]);
             return Ok(n);
         }
         if !self.checked {
@@ -155,7 +159,7 @@ impl Read for CheckedZipStream {
                     format!("ZIP member size mismatch: expected {} bytes, read {}", self.expected_size, self.read),
                 ));
             }
-            let actual = !self.crc;
+            let actual = self.crc.sum();
             if actual != self.expected_crc {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -167,26 +171,14 @@ impl Read for CheckedZipStream {
     }
 }
 
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    crc
-}
-
 struct SpillStore {
     dir: PathBuf,
     buckets: usize,
     writers: HashMap<usize, BufWriter<File>>,
-    order: VecDeque<usize>,
 }
 
 struct SpillCursor {
-    reader: Option<BufReader<File>>,
+    reader: BufReader<File>,
     done: bool,
 }
 
@@ -201,32 +193,23 @@ impl SpillStore {
         self.dir.join(format!("b-{bucket:04}.jsonl"))
     }
 
-    fn evict_writer(&mut self) -> Result<(), String> {
-        while self.writers.len() >= MAX_OPEN_SPILL_WRITERS {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(mut writer) = self.writers.remove(&oldest) {
-                writer.flush().map_err(|error| error.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
     fn put(&mut self, key: &str, value: &Value) -> Result<(), String> {
         if key.is_empty() {
             return Err("spill store key must be non-empty".to_string());
         }
         let bucket = self.bucket_for(key);
         if !self.writers.contains_key(&bucket) {
-            self.evict_writer()?;
+            if self.writers.len() >= MAX_OPEN_SPILL_WRITERS {
+                for (_, mut writer) in self.writers.drain() {
+                    writer.flush().map_err(|error| error.to_string())?;
+                }
+            }
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.bucket_path(bucket))
                 .map_err(|error| format!("cannot open spill bucket: {error}"))?;
             self.writers.insert(bucket, BufWriter::new(file));
-            self.order.push_back(bucket);
         }
         let writer = self.writers.get_mut(&bucket).ok_or("spill bucket unavailable")?;
         serde_json::to_writer(&mut *writer, &json!({ "key": key, "value": value })).map_err(|error| error.to_string())?;
@@ -241,12 +224,13 @@ impl SpillStore {
         if let Some(mut writer) = self.writers.remove(&bucket) {
             writer.flush().map_err(|error| error.to_string())?;
         }
-        let path = self.bucket_path(bucket);
-        if !path.is_file() {
-            return Ok(SpillCursor { reader: None, done: true });
-        }
-        let file = File::open(&path).map_err(|error| format!("cannot open spill bucket: {error}"))?;
-        Ok(SpillCursor { reader: Some(BufReader::with_capacity(64 * 1024, file)), done: false })
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(self.bucket_path(bucket))
+            .map_err(|error| format!("cannot open spill bucket: {error}"))?;
+        Ok(SpillCursor { reader: BufReader::with_capacity(64 * 1024, file), done: false })
     }
 }
 
@@ -261,6 +245,7 @@ struct Session<'a> {
     scratch: &'a Path,
     stage: &'a Path,
     dataset: &'a str,
+    assembler: &'a str,
     resolved: &'a Resolved,
     inputs: &'a [LoadedInput],
     captures: &'a [LoadedCapture],
@@ -307,9 +292,6 @@ impl<'a> Session<'a> {
         let cap_id = target["capture"].as_str().ok_or("missing capture id")?;
         let &cap_idx = self.by_id.get(cap_id).ok_or_else(|| format!("unknown capture \"{cap_id}\""))?;
         if let Some(member) = target["member"].as_str() {
-            if !safe_relative_entry(member) {
-                return Err(format!("unsafe ZIP member name \"{member}\""));
-            }
             let nested = self.ensure_nested(cap_idx)?;
             return open_zip_entry_stream(nested, member, gunzip);
         }
@@ -322,7 +304,7 @@ impl<'a> Session<'a> {
             .as_str()
             .filter(|key| valid_string_key(key))
             .ok_or("emit() requires a non-empty single-line string record_key")?;
-        if !self.emitted.insert(record_key.to_string()) {
+        if self.emitted.contains(record_key) {
             return Err(format!("duplicate emitted record_key \"{record_key}\""));
         }
 
@@ -421,8 +403,9 @@ impl<'a> Session<'a> {
                     }
                     let out_kind = match spec.get("type") {
                         None | Some(Value::Null) => default_kind.to_string(),
-                        Some(Value::String(kind)) => parse_kind_token(kind)
+                        Some(Value::String(kind)) => capture::kind(kind)
                             .ok_or_else(|| format!("captures[{idx}] unsupported capture type \"{kind}\""))?
+                            .0
                             .to_string(),
                         _ => return Err(format!("captures[{idx}].type must be a string")),
                     };
@@ -489,17 +472,13 @@ impl<'a> Session<'a> {
             })
             .collect();
 
-        let assembler_id = match &self.resolved.handler.kind {
-            scripts::HandlerKind::Assembler { id } => id.as_str(),
-            _ => "",
-        };
         let captures_manifest = json!({
             "version": 2,
             "request_identifier": record_key,
             "sourceUrl": first_url,
             "assembly": {
                 "dataset": self.dataset,
-                "assembler": assembler_id,
+                "assembler": self.assembler,
                 "record_key": record_key,
                 "config_commit": self.resolved.loaded.origin.commit(),
                 "sources": sources_meta,
@@ -535,7 +514,7 @@ impl<'a> Session<'a> {
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(fixed_epoch)
             .unix_permissions(0o644);
-        {
+        let write_result = (|| -> Result<(), String> {
             let file =
                 File::create_new(&full_archive).map_err(|error| format!("cannot write {}: {error}", full_archive.display()))?;
             let mut writer = zip::ZipWriter::new(file);
@@ -561,6 +540,11 @@ impl<'a> Session<'a> {
                 }
             }
             writer.finish().map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&full_archive);
+            return Err(error);
         }
 
         let archive_sha256 = sha256_file(&full_archive).map_err(|error| error.to_string())?;
@@ -573,6 +557,7 @@ impl<'a> Session<'a> {
         });
         serde_json::to_writer(&mut self.index, &row).map_err(|error| error.to_string())?;
         self.index.write_all(b"\n").map_err(|error| error.to_string())?;
+        self.emitted.insert(record_key.to_string());
         Ok(())
     }
 }
@@ -628,28 +613,12 @@ fn default_capture_name(source_id: &str, raw: &str) -> String {
     combined
 }
 
-fn parse_kind_token(token: &str) -> Option<&'static str> {
-    match token.trim().to_ascii_lowercase().as_str() {
-        "html" | "htm" | "text/html" => Some("html"),
-        "json" | "ndjson" | "application/json" => Some("json"),
-        "csv" | "text/csv" => Some("csv"),
-        "tsv" | "text/tab-separated-values" => Some("tsv"),
-        "xml" | "text/xml" | "application/xml" => Some("xml"),
-        "txt" | "text" | "text/plain" => Some("txt"),
-        "pdf" | "application/pdf" => Some("pdf"),
-        "png" | "image/png" => Some("png"),
-        "jpg" | "jpeg" | "image/jpeg" => Some("jpg"),
-        "bin" | "application/octet-stream" => Some("bin"),
-        _ => None,
-    }
-}
-
 fn normalize_kind(declared: Option<&str>, path: &str) -> &'static str {
-    if let Some(found) = declared.and_then(parse_kind_token) {
-        return found;
+    if let Some((ext, _)) = declared.and_then(capture::kind) {
+        return ext;
     }
     if let Some((_, ext)) = path.rsplit_once('.') {
-        if let Some(found) = parse_kind_token(ext) {
+        if let Some((found, _)) = capture::kind(ext) {
             return found;
         }
     }
@@ -706,8 +675,8 @@ fn open_zip_entry_stream(zip_path: &Path, entry_name: &str, gunzip: bool) -> Res
     let mut archive = zip::ZipArchive::new(file).map_err(|error| format!("invalid ZIP archive: {error}"))?;
     let (data_start, compressed_size, uncompressed_size, expected_crc, method) = {
         let entry = archive.by_name(entry_name).map_err(|error| format!("missing ZIP member \"{entry_name}\": {error}"))?;
-        if entry.is_dir() || entry.is_symlink() || entry.enclosed_name().is_none() {
-            return Err(format!("ZIP member \"{entry_name}\" is not a safe regular file"));
+        if entry.is_dir() {
+            return Err(format!("ZIP member \"{entry_name}\" is a directory"));
         }
         let start = entry.data_start().ok_or_else(|| format!("cannot determine data offset for \"{entry_name}\""))?;
         (start, entry.compressed_size(), entry.size(), entry.crc32(), entry.compression())
@@ -720,7 +689,14 @@ fn open_zip_entry_stream(zip_path: &Path, entry_name: &str, gunzip: bool) -> Res
         zip::CompressionMethod::Deflated => Box::new(flate2::read::DeflateDecoder::new(bounded)),
         other => return Err(format!("unsupported ZIP compression method {other:?} for \"{entry_name}\"")),
     };
-    let checked = CheckedZipStream { inner, expected_crc, expected_size: uncompressed_size, crc: !0, read: 0, checked: false };
+    let checked = CheckedZipStream {
+        inner,
+        expected_crc,
+        expected_size: uncompressed_size,
+        crc: flate2::Crc::new(),
+        read: 0,
+        checked: false,
+    };
     if gunzip {
         return Ok(Box::new(flate2::read::MultiGzDecoder::new(checked)));
     }
@@ -744,12 +720,11 @@ fn decode_text(bytes: &[u8], encoding: &str) -> Result<String, String> {
     }
 }
 
-fn read_lines_batch(stream: &mut LineStream, max_lines: usize) -> Result<Value, String> {
-    let cap = max_lines.clamp(1, 4096);
-    let mut lines = Vec::with_capacity(cap.min(256));
+fn read_lines_batch(stream: &mut LineStream) -> Result<Value, String> {
+    let mut lines = Vec::with_capacity(BATCH_SIZE);
     let mut batch_bytes = 0usize;
     let mut buf = Vec::new();
-    while lines.len() < cap && !stream.done {
+    while lines.len() < BATCH_SIZE && !stream.done {
         buf.clear();
         let n = (&mut stream.reader)
             .take(stream.max_line_bytes as u64 + 1)
@@ -792,17 +767,12 @@ fn read_chunk_next(stream: &mut ChunkStream) -> Result<Value, String> {
     Ok(json!({ "offset": offset, "bytes_base64": encoded, "done": stream.done }))
 }
 
-fn read_spill_batch(cursor: &mut SpillCursor, max_items: usize) -> Result<Value, String> {
-    let cap = max_items.clamp(1, 4096);
+fn read_spill_batch(cursor: &mut SpillCursor) -> Result<Value, String> {
     let mut items = Vec::new();
-    let Some(reader) = cursor.reader.as_mut() else {
-        cursor.done = true;
-        return Ok(json!({ "items": [], "done": true }));
-    };
     let mut line = String::new();
-    while items.len() < cap {
+    while items.len() < BATCH_SIZE {
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|error| format!("spill read failed: {error}"))?;
+        let n = cursor.reader.read_line(&mut line).map_err(|error| format!("spill read failed: {error}"))?;
         if n == 0 {
             cursor.done = true;
             break;
@@ -820,15 +790,12 @@ fn resolve(args: &Args) -> Result<Resolved, Fail> {
         return Err(format!("invalid dataset id \"{}\"", args.dataset).into());
     }
     let store = scripts::available()?;
-    let handler = match store.dataset_assembler(state, county, &args.dataset)? {
-        Some(handler) => handler,
-        None => {
-            return Err(format!(
-                "dataset \"{}\" in {state}/{county} has no assemble handler (single-source passthrough datasets bypass prepare assemble)",
-                args.dataset
-            )
-            .into());
-        }
+    let Some(handler) = store.dataset_assembler(state, county, &args.dataset)? else {
+        return Err(format!(
+            "dataset \"{}\" in {state}/{county} has no assemble handler (single-source passthrough datasets bypass prepare assemble)",
+            args.dataset
+        )
+        .into());
     };
     let loaded = store.manifest(state, county)?;
     let dataset_sources = loaded.manifest.datasets[&args.dataset].sources.clone();
@@ -915,9 +882,8 @@ fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
 fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInputs, String> {
     let manifest: InputsManifest =
         serde_json::from_slice(raw).map_err(|error| format!("{} is invalid --inputs JSON: {error}", args.inputs.display()))?;
-    match &manifest.version {
-        Value::Number(num) if num.as_u64() == Some(1) => {}
-        _ => return Err("--inputs requires integer \"version\": 1".to_string()),
+    if manifest.version != 1 {
+        return Err("--inputs requires integer \"version\": 1".to_string());
     }
     if let Some(pin) = &manifest.config_commit {
         match (pin, resolved.loaded.origin.commit()) {
@@ -968,11 +934,11 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
         if !seen_keys.insert((item.source_id.clone(), item.key.clone())) {
             return Err(format!("duplicate input key \"{}\" for source \"{}\"", item.key, item.source_id));
         }
-        let input_ref = match item.input_ref {
-            None | Some(Value::Null) => None,
-            Some(Value::String(text)) if valid_string_key(&text) => Some(text),
-            _ => return Err(format!("inputs[{idx}].ref must be a non-empty single-line string")),
-        };
+        if let Some(ref_val) = item.input_ref.as_deref() {
+            if !valid_string_key(ref_val) {
+                return Err(format!("inputs[{idx}].ref must be a non-empty single-line string"));
+            }
+        }
         if let Some(expected) = item.sha256.as_deref() {
             if !hex_of_len(expected, 64) {
                 return Err(format!("inputs[{idx}].sha256 must be a 64-character lowercase hex string"));
@@ -1094,7 +1060,7 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             id: format!("in_{input_index}"),
             source_id: item.source_id,
             key: item.key,
-            input_ref,
+            input_ref: item.input_ref,
             archive_path,
             sha256: actual_sha,
             request_identifier,
@@ -1212,8 +1178,8 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
     let index_file = File::create_new(stage_dir.path().join("index.jsonl"))?;
 
     let assembler_id = match &resolved.handler.kind {
-        scripts::HandlerKind::Assembler { id } => id.clone(),
-        _ => String::new(),
+        scripts::HandlerKind::Assembler { id } => id.as_str(),
+        _ => "",
     };
     let context_payload = json!({
         "dataset": {
@@ -1261,6 +1227,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         scratch: &scratch_work.0,
         stage: stage_dir.path(),
         dataset: &args.dataset,
+        assembler: assembler_id,
         resolved: &resolved,
         inputs: &inputs,
         captures: &captures,
@@ -1274,6 +1241,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
     let mut spill_stores: HashMap<u64, SpillStore> = HashMap::new();
     let mut spill_cursors: HashMap<u64, SpillCursor> = HashMap::new();
     let mut next_handle: u64 = 1;
+    let mut emit_error: Option<String> = None;
     let mut finished = false;
 
     let mut bridge = |method: &str, arguments: Value| -> Result<Value, String> {
@@ -1340,9 +1308,8 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
             }
             "readLines" => {
                 let handle = arguments[0].as_u64().ok_or("invalid stream handle")?;
-                let max_lines = arguments[1].as_u64().unwrap_or(256) as usize;
                 let stream = line_streams.get_mut(&handle).ok_or("stream is closed or unknown")?;
-                let result = read_lines_batch(stream, max_lines)?;
+                let result = read_lines_batch(stream)?;
                 if stream.done {
                     line_streams.remove(&handle);
                 }
@@ -1391,7 +1358,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 next_handle += 1;
                 let dir = session.scratch.join(format!("spill-{handle}"));
                 std::fs::create_dir_all(&dir).map_err(|error| format!("cannot create spill store: {error}"))?;
-                spill_stores.insert(handle, SpillStore { dir, buckets, writers: HashMap::new(), order: VecDeque::new() });
+                spill_stores.insert(handle, SpillStore { dir, buckets, writers: HashMap::new() });
                 Ok(json!({ "handle": handle, "buckets": buckets }))
             }
             "spillPut" => {
@@ -1416,9 +1383,8 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
             }
             "spillReadBucket" => {
                 let cursor_handle = arguments[0].as_u64().ok_or("invalid spill cursor")?;
-                let max_items = arguments[1].as_u64().unwrap_or(256) as usize;
                 let cursor = spill_cursors.get_mut(&cursor_handle).ok_or("spill cursor is closed or unknown")?;
-                let res = read_spill_batch(cursor, max_items)?;
+                let res = read_spill_batch(cursor)?;
                 if cursor.done {
                     spill_cursors.remove(&cursor_handle);
                 }
@@ -1433,10 +1399,13 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 }
                 Ok(Value::Null)
             }
-            "emit" => {
-                session.emit(&arguments[0])?;
-                Ok(Value::Null)
-            }
+            "emit" => match session.emit(&arguments[0]) {
+                Ok(()) => Ok(Value::Null),
+                Err(error) => {
+                    emit_error.get_or_insert_with(|| error.clone());
+                    Err(error)
+                }
+            },
             "finish" => {
                 finished = true;
                 Ok(Value::Null)
@@ -1468,6 +1437,9 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
             };
             return Err(message.into());
         }
+    }
+    if let Some(error) = emit_error {
+        return Err(error.into());
     }
     if Instant::now() >= deadline {
         return Err(timeout_err().into());

@@ -18,6 +18,19 @@
     }
     return { capture: captureIdOf(target), member: null };
   };
+  const closer = (handle) => {
+    let closed = false;
+    return {
+      isClosed: () => closed,
+      markClosed: () => { closed = true; },
+      close: () => {
+        if (!closed) {
+          closed = true;
+          call('close', handle);
+        }
+      },
+    };
+  };
   const iterable = (next, close) => ({
     next,
     close,
@@ -30,49 +43,37 @@
     },
   });
   const makeBatched = (handle, method, field) => {
-    let closed = false;
+    const state = closer(handle);
     let buf = [];
     let pos = 0;
     let done = false;
-    const close = () => {
-      if (!closed) {
-        closed = true;
-        call('close', handle);
-      }
-    };
     const next = () => {
       if (pos < buf.length) return buf[pos++];
-      if (done || closed) return null;
-      const res = call(method, handle, 256);
+      if (done || state.isClosed()) return null;
+      const res = call(method, handle);
       buf = res[field];
       pos = 0;
       done = res.done;
-      if (done) closed = true;
+      if (done) state.markClosed();
       return pos < buf.length ? buf[pos++] : null;
     };
-    return iterable(next, close);
+    return iterable(next, state.close);
   };
   const makeChunkReader = (handle) => {
-    let closed = false;
-    const close = () => {
-      if (!closed) {
-        closed = true;
-        call('close', handle);
-      }
-    };
+    const state = closer(handle);
     const next = () => {
-      if (closed) return null;
+      if (state.isClosed()) return null;
       const res = call('readChunk', handle);
-      if (res.done) closed = true;
+      if (res.done) state.markClosed();
       if (!res.bytes_base64) return null;
       return { offset: res.offset, bytes: Buffer.from(res.bytes_base64, 'base64') };
     };
-    return iterable(next, close);
+    return iterable(next, state.close);
   };
   const makeSpillStore = (handle, bucketCount) => {
-    let closed = false;
+    const state = closer(handle);
     const ensureOpen = () => {
-      if (closed) throw new Error('Spill store is closed');
+      if (state.isClosed()) throw new Error('Spill store is closed');
     };
     return {
       bucketCount,
@@ -85,12 +86,7 @@
         ensureOpen();
         return makeBatched(call('spillOpenBucket', handle, bucket), 'spillReadBucket', 'items');
       },
-      close() {
-        if (!closed) {
-          closed = true;
-          call('close', handle);
-        }
-      },
+      close: state.close,
     };
   };
   const tools = {

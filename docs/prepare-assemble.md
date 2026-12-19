@@ -449,7 +449,7 @@ export async function assemble({ sources, emit, tools }) {
   - `readText` / `readBytes`: 64 MiB per call (use `openLines` / `openChunks` for larger captures or members).
   - Forwarded complete capture (`{ from }`): 255 MiB max (matching `transform --embed-captures`).
   - Nested ZIP streaming: supports `Stored` and `Deflated` ZIP compression methods; nested ZIPs are spilled once to a private scratch file under the system temp dir (deleted on exit).
-  - Concurrent open streams (`openLines` + `openChunks`): 64 max; concurrent spill stores: 4 max (`1..=1024` buckets each, max 32 open bucket writers per store).
+  - Concurrent open streams (`openLines` + `openChunks`): 64 max; concurrent spill stores: 4 max (`1..=1024` buckets each, max 16 open bucket writers per store).
   - Existing `--output` directories are replaced only when empty or already containing a prior assembly output (`index.jsonl` and optional `records/`); non-empty unrelated directories are refused with exit code `2`.
   - Empty 0-byte captures are rejected at `emit()` time because `transform --embed-captures` requires non-empty captures.
 - **Current scope**: Single-process local assembly writing to `--output <dir>`. Distributed sharding, remote object-store download/upload, and downstream transform dispatch are owned by `mining-node`.
