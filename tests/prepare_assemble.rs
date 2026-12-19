@@ -13,6 +13,22 @@ fn args(line: &str) -> Vec<&str> {
     line.split(' ').collect()
 }
 
+fn linked_document_requests(tf_files: &std::collections::BTreeMap<String, Vec<u8>>) -> std::collections::BTreeMap<String, Value> {
+    let mut doc_to_req = std::collections::BTreeMap::new();
+    for (name, bytes) in tf_files {
+        if name.starts_with("data/rel_source_http_request") && name.contains("_has_source_document_") && name.ends_with(".json") {
+            let rel: Value = serde_json::from_slice(bytes).unwrap();
+            let req_file = format!("data/{}", rel["from"]["/"].as_str().unwrap().trim_start_matches("./"));
+            let doc_file = format!("data/{}", rel["to"]["/"].as_str().unwrap().trim_start_matches("./"));
+            let req_doc: Value = serde_json::from_slice(&tf_files[&req_file]).unwrap();
+            let doc_obj: Value = serde_json::from_slice(&tf_files[&doc_file]).unwrap();
+            let doc_name = doc_obj["name"].as_str().unwrap().to_string();
+            assert!(doc_to_req.insert(doc_name, req_doc).is_none(), "each document should link once");
+        }
+    }
+    doc_to_req
+}
+
 fn prepared_zip(to: &Path, request_identifier: Option<&str>, source_url: &str, captures: &[(&str, &str, &str, Value, &[u8])]) {
     let listed: Vec<Value> = captures
         .iter()
@@ -76,26 +92,28 @@ publications:
   if (dataset.state !== 'FL' || dataset.county !== 'Synthetic' || dataset.id !== 'parcel_bundle') {
     throw new Error('unexpected dataset metadata');
   }
-  const byKey = new Map();
+  const byParcel = new Map();
   for (const input of sources.assessor) {
-    byKey.set(input.key, { assessor: input });
+    const assessorCap = input.captures.find((c) => c.name === 'detail');
+    const parcelId = JSON.parse(tools.readText(assessorCap)).parcel_id;
+    byParcel.set(parcelId, { assessorCap });
   }
   for (const input of sources.tax_bill) {
-    const entry = byKey.get(input.key);
+    const metaCap = input.captures.find((c) => c.name === 'meta');
+    const taxCap = input.captures.find((c) => c.name === 'detail');
+    const parcelId = JSON.parse(tools.readText(metaCap)).parcel_id;
+    const entry = byParcel.get(parcelId);
     if (!entry) continue;
-    entry.tax = input;
+    entry.taxCap = taxCap;
   }
-  for (const [key, pair] of Array.from(byKey.entries()).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    if (!pair.tax) continue;
-    const assessorCap = pair.assessor.captures[0];
-    const taxCap = pair.tax.captures[0];
-    const parsed = JSON.parse(tools.readText(assessorCap));
+  for (const [parcelId, pair] of Array.from(byParcel.entries()).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (!pair.taxCap) continue;
     await emit({
-      record_key: key,
-      parcel: { parcel_identifier: parsed.parcel_id },
+      record_key: parcelId,
+      parcel: { parcel_identifier: parcelId },
       captures: [
-        { from: assessorCap },
-        { from: taxCap },
+        { from: pair.assessorCap },
+        { from: pair.taxCap },
       ],
     });
   }
@@ -126,7 +144,8 @@ publications:
     let req_a2 = json!({ "method": "GET", "url": "https://assessor.example.org/p/unsafe" });
     let req_b2 = json!({ "method": "GET", "url": "https://tax.example.org/bill/unsafe" });
 
-    // Both sources save colliding capture name "detail" and colliding path "captures/detail.*"
+    // Both sources save colliding capture name "detail" and colliding path "captures/detail.*",
+    // while using distinct opaque source-scoped input keys (joined on verified capture evidence).
     prepared_zip(
         &scratch.path("in-a1.zip"),
         Some("0000060030R"),
@@ -135,9 +154,12 @@ publications:
     );
     prepared_zip(
         &scratch.path("in-b1.zip"),
-        Some("0000060030R"),
+        Some("tax-item-901"),
         "https://tax.example.org/bill/0000060030R",
-        &[("detail", "captures/detail.pdf", "pdf", req_b1.clone(), pdf_bytes)],
+        &[
+            ("detail", "captures/detail.pdf", "pdf", req_b1.clone(), pdf_bytes),
+            ("meta", "captures/meta.json", "json", req_b1.clone(), br#"{"parcel_id":"0000060030R","bill_year":2026}"#),
+        ],
     );
     // Record key with path traversal / separator characters must never be interpolated into filenames
     let weird_key = "../00/a:b";
@@ -149,18 +171,21 @@ publications:
     );
     prepared_zip(
         &scratch.path("in-b2.zip"),
-        Some(weird_key),
+        Some("tax-item-902"),
         "https://tax.example.org/bill/unsafe",
-        &[("detail", "captures/detail.pdf", "pdf", req_b2.clone(), pdf_bytes)],
+        &[
+            ("detail", "captures/detail.pdf", "pdf", req_b2.clone(), pdf_bytes),
+            ("meta", "captures/meta.json", "json", req_b2.clone(), br#"{"parcel_id":"../00/a:b","bill_year":2026}"#),
+        ],
     );
 
     let inputs_doc = json!({
         "version": 1,
         "inputs": [
-            { "source_id": "assessor", "key": "0000060030R", "archive": "in-a1.zip", "ref": "s3://bucket/assessor/0000060030R.zip" },
-            { "source_id": "tax_bill", "key": "0000060030R", "archive": "in-b1.zip", "ref": "s3://bucket/tax/0000060030R.zip" },
-            { "source_id": "assessor", "key": weird_key, "archive": "in-a2.zip" },
-            { "source_id": "tax_bill", "key": weird_key, "archive": "in-b2.zip" }
+            { "source_id": "assessor", "key": "r-assessor-opaque-a1", "archive": "in-a1.zip", "ref": "s3://bucket/assessor/0000060030R.zip" },
+            { "source_id": "tax_bill", "key": "r-tax-opaque-b1", "archive": "in-b1.zip", "ref": "s3://bucket/tax/0000060030R.zip" },
+            { "source_id": "assessor", "key": "r-assessor-opaque-a2", "archive": "in-a2.zip" },
+            { "source_id": "tax_bill", "key": "r-tax-opaque-b2", "archive": "in-b2.zip" }
         ]
     });
     std::fs::write(scratch.path("inputs.json"), serde_json::to_vec_pretty(&inputs_doc).unwrap()).unwrap();
@@ -233,8 +258,8 @@ publications:
     assert_eq!(
         rec0["sources"].as_array().unwrap().iter().map(|s| (&s["source_id"], &s["key"], &s["ref"])).collect::<Vec<_>>(),
         vec![
-            (&json!("assessor"), &json!("0000060030R"), &json!("s3://bucket/assessor/0000060030R.zip")),
-            (&json!("tax_bill"), &json!("0000060030R"), &json!("s3://bucket/tax/0000060030R.zip")),
+            (&json!("assessor"), &json!("r-assessor-opaque-a1"), &json!("s3://bucket/assessor/0000060030R.zip")),
+            (&json!("tax_bill"), &json!("r-tax-opaque-b1"), &json!("s3://bucket/tax/0000060030R.zip")),
         ]
     );
 
@@ -293,9 +318,12 @@ publications:
     );
     assert_eq!(transformed.code, 0, "transform failed:\n{}\n{}", transformed.stdout, transformed.stderr);
     let tf_files = entries(&scratch.path("county.zip"));
-    // Both distinct source_documents and both distinct source_http_requests are embedded and linked
+    // Both distinct source_documents and both distinct source_http_requests are embedded and linked accurately
     assert!(tf_files.contains_key("data/source_document_assessor_detail.json"));
     assert!(tf_files.contains_key("data/source_document_tax_bill_detail.json"));
+    let doc_reqs = linked_document_requests(&tf_files);
+    assert_eq!(doc_reqs.get("assessor--detail"), Some(&req_a1));
+    assert_eq!(doc_reqs.get("tax_bill--detail"), Some(&req_b1));
     let prop: Value = serde_json::from_slice(&tf_files["data/property.json"]).unwrap();
     assert_eq!(prop["parcel_identifier"], json!("0000060030R"));
     let validated = scratch.run(&args("validate county.zip --output-csv -"));
@@ -1491,7 +1519,22 @@ module.exports = {
     assert_eq!(timed.json()["error_kind"], json!("timeout"));
     assert_eq!(scratch.text("out/index.jsonl"), old_index);
 
-    // 5. Successful retry cleanly replaces old output (no stale R-OLD archive left behind!)
+    // 5. Byte-identical retry into `out` succeeds; changed output refuses overwriting `out` and succeeds in a clean destination
+    write_file(
+        &conf,
+        "states/TX/Sandbox/assemblers/check_sandbox/handler.js",
+        r#"export async function assemble({ inputs, emit }) {
+  await emit({ record_key: 'R-OLD', captures: [{ from: inputs[0].captures[0] }] });
+}
+"#,
+    );
+    let same_retry = scratch.run_with(
+        &args("prepare assemble --state TX --county Sandbox --dataset ds_a --inputs inputs.json --output out --json"),
+        &env,
+    );
+    assert_eq!(same_retry.code, 0, "{}\n{}", same_retry.stdout, same_retry.stderr);
+    assert_eq!(scratch.text("out/index.jsonl"), old_index);
+
     write_file(
         &conf,
         "states/TX/Sandbox/assemblers/check_sandbox/handler.js",
@@ -1500,16 +1543,24 @@ module.exports = {
 }
 "#,
     );
-    let retry = scratch.run_with(
+    let overwrite_refused = scratch.run_with(
         &args("prepare assemble --state TX --county Sandbox --dataset ds_a --inputs inputs.json --output out --json"),
         &env,
     );
-    assert_eq!(retry.code, 0, "{}\n{}", retry.stdout, retry.stderr);
-    assert_eq!(retry.json()["count"], json!(1));
-    let new_idx: Vec<Value> = scratch.text("out/index.jsonl").lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(overwrite_refused.code, 2, "{}\n{}", overwrite_refused.stdout, overwrite_refused.stderr);
+    assert_eq!(scratch.text("out/index.jsonl"), old_index, "changed run must not overwrite existing output");
+    assert!(scratch.path(&format!("out/{old_rel}")).is_file(), "prior archive must stay intact");
+
+    let fresh = scratch.run_with(
+        &args("prepare assemble --state TX --county Sandbox --dataset ds_a --inputs inputs.json --output out-new --json"),
+        &env,
+    );
+    assert_eq!(fresh.code, 0, "{}\n{}", fresh.stdout, fresh.stderr);
+    assert_eq!(fresh.json()["count"], json!(1));
+    let new_idx: Vec<Value> = scratch.text("out-new/index.jsonl").lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(new_idx.len(), 1);
     assert_eq!(new_idx[0]["record_key"], json!("R-NEW"));
-    assert!(!scratch.path(&format!("out/{old_rel}")).exists(), "stale record from prior run must not remain after retry");
+    assert!(!scratch.path(&format!("out-new/{old_rel}")).exists(), "fresh output contains only new records");
     // No leaked .assemble-* staging dirs left behind in parent
     let leaked: Vec<_> = std::fs::read_dir(&scratch.0)
         .unwrap()
@@ -1836,4 +1887,665 @@ publications:
     );
     assert_eq!(spill_ran.code, 0, "512-bucket spill failed:\n{}\n{}", spill_ran.stdout, spill_ran.stderr);
     assert_eq!(spill_ran.json()["count"], json!(1));
+}
+
+#[test]
+fn preserves_unrelated_and_modified_outputs_and_allows_only_byte_identical_retries() {
+    let scratch = Scratch::new();
+    let conf = scratch.path("conf");
+    write_file(
+        &conf,
+        "states/FL/OutputSafe/manifest.yaml",
+        "\
+version: 1
+sources:
+  feed: {mode: direct, host: feed.example.org}
+datasets:
+  ds: {sources: [feed], assemble: emit_one}
+transforms:
+  tf: {dataset: ds}
+publications:
+  County: [tf]
+",
+    );
+    write_file(&conf, "states/FL/OutputSafe/sources/feed/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&conf, "states/FL/OutputSafe/transforms/tf/handler.js", "export async function handler() {}\n");
+    write_file(
+        &conf,
+        "states/FL/OutputSafe/assemblers/emit_one/handler.js",
+        r#"export async function assemble({ inputs, params, emit }) {
+  const key = params.key || 'REC-1';
+  await emit({ record_key: key, captures: [{ from: inputs[0].captures[0] }] });
+}
+"#,
+    );
+
+    let req = json!({ "method": "GET", "url": "https://feed.example.org/r/1" });
+    prepared_zip(
+        &scratch.path("feed.zip"),
+        Some("1"),
+        "https://feed.example.org/r/1",
+        &[("detail", "captures/detail.json", "json", req, br#"{"id":"1"}"#)],
+    );
+    let inputs_doc = json!({
+        "version": 1,
+        "inputs": [{ "source_id": "feed", "key": "f-opaque-1", "archive": "feed.zip" }]
+    });
+    std::fs::write(scratch.path("inputs.json"), serde_json::to_vec(&inputs_doc).unwrap()).unwrap();
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+
+    // 1. Unrelated dir with top-level `index.jsonl` and `records/other.data` must be refused and preserved
+    let unrelated = scratch.path("unrelated");
+    std::fs::create_dir_all(unrelated.join("records")).unwrap();
+    std::fs::write(unrelated.join("index.jsonl"), "{\"totally\":\"unrelated\"}\n").unwrap();
+    std::fs::write(unrelated.join("records/other.data"), "keep-unrelated").unwrap();
+    let r_unrel = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output unrelated --offline --json"),
+        &env,
+    );
+    assert_eq!(r_unrel.code, 2, "must refuse unrelated dir with index.jsonl + records/: {}\n{}", r_unrel.stdout, r_unrel.stderr);
+    assert_eq!(std::fs::read_to_string(unrelated.join("index.jsonl")).unwrap(), "{\"totally\":\"unrelated\"}\n");
+    assert_eq!(std::fs::read_to_string(unrelated.join("records/other.data")).unwrap(), "keep-unrelated");
+
+    // 2. First clean assembly into `out` succeeds; byte-identical retry succeeds deterministically
+    let first = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output out --offline --json"),
+        &env,
+    );
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    let idx_bytes = std::fs::read(scratch.path("out/index.jsonl")).unwrap();
+    let row: Value = serde_json::from_slice(&idx_bytes).unwrap();
+    let rel_archive = row["archive"].as_str().unwrap().to_string();
+    let archive_bytes = std::fs::read(scratch.path(&format!("out/{rel_archive}"))).unwrap();
+
+    let identical_retry = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output out --offline --json"),
+        &env,
+    );
+    assert_eq!(identical_retry.code, 0, "identical retry must succeed: {}\n{}", identical_retry.stdout, identical_retry.stderr);
+    assert_eq!(std::fs::read(scratch.path("out/index.jsonl")).unwrap(), idx_bytes);
+    assert_eq!(std::fs::read(scratch.path(&format!("out/{rel_archive}"))).unwrap(), archive_bytes);
+
+    // 3. Adding an unrelated file under `out/records/` or nested `out/records/<aa>/` must fail and preserve it
+    let top_extra = scratch.path("out/records/other.data");
+    std::fs::write(&top_extra, "keep-top").unwrap();
+    let r_extra1 = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output out --offline --json"),
+        &env,
+    );
+    assert_eq!(r_extra1.code, 2, "must refuse extra file in records/: {}\n{}", r_extra1.stdout, r_extra1.stderr);
+    assert_eq!(std::fs::read_to_string(&top_extra).unwrap(), "keep-top");
+    assert_eq!(std::fs::read(scratch.path(&format!("out/{rel_archive}"))).unwrap(), archive_bytes);
+    std::fs::remove_file(&top_extra).unwrap();
+
+    let shard_extra = scratch.path(&format!("out/{}", rel_archive)).parent().unwrap().join("extra.txt");
+    std::fs::write(&shard_extra, "keep-nested").unwrap();
+    let r_extra2 = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output out --offline --json"),
+        &env,
+    );
+    assert_eq!(r_extra2.code, 2, "must refuse nested extra file: {}\n{}", r_extra2.stdout, r_extra2.stderr);
+    assert_eq!(std::fs::read_to_string(&shard_extra).unwrap(), "keep-nested");
+    std::fs::remove_file(&shard_extra).unwrap();
+
+    // 4. Symlink inside prior output must fail and preserve both symlink and target
+    #[cfg(unix)]
+    {
+        let target_file = scratch.path("outside.txt");
+        std::fs::write(&target_file, "outside-keep").unwrap();
+        let sym = scratch.path("out/records/link.data");
+        std::os::unix::fs::symlink(&target_file, &sym).unwrap();
+        let r_sym = scratch.run_with(
+            &args(
+                "prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --output out --offline --json",
+            ),
+            &env,
+        );
+        assert_eq!(r_sym.code, 2, "must refuse symlink inside records/: {}\n{}", r_sym.stdout, r_sym.stderr);
+        assert!(sym.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "outside-keep");
+        std::fs::remove_file(&sym).unwrap();
+    }
+
+    // 5. Overlap: input archive residing inside `--output` (even a real prior output archive) must be refused
+    let overlap_inputs = json!({
+        "version": 1,
+        "inputs": [{ "source_id": "feed", "key": "f-overlap", "archive": format!("out/{rel_archive}") }]
+    });
+    std::fs::write(scratch.path("overlap-inputs.json"), serde_json::to_vec(&overlap_inputs).unwrap()).unwrap();
+    let r_overlap = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs overlap-inputs.json --output out --offline --json"),
+        &env,
+    );
+    assert_eq!(
+        r_overlap.code, 2,
+        "must refuse overlapping input archive inside --output: {}\n{}",
+        r_overlap.stdout, r_overlap.stderr
+    );
+    assert!(scratch.path(&format!("out/{rel_archive}")).is_file());
+
+    // 6. Changed output targeting existing populated `out` refuses overwrite and preserves prior output;
+    //    targeting a fresh destination `out-changed` succeeds cleanly.
+    std::fs::write(scratch.path("changed-params.json"), r#"{"key":"REC-2"}"#).unwrap();
+    let r_changed_same = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --params changed-params.json --output out --offline --json"),
+        &env,
+    );
+    assert_eq!(
+        r_changed_same.code, 2,
+        "changed output into populated dir must refuse overwrite: {}\n{}",
+        r_changed_same.stdout, r_changed_same.stderr
+    );
+    assert_eq!(std::fs::read(scratch.path("out/index.jsonl")).unwrap(), idx_bytes, "prior output must stay intact");
+    assert_eq!(std::fs::read(scratch.path(&format!("out/{rel_archive}"))).unwrap(), archive_bytes);
+
+    let r_changed_fresh = scratch.run_with(
+        &args("prepare assemble --state FL --county OutputSafe --dataset ds --inputs inputs.json --params changed-params.json --output out-changed --offline --json"),
+        &env,
+    );
+    assert_eq!(r_changed_fresh.code, 0, "{}\n{}", r_changed_fresh.stdout, r_changed_fresh.stderr);
+    let new_row: Value = serde_json::from_str(scratch.text("out-changed/index.jsonl").trim()).unwrap();
+    assert_eq!(new_row["record_key"], json!("REC-2"));
+}
+
+#[test]
+fn enforces_originating_request_attribution_and_same_input_fallbacks_through_transform() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+
+    let conf = scratch.path("conf");
+    write_file(
+        &conf,
+        "states/FL/ProvCheck/manifest.yaml",
+        "\
+version: 1
+sources:
+  roll: {mode: bulk, host: roll.example.org}
+  sales: {mode: bulk, host: sales.example.org}
+datasets:
+  dossier: {sources: [roll, sales], assemble: merge_dossier}
+transforms:
+  property: {dataset: dossier}
+publications:
+  County: [property]
+",
+    );
+    write_file(&conf, "states/FL/ProvCheck/sources/roll/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&conf, "states/FL/ProvCheck/sources/sales/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(
+        &conf,
+        "states/FL/ProvCheck/assemblers/merge_dossier/handler.js",
+        r#"export async function assemble({ sources, params, emit, tools }) {
+  const rollCap = sources.roll[0].captures[0];
+  const salesCap = sources.sales[0].captures[0];
+  const rollDoc = JSON.parse(tools.readText(rollCap));
+  const salesDoc = JSON.parse(tools.readText(salesCap));
+  if (rollDoc.parcel_id !== salesDoc.parcel_id) throw new Error('parcel mismatch');
+  const record = {
+    record_key: rollDoc.parcel_id,
+    captures: params.extractSales
+      ? [
+          { from: rollCap },
+          { name: 'sales-extract', type: 'json', json: salesDoc, provenance: { from: salesCap, row: 0 } },
+        ]
+      : [{ from: rollCap }, { from: salesCap }],
+  };
+  if (params.explicitReq !== undefined) {
+    record.source_http_request = params.explicitReq;
+  }
+  await emit(record);
+}
+"#,
+    );
+    write_file(
+        &conf,
+        "states/FL/ProvCheck/transforms/property/handler.js",
+        r#"export async function handler({ map, readCapture, writeJson }) {
+  const pid = map('roll--detail', ['parcel_id'], { entity: 'property', field: 'parcel_identifier' });
+  const sales = JSON.parse(await readCapture('sales-extract'));
+  if (sales.parcel_id !== pid) throw new Error('sales parcel mismatch');
+  await writeJson('property', {
+    parcel_identifier: pid,
+    property_type: 'SingleFamily',
+    property_legal_description_text: null,
+  });
+}
+"#,
+    );
+
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+    let roll_data = br#"{"parcel_id":"0000060030R","feed":"roll"}"#;
+    let sales_data = br#"{"parcel_id":"0000060030R","feed":"sales"}"#;
+    let roll_req = json!({ "method": "GET", "url": "https://roll.example.org/record" });
+
+    // Valid roll input with per-capture request
+    prepared_zip(
+        &scratch.path("roll-ok.zip"),
+        Some("0000060030R"),
+        "https://roll.example.org/record",
+        &[("detail", "captures/detail.json", "json", roll_req.clone(), roll_data)],
+    );
+
+    // 1. Sales archive missing per-capture request, source_http_request.json, sourceUrl, and embedded request
+    let sales_no_req_manifest = serde_json::to_vec(&json!({
+        "version": 2,
+        "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }]
+    }))
+    .unwrap();
+    zip_bytes(
+        &[("captures.json", &sales_no_req_manifest), ("captures/detail.json", sales_data)],
+        &scratch.path("sales-no-req.zip"),
+    );
+    let no_req_inputs = json!({
+        "version": 1,
+        "inputs": [
+            { "source_id": "roll", "key": "r-roll-opaque", "archive": "roll-ok.zip" },
+            { "source_id": "sales", "key": "r-sales-opaque", "archive": "sales-no-req.zip" }
+        ]
+    });
+    std::fs::write(scratch.path("no-req-inputs.json"), serde_json::to_vec(&no_req_inputs).unwrap()).unwrap();
+
+    for (label, params_json, out_dir) in [
+        ("forwarded capture missing request", r#"{}"#, "out-miss-fwd"),
+        ("extracted capture missing request", r#"{"extractSales":true}"#, "out-miss-ext"),
+        (
+            "explicit record source_http_request must not excuse unattributed capture",
+            r#"{"explicitReq":{"method":"GET","url":"https://roll.example.org/record"}}"#,
+            "out-miss-explicit",
+        ),
+    ] {
+        std::fs::write(scratch.path("p.json"), params_json).unwrap();
+        let cmd = format!(
+            "prepare assemble --state FL --county ProvCheck --dataset dossier --inputs no-req-inputs.json --params p.json --output {out_dir} --offline --json"
+        );
+        let ran = scratch.run_with(&args(&cmd), &env);
+        assert_eq!(ran.code, 2, "{label}: stdout:\n{}\nstderr:\n{}", ran.stdout, ran.stderr);
+        assert!(
+            ran.json()["error"].as_str().unwrap_or_default().contains("source_http_request"),
+            "{label}: unexpected error {}",
+            ran.stdout
+        );
+        assert!(!scratch.path(out_dir).exists(), "{label} must not publish output");
+    }
+
+    // 2. Malformed requests in input archive must fail closed (exit 1 invalid_input)
+    let bad_request_cases: &[(&str, Value, Option<Value>)] = &[
+        (
+            "empty capture request object",
+            json!({ "version": 2, "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json", "request": {} }] }),
+            None,
+        ),
+        (
+            "bad method",
+            json!({ "version": 2, "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json", "request": { "method": "BOGUS", "url": "https://sales.example.org/r" } }] }),
+            None,
+        ),
+        (
+            "non-http url",
+            json!({ "version": 2, "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json", "request": { "method": "GET", "url": "ftp://sales.example.org/r" } }] }),
+            None,
+        ),
+        (
+            "GET with body",
+            json!({ "version": 2, "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json", "request": { "method": "GET", "url": "https://sales.example.org/r", "body": "x=1" } }] }),
+            None,
+        ),
+        (
+            "invalid sourceUrl",
+            json!({ "version": 2, "sourceUrl": "ftp://sales.example.org/r", "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }] }),
+            None,
+        ),
+        (
+            "malformed source_http_request.json",
+            json!({ "version": 2, "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }] }),
+            Some(json!({ "method": "GET" })),
+        ),
+    ];
+    for (i, (label, cap_doc, req_file)) in bad_request_cases.iter().enumerate() {
+        let zip_name = format!("sales-bad-{i}.zip");
+        let cap_bytes = serde_json::to_vec(cap_doc).unwrap();
+        let req_bytes = req_file.as_ref().map(|v| serde_json::to_vec(v).unwrap());
+        let mut files: Vec<(&str, &[u8])> = vec![("captures.json", &cap_bytes), ("captures/detail.json", sales_data)];
+        if let Some(rb) = &req_bytes {
+            files.push(("source_http_request.json", rb));
+        }
+        zip_bytes(&files, &scratch.path(&zip_name));
+        let in_doc = json!({
+            "version": 1,
+            "inputs": [
+                { "source_id": "roll", "key": "r-roll-opaque", "archive": "roll-ok.zip" },
+                { "source_id": "sales", "key": "r-sales-opaque", "archive": zip_name }
+            ]
+        });
+        let in_file = format!("bad-req-{i}.json");
+        std::fs::write(scratch.path(&in_file), serde_json::to_vec(&in_doc).unwrap()).unwrap();
+        let cmd = format!(
+            "prepare assemble --state FL --county ProvCheck --dataset dossier --inputs {in_file} --output out-bad-{i} --offline --json"
+        );
+        let ran = scratch.run_with(&args(&cmd), &env);
+        assert_eq!(ran.code, 1, "{label}: stdout:\n{}\nstderr:\n{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.json()["error_kind"], json!("invalid_input"), "{label}: {}", ran.stdout);
+        assert!(!scratch.path(&format!("out-bad-{i}")).exists());
+    }
+
+    // 3. Same-input valid fallbacks:
+    //    - roll: no capture.request, no sourceUrl -> falls back to same-input source_http_request.json
+    //    - sales: no capture.request, no source_http_request.json -> falls back to same-input captures.json.sourceUrl
+    let roll_fb_manifest = serde_json::to_vec(&json!({
+        "version": 2,
+        "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }]
+    }))
+    .unwrap();
+    let roll_fb_req = serde_json::to_vec(&json!({ "method": "GET", "url": "https://roll.example.org/fallback" })).unwrap();
+    zip_bytes(
+        &[("captures.json", &roll_fb_manifest), ("source_http_request.json", &roll_fb_req), ("captures/detail.json", roll_data)],
+        &scratch.path("roll-fallback.zip"),
+    );
+
+    let sales_fb_manifest = serde_json::to_vec(&json!({
+        "version": 2,
+        "sourceUrl": "https://sales.example.org/fallback?year=2026",
+        "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }]
+    }))
+    .unwrap();
+    zip_bytes(
+        &[("captures.json", &sales_fb_manifest), ("captures/detail.json", sales_data)],
+        &scratch.path("sales-fallback.zip"),
+    );
+
+    let fb_inputs = json!({
+        "version": 1,
+        "inputs": [
+            { "source_id": "roll", "key": "r-roll-fb", "archive": "roll-fallback.zip" },
+            { "source_id": "sales", "key": "r-sales-fb", "archive": "sales-fallback.zip" }
+        ]
+    });
+    std::fs::write(scratch.path("fb-inputs.json"), serde_json::to_vec(&fb_inputs).unwrap()).unwrap();
+    std::fs::write(scratch.path("p-extract.json"), r#"{"extractSales":true}"#).unwrap();
+
+    // Malformed explicit record.source_http_request on valid inputs must still fail (exit 2)
+    std::fs::write(scratch.path("p-bad-explicit.json"), r#"{"extractSales":true,"explicitReq":{"method":"GET"}}"#).unwrap();
+    let bad_explicit = scratch.run_with(
+        &args("prepare assemble --state FL --county ProvCheck --dataset dossier --inputs fb-inputs.json --params p-bad-explicit.json --output out-bad-exp --offline --json"),
+        &env,
+    );
+    assert_eq!(bad_explicit.code, 2, "{}\n{}", bad_explicit.stdout, bad_explicit.stderr);
+    assert!(!scratch.path("out-bad-exp").exists());
+
+    let fb_ran = scratch.run_with(
+        &args("prepare assemble --state FL --county ProvCheck --dataset dossier --inputs fb-inputs.json --params p-extract.json --output out-fb --offline --json"),
+        &env,
+    );
+    assert_eq!(fb_ran.code, 0, "same-input fallback failed:\n{}\n{}", fb_ran.stdout, fb_ran.stderr);
+
+    let idx_row: Value = serde_json::from_str(scratch.text("out-fb/index.jsonl").trim()).unwrap();
+    let assembled_zip = scratch.path(&format!("out-fb/{}", idx_row["archive"].as_str().unwrap()));
+
+    // Feed into offline transform + validate and verify EVERY source_document links ONLY to its own source request
+    let tf = scratch.run_with(
+        &[
+            "transform",
+            "--state",
+            "FL",
+            "--county",
+            "ProvCheck",
+            "--transform",
+            "property",
+            "--input-zip",
+            assembled_zip.to_str().unwrap(),
+            "--output-zip",
+            "fb-property.zip",
+            "--embed-captures",
+            "--offline",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(tf.code, 0, "transform failed:\n{}\n{}", tf.stdout, tf.stderr);
+    let val = scratch.run(&args("validate fb-property.zip --offline --output-csv -"));
+    assert_eq!(val.code, 0, "validate failed:\n{}\n{}", val.stdout, val.stderr);
+
+    let tf_files = entries(&scratch.path("fb-property.zip"));
+    let doc_to_req = linked_document_requests(&tf_files);
+    assert_eq!(
+        doc_to_req.get("roll--detail"),
+        Some(&json!({ "method": "GET", "url": "https://roll.example.org/fallback" })),
+        "roll--detail linked to wrong request: {doc_to_req:?}"
+    );
+    assert_eq!(
+        doc_to_req.get("sales-extract"),
+        Some(
+            &json!({ "method": "GET", "url": "https://sales.example.org/fallback", "multiValueQueryString": { "year": ["2026"] } })
+        ),
+        "sales-extract linked to wrong request: {doc_to_req:?}"
+    );
+
+    // 4. Same-input embedded parcel.json source_http_request fallback also works
+    let sales_parcel_manifest = serde_json::to_vec(&json!({
+        "version": 2,
+        "captures": [{ "name": "detail", "path": "captures/detail.json", "type": "json" }]
+    }))
+    .unwrap();
+    let sales_parcel_json = serde_json::to_vec(&json!({
+        "parcel_identifier": "0000060030R",
+        "source_http_request": { "method": "GET", "url": "https://sales.example.org/from-parcel" }
+    }))
+    .unwrap();
+    zip_bytes(
+        &[("captures.json", &sales_parcel_manifest), ("parcel.json", &sales_parcel_json), ("captures/detail.json", sales_data)],
+        &scratch.path("sales-parcel-fb.zip"),
+    );
+    let parcel_fb_inputs = json!({
+        "version": 1,
+        "inputs": [
+            { "source_id": "roll", "key": "r-roll-fb2", "archive": "roll-fallback.zip" },
+            { "source_id": "sales", "key": "r-sales-fb2", "archive": "sales-parcel-fb.zip" }
+        ]
+    });
+    std::fs::write(scratch.path("parcel-fb-inputs.json"), serde_json::to_vec(&parcel_fb_inputs).unwrap()).unwrap();
+    let parcel_fb_ran = scratch.run_with(
+        &args("prepare assemble --state FL --county ProvCheck --dataset dossier --inputs parcel-fb-inputs.json --params p-extract.json --output out-parcel-fb --offline --json"),
+        &env,
+    );
+    assert_eq!(parcel_fb_ran.code, 0, "{}\n{}", parcel_fb_ran.stdout, parcel_fb_ran.stderr);
+    let idx_row2: Value = serde_json::from_str(scratch.text("out-parcel-fb/index.jsonl").trim()).unwrap();
+    let zip2 = scratch.path(&format!("out-parcel-fb/{}", idx_row2["archive"].as_str().unwrap()));
+    let cap_manifest2: Value = serde_json::from_slice(&entries(&zip2)["captures.json"]).unwrap();
+    assert_eq!(
+        cap_manifest2["captures"][1]["request"],
+        json!({ "method": "GET", "url": "https://sales.example.org/from-parcel" })
+    );
+}
+
+#[test]
+fn preserves_raw_content_type_provenance_for_binary_zip_and_images_and_rejects_unsafe_nested_zip() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+
+    let conf = scratch.path("conf");
+    write_file(
+        &conf,
+        "states/FL/MimeCheck/manifest.yaml",
+        "\
+version: 1
+sources:
+  media: {mode: bulk, host: media.example.org}
+datasets:
+  bundle: {sources: [media], assemble: inspect_mime}
+transforms:
+  property: {dataset: bundle}
+publications:
+  County: [property]
+",
+    );
+    write_file(&conf, "states/FL/MimeCheck/sources/media/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(
+        &conf,
+        "states/FL/MimeCheck/transforms/property/handler.js",
+        r#"export async function handler({ map, readCaptureBytes, writeJson }) {
+  const pid = map('summary', ['parcel_id'], { entity: 'property', field: 'parcel_identifier' });
+  const png = readCaptureBytes('media--photo');
+  if (png.length < 4 || png[0] !== 0x89 || png[1] !== 0x50) throw new Error('expected PNG bytes');
+  await writeJson('property', {
+    parcel_identifier: pid,
+    property_type: 'SingleFamily',
+    property_legal_description_text: null,
+  });
+}
+"#,
+    );
+    write_file(
+        &conf,
+        "states/FL/MimeCheck/assemblers/inspect_mime/handler.js",
+        r#"export async function assemble({ inputs, params, emit, tools }) {
+  if (params.listUnsafeZip) {
+    tools.listZipMembers(inputs[0].captures[0]);
+    return;
+  }
+  const caps = inputs[0].captures;
+  const byName = new Map(caps.map((c) => [c.name, c]));
+  const expected = {
+    roll: 'application/zip',
+    page: 'application/gzip',
+    blob: 'application/octet-stream',
+    photo: 'image/png',
+    scan: 'image/jpeg',
+    custom: 'application/vnd.custom+bin',
+  };
+  for (const [name, mime] of Object.entries(expected)) {
+    if (byName.get(name).content_type !== mime) {
+      throw new Error(`JS saw content_type=${byName.get(name).content_type} for ${name}, expected ${mime}`);
+    }
+  }
+  await emit({
+    record_key: 'P-MIME-1',
+    captures: [
+      { name: 'summary', type: 'json', json: { parcel_id: 'P-MIME-1' }, provenance: { from: byName.get('roll'), row: 0 } },
+      { from: byName.get('page') },
+      { from: byName.get('blob') },
+      { from: byName.get('photo') },
+      { from: byName.get('scan') },
+      { from: byName.get('custom') },
+    ],
+  });
+}
+"#,
+    );
+
+    let req = json!({ "method": "GET", "url": "https://media.example.org/assets/1" });
+    let png_bytes: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let jpg_bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let gz_bytes = gzip_bytes(br#"{"ok":true}"#);
+    let mut inner_zip = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut inner_zip));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("a.txt", opts).unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap();
+    }
+
+    let manifest = serde_json::to_vec(&json!({
+        "version": 2,
+        "captures": [
+            { "name": "roll", "path": "captures/roll.zip", "type": "bin", "request": req },
+            { "name": "page", "path": "captures/page.json.gz", "type": "bin", "request": req },
+            { "name": "blob", "path": "captures/blob.bin", "type": "bin", "request": req },
+            { "name": "photo", "path": "captures/photo.png", "type": "png", "request": req },
+            { "name": "scan", "path": "captures/scan.jpg", "type": "jpg", "request": req },
+            { "name": "custom", "path": "captures/custom.dat", "type": "bin", "content_type": "application/vnd.custom+bin", "request": req }
+        ]
+    }))
+    .unwrap();
+    zip_bytes(
+        &[
+            ("captures.json", &manifest),
+            ("captures/roll.zip", &inner_zip),
+            ("captures/page.json.gz", &gz_bytes),
+            ("captures/blob.bin", &[1, 2, 3, 4]),
+            ("captures/photo.png", png_bytes),
+            ("captures/scan.jpg", jpg_bytes),
+            ("captures/custom.dat", &[9, 8, 7]),
+        ],
+        &scratch.path("media.zip"),
+    );
+
+    let inputs_doc = json!({
+        "version": 1,
+        "inputs": [{ "source_id": "media", "key": "m-opaque-1", "archive": "media.zip" }]
+    });
+    std::fs::write(scratch.path("inputs.json"), serde_json::to_vec(&inputs_doc).unwrap()).unwrap();
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+
+    let ran = scratch.run_with(
+        &args("prepare assemble --state FL --county MimeCheck --dataset bundle --inputs inputs.json --output out-mime --offline --json"),
+        &env,
+    );
+    assert_eq!(ran.code, 0, "mime assembly failed:\n{}\n{}", ran.stdout, ran.stderr);
+
+    let row: Value = serde_json::from_str(scratch.text("out-mime/index.jsonl").trim()).unwrap();
+    let out_zip = scratch.path(&format!("out-mime/{}", row["archive"].as_str().unwrap()));
+    let cap_manifest: Value = serde_json::from_slice(&entries(&out_zip)["captures.json"]).unwrap();
+    let caps = cap_manifest["captures"].as_array().unwrap();
+    let prov_mime = |name: &str| {
+        caps.iter().find(|c| c["name"] == name).unwrap()["provenance"]["original_content_type"].as_str().unwrap().to_string()
+    };
+    assert_eq!(prov_mime("summary"), "application/zip");
+    assert_eq!(prov_mime("media--page"), "application/gzip");
+    assert_eq!(prov_mime("media--blob"), "application/octet-stream");
+    assert_eq!(prov_mime("media--photo"), "image/png");
+    assert_eq!(prov_mime("media--scan"), "image/jpeg");
+    assert_eq!(prov_mime("media--custom"), "application/vnd.custom+bin");
+
+    // Legacy transform + validate still succeed (lexicon source_document.content_type stays valid)
+    let tf = scratch.run_with(
+        &[
+            "transform",
+            "--state",
+            "FL",
+            "--county",
+            "MimeCheck",
+            "--transform",
+            "property",
+            "--input-zip",
+            out_zip.to_str().unwrap(),
+            "--output-zip",
+            "mime-property.zip",
+            "--embed-captures",
+            "--offline",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(tf.code, 0, "transform failed:\n{}\n{}", tf.stdout, tf.stderr);
+    let val = scratch.run(&args("validate mime-property.zip --offline --output-csv -"));
+    assert_eq!(val.code, 0, "validate failed:\n{}\n{}", val.stdout, val.stderr);
+
+    // Unsafe nested ZIP (path traversal entry) must be rejected by listZipMembers
+    let mut bad_inner = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut bad_inner));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("../escape.txt", opts).unwrap();
+        w.write_all(b"evil").unwrap();
+        w.finish().unwrap();
+    }
+    prepared_zip(
+        &scratch.path("unsafe-nested.zip"),
+        Some("u1"),
+        "https://media.example.org/unsafe.zip",
+        &[("nested", "captures/nested.zip", "bin", req, &bad_inner)],
+    );
+    let unsafe_inputs = json!({
+        "version": 1,
+        "inputs": [{ "source_id": "media", "key": "m-unsafe", "archive": "unsafe-nested.zip" }]
+    });
+    std::fs::write(scratch.path("unsafe-inputs.json"), serde_json::to_vec(&unsafe_inputs).unwrap()).unwrap();
+    std::fs::write(scratch.path("p-unsafe.json"), r#"{"listUnsafeZip":true}"#).unwrap();
+    let bad_nested = scratch.run_with(
+        &args("prepare assemble --state FL --county MimeCheck --dataset bundle --inputs unsafe-inputs.json --params p-unsafe.json --output out-unsafe --offline --json"),
+        &env,
+    );
+    assert_eq!(bad_nested.code, 2, "unsafe nested zip must fail:\n{}\n{}", bad_nested.stdout, bad_nested.stderr);
+    assert!(bad_nested.json()["error"].as_str().unwrap().contains("unsafe"), "{}", bad_nested.stdout);
 }

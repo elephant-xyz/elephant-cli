@@ -105,7 +105,7 @@ The `--inputs` file must be strict UTF-8 JSON with **no duplicate object keys** 
 | Field | Required | Rules |
 | --- | --- | --- |
 | `source_id` | Yes | Valid logical ID (`^[a-z][a-z0-9_-]{0,63}$`) that MUST be declared in `datasets.<dataset_id>.sources`. Foreign sources are rejected. Every declared source in the dataset MUST have at least one input entry. |
-| `key` | Yes | Non-empty single-line **string** (no `\r`, `\n`, `\0`, never coerced from numbers/booleans). Must be unique per `source_id`. |
+| `key` | Yes | Non-empty single-line **string** (no `\r`, `\n`, `\0`, never coerced from numbers/booleans). Must be unique per `source_id`. Treat `key` as opaque and source-scoped: different sources do not share `input.key`; join records on verified evidence inside captures. |
 | `archive` | Yes | Non-empty path string to a regular, non-symlink prepared ZIP file. Backslashes, NUL bytes, and `..` parent traversal segments are rejected. Relative paths resolve against the directory containing `--inputs`. Duplicate canonical archive paths within the same `source_id` are rejected. |
 | `ref` | No | Optional non-empty single-line string (e.g., S3 URI or storage key) preserved verbatim in provenance. Never coerced. |
 | `sha256` | No | Optional 64-char lowercase hex SHA-256 digest verified against the archive file bytes before running the assembler. |
@@ -117,6 +117,9 @@ Each archive is opened lazily over its ZIP central directory (no full-archive un
 - Must be a valid ZIP with unique entry names, no symlinks, and no path-traversal entries.
 - Must contain a valid `captures.json` with a non-empty `captures` array, unique capture names, and safe relative capture paths that exist in the archive.
 - Optional `source_http_request.json`, `parcel.json`/`property_seed.json`, and `address.json`/`unnormalized_address.json` are read if present (must be JSON objects, max 4 MiB each).
+- Any present capture `request`, `source_http_request.json`, `captures.json.sourceUrl`, or embedded `parcel.json`/`address.json` `source_http_request` is strictly validated (`method` in `GET|POST|PUT|PATCH`, valid `http(s)` URL with host, valid field types, no `body`/`json`/`headers` on `GET`, no conflicting `body`+`json`). Malformed requests fail closed with `exit 1` (`invalid_input`).
+- When a capture omits `request`, it inherits only from the **same input's** fallback chain: `source_http_request.json` -> `captures.json.sourceUrl` -> embedded `parcel.json`/`address.json` `source_http_request`. A capture with no valid same-input request cannot be emitted.
+- Optional capture `content_type` (if present) must be a non-empty single-line string and is preserved verbatim in provenance.
 
 ---
 
@@ -133,7 +136,7 @@ export async function assemble({ dataset, inputs, sources, params, emit, tools }
 }
 ```
 
-Emitting `0` records is valid (produces an empty `index.jsonl` and `count: 0`, replacing any prior assembly output directory so retries reflect the exact current run).
+Emitting `0` records is valid (produces an empty `index.jsonl` and `count: 0`, published into a clean `--output` or verified against an identical preexisting empty `index.jsonl`).
 
 ### `dataset`, `inputs`, and `sources`
 
@@ -166,13 +169,15 @@ Each `InputArchive` exposes metadata and opaque handles (never host filesystem p
       name: "roll-2026",
       path: "captures/roll-2026.zip",
       type: "bin",
-      content_type: "text/plain",
+      content_type: "application/zip",
       size: 123456,
       request: { method: "GET", url: "https://..." } | null
     }
   ]
 }
 ```
+
+`capture.content_type` reflects the raw input MIME type (explicit `content_type`, MIME `type`, or extension such as `application/zip`, `application/gzip`, `image/png`, `image/jpeg`, `application/octet-stream`), rather than the lexicon `text/plain` fallback.
 
 ### `tools` Reference
 
@@ -187,7 +192,7 @@ Every read/stream helper accepts either a capture (`cap` or `cap.id`) or a neste
 | `tools.openChunks(target, { chunkBytes = 65536, gunzip = false } = {})` | Open a bounded streaming binary chunk reader (`for await (const { offset, bytes } of reader)`, `for (const ... of reader)`, `reader.next()`, `reader.close()`). `chunkBytes` is clamped to `1..=4 MiB`. |
 | `tools.createSpillStore({ buckets = 64 } = {})` | Create a host-managed hash-partitioned temporary disk store (`1..=1024` buckets, bounded open file descriptors). Methods: `store.bucketCount`, `store.put(key, value)`, `store.readBucket(bucketIndex)` (iterable of `{ key, value }`), `store.close()`. |
 
-Standard pure built-ins remain available via `require`/`import` (`crypto` SHA-256, `path`, `cheerio`) and `console` (all logs are routed to stderr, never stdout).
+Safe pure built-ins remain available via `require`/`import` (`path`, `crypto` SHA-256, `cheerio`) alongside globals `Buffer` (UTF-8, base64, hex), `URL`, `process`, `setTimeout`/`clearTimeout`, and `console` (all logs are routed to stderr, never stdout). Relative and external file imports are blocked in the assembler sandbox.
 
 ### `emit(record)` Reference
 
@@ -196,12 +201,12 @@ await emit({
   record_key: "0000060030R",              // Required non-empty single-line string (unique per run)
   parcel: { parcel_identifier: "..." },   // Optional JSON object -> parcel.json
   address: { full_address: "..." },       // Optional JSON object -> address.json
-  source_http_request: { ... },           // Optional JSON object -> source_http_request.json
+  source_http_request: { ... },           // Optional validated source_http_request -> source_http_request.json
   captures: [ ... ]                       // Required non-empty array of forwarded or extracted captures
 });
 ```
 
-Unknown fields on the record or capture entries are rejected.
+Unknown fields on the record or capture entries are rejected. Every emitted capture (whether forwarded or extracted) MUST reference an originating capture that has a valid same-input `source_http_request`; `emit()` fails closed if any emitted capture lacks one, and `record.source_http_request` never substitutes for a missing capture request.
 
 Each element of `captures` is one of two forms:
 
@@ -253,7 +258,13 @@ Each element of `captures` is one of two forms:
 
 - Output paths **never** interpolate raw `record_key` bytes; they are always `records/<digest[0..2]>/<digest>.zip` where `digest = sha256_hex(utf8(record_key))`.
 - Emitted ZIP entries are sorted by path with fixed ZIP timestamps for byte-for-byte determinism.
-- All files are staged in a sibling temporary directory and atomically swapped into `--output` on success; retries replace prior output cleanly without leaving stale record archives.
+- **Publication & retry contract (no destructive overwrites)**:
+  - All files are staged in a sibling temporary directory (`.assemble-*`) in the parent of `--output`.
+  - **Clean destination** (`--output` does not exist yet, or is an empty directory on POSIX): published in a single atomic `rename` without deleting any existing files.
+  - **Existing non-empty destination**: pre-flight rejects symlinks, non-directories, paths overlapping `--inputs`/`--params`/input archives, and any directory that is not a strictly valid assembly layout (`index.jsonl` + exact matching `records/<2-hex>/<sha256>.zip`, zero extras, zero symlinks). At publish time, the CLI **never** recursively deletes or replaces an existing non-empty `--output`. Instead it verifies the full existing tree (re-checking for symlinks and extra files) is byte-for-byte identical to the staged output:
+    - **Identical retry**: succeeds (`exit 0`), cleans up only the temporary staging directory, and leaves `--output` untouched.
+    - **Changed output or concurrent modification**: fails closed (`exit 2`), cleans up only the temporary staging directory, and preserves `--output` intact. Callers (such as `mining-node`) that expect different outputs must pass a fresh clean `--output` directory (or remove the previous output explicitly).
+  - Any input error (`exit 1`), handler failure, unattributed/malformed emit, or timeout (`exit 2`) leaves any existing `--output` directory untouched.
 
 ### Streaming `index.jsonl`
 
@@ -267,15 +278,15 @@ One compact JSON object per emitted record:
 
 ### Assembled Prepared ZIP & `captures.json` Provenance
 
-Each per-record ZIP contains `captures.json`, `captures/<name>.<ext>` for each emitted capture, optional `parcel.json` / `address.json`, and `source_http_request.json` (written when `record.source_http_request` is provided or when all captures share a single unique request).
+Each per-record ZIP contains `captures.json`, `captures/<name>.<ext>` for each emitted capture, optional `parcel.json` / `address.json`, and `source_http_request.json` (written only when `record.source_http_request` is explicitly provided or when all emitted captures share one unique originating request; otherwise omitted so multi-source records never imply a single shared request, and `captures.json.sourceUrl` is `null`).
 
 Every entry in `captures.json`'s `captures[]` carries:
 - `name`, `path`, `type`
-- `request` (inherited from the originating capture's verified `source_http_request`, enabling `transform --embed-captures --offline` to auto-link each `source_document` to its exact originating request)
+- `request` (always populated from the originating capture's validated same-input `source_http_request`, enabling `transform --embed-captures --offline` to auto-link each `source_document` strictly to its exact originating request and never to another source)
 - `provenance`:
   - `kind`: `"capture"` or `"extract"`
   - `source_id`, `input_key`, `input_ref`, `input_sha256`
-  - `original_name`, `original_path`, `original_content_type`, `original_request`
+  - `original_name`, `original_path`, `original_content_type` (raw input MIME type such as `application/zip`, `image/png`, `application/octet-stream`, independent of the lexicon `source_document.content_type` enum), `original_request`
   - plus validated extract locator fields (`member`, `row`/`rows`, `line`/`lines`, `byte_offset`, `byte_length`, `record_index`, `selector`, `note`).
 
 ### Bounded `--json` and Text Reports & Exit Codes
@@ -313,9 +324,9 @@ Success (`exit 0`) with `--json`:
 }
 ```
 
-- `exit 0`: assembly succeeded and `--output` was published atomically.
-- `exit 1` (`error_kind: "invalid_input"`): `--inputs` or `--params` failed validation (malformed JSON, duplicate JSON keys, missing/foreign source, duplicate key/archive, pin mismatch, coercion, unsafe path, invalid prepared input ZIP).
-- `exit 2` (`error_kind: "workflow_failed"` or `"timeout"`, or clap argument error): command could not run (bad CLI flags, passthrough dataset, missing/uncached configuration, unreadable file, sandbox violation, handler throw, duplicate `record_key`, malformed/unattributed `emit()`, timeout).
+- `exit 0`: assembly succeeded and `--output` was published atomically (or verified byte-identical on retry).
+- `exit 1` (`error_kind: "invalid_input"`): `--inputs` or `--params` failed validation (malformed JSON, duplicate JSON keys, missing/foreign source, duplicate key/archive, pin mismatch, coercion, unsafe path, invalid prepared input ZIP, malformed request metadata).
+- `exit 2` (`error_kind: "workflow_failed"` or `"timeout"`, or clap argument error): command could not run (bad CLI flags, passthrough dataset, missing/uncached configuration, unreadable file, unsafe/overlapping/differing `--output`, sandbox violation, handler throw, duplicate `record_key`, malformed/unattributed `emit()`, missing originating request on emitted capture, timeout).
 
 ---
 
@@ -323,19 +334,30 @@ Success (`exit 0`) with `--json`:
 
 ### 1. Multi-Source Join with Colliding Capture Names & Binary PDF
 
+Because `input.key` is opaque and source-scoped (for example, `mining-node` assigns independent per-source keys that do not match across sources), join records on verified evidence read from the captures themselves:
+
 ```js
 export async function assemble({ sources, emit, tools }) {
-  const taxByKey = new Map(sources.tax_bill.map((inp) => [inp.key, inp]));
+  const taxByParcel = new Map();
+  for (const taxIn of sources.tax_bill) {
+    const metaCap = taxIn.captures.find((c) => c.name === 'meta');
+    const pdfCap = taxIn.captures.find((c) => c.name === 'detail');
+    if (!metaCap || !pdfCap) continue;
+    const parcelId = JSON.parse(tools.readText(metaCap)).parcel_id;
+    taxByParcel.set(parcelId, pdfCap);
+  }
   for (const assessorIn of sources.assessor) {
-    const taxIn = taxByKey.get(assessorIn.key);
-    if (!taxIn) continue;
-    const detail = JSON.parse(tools.readText(assessorIn.captures[0]));
+    const detailCap = assessorIn.captures.find((c) => c.name === 'detail');
+    if (!detailCap) continue;
+    const detail = JSON.parse(tools.readText(detailCap));
+    const taxPdfCap = taxByParcel.get(detail.parcel_id);
+    if (!taxPdfCap) continue;
     await emit({
-      record_key: assessorIn.key,
+      record_key: detail.parcel_id,
       parcel: { parcel_identifier: detail.parcel_id },
       captures: [
-        { from: assessorIn.captures[0] }, // -> captures/assessor--detail.json
-        { from: taxIn.captures[0] },      // -> captures/tax_bill--detail.pdf (raw binary preserved)
+        { from: detailCap },  // -> captures/assessor--detail.json
+        { from: taxPdfCap },  // -> captures/tax_bill--detail.pdf (raw binary preserved)
       ],
     });
   }
@@ -450,6 +472,6 @@ export async function assemble({ sources, emit, tools }) {
   - Forwarded complete capture (`{ from }`): 255 MiB max (matching `transform --embed-captures`).
   - Nested ZIP streaming: supports `Stored` and `Deflated` ZIP compression methods; nested ZIPs are spilled once to a private scratch file under the system temp dir (deleted on exit).
   - Concurrent open streams (`openLines` + `openChunks`): 64 max; concurrent spill stores: 4 max (`1..=1024` buckets each, max 16 open bucket writers per store).
-  - Existing `--output` directories are replaced only when empty or already containing a prior assembly output (`index.jsonl` and optional `records/`); non-empty unrelated directories are refused with exit code `2`.
+  - Existing non-empty `--output` directories are **never** recursively deleted or overwritten: clean/empty destinations publish via atomic `rename`; existing non-empty destinations succeed only when validated as clean and byte-for-byte identical to the staged output (zero extra files, zero symlinks, no input overlap), and otherwise fail closed with exit code `2` leaving existing contents untouched. Changed outputs require a clean destination directory.
   - Empty 0-byte captures are rejected at `emit()` time because `transform --embed-captures` requires non-empty captures.
 - **Current scope**: Single-process local assembly writing to `--output <dir>`. Distributed sharding, remote object-store download/upload, and downstream transform dispatch are owned by `mining-node`.

@@ -272,10 +272,16 @@ impl<'a> Session<'a> {
                 std::io::copy(&mut entry, &mut out)
                     .map_err(|error| format!("cannot read nested zip \"{}\": {error}", cap.name))?;
                 out.flush().map_err(|error| error.to_string())?;
-                let inner = zip::ZipArchive::new(File::open(&spilled).map_err(|error| error.to_string())?)
+                let mut inner = zip::ZipArchive::new(File::open(&spilled).map_err(|error| error.to_string())?)
                     .map_err(|error| format!("capture \"{}\" is not a valid ZIP archive: {error}", cap.name))?;
                 if inner.has_duplicate_names() {
                     return Err(format!("nested ZIP capture \"{}\" contains duplicate member names", cap.name));
+                }
+                for at in 0..inner.len() {
+                    let member = inner.by_index_raw(at).map_err(|error| error.to_string())?;
+                    if member.is_symlink() || member.enclosed_name().is_none() {
+                        return Err(format!("nested ZIP capture \"{}\" contains an unsafe member", cap.name));
+                    }
                 }
                 Ok(slot.insert(spilled).as_path())
             }
@@ -312,6 +318,9 @@ impl<'a> Session<'a> {
         let parcel = optional_object("parcel")?;
         let address = optional_object("address")?;
         let explicit_request = optional_object("source_http_request")?;
+        if let Some(req) = explicit_request {
+            validate_source_http_request(req, "emit() source_http_request")?;
+        }
 
         let specs =
             record["captures"].as_array().filter(|list| !list.is_empty()).ok_or("emit() requires a non-empty captures array")?;
@@ -326,7 +335,6 @@ impl<'a> Session<'a> {
         let mut zip_entries: BTreeMap<String, Payload> = BTreeMap::new();
         let mut contributing: BTreeMap<(String, String), usize> = BTreeMap::new();
         let mut distinct_requests: BTreeMap<String, Value> = BTreeMap::new();
-        let mut first_url: Option<String> = None;
 
         for (idx, spec) in specs.iter().enumerate() {
             let mode = spec["kind"].as_str().unwrap_or("capture");
@@ -410,6 +418,13 @@ impl<'a> Session<'a> {
             zip_entries.insert(out_path.clone(), payload);
             contributing.entry((src_input.source_id.clone(), src_input.key.clone())).or_insert(src_cap.input_index);
 
+            let src_req = src_cap.request.as_ref().ok_or_else(|| {
+                format!(
+                    "captures[{idx}] from source \"{}\" capture \"{}\" has no valid originating source_http_request",
+                    src_input.source_id, src_cap.name
+                )
+            })?;
+
             let mut prov = Map::new();
             prov.insert("kind".to_string(), json!(mode));
             prov.insert("source_id".to_string(), json!(src_input.source_id));
@@ -419,22 +434,17 @@ impl<'a> Session<'a> {
             prov.insert("original_name".to_string(), json!(src_cap.name));
             prov.insert("original_path".to_string(), json!(src_cap.path));
             prov.insert("original_content_type".to_string(), json!(src_cap.content_type));
-            prov.insert("original_request".to_string(), json!(src_cap.request));
+            prov.insert("original_request".to_string(), src_req.clone());
             prov.extend(extra_prov);
 
-            let mut cap_entry = json!({
+            let cap_entry = json!({
                 "name": out_name,
                 "path": out_path,
                 "type": out_kind,
+                "request": src_req,
                 "provenance": Value::Object(prov),
             });
-            if let Some(req) = &src_cap.request {
-                cap_entry["request"] = req.clone();
-                distinct_requests.entry(crate::canonical::stringify(req)).or_insert_with(|| req.clone());
-                if first_url.is_none() {
-                    first_url = req["url"].as_str().map(str::to_string);
-                }
-            }
+            distinct_requests.entry(crate::canonical::stringify(src_req)).or_insert_with(|| src_req.clone());
             manifest_entries.push(cap_entry);
         }
 
@@ -451,10 +461,13 @@ impl<'a> Session<'a> {
             })
             .collect();
 
+        let single_request = if distinct_requests.len() == 1 { distinct_requests.values().next() } else { None };
+        let default_source_url = explicit_request.or(single_request).and_then(|req| req["url"].as_str()).map(str::to_string);
+
         let captures_manifest = json!({
             "version": 2,
             "request_identifier": record_key,
-            "sourceUrl": first_url,
+            "sourceUrl": default_source_url,
             "assembly": {
                 "dataset": self.dataset,
                 "assembler": self.assembler,
@@ -472,13 +485,8 @@ impl<'a> Session<'a> {
         if let Some(address) = address {
             zip_entries.insert("address.json".to_string(), Payload::Bytes(pretty(address).into_bytes()));
         }
-        if let Some(req) = explicit_request {
+        if let Some(req) = explicit_request.or(single_request) {
             zip_entries.insert("source_http_request.json".to_string(), Payload::Bytes(pretty(req).into_bytes()));
-        } else {
-            let mut reqs = distinct_requests.values();
-            if let (Some(only), None) = (reqs.next(), reqs.next()) {
-                zip_entries.insert("source_http_request.json".to_string(), Payload::Bytes(pretty(only).into_bytes()));
-            }
         }
 
         let key_hash = sha256_hex(record_key.as_bytes());
@@ -806,40 +814,211 @@ fn invalid(args: &Args, resolved: &Resolved, message: &str) -> Done {
     Done { json, text: format!("Prepare assemble failed: {message}\n"), passed: false }
 }
 
-/// Verify `--output` is safe to write: either does not exist yet, is an empty directory,
-/// or is a prior assembly output directory (containing only `index.jsonl` and optional `records/`).
-fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
-    if output == Path::new(".") || output == Path::new("/") {
-        return Err("--output must name a subdirectory path, not '.' or '/'".into());
-    }
-    if let Ok(meta) = output.symlink_metadata() {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to write through symlink {}", output.display()).into());
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndexRow {
+    record_key: String,
+    archive: String,
+    archive_sha256: String,
+    captures: usize,
+    sources: Vec<Value>,
+}
+
+fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
+    let mut has_index = false;
+    let mut has_records = false;
+    let mut empty = true;
+    for entry in std::fs::read_dir(output).map_err(|error| format!("cannot read {}: {error}", output.display()))? {
+        empty = false;
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Err(format!(
+                "refusing to use non-empty directory {}: contains symlink {}",
+                output.display(),
+                entry.path().display()
+            )
+            .into());
         }
-        if !meta.is_dir() {
-            return Err(format!("--output {} exists and is not a directory", output.display()).into());
-        }
-        let mut names = Vec::new();
-        for entry in std::fs::read_dir(output).map_err(|error| format!("cannot read {}: {error}", output.display()))? {
-            let entry = entry?;
-            names.push(entry.file_name().to_string_lossy().into_owned());
-        }
-        if !names.is_empty() {
-            let has_index = names.iter().any(|n| n == "index.jsonl");
-            let only_assembly = names.iter().all(|n| n == "index.jsonl" || n == "records");
-            if !has_index || !only_assembly {
+        match entry.file_name().to_str() {
+            Some("index.jsonl") if ft.is_file() => has_index = true,
+            Some("records") if ft.is_dir() => has_records = true,
+            _ => {
                 return Err(format!(
-                    "refusing to overwrite non-empty directory {} that is not a prior assembly output",
-                    output.display()
+                    "refusing to use non-empty directory {} that is not a clean prior assembly output (unexpected entry {})",
+                    output.display(),
+                    entry.file_name().to_string_lossy()
                 )
                 .into());
             }
         }
     }
+    if empty {
+        return Ok(());
+    }
+    if !has_index {
+        return Err(format!(
+            "refusing to use non-empty directory {} that is not a clean prior assembly output (missing index.jsonl)",
+            output.display()
+        )
+        .into());
+    }
+
+    let index_path = output.join("index.jsonl");
+    let reader =
+        BufReader::new(File::open(&index_path).map_err(|error| format!("cannot read {}: {error}", index_path.display()))?);
+    let mut seen_keys = HashSet::new();
+    let mut expected_archives = HashSet::new();
+    let mut expected_shards = HashSet::new();
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line.map_err(|error| format!("cannot read {}: {error}", index_path.display()))?;
+        let row: IndexRow = serde_json::from_str(&line).map_err(|_| {
+            format!(
+                "refusing to use non-empty directory {}: {} line {} is not a valid assembly index row",
+                output.display(),
+                index_path.display(),
+                line_no + 1
+            )
+        })?;
+        if !valid_string_key(&row.record_key) || !seen_keys.insert(row.record_key.clone()) {
+            return Err(format!(
+                "refusing to use non-empty directory {}: invalid or duplicate record_key in index.jsonl",
+                output.display()
+            )
+            .into());
+        }
+        let key_hash = sha256_hex(row.record_key.as_bytes());
+        let shard = &key_hash[..2];
+        let expected_rel = format!("records/{shard}/{key_hash}.zip");
+        if row.archive != expected_rel || !hex_of_len(&row.archive_sha256, 64) || row.captures == 0 || row.sources.is_empty() {
+            return Err(format!(
+                "refusing to use non-empty directory {}: {} line {} does not match assembly index schema",
+                output.display(),
+                index_path.display(),
+                line_no + 1
+            )
+            .into());
+        }
+        expected_shards.insert(shard.to_string());
+        expected_archives.insert(expected_rel);
+    }
+
+    if !has_records {
+        if !expected_archives.is_empty() {
+            return Err(format!(
+                "refusing to use non-empty directory {}: index.jsonl references records but records/ is missing",
+                output.display()
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    if expected_archives.is_empty() {
+        return Err(format!(
+            "refusing to use non-empty directory {}: unexpected records/ directory with empty index.jsonl",
+            output.display()
+        )
+        .into());
+    }
+
+    let records_dir = output.join("records");
+    let mut matched = 0usize;
+    for shard_entry in
+        std::fs::read_dir(&records_dir).map_err(|error| format!("cannot read {}: {error}", records_dir.display()))?
+    {
+        let shard_entry = shard_entry?;
+        let shard_ft = shard_entry.file_type()?;
+        let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else {
+            return Err(
+                format!("refusing to use non-empty directory {}: unexpected entry under records/", output.display()).into()
+            );
+        };
+        if shard_ft.is_symlink() || !shard_ft.is_dir() || !expected_shards.contains(&shard_name) {
+            return Err(format!(
+                "refusing to use non-empty directory {}: unexpected entry records/{shard_name}",
+                output.display()
+            )
+            .into());
+        }
+        for file_entry in std::fs::read_dir(shard_entry.path())? {
+            let file_entry = file_entry?;
+            let file_ft = file_entry.file_type()?;
+            let Some(file_name) = file_entry.file_name().to_str().map(str::to_string) else {
+                return Err(format!(
+                    "refusing to use non-empty directory {}: unexpected entry under records/{shard_name}/",
+                    output.display()
+                )
+                .into());
+            };
+            let rel = format!("records/{shard_name}/{file_name}");
+            if file_ft.is_symlink() || !file_ft.is_file() || !expected_archives.contains(&rel) {
+                return Err(format!("refusing to use non-empty directory {}: unexpected entry {rel}", output.display()).into());
+            }
+            matched += 1;
+        }
+    }
+    if matched != expected_archives.len() {
+        return Err(format!(
+            "refusing to use non-empty directory {}: records/ does not match all entries in index.jsonl",
+            output.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Verify `--output` is safe to target: must not exist yet, be an empty directory,
+/// or be a strictly validated prior assembly output (verified byte-identical at publish time).
+fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
+    if output.as_os_str().is_empty() || output == Path::new(".") || output == Path::new("/") || output.file_name().is_none() {
+        return Err("--output must name a subdirectory path, not '.', '..', or '/'".into());
+    }
+    match output.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink {}", output.display()).into());
+            }
+            if !meta.is_dir() {
+                return Err(format!("--output {} exists and is not a directory", output.display()).into());
+            }
+            verify_existing_output_clean(output)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot inspect --output {}: {error}", output.display()).into()),
+    }
     let abs = std::path::absolute(output).map_err(|error| format!("invalid --output {}: {error}", output.display()))?;
     let parent = abs.parent().ok_or_else(|| format!("--output {} must have a parent directory", output.display()))?.to_path_buf();
-    std::fs::create_dir_all(&parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     Ok((abs, parent))
+}
+
+fn check_output_overlap(
+    output_abs: &Path,
+    display: &Path,
+    inputs_file: &Path,
+    params_file: Option<&Path>,
+    inputs: &[LoadedInput],
+) -> Result<(), Fail> {
+    if !output_abs.exists() {
+        return Ok(());
+    }
+    let out_canon = output_abs.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", display.display()))?;
+    let check_path = |path: &Path| -> Result<(), Fail> {
+        let canon = path.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
+        if canon == out_canon || canon.starts_with(&out_canon) || out_canon.starts_with(&canon) {
+            return Err(
+                format!("refusing to use --output {}: overlaps with input path {}", display.display(), path.display()).into()
+            );
+        }
+        Ok(())
+    };
+    check_path(inputs_file)?;
+    if let Some(params) = params_file {
+        check_path(params)?;
+    }
+    for input in inputs {
+        check_path(&input.archive_path)?;
+    }
+    Ok(())
 }
 
 fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInputs, String> {
@@ -965,19 +1144,40 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             Ok(None)
         };
         let source_http_request = read_optional_json(&mut zip, &["source_http_request.json"])?;
+        if let Some(req) = &source_http_request {
+            validate_source_http_request(req, &format!("inputs[{idx}] \"{}\" source_http_request.json", item.archive))?;
+        }
         let parcel = read_optional_json(&mut zip, &["parcel.json", "property_seed.json"])?;
         let address = read_optional_json(&mut zip, &["address.json", "unnormalized_address.json"])?;
-        let source_url = captures_doc["sourceUrl"].as_str().map(str::to_string);
+        let (source_url, source_url_request) = match captures_doc.get("sourceUrl") {
+            None | Some(Value::Null) => (None, None),
+            Some(Value::String(url)) => {
+                let derived = capture::source_request_from_url(url).map_err(|error| {
+                    format!("inputs[{idx}] \"{}\" has invalid captures.json sourceUrl: {error}", item.archive)
+                })?;
+                validate_source_http_request(&derived, &format!("inputs[{idx}] \"{}\" captures.json sourceUrl", item.archive))?;
+                (Some(url.clone()), Some(derived))
+            }
+            _ => return Err(format!("inputs[{idx}] \"{}\" captures.json sourceUrl must be a string", item.archive)),
+        };
         let request_identifier = match &captures_doc["request_identifier"] {
             Value::Null => None,
             Value::String(text) => Some(text.clone()),
             _ => return Err(format!("inputs[{idx}] \"{}\" captures.json request_identifier must be a string", item.archive)),
         };
-        let default_request = match (&source_http_request, &source_url) {
-            (Some(req), _) => Some(req.clone()),
-            (None, Some(url)) => capture::source_request_from_url(url).ok(),
-            (None, None) => None,
+        let embedded_req = |doc: Option<&Value>, label: &str| -> Result<Option<Value>, String> {
+            let Some(req) = doc.and_then(|d| d.get("source_http_request")) else {
+                return Ok(None);
+            };
+            if req.is_null() {
+                return Ok(None);
+            }
+            validate_source_http_request(req, &format!("inputs[{idx}] \"{}\" {label}.source_http_request", item.archive))?;
+            Ok(Some(req.clone()))
         };
+        let parcel_req = embedded_req(parcel.as_ref(), "parcel")?;
+        let address_req = embedded_req(address.as_ref(), "address")?;
+        let default_request = source_http_request.clone().or(source_url_request).or(parcel_req).or(address_req);
 
         let input_index = loaded_inputs.len();
         let mut capture_indices = Vec::with_capacity(listed.len());
@@ -997,12 +1197,23 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             let Some(&size) = entry_sizes.get(cap_path) else {
                 return Err(format!("inputs[{idx}] capture \"{cap_name}\" path \"{cap_path}\" is missing from archive"));
             };
-            let (kind, content_type) = capture::kind_for(cap["type"].as_str(), cap_path).unwrap_or(("bin", "text/plain"));
-            let (kind, content_type) = (kind.to_string(), content_type.to_string());
+            let declared_content_type = match cap.get("content_type") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if valid_string_key(s) => Some(s.as_str()),
+                _ => {
+                    return Err(format!(
+                        "inputs[{idx}] capture \"{cap_name}\" content_type must be a non-empty single-line string"
+                    ));
+                }
+            };
+            let kind = capture::kind_for(cap["type"].as_str(), cap_path).map_or("bin", |(k, _)| k).to_string();
+            let content_type = raw_content_type(declared_content_type, cap["type"].as_str(), cap_path);
             let request = match cap.get("request") {
-                Some(req) if req.is_object() => Some(req.clone()),
                 Some(Value::Null) | None => default_request.clone(),
-                _ => return Err(format!("inputs[{idx}] capture \"{cap_name}\" request must be a JSON object")),
+                Some(req) => {
+                    validate_source_http_request(req, &format!("inputs[{idx}] capture \"{cap_name}\" request"))?;
+                    Some(req.clone())
+                }
             };
             let cap_index = loaded_captures.len();
             loaded_captures.push(LoadedCapture {
@@ -1040,6 +1251,108 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
         return Err(format!("missing inputs for declared dataset source(s): {}", missing.join(", ")));
     }
     Ok(LoadedInputs { inputs: loaded_inputs, captures: loaded_captures, counts })
+}
+
+fn mime_for_token(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "html" | "htm" | "text/html" => Some("text/html"),
+        "json" | "ndjson" | "application/json" => Some("application/json"),
+        "csv" | "text/csv" => Some("text/csv"),
+        "tsv" | "text/tab-separated-values" => Some("text/tab-separated-values"),
+        "xml" | "text/xml" | "application/xml" => Some("text/xml"),
+        "txt" | "text" | "text/plain" => Some("text/plain"),
+        "pdf" | "application/pdf" => Some("application/pdf"),
+        "png" | "image/png" => Some("image/png"),
+        "jpg" | "jpeg" | "image/jpeg" => Some("image/jpeg"),
+        "zip" | "application/zip" => Some("application/zip"),
+        "gz" | "gzip" | "application/gzip" => Some("application/gzip"),
+        "bin" | "application/octet-stream" => Some("application/octet-stream"),
+        _ => None,
+    }
+}
+
+fn raw_content_type(declared_content_type: Option<&str>, declared_type: Option<&str>, path: &str) -> String {
+    if let Some(explicit) = declared_content_type.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_string();
+    }
+    if let Some(declared) = declared_type.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = declared.to_ascii_lowercase();
+        if lower != "bin" && lower != "application/octet-stream" {
+            if let Some(mime) = mime_for_token(&lower) {
+                return mime.to_string();
+            }
+            if lower.contains('/') {
+                return lower;
+            }
+        }
+    }
+    if let Some((_, ext)) = path.rsplit_once('.') {
+        if let Some(mime) = mime_for_token(ext) {
+            return mime.to_string();
+        }
+    }
+    "application/octet-stream".to_string()
+}
+
+fn validate_source_http_request(val: &Value, context: &str) -> Result<(), String> {
+    let obj = val.as_object().ok_or_else(|| format!("{context} must be a valid source_http_request JSON object"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "method" | "url" | "multiValueQueryString" | "headers" | "body" | "json") {
+            return Err(format!("{context} contains unknown source_http_request field \"{key}\""));
+        }
+    }
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| matches!(*m, "GET" | "POST" | "PUT" | "PATCH"))
+        .ok_or_else(|| format!("{context} requires method GET, POST, PUT, or PATCH"))?;
+    let raw_url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty() && !u.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .ok_or_else(|| format!("{context} requires a valid http(s) url string"))?;
+    let parsed = url::Url::parse(raw_url).map_err(|error| format!("{context} has invalid url \"{raw_url}\": {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{context} url \"{raw_url}\" must use http or https with a host"));
+    }
+    if let Some(query) = obj.get("multiValueQueryString") {
+        let map = query.as_object().ok_or_else(|| format!("{context}.multiValueQueryString must be a JSON object"))?;
+        for (k, v) in map {
+            let arr =
+                v.as_array().ok_or_else(|| format!("{context}.multiValueQueryString[\"{k}\"] must be an array of strings"))?;
+            if arr.iter().any(|item| !item.is_string()) {
+                return Err(format!("{context}.multiValueQueryString[\"{k}\"] must contain only strings"));
+            }
+        }
+    }
+    if let Some(headers) = obj.get("headers") {
+        let map = headers.as_object().ok_or_else(|| format!("{context}.headers must be a JSON object"))?;
+        for (k, v) in map {
+            if !v.is_string() && !v.is_null() {
+                return Err(format!("{context}.headers[\"{k}\"] must be a string or null"));
+            }
+        }
+    }
+    if let Some(body) = obj.get("body") {
+        if !body.is_string() {
+            return Err(format!("{context}.body must be a string"));
+        }
+    }
+    if let Some(json_body) = obj.get("json") {
+        if !json_body.is_object() && !json_body.is_array() {
+            return Err(format!("{context}.json must be a JSON object or array"));
+        }
+    }
+    let has_body = obj.contains_key("body");
+    let has_json = obj.contains_key("json");
+    let has_headers = obj.contains_key("headers");
+    if method == "GET" && (has_body || has_json || has_headers) {
+        return Err(format!("{context} GET request cannot include body, json, or headers"));
+    }
+    if has_body && has_json {
+        return Err(format!("{context} cannot include both body and json"));
+    }
+    Ok(())
 }
 
 fn validate_extract_provenance(prov_obj: &Map<String, Value>) -> Result<Map<String, Value>, String> {
@@ -1083,25 +1396,122 @@ fn validate_extract_provenance(prov_obj: &Map<String, Value>) -> Result<Map<Stri
     Ok(target)
 }
 
-fn publish_dir(stage_dir: tempfile::TempDir, output_abs: &Path, output_parent: &Path, display: &Path) -> Result<(), Fail> {
-    if !output_abs.exists() {
-        std::fs::rename(stage_dir.path(), output_abs)
-            .map_err(|error| format!("cannot publish {}: {error}", display.display()))?;
-        let _ = stage_dir.keep();
-        return Ok(());
+fn files_identical(a: &Path, b: &Path) -> Result<bool, std::io::Error> {
+    let meta_a = a.symlink_metadata()?;
+    let meta_b = b.symlink_metadata()?;
+    if meta_a.file_type().is_symlink() || meta_b.file_type().is_symlink() || !meta_a.is_file() || !meta_b.is_file() {
+        return Ok(false);
     }
-    let backup = tempfile::Builder::new()
-        .prefix(".assemble-old-")
-        .tempdir_in(output_parent)
-        .map_err(|error| format!("cannot prepare output replacement in {}: {error}", output_parent.display()))?;
-    let old_slot = backup.path().join("old");
-    std::fs::rename(output_abs, &old_slot).map_err(|error| format!("cannot replace {}: {error}", display.display()))?;
-    if let Err(error) = std::fs::rename(stage_dir.path(), output_abs) {
-        let _ = std::fs::rename(&old_slot, output_abs);
-        return Err(format!("cannot publish {}: {error}", display.display()).into());
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
     }
-    let _ = stage_dir.keep();
-    Ok(())
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut buf_a)?;
+        if na == 0 {
+            return Ok(fb.read(&mut buf_b[..1])? == 0);
+        }
+        let mut read_b = 0usize;
+        while read_b < na {
+            let nb = fb.read(&mut buf_b[read_b..na])?;
+            if nb == 0 {
+                return Ok(false);
+            }
+            read_b += nb;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+fn dirs_identical(stage: &Path, existing: &Path) -> Result<bool, std::io::Error> {
+    let stage_meta = stage.symlink_metadata()?;
+    let existing_meta = existing.symlink_metadata()?;
+    if stage_meta.file_type().is_symlink()
+        || existing_meta.file_type().is_symlink()
+        || !stage_meta.is_dir()
+        || !existing_meta.is_dir()
+    {
+        return Ok(false);
+    }
+    let mut stage_entries = HashMap::new();
+    for entry in std::fs::read_dir(stage)? {
+        let entry = entry?;
+        stage_entries.insert(entry.file_name(), entry.file_type()?);
+    }
+    let mut existing_entries = HashMap::new();
+    for entry in std::fs::read_dir(existing)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Ok(false);
+        }
+        existing_entries.insert(entry.file_name(), ft);
+    }
+    if stage_entries.len() != existing_entries.len() {
+        return Ok(false);
+    }
+    for (name, stage_ft) in stage_entries {
+        let Some(existing_ft) = existing_entries.get(&name) else {
+            return Ok(false);
+        };
+        let stage_path = stage.join(&name);
+        let existing_path = existing.join(&name);
+        if stage_ft.is_dir() {
+            if !existing_ft.is_dir() || !dirs_identical(&stage_path, &existing_path)? {
+                return Ok(false);
+            }
+        } else if stage_ft.is_file() {
+            if !existing_ft.is_file() || !files_identical(&stage_path, &existing_path)? {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Publish staged assembly output safely without ever recursively deleting preexisting user data:
+/// - Atomic single `rename` when `--output` does not exist yet (or is an empty directory on POSIX).
+/// - When `--output` already exists and is non-empty, succeed if and only if its full directory tree
+///   (excluding symlinks and extra files) is byte-for-byte identical to the staged output; otherwise
+///   fail closed leaving `--output` untouched.
+fn publish_dir(stage_dir: tempfile::TempDir, output_abs: &Path, display: &Path) -> Result<(), Fail> {
+    match std::fs::rename(stage_dir.path(), output_abs) {
+        Ok(()) => {
+            let _ = stage_dir.keep();
+            Ok(())
+        }
+        Err(rename_err) => match output_abs.symlink_metadata() {
+            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                Err(format!("cannot publish {}: {rename_err}", display.display()).into())
+            }
+            Err(meta_err) => Err(format!("cannot inspect {}: {meta_err}", display.display()).into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to write through symlink {}", display.display()).into());
+                }
+                if !meta.is_dir() {
+                    return Err(format!("--output {} exists and is not a directory", display.display()).into());
+                }
+                if dirs_identical(stage_dir.path(), output_abs)
+                    .map_err(|error| format!("cannot verify existing {}: {error}", display.display()))?
+                {
+                    return Ok(());
+                }
+                Err(format!(
+                    "refusing to overwrite existing --output {}: existing contents differ from assembled output or contain extra files; use a clean destination directory",
+                    display.display()
+                )
+                .into())
+            }
+        },
+    }
 }
 
 pub fn run(args: &Args) -> Result<Done, Fail> {
@@ -1125,6 +1535,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         Ok(loaded) => loaded,
         Err(reason) => return Ok(invalid(args, &resolved, &reason)),
     };
+    check_output_overlap(&output_abs, &args.output, &args.inputs, args.params.as_deref(), &inputs)?;
     if Instant::now() >= deadline {
         return Err(timeout_err().into());
     }
@@ -1134,6 +1545,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
     std::fs::write(&entry, &resolved.handler.bytes)?;
 
     let scratch_work = Work::new("assemble-scratch")?;
+    std::fs::create_dir_all(&output_parent).map_err(|error| format!("cannot create {}: {error}", output_parent.display()))?;
     let stage_dir = tempfile::Builder::new()
         .prefix(".assemble-")
         .tempdir_in(&output_parent)
@@ -1416,7 +1828,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
     let count = session.emitted.len();
     drop(session);
 
-    publish_dir(stage_dir, &output_abs, &output_parent, &args.output)?;
+    publish_dir(stage_dir, &output_abs, &args.output)?;
 
     let index_path = args.output.join("index.jsonl");
     let mut report = report_base(args, Some(&resolved));
