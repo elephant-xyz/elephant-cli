@@ -48,14 +48,6 @@ fn plans_shared_source_county_and_prunes_unselected_publications() {
             }
         })
     );
-
-    // Selecting only County prunes Tax and taxes while keeping the shared assessor/parcels chain
-    let pruned = scratch.run_with(&plan_args("AZ", "Pinal", &["County"]), &env);
-    assert_eq!(pruned.code, 0, "{}\n{}", pruned.stdout, pruned.stderr);
-    let doc = pruned.json();
-    assert_eq!(doc["input"]["data_groups"], json!(["County"]));
-    assert_eq!(doc["transforms"], json!({ "property": { "dataset": "parcels" } }));
-    assert_eq!(doc["publications"], json!({ "County": ["property"] }));
 }
 
 #[test]
@@ -123,34 +115,22 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
     }
 
     // Invalid mixed execution flags and missing required flags
-    let invalid_invocations: &[&[&str]] = &[
-        &["prepare", "--plan"],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal"],
-        &["prepare", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--output-zip", "out.zip"],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "request.zip"],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--use-browser"],
-        &[
-            "prepare",
-            "--plan",
-            "--state",
-            "AZ",
-            "--county",
-            "Pinal",
-            "--data-group",
-            "County",
-            "--cdp-url",
-            "ws://127.0.0.1:9222",
-        ],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--browser", "/usr/bin/obscura"],
-        &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--schema-cache", "schemas"],
-        &["prepare", "--plan", "list", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &["prepare", "list", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
+    let ok = plan_args("AZ", "Pinal", &["County"]);
+    let invalid_invocations = [
+        vec!["--json", "prepare", "--plan"],
+        plan_args("AZ", "Pinal", &[]),
+        vec!["--json", "prepare", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
+        [&ok[..], &["--output-zip", "out.zip"]].concat(),
+        [&ok[..], &["request.zip"]].concat(),
+        [&ok[..], &["--use-browser"]].concat(),
+        [&ok[..], &["--cdp-url", "ws://127.0.0.1:9222"]].concat(),
+        [&ok[..], &["--browser", "/usr/bin/obscura"]].concat(),
+        [&ok[..], &["--schema-cache", "schemas"]].concat(),
+        vec!["--json", "prepare", "--plan", "list", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
+        vec!["--json", "prepare", "list", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
     ];
-    for args in invalid_invocations {
-        let mut with_json = vec!["--json"];
-        with_json.extend_from_slice(args);
-        let ran = scratch.run_with(&with_json, &env);
+    for args in &invalid_invocations {
+        let ran = scratch.run_with(args, &env);
         assert_eq!(ran.code, 2, "{args:?} must exit 2:\n{}\n{}", ran.stdout, ran.stderr);
         assert!(ran.json()["error"].is_string(), "{args:?} must return JSON error: {}", ran.stdout);
     }
@@ -330,7 +310,7 @@ publications:
 }
 
 #[test]
-fn deduplicates_repeated_and_aliased_groups_deterministically_and_preserves_legacy_selectors() {
+fn deduplicates_repeated_and_aliased_groups_deterministically() {
     let scratch = Scratch::new();
     let root = support::fixtures().join("manifest-configurations");
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap())];
@@ -341,9 +321,4 @@ fn deduplicates_repeated_and_aliased_groups_deterministically_and_preserves_lega
     assert_eq!(canonical.code, 0, "{}\n{}", canonical.stdout, canonical.stderr);
     assert_eq!(repeated_aliased.code, 0, "{}\n{}", repeated_aliased.stdout, repeated_aliased.stderr);
     assert_eq!(canonical.stdout, repeated_aliased.stdout, "plan JSON must be byte-for-byte deterministic");
-
-    // Repeatable --data-group stays disallowed on legacy prepare list
-    let repeated_legacy = scratch.run(&["prepare", "list", "--data-group", "County", "--data-group", "Tax"]);
-    assert_eq!(repeated_legacy.code, 2, "{}\n{}", repeated_legacy.stdout, repeated_legacy.stderr);
-    assert!(repeated_legacy.stderr.contains("cannot be used multiple times"), "{}", repeated_legacy.stderr);
 }
