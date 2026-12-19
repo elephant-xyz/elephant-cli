@@ -825,6 +825,7 @@ struct IndexRow {
 }
 
 fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
+    let refuse = |why: String| -> Fail { format!("refusing to use non-empty directory {}: {why}", output.display()).into() };
     let mut has_index = false;
     let mut has_records = false;
     let mut empty = true;
@@ -833,35 +834,19 @@ fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
         let entry = entry?;
         let ft = entry.file_type()?;
         if ft.is_symlink() {
-            return Err(format!(
-                "refusing to use non-empty directory {}: contains symlink {}",
-                output.display(),
-                entry.path().display()
-            )
-            .into());
+            return Err(refuse(format!("contains symlink {}", entry.path().display())));
         }
         match entry.file_name().to_str() {
             Some("index.jsonl") if ft.is_file() => has_index = true,
             Some("records") if ft.is_dir() => has_records = true,
-            _ => {
-                return Err(format!(
-                    "refusing to use non-empty directory {} that is not a clean prior assembly output (unexpected entry {})",
-                    output.display(),
-                    entry.file_name().to_string_lossy()
-                )
-                .into());
-            }
+            _ => return Err(refuse(format!("unexpected entry {}", entry.file_name().to_string_lossy()))),
         }
     }
     if empty {
         return Ok(());
     }
     if !has_index {
-        return Err(format!(
-            "refusing to use non-empty directory {} that is not a clean prior assembly output (missing index.jsonl)",
-            output.display()
-        )
-        .into());
+        return Err(refuse("missing index.jsonl".to_string()));
     }
 
     let index_path = output.join("index.jsonl");
@@ -872,53 +857,30 @@ fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
     let mut expected_shards = HashSet::new();
     for (line_no, line) in reader.lines().enumerate() {
         let line = line.map_err(|error| format!("cannot read {}: {error}", index_path.display()))?;
-        let row: IndexRow = serde_json::from_str(&line).map_err(|_| {
-            format!(
-                "refusing to use non-empty directory {}: {} line {} is not a valid assembly index row",
-                output.display(),
-                index_path.display(),
-                line_no + 1
-            )
-        })?;
+        let row: IndexRow = serde_json::from_str(&line)
+            .map_err(|_| refuse(format!("{} line {} is not a valid assembly index row", index_path.display(), line_no + 1)))?;
         if !valid_string_key(&row.record_key) || !seen_keys.insert(row.record_key.clone()) {
-            return Err(format!(
-                "refusing to use non-empty directory {}: invalid or duplicate record_key in index.jsonl",
-                output.display()
-            )
-            .into());
+            return Err(refuse("invalid or duplicate record_key in index.jsonl".to_string()));
         }
         let key_hash = sha256_hex(row.record_key.as_bytes());
         let shard = &key_hash[..2];
         let expected_rel = format!("records/{shard}/{key_hash}.zip");
         if row.archive != expected_rel || !hex_of_len(&row.archive_sha256, 64) || row.captures == 0 || row.sources.is_empty() {
-            return Err(format!(
-                "refusing to use non-empty directory {}: {} line {} does not match assembly index schema",
-                output.display(),
-                index_path.display(),
-                line_no + 1
-            )
-            .into());
+            return Err(refuse(format!("{} line {} does not match assembly index schema", index_path.display(), line_no + 1)));
         }
         expected_shards.insert(shard.to_string());
         expected_archives.insert(expected_rel);
     }
 
     if !has_records {
-        if !expected_archives.is_empty() {
-            return Err(format!(
-                "refusing to use non-empty directory {}: index.jsonl references records but records/ is missing",
-                output.display()
-            )
-            .into());
-        }
-        return Ok(());
+        return if expected_archives.is_empty() {
+            Ok(())
+        } else {
+            Err(refuse("index.jsonl references records but records/ is missing".to_string()))
+        };
     }
     if expected_archives.is_empty() {
-        return Err(format!(
-            "refusing to use non-empty directory {}: unexpected records/ directory with empty index.jsonl",
-            output.display()
-        )
-        .into());
+        return Err(refuse("unexpected records/ directory with empty index.jsonl".to_string()));
     }
 
     let records_dir = output.join("records");
@@ -929,40 +891,26 @@ fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
         let shard_entry = shard_entry?;
         let shard_ft = shard_entry.file_type()?;
         let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else {
-            return Err(
-                format!("refusing to use non-empty directory {}: unexpected entry under records/", output.display()).into()
-            );
+            return Err(refuse("unexpected entry under records/".to_string()));
         };
         if shard_ft.is_symlink() || !shard_ft.is_dir() || !expected_shards.contains(&shard_name) {
-            return Err(format!(
-                "refusing to use non-empty directory {}: unexpected entry records/{shard_name}",
-                output.display()
-            )
-            .into());
+            return Err(refuse(format!("unexpected entry records/{shard_name}")));
         }
         for file_entry in std::fs::read_dir(shard_entry.path())? {
             let file_entry = file_entry?;
             let file_ft = file_entry.file_type()?;
             let Some(file_name) = file_entry.file_name().to_str().map(str::to_string) else {
-                return Err(format!(
-                    "refusing to use non-empty directory {}: unexpected entry under records/{shard_name}/",
-                    output.display()
-                )
-                .into());
+                return Err(refuse(format!("unexpected entry under records/{shard_name}/")));
             };
             let rel = format!("records/{shard_name}/{file_name}");
             if file_ft.is_symlink() || !file_ft.is_file() || !expected_archives.contains(&rel) {
-                return Err(format!("refusing to use non-empty directory {}: unexpected entry {rel}", output.display()).into());
+                return Err(refuse(format!("unexpected entry {rel}")));
             }
             matched += 1;
         }
     }
     if matched != expected_archives.len() {
-        return Err(format!(
-            "refusing to use non-empty directory {}: records/ does not match all entries in index.jsonl",
-            output.display()
-        )
-        .into());
+        return Err(refuse("records/ does not match all entries in index.jsonl".to_string()));
     }
     Ok(())
 }
@@ -1154,10 +1102,7 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             None | Some(Value::Null) => (None, None),
             Some(Value::String(url)) => {
                 validate_http_url(url, &format!("inputs[{idx}] \"{}\" captures.json sourceUrl", item.archive))?;
-                let derived = capture::source_request_from_url(url).map_err(|error| {
-                    format!("inputs[{idx}] \"{}\" has invalid captures.json sourceUrl: {error}", item.archive)
-                })?;
-                (Some(url.clone()), Some(derived))
+                (Some(url.clone()), Some(capture::source_request_from_url(url)?))
             }
             _ => return Err(format!("inputs[{idx}] \"{}\" captures.json sourceUrl must be a string", item.archive)),
         };
@@ -1167,12 +1112,9 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             _ => return Err(format!("inputs[{idx}] \"{}\" captures.json request_identifier must be a string", item.archive)),
         };
         let embedded_req = |doc: Option<&Value>, label: &str| -> Result<Option<Value>, String> {
-            let Some(req) = doc.and_then(|d| d.get("source_http_request")) else {
+            let Some(req) = doc.and_then(|d| d.get("source_http_request")).filter(|r| !r.is_null()) else {
                 return Ok(None);
             };
-            if req.is_null() {
-                return Ok(None);
-            }
             validate_source_http_request(req, &format!("inputs[{idx}] \"{}\" {label}.source_http_request", item.archive))?;
             Ok(Some(req.clone()))
         };
@@ -1322,15 +1264,11 @@ fn validate_source_http_request(val: &Value, context: &str) -> Result<(), String
             }
         }
     }
-    if let Some(body) = obj.get("body") {
-        if !body.is_string() {
-            return Err(format!("{context}.body must be a string"));
-        }
+    if obj.get("body").is_some_and(|b| !b.is_string()) {
+        return Err(format!("{context}.body must be a string"));
     }
-    if let Some(json_body) = obj.get("json") {
-        if !json_body.is_object() && !json_body.is_array() {
-            return Err(format!("{context}.json must be a JSON object or array"));
-        }
+    if obj.get("json").is_some_and(|j| !j.is_object() && !j.is_array()) {
+        return Err(format!("{context}.json must be a JSON object or array"));
     }
     let has_body = obj.contains_key("body");
     let has_json = obj.contains_key("json");
@@ -1415,36 +1353,24 @@ fn dirs_identical(stage: &Path, existing: &Path) -> Result<bool, Fail> {
 ///   (with no symlinks or extra files) is byte-for-byte identical to the staged output; otherwise
 ///   fail closed leaving `--output` untouched.
 fn publish_dir(stage_dir: tempfile::TempDir, output_abs: &Path, display: &Path) -> Result<(), Fail> {
-    match std::fs::rename(stage_dir.path(), output_abs) {
-        Ok(()) => {
-            let _ = stage_dir.keep();
-            Ok(())
-        }
-        Err(rename_err) => match output_abs.symlink_metadata() {
-            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                Err(format!("cannot publish {}: {rename_err}", display.display()).into())
-            }
-            Err(meta_err) => Err(format!("cannot inspect {}: {meta_err}", display.display()).into()),
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("refusing to write through symlink {}", display.display()).into());
-                }
-                if !meta.is_dir() {
-                    return Err(format!("--output {} exists and is not a directory", display.display()).into());
-                }
-                if dirs_identical(stage_dir.path(), output_abs)
-                    .map_err(|error| format!("cannot verify existing {}: {error}", display.display()))?
-                {
-                    return Ok(());
-                }
-                Err(format!(
-                    "refusing to overwrite existing --output {}: existing contents differ from assembled output or contain extra files; use a clean destination directory",
-                    display.display()
-                )
-                .into())
-            }
-        },
+    let Err(rename_err) = std::fs::rename(stage_dir.path(), output_abs) else {
+        let _ = stage_dir.keep();
+        return Ok(());
+    };
+    let meta = output_abs.symlink_metadata().map_err(|_| format!("cannot publish {}: {rename_err}", display.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("refusing to write to non-directory or symlink {}", display.display()).into());
     }
+    if dirs_identical(stage_dir.path(), output_abs)
+        .map_err(|error| format!("cannot verify existing {}: {error}", display.display()))?
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to overwrite existing --output {}: existing contents differ from assembled output or contain extra files; use a clean destination directory",
+        display.display()
+    )
+    .into())
 }
 
 pub fn run(args: &Args) -> Result<Done, Fail> {
