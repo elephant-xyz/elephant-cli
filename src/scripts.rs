@@ -11,7 +11,10 @@
 //!   to the last cached `main` commit (or newest download) offline or when GitHub does not answer.
 //! - With `ELEPHANT_CLI_CONFIGURATIONS_REF` set to a 40-hex commit SHA (exact pin), only that exact
 //!   commit may be loaded: no fallback to any other cached commit is ever allowed.
-//! - `ELEPHANT_CLI_CONFIGURATIONS` runs from a local checkout and never claims a commit SHA.
+//! - With `ELEPHANT_CLI_CONFIGURATIONS_REF` set to a branch or tag, offline and unreachable-GitHub
+//!   runs fall back only to the commit that exact ref last named, never to another cached commit.
+//! - `ELEPHANT_CLI_CONFIGURATIONS` runs from a local checkout and never claims a commit SHA. It
+//!   cannot be combined with `ELEPHANT_CLI_CONFIGURATIONS_REF`.
 //! - `ELEPHANT_GITHUB_URL` replaces both GitHub hosts (`api.github.com` and `codeload.github.com`)
 //!   for tests.
 
@@ -22,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -31,7 +34,6 @@ const CACHE_VERSION: &str = "2";
 const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
-static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `--offline` (or `ELEPHANT_OFFLINE`): read configurations from the download cache only.
 pub fn offline(on: bool) {
@@ -189,11 +191,6 @@ impl Handler {
         object
     }
 
-    /// One line for a command's text report.
-    pub fn line(&self) -> String {
-        format!("  Script:         {} ({})\n", self.path, self.origin.label())
-    }
-
     /// Write the handler as a one-file ZIP (`handler.js` at its root) in `dir`.
     pub fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
         write_handler_zip(&self.bytes, dir)
@@ -227,8 +224,7 @@ type Files = BTreeMap<String, Vec<u8>>;
 #[derive(Debug, Clone)]
 pub struct Store {
     origin: Origin,
-    handlers: Files,
-    manifests: Files,
+    files: Files,
     manifests_available: bool,
 }
 
@@ -260,25 +256,17 @@ fn ref_ok(value: &str) -> bool {
         })
 }
 
-/// Every non-empty `handler.js` and every county `manifest.yaml` under `dir`, by relative path from `root`.
-/// Symlinks inside `states/` are refused to prevent path traversal out of the configuration root.
-fn read_tree(root: &Path, dir: &Path) -> Result<(Files, Files), Fail> {
-    let mut handlers = Files::new();
-    let mut manifests = Files::new();
-    walk_tree(root, dir, &mut handlers, &mut manifests)?;
-    Ok((handlers, manifests))
-}
-
-fn walk_tree(root: &Path, dir: &Path, handlers: &mut Files, manifests: &mut Files) -> Result<(), Fail> {
+/// Collect every non-empty `handler.js` and every `manifest.yaml` under `dir`, skipping symlinks.
+fn walk_tree(root: &Path, dir: &Path, files: &mut Files) -> Result<(), Fail> {
     for entry in std::fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_symlink() {
-            return Err(format!("refusing symlink inside cli-configurations: {}", path.display()).into());
+            continue;
         }
         if kind.is_dir() {
-            walk_tree(root, &path, handlers, manifests)?;
+            walk_tree(root, &path, files)?;
             continue;
         }
         if !kind.is_file() {
@@ -290,18 +278,12 @@ fn walk_tree(root: &Path, dir: &Path, handlers: &mut Files, manifests: &mut File
         if name != "handler.js" && name != "manifest.yaml" {
             continue;
         }
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         let bytes = std::fs::read(&path)?;
-        if name == "handler.js" {
-            if !bytes.iter().all(u8::is_ascii_whitespace) {
-                handlers.insert(relative, bytes);
-            }
+        if name == "handler.js" && bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let parts: Vec<&str> = relative.split('/').collect();
-        if parts.len() == 4 && parts[0] == "states" && parts[3] == "manifest.yaml" {
-            manifests.insert(relative, bytes);
-        }
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        files.insert(relative, bytes);
     }
     Ok(())
 }
@@ -362,7 +344,8 @@ fn newest(cache: &Path) -> Option<String> {
 
 /// Resolve the commit to load for `remote`.
 ///
-/// Exact 40-hex commit pins and explicit non-default refs never fall back to another cached commit.
+/// Exact 40-hex commit pins never fall back to another cached commit; explicit branch/tag refs
+/// fall back only to the commit that exact ref last named, both offline and when GitHub fails.
 fn resolve(remote: &Remote) -> Result<String, String> {
     let cache = &remote.cache;
     let noted = |name: &str| cache.join("refs").join(name.replace('/', "%2F"));
@@ -393,9 +376,22 @@ fn resolve(remote: &Remote) -> Result<String, String> {
                 )
             });
         }
-        let commit = ask_github_commit(remote, named)?;
-        let _ = std::fs::create_dir_all(cache.join("refs")).and_then(|_| std::fs::write(noted(named), &commit));
-        return Ok(commit);
+        return match ask_github_commit(remote, named) {
+            Ok(commit) => {
+                let _ = std::fs::create_dir_all(cache.join("refs")).and_then(|_| std::fs::write(noted(named), &commit));
+                Ok(commit)
+            }
+            Err(error) => {
+                let Some(commit) = last(named) else {
+                    return Err(format!("cannot ask GitHub which commit {REPOSITORY} {named} is: {error}"));
+                };
+                eprintln!(
+                    "note: GitHub did not answer ({error}); using cli-configurations {} downloaded earlier for {named}",
+                    &commit[..7]
+                );
+                Ok(commit)
+            }
+        };
     }
 
     let none =
@@ -438,6 +434,14 @@ fn wanted_archive_entry(parts: &[String]) -> bool {
     parts.len() >= 5 && parts.last().map(String::as_str) == Some("handler.js")
 }
 
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Download `commit`'s archive and keep its `states/**/handler.js` and `states/<ST>/<County>/manifest.yaml`
 /// in `cache/<commit>/`, marked complete with `.complete` and `.cache-version` only once every file is written.
 /// Existing old-format caches are replaced atomically under an exclusive lock.
@@ -445,14 +449,9 @@ fn download(remote: &Remote, commit: &str) -> Result<(), String> {
     let cache = &remote.cache;
     let archive = remote.archive_url.trim_end_matches('/');
     let bytes = get(&format!("{archive}/{REPOSITORY}/tar.gz/{commit}"), "application/gzip", remote.token.as_deref())?;
-    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let work = cache.join(format!(".{commit}.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    let result = unpack_archive(&bytes, &work, commit);
-    if let Err(error) = result {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(error);
-    }
+    let work = TempDir(cache.join(format!(".{commit}.{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&work.0);
+    unpack_archive(&bytes, &work.0, commit)?;
 
     let lock_path = cache.join(format!(".{commit}.lock"));
     let lock_file = std::fs::OpenOptions::new()
@@ -464,29 +463,15 @@ fn download(remote: &Remote, commit: &str) -> Result<(), String> {
     fs4::FileExt::lock(&lock_file).map_err(|error| format!("cannot lock {}: {error}", lock_path.display()))?;
 
     if has_current_cache(cache, commit) {
-        let _ = std::fs::remove_dir_all(&work);
         return Ok(());
     }
     let done = cache.join(commit);
-    if !done.exists() {
-        if let Err(error) = std::fs::rename(&work, &done) {
-            let _ = std::fs::remove_dir_all(&work);
-            return Err(format!("cannot keep {REPOSITORY} {commit} in {}: {error}", done.display()));
-        }
-        return match has_current_cache(cache, commit) {
-            true => Ok(()),
-            false => Err(format!("cannot keep {REPOSITORY} {commit} in {}", done.display())),
-        };
+    let stale = TempDir(cache.join(format!(".{commit}.stale.{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&stale.0);
+    let _ = std::fs::rename(&done, &stale.0);
+    if std::fs::rename(&work.0, &done).is_err() {
+        let _ = std::fs::rename(&stale.0, &done);
     }
-    let stale = cache.join(format!(".{commit}.stale.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stale);
-    std::fs::rename(&done, &stale).map_err(|error| format!("cannot replace old cache {}: {error}", done.display()))?;
-    if let Err(error) = std::fs::rename(&work, &done) {
-        let _ = std::fs::rename(&stale, &done);
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(format!("cannot keep {REPOSITORY} {commit} in {}: {error}", done.display()));
-    }
-    let _ = std::fs::remove_dir_all(&stale);
     match has_current_cache(cache, commit) {
         true => Ok(()),
         false => Err(format!("cannot keep {REPOSITORY} {commit} in {}", done.display())),
@@ -534,7 +519,7 @@ fn ensure_cached(remote: &Remote, commit: &str) -> Result<bool, Fail> {
     let Err(error) = download(remote, commit) else {
         return Ok(true);
     };
-    if remote.reference.is_none() && has_legacy_cache(cache, commit) {
+    if has_legacy_cache(cache, commit) {
         eprintln!("note: could not refresh cli-configurations {} ({error}); using legacy cache", &commit[..7]);
         return Ok(false);
     }
@@ -545,8 +530,9 @@ impl Store {
     /// Load configurations from a local checkout directory.
     pub fn from_local(root: impl AsRef<Path>) -> Result<Self, Fail> {
         let root = root.as_ref().to_path_buf();
-        let (handlers, manifests) = read_tree(&root, &root.join("states"))?;
-        Ok(Self { origin: Origin::Local { root }, handlers, manifests, manifests_available: true })
+        let mut files = Files::new();
+        walk_tree(&root, &root.join("states"), &mut files)?;
+        Ok(Self { origin: Origin::Local { root }, files, manifests_available: true })
     }
 
     /// Load configurations from GitHub / the local download cache according to `remote`.
@@ -556,13 +542,9 @@ impl Store {
         let commit = resolve(remote)?;
         let manifests_available = ensure_cached(remote, &commit)?;
         let root = cache.join(&commit);
-        let (handlers, manifests) = read_tree(&root, &root.join("states"))?;
-        Ok(Self {
-            origin: Origin::Remote { repository: REPOSITORY.to_string(), commit },
-            handlers,
-            manifests,
-            manifests_available,
-        })
+        let mut files = Files::new();
+        walk_tree(&root, &root.join("states"), &mut files)?;
+        Ok(Self { origin: Origin::Remote { repository: REPOSITORY.to_string(), commit }, files, manifests_available })
     }
 
     /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
@@ -583,10 +565,23 @@ impl Store {
     }
 
     fn require_handler(&self, path: &str) -> Result<&[u8], Fail> {
-        self.handlers
+        self.files
             .get(path)
             .map(Vec::as_slice)
             .ok_or_else(|| format!("missing or empty handler {path} in {}", self.origin.label()).into())
+    }
+
+    fn build_handler(&self, loaded: CountyManifest, kind: HandlerKind, path: String) -> Result<Handler, Fail> {
+        let bytes = self.require_handler(&path)?;
+        Ok(Handler {
+            state: loaded.state,
+            county: loaded.county,
+            kind,
+            origin: loaded.origin,
+            sha256: sha(bytes),
+            path,
+            bytes: bytes.to_vec(),
+        })
     }
 
     /// Read and validate `states/<ST>/<County>/manifest.yaml` and verify all referenced handlers exist and are non-empty.
@@ -601,7 +596,7 @@ impl Store {
             return Err(format!("cached {} predates county manifest caching; run online to refresh", self.origin.label()).into());
         }
         let mut matches: Vec<(&str, &str, &str, &[u8])> = Vec::new();
-        for (path, bytes) in &self.manifests {
+        for (path, bytes) in &self.files {
             let parts: Vec<&str> = path.split('/').collect();
             if parts.len() == 4
                 && parts[0] == "states"
@@ -644,19 +639,6 @@ impl Store {
         })
     }
 
-    fn build_handler(&self, loaded: CountyManifest, kind: HandlerKind, path: String) -> Result<Handler, Fail> {
-        let bytes = self.require_handler(&path)?;
-        Ok(Handler {
-            state: loaded.state,
-            county: loaded.county,
-            kind,
-            origin: loaded.origin,
-            sha256: sha(bytes),
-            path,
-            bytes: bytes.to_vec(),
-        })
-    }
-
     /// Look up one v1 manifest source's `prepare/handler.js`.
     pub fn source(&self, state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
         if !valid_id(id) {
@@ -670,26 +652,6 @@ impl Store {
         let path = format!("states/{}/{}/sources/{id}/prepare/handler.js", loaded.state, loaded.county);
         let kind = HandlerKind::Source { id: id.to_string(), mode: source.mode, host: source.host.clone() };
         self.build_handler(loaded, kind, path)
-    }
-
-    /// Look up one v1 manifest offline assembler's `assemblers/<id>/handler.js`.
-    pub fn assembler(&self, state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
-        if !valid_id(id) {
-            return Err(format!("invalid assembler id \"{id}\"").into());
-        }
-        let loaded = self.manifest(state, county)?;
-        let mut known: Vec<&str> = loaded.manifest.datasets.values().filter_map(|dataset| dataset.assemble.as_deref()).collect();
-        known.sort_unstable();
-        known.dedup();
-        if !known.contains(&id) {
-            let listed = match known.is_empty() {
-                true => "none".to_string(),
-                false => known.join(", "),
-            };
-            return Err(format!("{} has no assembler \"{id}\"; it has: {listed}", loaded.path).into());
-        }
-        let path = format!("states/{}/{}/assemblers/{id}/handler.js", loaded.state, loaded.county);
-        self.build_handler(loaded, HandlerKind::Assembler { id: id.to_string() }, path)
     }
 
     /// Look up the offline assembler declared for `dataset_id`, or `Ok(None)` for a single-source passthrough dataset.
@@ -734,7 +696,7 @@ impl Store {
         // every legacy script's folders, as [state, county, data group, source, step];
         // exclude v1 manifest directories (`sources`, `transforms`, `assemblers`) so they never appear as data groups
         let scripts: Vec<Vec<&str>> = self
-            .handlers
+            .files
             .keys()
             .filter_map(|path| path.strip_prefix("states/")?.strip_suffix("/handler.js"))
             .map(|rest| rest.split('/').collect::<Vec<_>>())
@@ -763,7 +725,7 @@ impl Store {
         }
         let base = format!("states/{}", folders.join("/"));
         let path = format!("{base}/{step}/handler.js");
-        let Some(bytes) = self.handlers.get(&path) else {
+        let Some(bytes) = self.files.get(&path) else {
             let steps: Vec<&str> =
                 scripts.iter().filter(|parts| parts[..4].join("/") == folders.join("/")).map(|parts| parts[4]).collect();
             return Err(format!("{base} has no {step} script; it has: {}", steps.join(", ")).into());
@@ -781,7 +743,7 @@ impl Store {
 }
 
 /// Load once per CLI invocation so every lookup within one command reads the exact same configuration revision.
-fn available() -> Result<&'static Store, Fail> {
+pub fn available() -> Result<&'static Store, Fail> {
     static LOADED: OnceLock<Result<Store, String>> = OnceLock::new();
     match LOADED.get_or_init(|| Store::load().map_err(|error| error.to_string())) {
         Ok(store) => Ok(store),
@@ -792,31 +754,6 @@ fn available() -> Result<&'static Store, Fail> {
 /// The legacy `step` (prepare or transform) script that `name` names.
 pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
     available()?.find(name, step)
-}
-
-/// The validated v1 county manifest for `(state, county)` from this command's pinned snapshot.
-pub fn manifest(state: &str, county: &str) -> Result<CountyManifest, Fail> {
-    available()?.manifest(state, county)
-}
-
-/// The v1 manifest source `prepare/handler.js` for `(state, county, id)`.
-pub fn source(state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
-    available()?.source(state, county, id)
-}
-
-/// The v1 manifest assembler `assemblers/<id>/handler.js` for `(state, county, id)`.
-pub fn assembler(state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
-    available()?.assembler(state, county, id)
-}
-
-/// The v1 manifest assembler declared for `dataset_id`, or `Ok(None)` for passthrough.
-pub fn dataset_assembler(state: &str, county: &str, dataset_id: &str) -> Result<Option<Handler>, Fail> {
-    available()?.dataset_assembler(state, county, dataset_id)
-}
-
-/// The v1 manifest transform `transforms/<id>/handler.js` for `(state, county, id)`.
-pub fn transform(state: &str, county: &str, id: &str) -> Result<Handler, Fail> {
-    available()?.transform(state, county, id)
 }
 
 impl Found {

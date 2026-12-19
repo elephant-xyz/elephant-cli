@@ -5,6 +5,8 @@ use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_YAML_DEPTH: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Manifest {
     pub version: u32,
@@ -47,13 +49,19 @@ enum Node {
     Map(BTreeMap<String, Node>),
 }
 
+fn plain_non_string(text: &str, style: ScalarStyle) -> bool {
+    style == ScalarStyle::Plain
+        && (text.is_empty()
+            || text == "~"
+            || text.eq_ignore_ascii_case("null")
+            || text.eq_ignore_ascii_case("true")
+            || text.eq_ignore_ascii_case("false"))
+}
+
 /// Parse a single YAML 1.2 document into a strict tree with no duplicate keys, anchors, aliases, or tags.
 fn parse_yaml(yaml: &str) -> Result<Node, Fail> {
-    let mut events = Vec::new();
-    for item in Parser::new_from_str(yaml) {
-        let (event, span) = item.map_err(|error| format!("invalid YAML: {error}"))?;
-        events.push((event, span));
-    }
+    let events: Vec<(Event<'_>, Span)> =
+        Parser::new_from_str(yaml).collect::<Result<_, _>>().map_err(|error| format!("invalid YAML: {error}"))?;
     let mut at = 0usize;
     let expect = |at: &mut usize| -> Result<&Event<'_>, Fail> {
         let (event, _) = events.get(*at).ok_or("unexpected end of YAML stream")?;
@@ -68,7 +76,7 @@ fn parse_yaml(yaml: &str) -> Result<Node, Fail> {
         Event::DocumentStart(_) => {}
         other => return Err(format!("unexpected YAML event: {other:?}").into()),
     }
-    let root = read_node(&events, &mut at)?;
+    let root = read_node(&events, &mut at, 0)?;
     if !matches!(expect(&mut at)?, Event::DocumentEnd) {
         return Err("expected YAML document end".into());
     }
@@ -79,7 +87,10 @@ fn parse_yaml(yaml: &str) -> Result<Node, Fail> {
     }
 }
 
-fn read_node(events: &[(Event<'_>, Span)], at: &mut usize) -> Result<Node, Fail> {
+fn read_node(events: &[(Event<'_>, Span)], at: &mut usize, depth: usize) -> Result<Node, Fail> {
+    if depth > MAX_YAML_DEPTH {
+        return Err("manifest YAML nesting exceeds maximum depth".into());
+    }
     let (event, span) = events.get(*at).cloned().ok_or("unexpected end of YAML document")?;
     *at += 1;
     let reject_meta = |anchor: usize, has_tag: bool, span: Span| -> Result<(), Fail> {
@@ -100,7 +111,7 @@ fn read_node(events: &[(Event<'_>, Span)], at: &mut usize) -> Result<Node, Fail>
             reject_meta(anchor, tag.is_some(), span)?;
             let mut items = Vec::new();
             while !matches!(events.get(*at), Some((Event::SequenceEnd, _))) {
-                items.push(read_node(events, at)?);
+                items.push(read_node(events, at, depth + 1)?);
             }
             *at += 1;
             Ok(Node::Seq(items))
@@ -110,16 +121,11 @@ fn read_node(events: &[(Event<'_>, Span)], at: &mut usize) -> Result<Node, Fail>
             let mut map = BTreeMap::new();
             while !matches!(events.get(*at), Some((Event::MappingEnd, _))) {
                 let key_span = events.get(*at).map(|(_, s)| *s).unwrap_or(span);
-                let key = match read_node(events, at)? {
-                    Node::Scalar(text, style) => {
-                        if style == ScalarStyle::Plain && (text.is_empty() || text == "~" || text.eq_ignore_ascii_case("null")) {
-                            return Err(format!("mapping key cannot be null (line {})", key_span.start.line()).into());
-                        }
-                        text
-                    }
+                let key = match read_node(events, at, depth + 1)? {
+                    Node::Scalar(text, style) if !plain_non_string(&text, style) => text,
                     _ => return Err(format!("mapping keys must be strings (line {})", key_span.start.line()).into()),
                 };
-                let value = read_node(events, at)?;
+                let value = read_node(events, at, depth + 1)?;
                 if map.insert(key.clone(), value).is_some() {
                     return Err(format!("duplicate key \"{key}\" (line {})", key_span.start.line()).into());
                 }
@@ -148,26 +154,11 @@ fn as_seq<'a>(node: &'a Node, context: &str) -> Result<&'a [Node], Fail> {
 
 fn as_str<'a>(node: &'a Node, context: &str) -> Result<&'a str, Fail> {
     match node {
-        Node::Scalar(text, ScalarStyle::Plain)
-            if text.is_empty()
-                || text == "~"
-                || text.eq_ignore_ascii_case("null")
-                || text.eq_ignore_ascii_case("true")
-                || text.eq_ignore_ascii_case("false") =>
-        {
+        Node::Scalar(text, style) if plain_non_string(text, *style) => {
             Err(format!("{context} must be a string, got \"{text}\"").into())
         }
         Node::Scalar(text, _) => Ok(text.as_str()),
         _ => Err(format!("{context} must be a string").into()),
-    }
-}
-
-fn as_u32(node: &Node, context: &str) -> Result<u32, Fail> {
-    match node {
-        Node::Scalar(text, ScalarStyle::Plain) => {
-            text.parse::<u32>().map_err(|_| format!("{context} must be an integer, got \"{text}\"").into())
-        }
-        _ => Err(format!("{context} must be an integer").into()),
     }
 }
 
@@ -212,10 +203,7 @@ fn canonical_group(group: &str) -> String {
 }
 
 fn valid_group_name(group: &str) -> bool {
-    !group.is_empty()
-        && group == group.trim()
-        && group != "."
-        && group != ".."
+    group == group.trim()
         && !group.contains("  ")
         && !group.contains("__")
         && group.bytes().any(|byte| byte.is_ascii_alphabetic())
@@ -228,16 +216,17 @@ impl Manifest {
         let root = as_map(&root_node, "manifest")?;
         reject_unknown(root, &["version", "sources", "datasets", "transforms", "publications"], "manifest")?;
 
-        let version_node = root.get("version").ok_or("manifest is missing required field \"version\"")?;
-        let version = as_u32(version_node, "manifest version")?;
+        let version = match root.get("version").ok_or("manifest is missing required field \"version\"")? {
+            Node::Scalar(text, ScalarStyle::Plain) => {
+                text.parse::<u32>().map_err(|_| format!("manifest version must be an integer, got \"{text}\""))?
+            }
+            _ => return Err("manifest version must be an integer".into()),
+        };
         if version != 1 {
             return Err(format!("unsupported manifest version {version}; only version 1 is supported").into());
         }
 
         let sources_map = as_map(root.get("sources").ok_or("manifest is missing required field \"sources\"")?, "sources")?;
-        if sources_map.is_empty() {
-            return Err("manifest sources must not be empty".into());
-        }
         let mut sources = BTreeMap::new();
         for (id, node) in sources_map {
             if !valid_id(id) {
@@ -268,9 +257,6 @@ impl Manifest {
         }
 
         let datasets_map = as_map(root.get("datasets").ok_or("manifest is missing required field \"datasets\"")?, "datasets")?;
-        if datasets_map.is_empty() {
-            return Err("manifest datasets must not be empty".into());
-        }
         let mut datasets = BTreeMap::new();
         for (id, node) in datasets_map {
             if !valid_id(id) {
@@ -315,9 +301,6 @@ impl Manifest {
 
         let transforms_map =
             as_map(root.get("transforms").ok_or("manifest is missing required field \"transforms\"")?, "transforms")?;
-        if transforms_map.is_empty() {
-            return Err("manifest transforms must not be empty".into());
-        }
         let mut transforms = BTreeMap::new();
         for (id, node) in transforms_map {
             if !valid_id(id) {

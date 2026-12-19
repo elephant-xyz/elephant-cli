@@ -68,18 +68,14 @@ fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
         Some(("Property Improvement", ["improvement_a".to_string(), "improvement_b".to_string()].as_slice()))
     );
 
-    let by_permit = store.assembler("CA", "San Diego", "by_permit").expect("by_permit assembler should load");
+    let by_permit = store
+        .dataset_assembler("CA", "San Diego", "permits_merged")
+        .expect("dataset assembler lookup should succeed")
+        .expect("permits_merged should have an assembler");
     assert_eq!(by_permit.path, "states/CA/San_Diego/assemblers/by_permit/handler.js");
     assert_eq!(by_permit.kind, HandlerKind::Assembler { id: "by_permit".into() });
     assert_eq!(by_permit.config_commit(), None);
     assert_eq!(by_permit.describe()["commit"], serde_json::Value::Null);
-
-    let from_dataset = store
-        .dataset_assembler("CA", "San_Diego", "permits_merged")
-        .expect("dataset assembler lookup should succeed")
-        .expect("permits_merged should have an assembler");
-    assert_eq!(from_dataset.path, by_permit.path);
-    assert_eq!(from_dataset.sha256, by_permit.sha256);
 
     let single_bulk = store
         .dataset_assembler("CA", "San_Diego", "roll_split")
@@ -263,23 +259,22 @@ publications:
     let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
     assert!(error.contains("assemblers/by_parcel/handler.js"), "{error}");
 
-    // Valid assembler + stray unreferenced assembler on disk
+    // Valid assembler + stray unreferenced assembler on disk cannot be looked up
     write_file(&root, "states/AZ/Pinal/assemblers/by_parcel/handler.js", "export async function assemble() {}\n");
     write_file(&root, "states/AZ/Pinal/assemblers/orphan/handler.js", "export async function assemble() {}\n");
     let store = Store::from_local(&root).unwrap();
     assert!(store.manifest("AZ", "Pinal").is_ok());
-    let orphan_err = store.assembler("AZ", "Pinal", "orphan").unwrap_err().to_string();
-    assert!(orphan_err.contains("has no assembler \"orphan\""), "{orphan_err}");
+    let orphan_err = store.dataset_assembler("AZ", "Pinal", "orphan").unwrap_err().to_string();
+    assert!(orphan_err.contains("has no dataset \"orphan\""), "{orphan_err}");
 
     // Path traversal arguments rejected at lookup boundary
     assert!(store.manifest("../AZ", "Pinal").unwrap_err().to_string().contains("invalid state"));
     assert!(store.manifest("AZ", "..").unwrap_err().to_string().contains("invalid county"));
     assert!(store.source("AZ", "Pinal", "../assessor").unwrap_err().to_string().contains("invalid source id"));
     assert!(store.transform("AZ", "Pinal", "../property").unwrap_err().to_string().contains("invalid transform id"));
-    assert!(store.assembler("AZ", "Pinal", "../by_parcel").unwrap_err().to_string().contains("invalid assembler id"));
     assert!(store.dataset_assembler("AZ", "Pinal", "../parcels").unwrap_err().to_string().contains("invalid dataset id"));
 
-    // Symlink inside states/ is refused
+    // Symlink inside states/ is skipped (never followed or loaded), without breaking unrelated counties
     #[cfg(unix)]
     {
         let scratch = support::Scratch::new();
@@ -289,8 +284,9 @@ publications:
         let link_dir = root.join("states/AZ/Pinal/assemblers/by_parcel");
         std::fs::create_dir_all(&link_dir).unwrap();
         std::os::unix::fs::symlink(&outside, link_dir.join("handler.js")).unwrap();
-        let error = Store::from_local(&root).unwrap_err().to_string();
-        assert!(error.contains("symlink"), "{error}");
+        let store = Store::from_local(&root).expect("stray symlink must not abort reading unrelated counties");
+        let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
+        assert!(error.contains("missing or empty handler states/AZ/Pinal/assemblers/by_parcel/handler.js"), "{error}");
     }
 }
 
@@ -336,35 +332,16 @@ fn remote_opts(cache: std::path::PathBuf, url: &str, reference: Option<&str>, of
 #[test]
 fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
     let scratch = support::Scratch::new();
-    let tree = scratch.path("repo");
-    // Combine manifest fixtures + one legacy handler into a real archive tree
-    write_file(
-        &tree,
-        "states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js",
-        "export async function list() { return []; }\n",
-    );
-    let manifest_fixtures = support::fixtures().join("manifest-configurations/states");
-    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let dst = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir(&entry.path(), &dst);
-            } else {
-                std::fs::copy(entry.path(), dst).unwrap();
-            }
-        }
-    }
-    copy_dir(&manifest_fixtures, &tree.join("states"));
-
-    let server = mock_github(FIRST, tree);
+    let server = mock_github(FIRST, support::fixtures().join("manifest-configurations"));
     let cache = scratch.path("cache");
     let store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("initial download should work");
     assert_eq!(store.origin().commit(), Some(FIRST));
     let pinal = store.manifest("AZ", "Pinal").expect("downloaded manifest should load");
     assert_eq!(pinal.config_commit(), Some(FIRST));
-    let by_permit = store.assembler("CA", "San Diego", "by_permit").expect("downloaded assembler should load");
+    let by_permit = store
+        .dataset_assembler("CA", "San Diego", "permits_merged")
+        .expect("downloaded assembler lookup should work")
+        .expect("permits_merged should have an assembler");
     assert_eq!(by_permit.config_commit(), Some(FIRST));
     assert_eq!(by_permit.describe()["commit"], serde_json::json!(FIRST));
 
@@ -512,10 +489,28 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
     let err = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(SECOND), false)).unwrap_err().to_string();
     assert!(!err.contains(FIRST), "error must not fall back to FIRST: {err}");
 
-    // Explicit non-SHA ref never fetched before must not fall back to cached FIRST
+    // Explicit non-SHA ref never fetched before must not fall back to cached FIRST (offline or GitHub down)
     let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("release-v1"), true)).unwrap_err().to_string();
     assert!(err.contains("release-v1") && err.contains("refusing to fall back"), "{err}");
     assert!(Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false)).is_err());
+
+    // Once that explicit branch ref is cached, offline and GitHub-down both use that exact ref's commit
+    let branch_tree = support::fixtures().join("manifest-configurations");
+    let branch_server = serve(move |request: &Request| -> Reply {
+        if request.path == format!("/repos/{REPO}/commits/release-v1") {
+            return ok(SECOND);
+        }
+        if request.path == format!("/{REPO}/tar.gz/{SECOND}") {
+            return ok(tar_gz_from_dir(SECOND, &branch_tree));
+        }
+        status(404)
+    });
+    let resolved_branch = Store::from_remote(&remote_opts(cache.clone(), &branch_server.url, Some("release-v1"), false)).unwrap();
+    assert_eq!(resolved_branch.origin().commit(), Some(SECOND));
+    let offline_branch = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), true)).unwrap();
+    assert_eq!(offline_branch.origin().commit(), Some(SECOND));
+    let down_branch = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false)).unwrap();
+    assert_eq!(down_branch.origin().commit(), Some(SECOND));
 
     // Invalid ref with path traversal is rejected before touching cache or network
     let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("../evil"), true)).unwrap_err().to_string();
@@ -553,8 +548,15 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
     let err = pinned_old.manifest("AZ", "Pinal").unwrap_err().to_string();
     assert!(err.contains("predates"), "{err}");
 
-    // Online pinned to old FIRST when GitHub is down must fail rather than load SECOND
-    assert!(Store::from_remote(&remote_opts(mixed_cache, &down.url, Some(FIRST), false)).is_err());
+    // Online pinned to old FIRST when GitHub is down keeps legacy working on exact FIRST without loading SECOND
+    let pinned_old_down = Store::from_remote(&remote_opts(mixed_cache, &down.url, Some(FIRST), false))
+        .expect("old cache of the exact pinned commit should keep legacy scripts working when GitHub is down");
+    assert_eq!(pinned_old_down.origin().commit(), Some(FIRST));
+    assert!(pinned_old_down
+        .find(&Name { state: "FL", county: "Osceola", group: "County", source: "search.property-appraiser.org" }, "prepare")
+        .is_ok());
+    let err = pinned_old_down.manifest("AZ", "Pinal").unwrap_err().to_string();
+    assert!(err.contains("predates"), "{err}");
 }
 
 #[test]
