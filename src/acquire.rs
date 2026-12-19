@@ -48,7 +48,7 @@ pub enum Operation {
     },
     /// Assemble declared source archives offline into deterministic per-record prepared ZIPs and index.jsonl
     #[command(
-        after_help = "Runs only for county manifest v1 datasets with an explicit `assemble` handler (single-source passthrough datasets bypass assemble).\nRuns strictly offline with no browser, no schema/network fetch, and no external JS filesystem access.\n\nelephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json"
+        after_help = "Runs only for county manifest v1 datasets with an explicit `assemble` handler (single-source passthrough datasets bypass assemble).\nHandler execution is strictly offline (no browser, no schema/network fetch, no external JS filesystem access); pass --offline to keep cli-configurations lookup on cache only.\n\nelephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json"
     )]
     Assemble(crate::assemble::Args),
 }
@@ -97,18 +97,12 @@ impl std::fmt::Display for RateLimit {
 impl std::error::Error for RateLimit {}
 
 impl Operation {
-    fn workflow(&self) -> Option<&Workflow> {
-        match self {
-            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => Some(workflow),
-            Self::Assemble(_) => None,
-        }
-    }
-
     pub fn failure(&self, error: &Fail) -> Value {
-        if let Self::Assemble(args) = self {
-            return crate::assemble::failure(args, error);
-        }
-        let resolved = self.workflow().and_then(|w| w.resolve().ok().flatten());
+        let workflow = match self {
+            Self::Assemble(args) => return crate::assemble::failure(args, error),
+            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => workflow,
+        };
+        let resolved = workflow.resolve().ok().flatten();
         let mut report = self.report(resolved.as_ref());
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
@@ -185,11 +179,11 @@ fn valid_row(row: &Value) -> bool {
 }
 
 pub fn run(operation: &Operation) -> Result<Done, Fail> {
-    if let Operation::Assemble(args) = operation {
-        return crate::assemble::run(args);
-    }
+    let workflow = match operation {
+        Operation::Assemble(args) => return crate::assemble::run(args),
+        Operation::Fetch { workflow, .. } | Operation::List { workflow, .. } => workflow,
+    };
     let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
-    let workflow = operation.workflow().expect("list or fetch");
     // --state --county --source (manifest) or --state --county --data-group --source (legacy):
     // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
     let bundled = workflow.resolve()?;

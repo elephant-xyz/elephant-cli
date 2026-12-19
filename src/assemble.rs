@@ -8,10 +8,10 @@ use crate::property::Work;
 use crate::{nonempty, scripts, Done, Fail};
 use cid::multibase::Base;
 use clap::Args as ClapArgs;
-use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -21,11 +21,13 @@ const MAX_READ_BYTES: u64 = 64 << 20;
 const MAX_FORWARD_BYTES: u64 = 255 << 20;
 const MAX_META_BYTES: u64 = 4 << 20;
 const DEFAULT_MAX_LINE_BYTES: usize = 16 << 20;
+const MAX_LINE_BATCH_BYTES: usize = 4 << 20;
 const DEFAULT_CHUNK_BYTES: usize = 65_536;
 const MAX_CHUNK_BYTES: usize = 4 << 20;
 const MAX_OPEN_STREAMS: usize = 64;
-const MAX_SPILL_STORES: usize = 16;
+const MAX_SPILL_STORES: usize = 4;
 const MAX_SPILL_BUCKETS: usize = 1024;
+const MAX_OPEN_SPILL_WRITERS: usize = 32;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -52,13 +54,33 @@ pub struct Args {
     pub timeout_ms: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputsManifest {
+    version: Value,
+    #[serde(default)]
+    config_commit: Option<Value>,
+    inputs: Vec<InputEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputEntry {
+    source_id: String,
+    key: String,
+    archive: String,
+    #[serde(rename = "ref", default)]
+    input_ref: Option<Value>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
 struct Resolved {
     loaded: scripts::CountyManifest,
     dataset_sources: Vec<String>,
     handler: scripts::Handler,
 }
 
-#[derive(Clone)]
 struct LoadedInput {
     id: String,
     source_id: String,
@@ -74,7 +96,6 @@ struct LoadedInput {
     capture_indices: Vec<usize>,
 }
 
-#[derive(Clone)]
 struct LoadedCapture {
     id: String,
     input_index: usize,
@@ -108,10 +129,60 @@ struct ChunkStream {
     done: bool,
 }
 
+/// Streaming reader over a ZIP member that verifies exact uncompressed size and IEEE CRC-32 at EOF.
+struct CheckedZipStream {
+    inner: Box<dyn Read>,
+    expected_crc: u32,
+    expected_size: u64,
+    crc: u32,
+    read: u64,
+    checked: bool,
+}
+
+impl Read for CheckedZipStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.read += n as u64;
+            self.crc = crc32_update(self.crc, &buf[..n]);
+            return Ok(n);
+        }
+        if !self.checked {
+            self.checked = true;
+            if self.read != self.expected_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ZIP member size mismatch: expected {} bytes, read {}", self.expected_size, self.read),
+                ));
+            }
+            let actual = !self.crc;
+            if actual != self.expected_crc {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ZIP member CRC mismatch: expected {:08x}, got {:08x}", self.expected_crc, actual),
+                ));
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    crc
+}
+
 struct SpillStore {
     dir: PathBuf,
     buckets: usize,
     writers: HashMap<usize, BufWriter<File>>,
+    order: VecDeque<usize>,
 }
 
 struct SpillCursor {
@@ -130,23 +201,34 @@ impl SpillStore {
         self.dir.join(format!("b-{bucket:04}.jsonl"))
     }
 
+    fn evict_writer(&mut self) -> Result<(), String> {
+        while self.writers.len() >= MAX_OPEN_SPILL_WRITERS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(mut writer) = self.writers.remove(&oldest) {
+                writer.flush().map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     fn put(&mut self, key: &str, value: &Value) -> Result<(), String> {
         if key.is_empty() {
             return Err("spill store key must be non-empty".to_string());
         }
         let bucket = self.bucket_for(key);
-        let path = self.bucket_path(bucket);
-        let writer = match self.writers.entry(bucket) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|error| format!("cannot open spill bucket: {error}"))?;
-                slot.insert(BufWriter::new(file))
-            }
-        };
+        if !self.writers.contains_key(&bucket) {
+            self.evict_writer()?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.bucket_path(bucket))
+                .map_err(|error| format!("cannot open spill bucket: {error}"))?;
+            self.writers.insert(bucket, BufWriter::new(file));
+            self.order.push_back(bucket);
+        }
+        let writer = self.writers.get_mut(&bucket).ok_or("spill bucket unavailable")?;
         serde_json::to_writer(&mut *writer, &json!({ "key": key, "value": value })).map_err(|error| error.to_string())?;
         writer.write_all(b"\n").map_err(|error| error.to_string())?;
         Ok(())
@@ -175,131 +257,335 @@ impl Drop for SpillStore {
     }
 }
 
-fn read_chunk_next(stream: &mut ChunkStream) -> Result<Value, String> {
-    if stream.done {
-        return Ok(json!({ "offset": stream.byte_offset, "bytes_base64": "", "done": true }));
-    }
-    let mut buf = vec![0u8; stream.chunk_bytes];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = stream.reader.read(&mut buf[filled..]).map_err(|error| format!("chunk read failed: {error}"))?;
-        if n == 0 {
-            stream.done = true;
-            break;
-        }
-        filled += n;
-    }
-    let offset = stream.byte_offset;
-    stream.byte_offset += filled as u64;
-    let encoded = if filled == 0 { String::new() } else { Base::Base64Pad.encode(&buf[..filled]) };
-    Ok(json!({ "offset": offset, "bytes_base64": encoded, "done": stream.done }))
+struct Session<'a> {
+    scratch: &'a Path,
+    stage: &'a Path,
+    dataset: &'a str,
+    resolved: &'a Resolved,
+    inputs: &'a [LoadedInput],
+    captures: &'a [LoadedCapture],
+    by_id: HashMap<String, usize>,
+    nested: HashMap<usize, PathBuf>,
+    index: BufWriter<File>,
+    emitted: HashSet<String>,
 }
 
-fn read_spill_batch(cursor: &mut SpillCursor, max_items: usize) -> Result<Value, String> {
-    let cap = max_items.clamp(1, 4096);
-    let mut items = Vec::new();
-    let Some(reader) = cursor.reader.as_mut() else {
-        cursor.done = true;
-        return Ok(json!({ "items": [], "done": true }));
-    };
-    let mut line = String::new();
-    while items.len() < cap {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|error| format!("spill read failed: {error}"))?;
-        if n == 0 {
-            cursor.done = true;
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: Value = serde_json::from_str(trimmed).map_err(|error| format!("corrupt spill entry: {error}"))?;
-        items.push(parsed);
-    }
-    Ok(json!({ "items": items, "done": cursor.done }))
-}
-
-/// Parse JSON while rejecting duplicate object keys at every nesting level.
-fn parse_strict_json(bytes: &[u8]) -> Result<Value, String> {
-    struct StrictValue;
-    struct StrictVisitor;
-
-    impl<'de> DeserializeSeed<'de> for StrictValue {
-        type Value = Value;
-        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-            deserializer.deserialize_any(StrictVisitor)
-        }
-    }
-
-    impl<'de> Visitor<'de> for StrictVisitor {
-        type Value = Value;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("any valid JSON value")
-        }
-        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-            Ok(Value::Bool(v))
-        }
-        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-            Ok(Value::from(v))
-        }
-        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-            Ok(Value::from(v))
-        }
-        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
-            serde_json::Number::from_f64(v).map(Value::Number).ok_or_else(|| E::custom("non-finite JSON number"))
-        }
-        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-            Ok(Value::String(v.to_owned()))
-        }
-        fn visit_string<E>(self, v: String) -> Result<Value, E> {
-            Ok(Value::String(v))
-        }
-        fn visit_unit<E>(self) -> Result<Value, E> {
-            Ok(Value::Null)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-            let mut items = Vec::new();
-            while let Some(item) = seq.next_element_seed(StrictValue)? {
-                items.push(item);
-            }
-            Ok(Value::Array(items))
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-            let mut entries = Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if entries.contains_key(&key) {
-                    return Err(serde::de::Error::custom(format!("duplicate JSON key \"{key}\"")));
+impl<'a> Session<'a> {
+    fn ensure_nested(&mut self, cap_idx: usize) -> Result<&Path, String> {
+        let cap = &self.captures[cap_idx];
+        match self.nested.entry(cap_idx) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut().as_path()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let src_input = &self.inputs[cap.input_index];
+                let mut outer = zip::ZipArchive::new(
+                    File::open(&src_input.archive_path).map_err(|error| format!("cannot open input archive: {error}"))?,
+                )
+                .map_err(|error| error.to_string())?;
+                let mut entry = outer.by_name(&cap.path).map_err(|error| format!("missing capture {}: {error}", cap.path))?;
+                let spilled = self.scratch.join(format!("nested-{cap_idx}.zip"));
+                let mut out = File::create_new(&spilled).map_err(|error| format!("cannot stage nested zip: {error}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|error| format!("cannot read nested zip \"{}\": {error}", cap.name))?;
+                out.flush().map_err(|error| error.to_string())?;
+                let mut inner = zip::ZipArchive::new(File::open(&spilled).map_err(|error| error.to_string())?)
+                    .map_err(|error| format!("capture \"{}\" is not a valid ZIP archive: {error}", cap.name))?;
+                if inner.has_duplicate_names() {
+                    return Err(format!("nested ZIP capture \"{}\" contains duplicate member names", cap.name));
                 }
-                let value = map.next_value_seed(StrictValue)?;
-                entries.insert(key, value);
+                for i in 0..inner.len() {
+                    let member = inner.by_index_raw(i).map_err(|error| error.to_string())?;
+                    if member.is_symlink() || member.enclosed_name().is_none() {
+                        return Err(format!("nested ZIP capture \"{}\" contains an unsafe member", cap.name));
+                    }
+                }
+                Ok(slot.insert(spilled).as_path())
             }
-            Ok(Value::Object(entries))
         }
     }
 
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let value = StrictValue.deserialize(&mut de).map_err(|error| error.to_string())?;
-    de.end().map_err(|error| error.to_string())?;
-    Ok(value)
+    fn open_stream(&mut self, target: &Value, gunzip: bool) -> Result<Box<dyn Read>, String> {
+        let cap_id = target["capture"].as_str().ok_or("missing capture id")?;
+        let &cap_idx = self.by_id.get(cap_id).ok_or_else(|| format!("unknown capture \"{cap_id}\""))?;
+        if let Some(member) = target["member"].as_str() {
+            if !safe_relative_entry(member) {
+                return Err(format!("unsafe ZIP member name \"{member}\""));
+            }
+            let nested = self.ensure_nested(cap_idx)?;
+            return open_zip_entry_stream(nested, member, gunzip);
+        }
+        let cap = &self.captures[cap_idx];
+        open_zip_entry_stream(&self.inputs[cap.input_index].archive_path, &cap.path, gunzip)
+    }
+
+    fn emit(&mut self, record: &Value) -> Result<(), String> {
+        let record_key = record["record_key"]
+            .as_str()
+            .filter(|key| valid_string_key(key))
+            .ok_or("emit() requires a non-empty single-line string record_key")?;
+        if !self.emitted.insert(record_key.to_string()) {
+            return Err(format!("duplicate emitted record_key \"{record_key}\""));
+        }
+
+        let optional_object = |field: &str| -> Result<Option<&Value>, String> {
+            match record.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) if value.is_object() => Ok(Some(value)),
+                _ => Err(format!("emit() {field} must be a JSON object or null")),
+            }
+        };
+        let parcel = optional_object("parcel")?;
+        let address = optional_object("address")?;
+        let explicit_request = optional_object("source_http_request")?;
+
+        let specs =
+            record["captures"].as_array().filter(|list| !list.is_empty()).ok_or("emit() requires a non-empty captures array")?;
+
+        enum Payload {
+            Forward { archive: PathBuf, entry: String },
+            Bytes(Vec<u8>),
+        }
+
+        let mut used_names: HashSet<String> = HashSet::new();
+        let mut manifest_entries: Vec<Value> = Vec::with_capacity(specs.len());
+        let mut zip_entries: BTreeMap<String, Payload> = BTreeMap::new();
+        let mut contributing: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut distinct_requests: BTreeMap<String, Value> = BTreeMap::new();
+        let mut first_url: Option<String> = None;
+
+        for (idx, spec) in specs.iter().enumerate() {
+            let mode = spec["kind"].as_str().unwrap_or("capture");
+            let (src_cap, src_input, out_name, out_kind, payload, extra_prov) = match mode {
+                "capture" => {
+                    let from_id =
+                        spec["from"].as_str().ok_or_else(|| format!("captures[{idx}] requires a valid source capture"))?;
+                    let &cap_idx = self
+                        .by_id
+                        .get(from_id)
+                        .ok_or_else(|| format!("captures[{idx}] references unknown capture \"{from_id}\""))?;
+                    let src_cap = &self.captures[cap_idx];
+                    let src_input = &self.inputs[src_cap.input_index];
+                    if src_cap.size == 0 {
+                        return Err(format!("capture \"{}\" in record \"{record_key}\" is empty", src_cap.name));
+                    }
+                    if src_cap.size > MAX_FORWARD_BYTES {
+                        return Err(format!(
+                            "forwarded capture \"{}\" exceeds 255 MiB limit; extract per-record evidence instead of copying a bulk archive",
+                            src_cap.name
+                        ));
+                    }
+                    let out_name = match spec.get("name") {
+                        Some(Value::String(name)) => name.clone(),
+                        None | Some(Value::Null) => default_capture_name(&src_input.source_id, &src_cap.name),
+                        _ => return Err(format!("captures[{idx}].name must be a string")),
+                    };
+                    (
+                        src_cap,
+                        src_input,
+                        out_name,
+                        src_cap.kind.clone(),
+                        Payload::Forward { archive: src_input.archive_path.clone(), entry: src_cap.path.clone() },
+                        Map::new(),
+                    )
+                }
+                "extract" => {
+                    let prov_obj =
+                        spec["provenance"].as_object().ok_or_else(|| format!("captures[{idx}] requires a provenance object"))?;
+                    let from_id = prov_obj
+                        .get("from")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("captures[{idx}].provenance.from must reference a source capture"))?;
+                    let &cap_idx = self
+                        .by_id
+                        .get(from_id)
+                        .ok_or_else(|| format!("captures[{idx}] references unknown capture \"{from_id}\""))?;
+                    let src_cap = &self.captures[cap_idx];
+                    let src_input = &self.inputs[src_cap.input_index];
+                    let out_name = spec["name"]
+                        .as_str()
+                        .ok_or_else(|| format!("captures[{idx}] extracted capture requires a string name"))?
+                        .to_string();
+                    let (default_kind, bytes) = if let Some(json_val) = spec.get("json") {
+                        ("json", pretty(json_val).into_bytes())
+                    } else if let Some(text) = spec.get("text").and_then(Value::as_str) {
+                        ("txt", text.as_bytes().to_vec())
+                    } else if let Some(b64) = spec.get("bytes_base64").and_then(Value::as_str) {
+                        let decoded = Base::Base64Pad
+                            .decode(b64)
+                            .map_err(|error| format!("captures[{idx}] invalid binary bytes: {error}"))?;
+                        ("bin", decoded)
+                    } else {
+                        return Err(format!("captures[{idx}] extracted capture requires json, text, or bytes"));
+                    };
+                    if bytes.is_empty() {
+                        return Err(format!("capture \"{out_name}\" in record \"{record_key}\" is empty"));
+                    }
+                    let out_kind = match spec.get("type") {
+                        None | Some(Value::Null) => default_kind.to_string(),
+                        Some(Value::String(kind)) => parse_kind_token(kind)
+                            .ok_or_else(|| format!("captures[{idx}] unsupported capture type \"{kind}\""))?
+                            .to_string(),
+                        _ => return Err(format!("captures[{idx}].type must be a string")),
+                    };
+                    let mut extra = Map::new();
+                    validate_extract_provenance(prov_obj, &mut extra)?;
+                    (src_cap, src_input, out_name, out_kind, Payload::Bytes(bytes), extra)
+                }
+                other => return Err(format!("unsupported capture mode \"{other}\"")),
+            };
+
+            if !valid_capture_name(&out_name) {
+                return Err(format!(
+                    "invalid capture name \"{out_name}\"; use 1..=128 lowercase ASCII letters, digits, '-' or '_'"
+                ));
+            }
+            if !used_names.insert(out_name.clone()) {
+                return Err(format!(
+                    "duplicate capture name \"{out_name}\" in record \"{record_key}\"; supply an explicit unique name"
+                ));
+            }
+
+            let out_path = format!("captures/{out_name}.{out_kind}");
+            zip_entries.insert(out_path.clone(), payload);
+            contributing.entry((src_input.source_id.clone(), src_input.key.clone())).or_insert(src_cap.input_index);
+
+            let mut prov = Map::new();
+            prov.insert("kind".to_string(), json!(mode));
+            prov.insert("source_id".to_string(), json!(src_input.source_id));
+            prov.insert("input_key".to_string(), json!(src_input.key));
+            prov.insert("input_ref".to_string(), json!(src_input.input_ref));
+            prov.insert("input_sha256".to_string(), json!(src_input.sha256));
+            prov.insert("original_name".to_string(), json!(src_cap.name));
+            prov.insert("original_path".to_string(), json!(src_cap.path));
+            prov.insert("original_content_type".to_string(), json!(src_cap.content_type));
+            prov.insert("original_request".to_string(), json!(src_cap.request));
+            prov.extend(extra_prov);
+
+            let mut cap_entry = json!({
+                "name": out_name,
+                "path": out_path,
+                "type": out_kind,
+                "provenance": Value::Object(prov),
+            });
+            if let Some(req) = &src_cap.request {
+                cap_entry["request"] = req.clone();
+                distinct_requests.entry(crate::canonical::stringify(req)).or_insert_with(|| req.clone());
+                if first_url.is_none() {
+                    first_url = req["url"].as_str().map(str::to_string);
+                }
+            }
+            manifest_entries.push(cap_entry);
+        }
+
+        let sources_meta: Vec<Value> = contributing
+            .values()
+            .map(|&input_index| {
+                let input = &self.inputs[input_index];
+                json!({
+                    "source_id": input.source_id,
+                    "key": input.key,
+                    "ref": input.input_ref,
+                    "sha256": input.sha256,
+                })
+            })
+            .collect();
+
+        let assembler_id = match &self.resolved.handler.kind {
+            scripts::HandlerKind::Assembler { id } => id.as_str(),
+            _ => "",
+        };
+        let captures_manifest = json!({
+            "version": 2,
+            "request_identifier": record_key,
+            "sourceUrl": first_url,
+            "assembly": {
+                "dataset": self.dataset,
+                "assembler": assembler_id,
+                "record_key": record_key,
+                "config_commit": self.resolved.loaded.origin.commit(),
+                "sources": sources_meta,
+            },
+            "captures": manifest_entries,
+        });
+        zip_entries.insert("captures.json".to_string(), Payload::Bytes(pretty(&captures_manifest).into_bytes()));
+
+        if let Some(parcel) = parcel {
+            zip_entries.insert("parcel.json".to_string(), Payload::Bytes(pretty(parcel).into_bytes()));
+        }
+        if let Some(address) = address {
+            zip_entries.insert("address.json".to_string(), Payload::Bytes(pretty(address).into_bytes()));
+        }
+        if let Some(req) = explicit_request {
+            zip_entries.insert("source_http_request.json".to_string(), Payload::Bytes(pretty(req).into_bytes()));
+        } else {
+            let mut reqs = distinct_requests.values();
+            if let (Some(only), None) = (reqs.next(), reqs.next()) {
+                zip_entries.insert("source_http_request.json".to_string(), Payload::Bytes(pretty(only).into_bytes()));
+            }
+        }
+
+        let key_hash = sha256_hex(record_key.as_bytes());
+        let rel_archive = format!("records/{}/{key_hash}.zip", &key_hash[..2]);
+        let full_archive = self.stage.join(&rel_archive);
+        if let Some(parent) = full_archive.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+
+        let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(fixed_epoch)
+            .unix_permissions(0o644);
+        {
+            let file =
+                File::create_new(&full_archive).map_err(|error| format!("cannot write {}: {error}", full_archive.display()))?;
+            let mut writer = zip::ZipWriter::new(file);
+            for (name, payload) in zip_entries {
+                writer.start_file(name.as_str(), opts).map_err(|error| error.to_string())?;
+                match payload {
+                    Payload::Bytes(bytes) => writer.write_all(&bytes).map_err(|error| error.to_string())?,
+                    Payload::Forward { archive, entry } => {
+                        let mut src_zip = zip::ZipArchive::new(
+                            File::open(&archive).map_err(|error| format!("cannot open input archive: {error}"))?,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let src_entry = src_zip.by_name(&entry).map_err(|error| format!("missing capture {entry}: {error}"))?;
+                        let copied = std::io::copy(&mut src_entry.take(MAX_FORWARD_BYTES + 1), &mut writer)
+                            .map_err(|error| error.to_string())?;
+                        if copied == 0 {
+                            return Err(format!("capture \"{name}\" in record \"{record_key}\" is empty"));
+                        }
+                        if copied > MAX_FORWARD_BYTES {
+                            return Err(format!("forwarded capture \"{name}\" exceeds 255 MiB limit"));
+                        }
+                    }
+                }
+            }
+            writer.finish().map_err(|error| error.to_string())?;
+        }
+
+        let archive_sha256 = sha256_file(&full_archive).map_err(|error| error.to_string())?;
+        let row = json!({
+            "record_key": record_key,
+            "archive": rel_archive,
+            "archive_sha256": archive_sha256,
+            "captures": manifest_entries.len(),
+            "sources": sources_meta,
+        });
+        serde_json::to_writer(&mut self.index, &row).map_err(|error| error.to_string())?;
+        self.index.write_all(b"\n").map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn sha256_file(path: &Path) -> Result<String, Fail> {
     let mut file = File::open(path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn hex_of_len(text: &str, len: usize) -> bool {
@@ -318,27 +604,28 @@ fn valid_capture_name(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
-fn slugify_capture_name(raw: &str) -> String {
-    let mut out = String::new();
+fn default_capture_name(source_id: &str, raw: &str) -> String {
+    let mut slug = String::new();
     let mut prev_sep = true;
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+            slug.push(ch.to_ascii_lowercase());
             prev_sep = false;
-        } else if matches!(ch, '-' | '_') && !prev_sep {
-            out.push(ch);
-            prev_sep = true;
-        } else if !prev_sep {
-            out.push('-');
+            continue;
+        }
+        if !prev_sep {
+            slug.push(if ch == '_' { '_' } else { '-' });
             prev_sep = true;
         }
     }
-    let trimmed = out.trim_matches(|c| c == '-' || c == '_');
-    if trimmed.is_empty() {
-        "capture".to_string()
-    } else {
-        trimmed.to_string()
+    let trimmed = slug.trim_matches(['-', '_']);
+    let suffix = if trimmed.is_empty() { "capture" } else { trimmed };
+    let mut combined = format!("{source_id}--{suffix}");
+    if combined.len() > 128 {
+        combined.truncate(128);
+        combined = combined.trim_end_matches(['-', '_']).to_string();
     }
+    combined
 }
 
 fn parse_kind_token(token: &str) -> Option<&'static str> {
@@ -414,90 +701,30 @@ fn read_zip_small(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Opt
     Ok(Some(bytes))
 }
 
-/// Open a bounded streaming reader over a single ZIP member on disk without unpacking it into RAM.
 fn open_zip_entry_stream(zip_path: &Path, entry_name: &str, gunzip: bool) -> Result<Box<dyn Read>, String> {
     let file = File::open(zip_path).map_err(|error| format!("cannot open archive: {error}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| format!("invalid ZIP archive: {error}"))?;
-    let (data_start, compressed_size, method) = {
+    let (data_start, compressed_size, uncompressed_size, expected_crc, method) = {
         let entry = archive.by_name(entry_name).map_err(|error| format!("missing ZIP member \"{entry_name}\": {error}"))?;
         if entry.is_dir() || entry.is_symlink() || entry.enclosed_name().is_none() {
             return Err(format!("ZIP member \"{entry_name}\" is not a safe regular file"));
         }
         let start = entry.data_start().ok_or_else(|| format!("cannot determine data offset for \"{entry_name}\""))?;
-        (start, entry.compressed_size(), entry.compression())
+        (start, entry.compressed_size(), entry.size(), entry.crc32(), entry.compression())
     };
     let mut raw = File::open(zip_path).map_err(|error| format!("cannot reopen archive: {error}"))?;
     raw.seek(SeekFrom::Start(data_start)).map_err(|error| format!("seek failed for \"{entry_name}\": {error}"))?;
     let bounded = raw.take(compressed_size);
-    let stream: Box<dyn Read> = match method {
+    let inner: Box<dyn Read> = match method {
         zip::CompressionMethod::Stored => Box::new(bounded),
         zip::CompressionMethod::Deflated => Box::new(flate2::read::DeflateDecoder::new(bounded)),
         other => return Err(format!("unsupported ZIP compression method {other:?} for \"{entry_name}\"")),
     };
+    let checked = CheckedZipStream { inner, expected_crc, expected_size: uncompressed_size, crc: !0, read: 0, checked: false };
     if gunzip {
-        Ok(Box::new(flate2::read::MultiGzDecoder::new(stream)))
-    } else {
-        Ok(stream)
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(checked)));
     }
-}
-
-/// Spill a nested ZIP capture once to a private scratch file in `work_dir` so its members can be inspected and streamed.
-fn ensure_nested_zip<'a>(
-    work_dir: &Path,
-    cache: &'a mut HashMap<usize, PathBuf>,
-    inputs: &[LoadedInput],
-    cap: &LoadedCapture,
-    cap_idx: usize,
-) -> Result<&'a Path, String> {
-    if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(cap_idx) {
-        let src_input = &inputs[cap.input_index];
-        let mut outer = zip::ZipArchive::new(
-            File::open(&src_input.archive_path).map_err(|error| format!("cannot open input archive: {error}"))?,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut entry = outer.by_name(&cap.path).map_err(|error| format!("missing capture {}: {error}", cap.path))?;
-        let spilled = work_dir.join(format!("nested-{cap_idx}.zip"));
-        let mut out = File::create_new(&spilled).map_err(|error| format!("cannot stage nested zip: {error}"))?;
-        std::io::copy(&mut entry, &mut out).map_err(|error| format!("cannot read nested zip \"{}\": {error}", cap.name))?;
-        out.flush().map_err(|error| error.to_string())?;
-        // Validate central directory immediately: no duplicate names, no symlinks, no path traversal.
-        let mut inner = zip::ZipArchive::new(File::open(&spilled).map_err(|error| error.to_string())?)
-            .map_err(|error| format!("capture \"{}\" is not a valid ZIP archive: {error}", cap.name))?;
-        if inner.has_duplicate_names() {
-            return Err(format!("nested ZIP capture \"{}\" contains duplicate member names", cap.name));
-        }
-        for i in 0..inner.len() {
-            let member = inner.by_index_raw(i).map_err(|error| error.to_string())?;
-            if member.is_symlink() || member.enclosed_name().is_none() {
-                return Err(format!("nested ZIP capture \"{}\" contains an unsafe member", cap.name));
-            }
-        }
-        slot.insert(spilled);
-    }
-    Ok(cache.get(&cap_idx).expect("just inserted").as_path())
-}
-
-fn open_target_stream(
-    work_dir: &Path,
-    nested_cache: &mut HashMap<usize, PathBuf>,
-    inputs: &[LoadedInput],
-    captures: &[LoadedCapture],
-    capture_by_id: &HashMap<String, usize>,
-    target: &Value,
-    gunzip: bool,
-) -> Result<Box<dyn Read>, String> {
-    let cap_id = target["capture"].as_str().ok_or("missing capture id")?;
-    let &cap_idx = capture_by_id.get(cap_id).ok_or_else(|| format!("unknown capture \"{cap_id}\""))?;
-    let cap = &captures[cap_idx];
-    if let Some(member) = target["member"].as_str() {
-        if !safe_relative_entry(member) {
-            return Err(format!("unsafe ZIP member name \"{member}\""));
-        }
-        let nested_path = ensure_nested_zip(work_dir, nested_cache, inputs, cap, cap_idx)?;
-        open_zip_entry_stream(nested_path, member, gunzip)
-    } else {
-        open_zip_entry_stream(&inputs[cap.input_index].archive_path, &cap.path, gunzip)
-    }
+    Ok(Box::new(checked))
 }
 
 fn read_bounded(stream: Box<dyn Read>, label: &str) -> Result<Vec<u8>, String> {
@@ -520,53 +747,70 @@ fn decode_text(bytes: &[u8], encoding: &str) -> Result<String, String> {
 fn read_lines_batch(stream: &mut LineStream, max_lines: usize) -> Result<Value, String> {
     let cap = max_lines.clamp(1, 4096);
     let mut lines = Vec::with_capacity(cap.min(256));
+    let mut batch_bytes = 0usize;
     let mut buf = Vec::new();
     while lines.len() < cap && !stream.done {
         buf.clear();
-        let mut total = 0usize;
-        loop {
-            let chunk = stream.reader.fill_buf().map_err(|error| format!("stream read failed: {error}"))?;
-            if chunk.is_empty() {
-                if total == 0 {
-                    stream.done = true;
-                }
-                break;
-            }
-            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-                let take = pos + 1;
-                if total + take > stream.max_line_bytes {
-                    return Err(format!("line {} exceeds maxLineBytes ({})", stream.line_num + 1, stream.max_line_bytes));
-                }
-                buf.extend_from_slice(&chunk[..take]);
-                stream.reader.consume(take);
-                total += take;
-                break;
-            }
-            let take = chunk.len();
-            if total + take > stream.max_line_bytes {
-                return Err(format!("line {} exceeds maxLineBytes ({})", stream.line_num + 1, stream.max_line_bytes));
-            }
-            buf.extend_from_slice(chunk);
-            stream.reader.consume(take);
-            total += take;
-        }
-        if total == 0 {
+        let n = (&mut stream.reader)
+            .take(stream.max_line_bytes as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| format!("stream read failed: {error}"))?;
+        if n == 0 {
+            stream.done = true;
             break;
         }
+        if n > stream.max_line_bytes {
+            return Err(format!("line {} exceeds maxLineBytes ({})", stream.line_num + 1, stream.max_line_bytes));
+        }
         let offset = stream.byte_offset;
-        stream.byte_offset += total as u64;
+        stream.byte_offset += n as u64;
         stream.line_num += 1;
-        let mut slice = buf.as_slice();
-        if let Some(stripped) = slice.strip_suffix(b"\n") {
-            slice = stripped;
-        }
-        if let Some(stripped) = slice.strip_suffix(b"\r") {
-            slice = stripped;
-        }
+        let slice = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
         let text = decode_text(slice, &stream.encoding)?;
         lines.push(json!({ "line": stream.line_num, "offset": offset, "text": text }));
+        batch_bytes += n;
+        if batch_bytes >= MAX_LINE_BATCH_BYTES {
+            break;
+        }
     }
     Ok(json!({ "lines": lines, "done": stream.done }))
+}
+
+fn read_chunk_next(stream: &mut ChunkStream) -> Result<Value, String> {
+    let mut buf = Vec::with_capacity(stream.chunk_bytes.min(65_536));
+    let n = (&mut stream.reader)
+        .take(stream.chunk_bytes as u64)
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("chunk read failed: {error}"))?;
+    if n < stream.chunk_bytes {
+        stream.done = true;
+    }
+    let offset = stream.byte_offset;
+    stream.byte_offset += n as u64;
+    let encoded = if n == 0 { String::new() } else { Base::Base64Pad.encode(&buf) };
+    Ok(json!({ "offset": offset, "bytes_base64": encoded, "done": stream.done }))
+}
+
+fn read_spill_batch(cursor: &mut SpillCursor, max_items: usize) -> Result<Value, String> {
+    let cap = max_items.clamp(1, 4096);
+    let mut items = Vec::new();
+    let Some(reader) = cursor.reader.as_mut() else {
+        cursor.done = true;
+        return Ok(json!({ "items": [], "done": true }));
+    };
+    let mut line = String::new();
+    while items.len() < cap {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|error| format!("spill read failed: {error}"))?;
+        if n == 0 {
+            cursor.done = true;
+            break;
+        }
+        let parsed: Value = serde_json::from_str(&line).map_err(|error| format!("corrupt spill entry: {error}"))?;
+        items.push(parsed);
+    }
+    Ok(json!({ "items": items, "done": cursor.done }))
 }
 
 fn resolve(args: &Args) -> Result<Resolved, Fail> {
@@ -576,19 +820,18 @@ fn resolve(args: &Args) -> Result<Resolved, Fail> {
         return Err(format!("invalid dataset id \"{}\"", args.dataset).into());
     }
     let store = scripts::available()?;
+    let handler = match store.dataset_assembler(state, county, &args.dataset)? {
+        Some(handler) => handler,
+        None => {
+            return Err(format!(
+                "dataset \"{}\" in {state}/{county} has no assemble handler (single-source passthrough datasets bypass prepare assemble)",
+                args.dataset
+            )
+            .into());
+        }
+    };
     let loaded = store.manifest(state, county)?;
-    let Some(dataset) = loaded.manifest.datasets.get(&args.dataset) else {
-        let known: Vec<&str> = loaded.manifest.datasets.keys().map(String::as_str).collect();
-        return Err(format!("{} has no dataset \"{}\"; it has: {}", loaded.path, args.dataset, known.join(", ")).into());
-    };
-    let dataset_sources = dataset.sources.clone();
-    let Some(handler) = store.dataset_assembler(state, county, &args.dataset)? else {
-        return Err(format!(
-            "dataset \"{}\" in {}/{} has no assemble handler (single-source passthrough datasets bypass prepare assemble)",
-            args.dataset, loaded.state, loaded.county
-        )
-        .into());
-    };
+    let dataset_sources = loaded.manifest.datasets[&args.dataset].sources.clone();
     Ok(Resolved { loaded, dataset_sources, handler })
 }
 
@@ -629,6 +872,8 @@ fn invalid(args: &Args, resolved: &Resolved, message: &str) -> Done {
     Done { json, text: format!("Prepare assemble failed: {message}\n"), passed: false }
 }
 
+/// Verify `--output` is safe to write: either does not exist yet, is an empty directory,
+/// or is a prior assembly output directory (containing only `index.jsonl` and optional `records/`).
 fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
     let raw = output.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
@@ -644,6 +889,22 @@ fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
         if !meta.is_dir() {
             return Err(format!("--output {} exists and is not a directory", output.display()).into());
         }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(output).map_err(|error| format!("cannot read {}: {error}", output.display()))? {
+            let entry = entry?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        if !names.is_empty() {
+            let has_index = names.iter().any(|n| n == "index.jsonl");
+            let only_assembly = names.iter().all(|n| n == "index.jsonl" || n == "records");
+            if !has_index || !only_assembly {
+                return Err(format!(
+                    "refusing to overwrite non-empty directory {} that is not a prior assembly output",
+                    output.display()
+                )
+                .into());
+            }
+        }
     }
     let abs = std::path::absolute(output).map_err(|error| format!("invalid --output {}: {error}", output.display()))?;
     let parent = abs.parent().ok_or_else(|| format!("--output {} must have a parent directory", output.display()))?.to_path_buf();
@@ -652,18 +913,13 @@ fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
 }
 
 fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInputs, String> {
-    let doc = parse_strict_json(raw).map_err(|error| format!("{} is invalid JSON: {error}", args.inputs.display()))?;
-    let root = doc.as_object().ok_or("--inputs must contain a JSON object")?;
-    for key in root.keys() {
-        if !matches!(key.as_str(), "version" | "config_commit" | "inputs") {
-            return Err(format!("unknown field \"{key}\" in --inputs"));
-        }
-    }
-    match root.get("version") {
-        Some(Value::Number(num)) if num.as_u64() == Some(1) => {}
+    let manifest: InputsManifest =
+        serde_json::from_slice(raw).map_err(|error| format!("{} is invalid --inputs JSON: {error}", args.inputs.display()))?;
+    match &manifest.version {
+        Value::Number(num) if num.as_u64() == Some(1) => {}
         _ => return Err("--inputs requires integer \"version\": 1".to_string()),
     }
-    if let Some(pin) = root.get("config_commit") {
+    if let Some(pin) = &manifest.config_commit {
         match (pin, resolved.loaded.origin.commit()) {
             (Value::Null, None) => {}
             (Value::Null, Some(actual)) => {
@@ -683,12 +939,9 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             _ => return Err("--inputs config_commit must be a 40-character lowercase hex string or null".to_string()),
         }
     }
-
-    let entries = root
-        .get("inputs")
-        .and_then(Value::as_array)
-        .filter(|list| !list.is_empty())
-        .ok_or("--inputs requires a non-empty \"inputs\" array")?;
+    if manifest.inputs.is_empty() {
+        return Err("--inputs requires a non-empty \"inputs\" array".to_string());
+    }
 
     let declared: BTreeSet<&str> = resolved.dataset_sources.iter().map(String::as_str).collect();
     let base_dir = args.inputs.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -696,93 +949,86 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
     let mut counts: BTreeMap<String, usize> = declared.iter().map(|s| ((*s).to_string(), 0)).collect();
     let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     let mut seen_paths: HashSet<(String, PathBuf)> = HashSet::new();
-    let mut loaded_inputs = Vec::with_capacity(entries.len());
+    let mut loaded_inputs = Vec::with_capacity(manifest.inputs.len());
     let mut loaded_captures = Vec::new();
 
-    for (idx, item) in entries.iter().enumerate() {
-        let obj = item.as_object().ok_or_else(|| format!("inputs[{idx}] must be an object"))?;
-        for field in obj.keys() {
-            if !matches!(field.as_str(), "source_id" | "key" | "archive" | "ref" | "sha256") {
-                return Err(format!("unknown field \"{field}\" in inputs[{idx}]"));
-            }
+    for (idx, item) in manifest.inputs.into_iter().enumerate() {
+        if !elephant_cli::manifest::valid_id(&item.source_id) {
+            return Err(format!("inputs[{idx}].source_id \"{}\" is not a valid logical id", item.source_id));
         }
-        let source_id =
-            obj.get("source_id").and_then(Value::as_str).ok_or_else(|| format!("inputs[{idx}].source_id must be a string"))?;
-        if !elephant_cli::manifest::valid_id(source_id) {
-            return Err(format!("inputs[{idx}].source_id \"{source_id}\" is not a valid logical id"));
+        if !declared.contains(item.source_id.as_str()) {
+            return Err(format!(
+                "inputs[{idx}].source_id \"{}\" is not declared by dataset \"{}\"",
+                item.source_id, args.dataset
+            ));
         }
-        if !declared.contains(source_id) {
-            return Err(format!("inputs[{idx}].source_id \"{source_id}\" is not declared by dataset \"{}\"", args.dataset));
-        }
-        let key = obj.get("key").and_then(Value::as_str).ok_or_else(|| format!("inputs[{idx}].key must be a string"))?;
-        if !valid_string_key(key) {
+        if !valid_string_key(&item.key) {
             return Err(format!("inputs[{idx}].key must be a non-empty single-line string"));
         }
-        if !seen_keys.insert((source_id.to_string(), key.to_string())) {
-            return Err(format!("duplicate input key \"{key}\" for source \"{source_id}\""));
+        if !seen_keys.insert((item.source_id.clone(), item.key.clone())) {
+            return Err(format!("duplicate input key \"{}\" for source \"{}\"", item.key, item.source_id));
         }
-        let archive_raw =
-            obj.get("archive").and_then(Value::as_str).ok_or_else(|| format!("inputs[{idx}].archive must be a string"))?;
-        let input_ref = match obj.get("ref") {
+        let input_ref = match item.input_ref {
             None | Some(Value::Null) => None,
-            Some(Value::String(text)) if valid_string_key(text) => Some(text.clone()),
+            Some(Value::String(text)) if valid_string_key(&text) => Some(text),
             _ => return Err(format!("inputs[{idx}].ref must be a non-empty single-line string")),
         };
-        let expected_sha = match obj.get("sha256") {
-            None => None,
-            Some(Value::String(text)) if hex_of_len(text, 64) => Some(text.as_str()),
-            _ => return Err(format!("inputs[{idx}].sha256 must be a 64-character lowercase hex string")),
-        };
+        if let Some(expected) = item.sha256.as_deref() {
+            if !hex_of_len(expected, 64) {
+                return Err(format!("inputs[{idx}].sha256 must be a 64-character lowercase hex string"));
+            }
+        }
 
-        let archive_path = resolve_input_archive(archive_raw, base_dir)?;
-        let canonical = archive_path.canonicalize().map_err(|error| format!("cannot resolve {archive_raw}: {error}"))?;
-        if !seen_paths.insert((source_id.to_string(), canonical)) {
-            return Err(format!("duplicate input archive \"{archive_raw}\" for source \"{source_id}\""));
+        let archive_path = resolve_input_archive(&item.archive, base_dir)?;
+        let canonical = archive_path.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", item.archive))?;
+        if !seen_paths.insert((item.source_id.clone(), canonical)) {
+            return Err(format!("duplicate input archive \"{}\" for source \"{}\"", item.archive, item.source_id));
         }
 
         let actual_sha = sha256_file(&archive_path).map_err(|error| error.to_string())?;
-        if let Some(expected) = expected_sha {
+        if let Some(expected) = item.sha256.as_deref() {
             if actual_sha != expected {
                 return Err(format!(
-                    "inputs[{idx}] archive \"{archive_raw}\" sha256 {actual_sha} does not match expected {expected}"
+                    "inputs[{idx}] archive \"{}\" sha256 {actual_sha} does not match expected {expected}",
+                    item.archive
                 ));
             }
         }
 
-        let file = File::open(&archive_path).map_err(|error| format!("cannot open \"{archive_raw}\": {error}"))?;
-        let mut zip =
-            zip::ZipArchive::new(file).map_err(|error| format!("inputs[{idx}] \"{archive_raw}\" is not a valid ZIP: {error}"))?;
+        let file = File::open(&archive_path).map_err(|error| format!("cannot open \"{}\": {error}", item.archive))?;
+        let mut zip = zip::ZipArchive::new(file)
+            .map_err(|error| format!("inputs[{idx}] \"{}\" is not a valid ZIP: {error}", item.archive))?;
         if zip.has_duplicate_names() {
-            return Err(format!("inputs[{idx}] \"{archive_raw}\" contains duplicate ZIP entries"));
+            return Err(format!("inputs[{idx}] \"{}\" contains duplicate ZIP entries", item.archive));
         }
         let mut entry_sizes: HashMap<String, u64> = HashMap::new();
         for at in 0..zip.len() {
-            let entry = zip.by_index_raw(at).map_err(|error| format!("inputs[{idx}] \"{archive_raw}\": {error}"))?;
+            let entry = zip.by_index_raw(at).map_err(|error| format!("inputs[{idx}] \"{}\": {error}", item.archive))?;
             if entry.is_symlink() || entry.enclosed_name().is_none() {
-                return Err(format!("inputs[{idx}] \"{archive_raw}\" contains an unsafe ZIP entry"));
+                return Err(format!("inputs[{idx}] \"{}\" contains an unsafe ZIP entry", item.archive));
             }
             if !entry.is_dir() {
-                let name = entry.name().map_err(|error| format!("inputs[{idx}] \"{archive_raw}\": {error}"))?;
+                let name = entry.name().map_err(|error| format!("inputs[{idx}] \"{}\": {error}", item.archive))?;
                 entry_sizes.insert(name.to_string(), entry.size());
             }
         }
 
         let captures_bytes = read_zip_small(&mut zip, "captures.json")?
-            .ok_or_else(|| format!("inputs[{idx}] \"{archive_raw}\" is missing captures.json"))?;
+            .ok_or_else(|| format!("inputs[{idx}] \"{}\" is missing captures.json", item.archive))?;
         let captures_doc: Value = serde_json::from_slice(&captures_bytes)
-            .map_err(|error| format!("inputs[{idx}] \"{archive_raw}\" has invalid captures.json: {error}"))?;
+            .map_err(|error| format!("inputs[{idx}] \"{}\" has invalid captures.json: {error}", item.archive))?;
         let listed = captures_doc["captures"]
             .as_array()
             .filter(|list| !list.is_empty())
-            .ok_or_else(|| format!("inputs[{idx}] \"{archive_raw}\" captures.json must contain a non-empty captures array"))?;
+            .ok_or_else(|| format!("inputs[{idx}] \"{}\" captures.json must contain a non-empty captures array", item.archive))?;
 
         let read_optional_json = |zip: &mut zip::ZipArchive<File>, candidates: &[&str]| -> Result<Option<Value>, String> {
             for candidate in candidates {
                 if let Some(bytes) = read_zip_small(zip, candidate)? {
                     let parsed: Value = serde_json::from_slice(&bytes)
-                        .map_err(|error| format!("inputs[{idx}] \"{archive_raw}\" has invalid {candidate}: {error}"))?;
+                        .map_err(|error| format!("inputs[{idx}] \"{}\" has invalid {candidate}: {error}", item.archive))?;
                     if !parsed.is_object() {
-                        return Err(format!("inputs[{idx}] \"{archive_raw}\" {candidate} must be a JSON object"));
+                        return Err(format!("inputs[{idx}] \"{}\" {candidate} must be a JSON object", item.archive));
                     }
                     return Ok(Some(parsed));
                 }
@@ -796,7 +1042,7 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
         let request_identifier = match &captures_doc["request_identifier"] {
             Value::Null => None,
             Value::String(text) => Some(text.clone()),
-            _ => return Err(format!("inputs[{idx}] \"{archive_raw}\" captures.json request_identifier must be a string")),
+            _ => return Err(format!("inputs[{idx}] \"{}\" captures.json request_identifier must be a string", item.archive)),
         };
         let default_request = match (&source_http_request, &source_url) {
             (Some(req), _) => Some(req.clone()),
@@ -843,11 +1089,11 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             capture_indices.push(cap_index);
         }
 
-        *counts.entry(source_id.to_string()).or_insert(0) += 1;
+        *counts.entry(item.source_id.clone()).or_insert(0) += 1;
         loaded_inputs.push(LoadedInput {
             id: format!("in_{input_index}"),
-            source_id: source_id.to_string(),
-            key: key.to_string(),
+            source_id: item.source_id,
+            key: item.key,
             input_ref,
             archive_path,
             sha256: actual_sha,
@@ -908,248 +1154,31 @@ fn validate_extract_provenance(prov_obj: &Map<String, Value>, target: &mut Map<S
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_assembled_record(
-    stage_dir: &Path,
-    index_writer: &mut BufWriter<File>,
-    emitted_keys: &mut HashSet<String>,
-    resolved: &Resolved,
-    dataset_id: &str,
-    inputs: &[LoadedInput],
-    captures: &[LoadedCapture],
-    capture_by_id: &HashMap<String, usize>,
-    record: &Value,
-) -> Result<(), String> {
-    let record_key = record["record_key"]
-        .as_str()
-        .filter(|key| valid_string_key(key))
-        .ok_or("emit() record_key must be a non-empty single-line string")?;
-    if !emitted_keys.insert(record_key.to_string()) {
-        return Err(format!("duplicate emitted record_key \"{record_key}\""));
+fn publish_dir(stage_dir: tempfile::TempDir, output_abs: &Path, output_parent: &Path, display: &Path) -> Result<(), Fail> {
+    if !output_abs.exists() {
+        std::fs::rename(stage_dir.path(), output_abs)
+            .map_err(|error| format!("cannot publish {}: {error}", display.display()))?;
+        let _ = stage_dir.keep();
+        return Ok(());
     }
-
-    let check_optional_object = |field: &str| -> Result<Option<&Value>, String> {
-        match record.get(field) {
-            None | Some(Value::Null) => Ok(None),
-            Some(value) if value.is_object() => Ok(Some(value)),
-            _ => Err(format!("emit() {field} must be a JSON object or null")),
-        }
-    };
-    let parcel = check_optional_object("parcel")?;
-    let address = check_optional_object("address")?;
-    let explicit_request = check_optional_object("source_http_request")?;
-
-    let cap_specs =
-        record["captures"].as_array().filter(|list| !list.is_empty()).ok_or("emit() requires a non-empty captures array")?;
-
-    let mut used_names: HashSet<String> = HashSet::new();
-    let mut manifest_entries: Vec<Value> = Vec::with_capacity(cap_specs.len());
-    let mut zip_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut contributing: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut distinct_requests: BTreeMap<String, Value> = BTreeMap::new();
-    let mut first_url: Option<String> = None;
-
-    for (idx, spec) in cap_specs.iter().enumerate() {
-        let mode = spec["kind"].as_str().unwrap_or("capture");
-        let (src_cap, src_input, out_name, out_kind, raw_bytes, mut prov_map) = match mode {
-            "capture" => {
-                let from_id = spec["from"].as_str().ok_or_else(|| format!("captures[{idx}] requires a valid source capture"))?;
-                let Some(&cap_idx) = capture_by_id.get(from_id) else {
-                    return Err(format!("captures[{idx}] references unknown capture \"{from_id}\""));
-                };
-                let src_cap = &captures[cap_idx];
-                let src_input = &inputs[src_cap.input_index];
-                let out_name = match spec.get("name") {
-                    Some(Value::String(name)) => {
-                        if !valid_capture_name(name) {
-                            return Err(format!(
-                                "invalid capture name \"{name}\"; use lowercase ASCII letters, digits, '-' or '_'"
-                            ));
-                        }
-                        name.clone()
-                    }
-                    None | Some(Value::Null) => format!("{}--{}", src_input.source_id, slugify_capture_name(&src_cap.name)),
-                    _ => return Err(format!("captures[{idx}].name must be a string")),
-                };
-                let input_file =
-                    File::open(&src_input.archive_path).map_err(|error| format!("cannot open input archive: {error}"))?;
-                let mut src_zip = zip::ZipArchive::new(input_file).map_err(|error| error.to_string())?;
-                let src_entry =
-                    src_zip.by_name(&src_cap.path).map_err(|error| format!("missing capture {}: {error}", src_cap.path))?;
-                let mut raw_bytes = Vec::new();
-                src_entry.take(MAX_FORWARD_BYTES + 1).read_to_end(&mut raw_bytes).map_err(|error| error.to_string())?;
-                if raw_bytes.len() as u64 > MAX_FORWARD_BYTES {
-                    return Err(format!(
-                        "forwarded capture \"{out_name}\" exceeds 255 MiB limit; extract per-record evidence instead of copying a bulk archive"
-                    ));
-                }
-                (src_cap, src_input, out_name, src_cap.kind.clone(), raw_bytes, Map::new())
-            }
-            "extract" => {
-                let prov_obj =
-                    spec["provenance"].as_object().ok_or_else(|| format!("captures[{idx}] requires a provenance object"))?;
-                let from_id = prov_obj
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("captures[{idx}].provenance.from must reference a source capture"))?;
-                let Some(&cap_idx) = capture_by_id.get(from_id) else {
-                    return Err(format!("captures[{idx}] references unknown capture \"{from_id}\""));
-                };
-                let src_cap = &captures[cap_idx];
-                let src_input = &inputs[src_cap.input_index];
-                let out_name = spec["name"]
-                    .as_str()
-                    .filter(|name| valid_capture_name(name))
-                    .ok_or_else(|| {
-                        format!(
-                            "captures[{idx}] extracted capture requires a valid lowercase ASCII name (letters, digits, '-' or '_')"
-                        )
-                    })?
-                    .to_string();
-                let (default_kind, raw_bytes) = if let Some(json_val) = spec.get("json") {
-                    ("json", pretty(json_val).into_bytes())
-                } else if let Some(text) = spec.get("text").and_then(Value::as_str) {
-                    ("txt", text.as_bytes().to_vec())
-                } else if let Some(b64) = spec.get("bytes_base64").and_then(Value::as_str) {
-                    let bytes =
-                        Base::Base64Pad.decode(b64).map_err(|error| format!("captures[{idx}] invalid binary bytes: {error}"))?;
-                    ("bin", bytes)
-                } else {
-                    return Err(format!("captures[{idx}] extracted capture requires json, text, or bytes"));
-                };
-                let out_kind = match spec.get("type") {
-                    None | Some(Value::Null) => default_kind.to_string(),
-                    Some(Value::String(kind)) => parse_kind_token(kind)
-                        .ok_or_else(|| format!("captures[{idx}] unsupported capture type \"{kind}\""))?
-                        .to_string(),
-                    _ => return Err(format!("captures[{idx}].type must be a string")),
-                };
-                let mut extra = Map::new();
-                validate_extract_provenance(prov_obj, &mut extra)?;
-                (src_cap, src_input, out_name, out_kind, raw_bytes, extra)
-            }
-            other => return Err(format!("unsupported capture mode \"{other}\"")),
-        };
-
-        if !used_names.insert(out_name.clone()) {
-            return Err(format!(
-                "duplicate capture name \"{out_name}\" in record \"{record_key}\"; supply an explicit unique name"
-            ));
-        }
-        if raw_bytes.is_empty() {
-            return Err(format!("capture \"{out_name}\" in record \"{record_key}\" is empty"));
-        }
-
-        let out_path = format!("captures/{out_name}.{out_kind}");
-        zip_files.insert(out_path.clone(), raw_bytes);
-        contributing.entry((src_input.source_id.clone(), src_input.key.clone())).or_insert(src_cap.input_index);
-
-        let mut prov = Map::new();
-        prov.insert("kind".to_string(), json!(mode));
-        prov.insert("source_id".to_string(), json!(src_input.source_id));
-        prov.insert("input_key".to_string(), json!(src_input.key));
-        prov.insert("input_ref".to_string(), json!(src_input.input_ref));
-        prov.insert("input_sha256".to_string(), json!(src_input.sha256));
-        prov.insert("original_name".to_string(), json!(src_cap.name));
-        prov.insert("original_path".to_string(), json!(src_cap.path));
-        prov.insert("original_content_type".to_string(), json!(src_cap.content_type));
-        prov.insert("original_request".to_string(), json!(src_cap.request));
-        prov.extend(std::mem::take(&mut prov_map));
-
-        let mut cap_entry = json!({
-            "name": out_name,
-            "path": out_path,
-            "type": out_kind,
-            "provenance": Value::Object(prov),
-        });
-        if let Some(req) = &src_cap.request {
-            cap_entry["request"] = req.clone();
-            distinct_requests.entry(crate::canonical::stringify(req)).or_insert_with(|| req.clone());
-            if first_url.is_none() {
-                first_url = req["url"].as_str().map(str::to_string);
-            }
-        }
-        manifest_entries.push(cap_entry);
+    let backup = tempfile::Builder::new()
+        .prefix(".assemble-old-")
+        .tempdir_in(output_parent)
+        .map_err(|error| format!("cannot prepare output replacement in {}: {error}", output_parent.display()))?;
+    let old_slot = backup.path().join("old");
+    std::fs::rename(output_abs, &old_slot).map_err(|error| format!("cannot replace {}: {error}", display.display()))?;
+    if let Err(error) = std::fs::rename(stage_dir.path(), output_abs) {
+        let _ = std::fs::rename(&old_slot, output_abs);
+        return Err(format!("cannot publish {}: {error}", display.display()).into());
     }
-
-    let sources_meta: Vec<Value> = contributing
-        .values()
-        .map(|&input_index| {
-            let input = &inputs[input_index];
-            json!({
-                "source_id": input.source_id,
-                "key": input.key,
-                "ref": input.input_ref,
-                "sha256": input.sha256,
-            })
-        })
-        .collect();
-
-    let assembler_id = match &resolved.handler.kind {
-        scripts::HandlerKind::Assembler { id } => id.as_str(),
-        _ => "",
-    };
-    let captures_manifest = json!({
-        "version": 2,
-        "request_identifier": record_key,
-        "sourceUrl": first_url,
-        "assembly": {
-            "dataset": dataset_id,
-            "assembler": assembler_id,
-            "record_key": record_key,
-            "config_commit": resolved.loaded.origin.commit(),
-            "sources": sources_meta,
-        },
-        "captures": manifest_entries,
-    });
-    zip_files.insert("captures.json".to_string(), pretty(&captures_manifest).into_bytes());
-
-    if let Some(parcel) = parcel {
-        zip_files.insert("parcel.json".to_string(), pretty(parcel).into_bytes());
-    }
-    if let Some(address) = address {
-        zip_files.insert("address.json".to_string(), pretty(address).into_bytes());
-    }
-    if let Some(req) = explicit_request {
-        zip_files.insert("source_http_request.json".to_string(), pretty(req).into_bytes());
-    } else if distinct_requests.len() == 1 {
-        let only_req = distinct_requests.values().next().expect("length checked");
-        zip_files.insert("source_http_request.json".to_string(), pretty(only_req).into_bytes());
-    }
-
-    let key_hash = sha256_hex(record_key.as_bytes());
-    let rel_archive = format!("records/{}/{key_hash}.zip", &key_hash[..2]);
-    let full_archive = stage_dir.join(&rel_archive);
-    if let Some(parent) = full_archive.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    }
-
-    let mut archive_buf = Vec::new();
-    {
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut archive_buf));
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for (name, bytes) in &zip_files {
-            writer.start_file(name.as_str(), opts).map_err(|error| error.to_string())?;
-            writer.write_all(bytes).map_err(|error| error.to_string())?;
-        }
-        writer.finish().map_err(|error| error.to_string())?;
-    }
-    let archive_sha256 = sha256_hex(&archive_buf);
-    std::fs::write(&full_archive, &archive_buf).map_err(|error| format!("cannot write {}: {error}", full_archive.display()))?;
-
-    let index_row = json!({
-        "record_key": record_key,
-        "archive": rel_archive,
-        "archive_sha256": archive_sha256,
-        "captures": manifest_entries.len(),
-        "sources": sources_meta,
-    });
-    serde_json::to_writer(&mut *index_writer, &index_row).map_err(|error| error.to_string())?;
-    index_writer.write_all(b"\n").map_err(|error| error.to_string())?;
+    let _ = stage_dir.keep();
     Ok(())
 }
 
 pub fn run(args: &Args) -> Result<Done, Fail> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(args.timeout_ms)).ok_or("--timeout-ms is too large")?;
+    let timeout_err = || crate::browser::Timeout(format!("Assembly timed out after {}ms", args.timeout_ms));
+
     let resolved = resolve(args)?;
     let (output_abs, output_parent) = check_output_target(&args.output)?;
     let params = match &args.params {
@@ -1167,9 +1196,9 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         Ok(loaded) => loaded,
         Err(reason) => return Ok(invalid(args, &resolved, &reason)),
     };
-
-    let deadline = Instant::now().checked_add(Duration::from_millis(args.timeout_ms)).ok_or("--timeout-ms is too large")?;
-    let timeout_err = || crate::browser::Timeout(format!("Assembly timed out after {}ms", args.timeout_ms));
+    if Instant::now() >= deadline {
+        return Err(timeout_err().into());
+    }
 
     let script_work = Work::new("assemble-script")?;
     let entry = script_work.0.join("handler.js");
@@ -1181,9 +1210,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         .tempdir_in(&output_parent)
         .map_err(|error| format!("cannot create staging directory in {}: {error}", output_parent.display()))?;
     let index_file = File::create_new(stage_dir.path().join("index.jsonl"))?;
-    let mut index_writer = BufWriter::new(index_file);
 
-    let capture_by_id: HashMap<String, usize> = captures.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
     let assembler_id = match &resolved.handler.kind {
         scripts::HandlerKind::Assembler { id } => id.clone(),
         _ => String::new(),
@@ -1230,13 +1257,23 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         "params": params,
     });
 
-    let mut nested_zips: HashMap<usize, PathBuf> = HashMap::new();
+    let mut session = Session {
+        scratch: &scratch_work.0,
+        stage: stage_dir.path(),
+        dataset: &args.dataset,
+        resolved: &resolved,
+        inputs: &inputs,
+        captures: &captures,
+        by_id: captures.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect(),
+        nested: HashMap::new(),
+        index: BufWriter::new(index_file),
+        emitted: HashSet::new(),
+    };
     let mut line_streams: HashMap<u64, LineStream> = HashMap::new();
     let mut chunk_streams: HashMap<u64, ChunkStream> = HashMap::new();
     let mut spill_stores: HashMap<u64, SpillStore> = HashMap::new();
     let mut spill_cursors: HashMap<u64, SpillCursor> = HashMap::new();
     let mut next_handle: u64 = 1;
-    let mut emitted_keys: HashSet<String> = HashSet::new();
     let mut finished = false;
 
     let mut bridge = |method: &str, arguments: Value| -> Result<Value, String> {
@@ -1246,38 +1283,22 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 let opts = &arguments[1];
                 let gunzip = opts["gunzip"].as_bool().unwrap_or(false);
                 let encoding = opts["encoding"].as_str().unwrap_or("utf8");
-                let stream = open_target_stream(
-                    &scratch_work.0,
-                    &mut nested_zips,
-                    &inputs,
-                    &captures,
-                    &capture_by_id,
-                    &arguments[0],
-                    gunzip,
-                )?;
+                let stream = session.open_stream(&arguments[0], gunzip)?;
                 let bytes = read_bounded(stream, "capture")?;
                 Ok(Value::String(decode_text(&bytes, encoding)?))
             }
             "readBytes" => {
                 let gunzip = arguments[1]["gunzip"].as_bool().unwrap_or(false);
-                let stream = open_target_stream(
-                    &scratch_work.0,
-                    &mut nested_zips,
-                    &inputs,
-                    &captures,
-                    &capture_by_id,
-                    &arguments[0],
-                    gunzip,
-                )?;
+                let stream = session.open_stream(&arguments[0], gunzip)?;
                 let bytes = read_bounded(stream, "capture")?;
                 Ok(Value::String(Base::Base64Pad.encode(&bytes)))
             }
             "listZipMembers" => {
                 let cap_id = arguments[0].as_str().ok_or("missing capture id")?;
-                let &cap_idx = capture_by_id.get(cap_id).ok_or_else(|| format!("unknown capture \"{cap_id}\""))?;
-                let nested_path = ensure_nested_zip(&scratch_work.0, &mut nested_zips, &inputs, &captures[cap_idx], cap_idx)?;
-                let mut inner = zip::ZipArchive::new(File::open(nested_path).map_err(|error| error.to_string())?)
-                    .map_err(|e| e.to_string())?;
+                let &cap_idx = session.by_id.get(cap_id).ok_or_else(|| format!("unknown capture \"{cap_id}\""))?;
+                let nested = session.ensure_nested(cap_idx)?;
+                let mut inner =
+                    zip::ZipArchive::new(File::open(nested).map_err(|error| error.to_string())?).map_err(|e| e.to_string())?;
                 let mut members = Vec::with_capacity(inner.len());
                 for i in 0..inner.len() {
                     let entry = inner.by_index_raw(i).map_err(|error| error.to_string())?;
@@ -1301,15 +1322,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 let _ = decode_text(&[], &encoding)?;
                 let max_line_bytes =
                     opts["maxLineBytes"].as_u64().map(|n| n.clamp(1, MAX_READ_BYTES) as usize).unwrap_or(DEFAULT_MAX_LINE_BYTES);
-                let stream = open_target_stream(
-                    &scratch_work.0,
-                    &mut nested_zips,
-                    &inputs,
-                    &captures,
-                    &capture_by_id,
-                    &arguments[0],
-                    gunzip,
-                )?;
+                let stream = session.open_stream(&arguments[0], gunzip)?;
                 let handle = next_handle;
                 next_handle += 1;
                 line_streams.insert(
@@ -1335,12 +1348,6 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 }
                 Ok(result)
             }
-            "closeStream" => {
-                if let Some(handle) = arguments[0].as_u64() {
-                    line_streams.remove(&handle);
-                }
-                Ok(Value::Null)
-            }
             "openChunks" => {
                 if line_streams.len() + chunk_streams.len() >= MAX_OPEN_STREAMS {
                     return Err(format!("too many open streams (limit {MAX_OPEN_STREAMS}); close finished readers"));
@@ -1351,15 +1358,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                     .as_u64()
                     .map(|n| n.clamp(1, MAX_CHUNK_BYTES as u64) as usize)
                     .unwrap_or(DEFAULT_CHUNK_BYTES);
-                let stream = open_target_stream(
-                    &scratch_work.0,
-                    &mut nested_zips,
-                    &inputs,
-                    &captures,
-                    &capture_by_id,
-                    &arguments[0],
-                    gunzip,
-                )?;
+                let stream = session.open_stream(&arguments[0], gunzip)?;
                 let handle = next_handle;
                 next_handle += 1;
                 chunk_streams.insert(handle, ChunkStream { reader: stream, chunk_bytes, byte_offset: 0, done: false });
@@ -1373,12 +1372,6 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                     chunk_streams.remove(&handle);
                 }
                 Ok(result)
-            }
-            "closeChunkStream" => {
-                if let Some(handle) = arguments[0].as_u64() {
-                    chunk_streams.remove(&handle);
-                }
-                Ok(Value::Null)
             }
             "spillCreate" => {
                 if spill_stores.len() >= MAX_SPILL_STORES {
@@ -1396,9 +1389,9 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 };
                 let handle = next_handle;
                 next_handle += 1;
-                let dir = scratch_work.0.join(format!("spill-{handle}"));
+                let dir = session.scratch.join(format!("spill-{handle}"));
                 std::fs::create_dir_all(&dir).map_err(|error| format!("cannot create spill store: {error}"))?;
-                spill_stores.insert(handle, SpillStore { dir, buckets, writers: HashMap::new() });
+                spill_stores.insert(handle, SpillStore { dir, buckets, writers: HashMap::new(), order: VecDeque::new() });
                 Ok(json!({ "handle": handle, "buckets": buckets }))
             }
             "spillPut" => {
@@ -1406,17 +1399,6 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 let key = arguments[1].as_str().ok_or("spill store key must be a string")?;
                 let store = spill_stores.get_mut(&handle).ok_or("spill store is closed or unknown")?;
                 store.put(key, &arguments[2])?;
-                Ok(Value::Null)
-            }
-            "spillPutBatch" => {
-                let handle = arguments[0].as_u64().ok_or("invalid spill store handle")?;
-                let entries = arguments[1].as_array().ok_or("spillPutBatch requires an array")?;
-                let store = spill_stores.get_mut(&handle).ok_or("spill store is closed or unknown")?;
-                for pair in entries {
-                    let pair = pair.as_array().filter(|p| p.len() == 2).ok_or("each batch item must be [key, value]")?;
-                    let key = pair[0].as_str().ok_or("spill store key must be a string")?;
-                    store.put(key, &pair[1])?;
-                }
                 Ok(Value::Null)
             }
             "spillOpenBucket" => {
@@ -1442,30 +1424,17 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 }
                 Ok(res)
             }
-            "spillCloseBucket" => {
-                if let Some(cursor_handle) = arguments[0].as_u64() {
-                    spill_cursors.remove(&cursor_handle);
-                }
-                Ok(Value::Null)
-            }
-            "spillClose" => {
+            "close" => {
                 if let Some(handle) = arguments[0].as_u64() {
+                    line_streams.remove(&handle);
+                    chunk_streams.remove(&handle);
                     spill_stores.remove(&handle);
+                    spill_cursors.remove(&handle);
                 }
                 Ok(Value::Null)
             }
             "emit" => {
-                write_assembled_record(
-                    stage_dir.path(),
-                    &mut index_writer,
-                    &mut emitted_keys,
-                    &resolved,
-                    &args.dataset,
-                    &inputs,
-                    &captures,
-                    &capture_by_id,
-                    &arguments[0],
-                )?;
+                session.emit(&arguments[0])?;
                 Ok(Value::Null)
             }
             "finish" => {
@@ -1506,28 +1475,12 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
     if !finished {
         return Err("Assembler exited before completing".into());
     }
-    index_writer.flush()?;
-    drop(index_writer);
+    session.index.flush()?;
+    let count = session.emitted.len();
+    drop(session);
 
-    if output_abs.exists() {
-        let backup = tempfile::Builder::new()
-            .prefix(".assemble-old-")
-            .tempdir_in(&output_parent)
-            .map_err(|error| format!("cannot prepare output replacement in {}: {error}", output_parent.display()))?;
-        let old_slot = backup.path().join("old");
-        std::fs::rename(&output_abs, &old_slot).map_err(|error| format!("cannot replace {}: {error}", args.output.display()))?;
-        if let Err(error) = std::fs::rename(stage_dir.path(), &output_abs) {
-            let _ = std::fs::rename(&old_slot, &output_abs);
-            return Err(format!("cannot publish {}: {error}", args.output.display()).into());
-        }
-        let _ = stage_dir.keep();
-    } else {
-        std::fs::rename(stage_dir.path(), &output_abs)
-            .map_err(|error| format!("cannot publish {}: {error}", args.output.display()))?;
-        let _ = stage_dir.keep();
-    }
+    publish_dir(stage_dir, &output_abs, &output_parent, &args.output)?;
 
-    let count = emitted_keys.len();
     let index_path = args.output.join("index.jsonl");
     let mut report = report_base(args, Some(&resolved));
     report["output_dir"] = json!(args.output);

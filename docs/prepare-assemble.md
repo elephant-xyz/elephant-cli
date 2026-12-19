@@ -58,7 +58,7 @@ elephant-cli prepare assemble \
 - Uses the single pinned `cli-configurations` snapshot (`ELEPHANT_CLI_CONFIGURATIONS_REF` or local `ELEPHANT_CLI_CONFIGURATIONS`) via `Store::dataset_assembler`, with no fallback between commits or to legacy paths.
 - Rejects single-source passthrough datasets (datasets without `assemble`) with exit code `2`.
 - Rejects `--schema-cache` (assembly reads no lexicon schemas).
-- Accepts `--offline` (and `ELEPHANT_OFFLINE=1`) to read only the cached configuration revision; assembly execution itself is **always** offline regardless of `--offline`.
+- Accepts `--offline` (and `ELEPHANT_OFFLINE=1`) so the `cli-configurations` lookup reads only the local cache without contacting GitHub; handler execution itself is **always** offline (no browser, no schema fetch, no handler network) regardless of `--offline`.
 
 ---
 
@@ -133,7 +133,7 @@ export async function assemble({ dataset, inputs, sources, params, emit, tools }
 }
 ```
 
-Emitting `0` records is valid (produces an empty `index.jsonl` and `count: 0`).
+Emitting `0` records is valid (produces an empty `index.jsonl` and `count: 0`, replacing any prior assembly output directory so retries reflect the exact current run).
 
 ### `dataset`, `inputs`, and `sources`
 
@@ -183,12 +183,11 @@ Every read/stream helper accepts either a capture (`cap` or `cap.id`) or a neste
 | `tools.readText(target, { encoding = 'utf8', gunzip = false } = {})` | Read a capture or nested ZIP member as text (`'utf8'` or `'latin1'`), optionally gunzipping (supports multi-member gzip). Bounded to 64 MiB. |
 | `tools.readBytes(target, { gunzip = false } = {})` | Read exact raw bytes as a `Buffer` (`Uint8Array`), optionally gunzipping. Bounded to 64 MiB. |
 | `tools.listZipMembers(capture)` | Inspect a nested ZIP capture on disk (spilled once to private scratch, validated against ZIP slip / duplicates / symlinks) and return `[{ name, size, compressed_size, is_dir }]`. |
-| `tools.openLines(target, { encoding = 'utf8', gunzip = false, maxLineBytes = 16777216 } = {})` | Open a bounded streaming line reader (`for await (const { line, offset, text } of reader)` or `reader.next()` / `reader.nextBatch(n)` / `reader.close()`). `line` is 1-based; `offset` is 0-based byte offset in the uncompressed stream; trailing `\r`/`\n` stripped. |
-| `tools.openChunks(target, { chunkBytes = 65536, gunzip = false } = {})` | Open a bounded streaming binary chunk reader (`for await (const { offset, bytes } of reader)` or `reader.next()` / `reader.close()`). `chunkBytes` is clamped to `1..=4 MiB`. |
-| `tools.createSpillStore({ buckets = 64 } = {})` | Create a host-managed hash-partitioned temporary disk store (`1..=1024` buckets). Methods: `store.bucketCount`, `store.put(key, value)`, `store.putBatch([[key, value], ...])`, `store.readBucket(bucketIndex)` (iterable/async-iterable of `{ key, value }`), `store.close()`. |
-| `tools.sha256(data)` | Hex SHA-256 of a string or `Uint8Array`/`Buffer`. |
-| `tools.cheerio` | Bundled `cheerio` HTML parser (lazy-loaded). |
-| `tools.logger` | `{ info, warn, error, debug, log }` writing to stderr only. |
+| `tools.openLines(target, { encoding = 'utf8', gunzip = false, maxLineBytes = 16777216 } = {})` | Open a bounded streaming line reader (`for await (const { line, offset, text } of reader)`, `for (const ... of reader)`, `reader.next()`, `reader.close()`). `line` is 1-based; `offset` is 0-based byte offset in the uncompressed stream; trailing `\r`/`\n` stripped. |
+| `tools.openChunks(target, { chunkBytes = 65536, gunzip = false } = {})` | Open a bounded streaming binary chunk reader (`for await (const { offset, bytes } of reader)`, `for (const ... of reader)`, `reader.next()`, `reader.close()`). `chunkBytes` is clamped to `1..=4 MiB`. |
+| `tools.createSpillStore({ buckets = 64 } = {})` | Create a host-managed hash-partitioned temporary disk store (`1..=1024` buckets, bounded open file descriptors). Methods: `store.bucketCount`, `store.put(key, value)`, `store.readBucket(bucketIndex)` (iterable of `{ key, value }`), `store.close()`. |
+
+Standard pure built-ins remain available via `require`/`import` (`crypto` SHA-256, `path`, `cheerio`) and `console` (all logs are routed to stderr, never stdout).
 
 ### `emit(record)` Reference
 
@@ -450,6 +449,7 @@ export async function assemble({ sources, emit, tools }) {
   - `readText` / `readBytes`: 64 MiB per call (use `openLines` / `openChunks` for larger captures or members).
   - Forwarded complete capture (`{ from }`): 255 MiB max (matching `transform --embed-captures`).
   - Nested ZIP streaming: supports `Stored` and `Deflated` ZIP compression methods; nested ZIPs are spilled once to a private scratch file under the system temp dir (deleted on exit).
-  - Concurrent open streams (`openLines` + `openChunks`): 64 max; concurrent spill stores: 16 max (`1..=1024` buckets each).
+  - Concurrent open streams (`openLines` + `openChunks`): 64 max; concurrent spill stores: 4 max (`1..=1024` buckets each, max 32 open bucket writers per store).
+  - Existing `--output` directories are replaced only when empty or already containing a prior assembly output (`index.jsonl` and optional `records/`); non-empty unrelated directories are refused with exit code `2`.
   - Empty 0-byte captures are rejected at `emit()` time because `transform --embed-captures` requires non-empty captures.
 - **Current scope**: Single-process local assembly writing to `--output <dir>`. Distributed sharding, remote object-store download/upload, and downstream transform dispatch are owned by `mining-node`.

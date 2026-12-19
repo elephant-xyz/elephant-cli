@@ -420,12 +420,12 @@ publications:
     let cases: Vec<(&str, String, &str)> = vec![
         ("string version", r#"{"version":"1","inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}"#.into(), "version"),
         ("unknown root field", r#"{"version":1,"extra":true,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}"#.into(), "unknown field"),
-        ("duplicate json key", r#"{"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}],"inputs":[{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "duplicate JSON key"),
+        ("duplicate json key", r#"{"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}],"inputs":[{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "duplicate field"),
         ("missing declared source", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"}]}).to_string(), "missing inputs for declared"),
         ("foreign source", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"},{"source_id":"foreign","key":"1","archive":"a2.zip"}]}).to_string(), "not declared"),
         ("duplicate source_id+key", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"assessor","key":"1","archive":"a2.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "duplicate input key"),
         ("duplicate archive for source", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"assessor","key":"2","archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "duplicate input archive"),
-        ("numeric key coercion", r#"{"version":1,"inputs":[{"source_id":"assessor","key":123,"archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "key must be a string"),
+        ("numeric key coercion", r#"{"version":1,"inputs":[{"source_id":"assessor","key":123,"archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "expected a string"),
         ("numeric ref coercion", r#"{"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip","ref":99},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}"#.into(), "ref must be a non-empty"),
         ("mismatched local config_commit pin", json!({"version":1,"config_commit":"1111111111111111111111111111111111111111","inputs":[{"source_id":"assessor","key":"1","archive":"a.zip"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "local checkout"),
         ("mismatched archive sha256", json!({"version":1,"inputs":[{"source_id":"assessor","key":"1","archive":"a.zip","sha256":"0000000000000000000000000000000000000000000000000000000000000000"},{"source_id":"tax_bill","key":"1","archive":"b.zip"}]}).to_string(), "sha256"),
@@ -1649,4 +1649,142 @@ publications:
     assert_eq!(typo.code, 2, "{}\n{}", typo.stdout, typo.stderr);
     assert!(typo.json()["error"].as_str().unwrap().contains("unknown field"), "{}", typo.stdout);
     assert!(!scratch.path("out-typo").exists());
+}
+
+#[test]
+fn refuses_clobbering_unrelated_output_dir_bounds_spill_fds_and_checks_stream_crc() {
+    let scratch = Scratch::new();
+    let conf = scratch.path("conf");
+    write_file(
+        &conf,
+        "states/FL/Safety/manifest.yaml",
+        "\
+version: 1
+sources:
+  bulk_src: {mode: bulk, host: bulk.example.org}
+datasets:
+  ds_bulk: {sources: [bulk_src], assemble: safe_asm}
+transforms:
+  tf_bulk: {dataset: ds_bulk}
+publications:
+  County: [tf_bulk]
+",
+    );
+    write_file(&conf, "states/FL/Safety/sources/bulk_src/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&conf, "states/FL/Safety/transforms/tf_bulk/handler.js", "export async function handler() {}\n");
+
+    let req = json!({ "method": "GET", "url": "https://bulk.example.org/data.zip" });
+    // Build a Stored nested ZIP member, then flip 1 byte in its payload for CRC test
+    let mut inner_stored = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut inner_stored));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("data.txt", opts).unwrap();
+        w.write_all(b"GOOD_PAYLOAD_LINE\n").unwrap();
+        w.finish().unwrap();
+    }
+    let good_pos = inner_stored.windows(4).position(|w| w == b"GOOD").unwrap();
+    let mut inner_corrupt = inner_stored.clone();
+    inner_corrupt[good_pos] = b'B'; // corrupt 1 byte without updating CRC
+
+    let precious = scratch.path("precious");
+    std::fs::create_dir_all(&precious).unwrap();
+    std::fs::write(precious.join("thesis.txt"), "do not delete me").unwrap();
+    prepared_zip(
+        &precious.join("in.zip"),
+        Some("1"),
+        "https://bulk.example.org/data.zip",
+        &[("raw", "captures/raw.zip", "bin", req.clone(), &inner_stored)],
+    );
+    prepared_zip(
+        &scratch.path("corrupt.zip"),
+        Some("2"),
+        "https://bulk.example.org/data.zip",
+        &[("raw", "captures/raw.zip", "bin", req, &inner_corrupt)],
+    );
+
+    let precious_inputs = json!({
+        "version": 1,
+        "inputs": [{ "source_id": "bulk_src", "key": "k1", "archive": "in.zip" }]
+    });
+    std::fs::write(precious.join("inputs.json"), serde_json::to_vec(&precious_inputs).unwrap()).unwrap();
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+
+    // 1. Existing non-empty directory that is NOT an assembly output must be refused without deleting its files
+    write_file(
+        &conf,
+        "states/FL/Safety/assemblers/safe_asm/handler.js",
+        r#"export async function assemble({ inputs, emit }) {
+  await emit({ record_key: 'K1', captures: [{ name: 'ok', text: 'ok', provenance: { from: inputs[0].captures[0] } }] });
+}
+"#,
+    );
+    let clobber = scratch.run_with(
+        &args("prepare assemble --state FL --county Safety --dataset ds_bulk --inputs precious/inputs.json --output precious --offline --json"),
+        &env,
+    );
+    assert_eq!(clobber.code, 2, "must refuse clobbering unrelated dir:\n{}\n{}", clobber.stdout, clobber.stderr);
+    assert_eq!(std::fs::read_to_string(precious.join("thesis.txt")).unwrap(), "do not delete me");
+    assert!(precious.join("inputs.json").is_file());
+
+    // Pre-existing EMPTY output directory is still allowed
+    std::fs::create_dir_all(scratch.path("empty-out")).unwrap();
+    let empty_ok = scratch.run_with(
+        &args("prepare assemble --state FL --county Safety --dataset ds_bulk --inputs precious/inputs.json --output empty-out --offline --json"),
+        &env,
+    );
+    assert_eq!(empty_ok.code, 0, "{}\n{}", empty_ok.stdout, empty_ok.stderr);
+
+    // 2. Corrupt Stored nested ZIP member fails streaming CRC check
+    let corrupt_inputs = json!({
+        "version": 1,
+        "inputs": [{ "source_id": "bulk_src", "key": "k2", "archive": "corrupt.zip" }]
+    });
+    std::fs::write(scratch.path("corrupt-inputs.json"), serde_json::to_vec(&corrupt_inputs).unwrap()).unwrap();
+    write_file(
+        &conf,
+        "states/FL/Safety/assemblers/safe_asm/handler.js",
+        r#"export async function assemble({ inputs, tools }) {
+  const cap = inputs[0].captures[0];
+  const r = tools.openLines({ capture: cap, member: 'data.txt' });
+  try { for await (const _ of r) {} } finally { r.close(); }
+}
+"#,
+    );
+    let crc_ran = scratch.run_with(
+        &args("prepare assemble --state FL --county Safety --dataset ds_bulk --inputs corrupt-inputs.json --output crc-out --offline --json"),
+        &env,
+    );
+    assert_eq!(crc_ran.code, 2, "corrupt stored ZIP member must fail CRC:\n{}\n{}", crc_ran.stdout, crc_ran.stderr);
+    assert!(crc_ran.json()["error"].as_str().unwrap().contains("CRC"), "{}", crc_ran.stdout);
+
+    // 3. Spill store with 512 buckets stays within bounded open FDs (even if touching all buckets)
+    write_file(
+        &conf,
+        "states/FL/Safety/assemblers/safe_asm/handler.js",
+        r#"export async function assemble({ inputs, emit, tools }) {
+  const store = tools.createSpillStore({ buckets: 512 });
+  try {
+    for (let i = 0; i < 600; i++) store.put(`K-${String(i).padStart(4, '0')}`, i);
+    let total = 0;
+    for (let b = 0; b < store.bucketCount; b++) {
+      for (const item of store.readBucket(b)) total += 1;
+    }
+    if (total !== 600) throw new Error(`expected 600 spilled items, got ${total}`);
+    await emit({
+      record_key: 'SPILL-OK',
+      captures: [{ name: 'summary', type: 'json', json: { total }, provenance: { from: inputs[0].captures[0] } }],
+    });
+  } finally {
+    store.close();
+  }
+}
+"#,
+    );
+    let spill_ran = scratch.run_with(
+        &args("prepare assemble --state FL --county Safety --dataset ds_bulk --inputs precious/inputs.json --output spill-out --offline --json"),
+        &env,
+    );
+    assert_eq!(spill_ran.code, 0, "512-bucket spill failed:\n{}\n{}", spill_ran.stdout, spill_ran.stderr);
+    assert_eq!(spill_ran.json()["count"], json!(1));
 }
