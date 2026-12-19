@@ -171,7 +171,7 @@ fn reject_unknown(map: &BTreeMap<String, Node>, allowed: &[&str], context: &str)
 }
 
 /// Logical ID: lowercase ASCII starting with a letter, followed by letters, digits, `_`, or `-` (max 64).
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()

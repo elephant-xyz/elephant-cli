@@ -1,8 +1,8 @@
 //! Run a prepare workflow once and publish its result only after the handler succeeds.
 use crate::{
-    capture, flow, js, prepare,
+    capture, flow, js, nonempty, prepare,
     property::{load, Work},
-    Done, Fail,
+    ConfigScript, Done, Fail,
 };
 use cid::multibase::Base;
 use clap::{Args, Subcommand};
@@ -17,7 +17,7 @@ use ureq::RequestExt;
 pub enum Operation {
     /// List records in an inclusive calendar date range
     #[command(
-        after_help = "elephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json"
+        after_help = "Manifest sources require mode `list`.\n\nelephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json"
     )]
     List {
         #[command(flatten)]
@@ -34,7 +34,7 @@ pub enum Operation {
     },
     /// Fetch one JSON record or request ZIP and save its named captures
     #[command(
-        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json"
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes.\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json"
     )]
     Fetch {
         #[command(flatten)]
@@ -53,17 +53,17 @@ pub struct Workflow {
     /// Workflow ZIP with handler.js at its root
     #[arg(long, required_unless_present = "state", conflicts_with = "state")]
     prepare_zip: Option<PathBuf>,
-    /// Run the cli-configurations workflow for this state (such as FL), with --county, --data-group and --source
-    #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"])]
+    /// Run the cli-configurations workflow for this state (such as AZ or FL), with --county and --source (add --data-group for legacy 4-flag scripts)
+    #[arg(long, value_name = "STATE", requires_all = ["county", "source"])]
     state: Option<String>,
-    /// County of the cli-configurations workflow (such as Osceola), with --state
+    /// County of the cli-configurations workflow (such as Pinal or Osceola), with --state
     #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
-    /// Data group the cli-configurations workflow prepares (such as Sales_History), with --state
+    /// Legacy data group folder (such as Sales_History), with --state and a legacy host --source; omit for manifest sources
     #[arg(long, value_name = "LABEL", requires = "state")]
     data_group: Option<String>,
-    /// Source host of the cli-configurations workflow (such as search.property-appraiser.org), with --state
-    #[arg(long, value_name = "HOST", requires = "state")]
+    /// Manifest source ID (such as assessor, without --data-group) or legacy source host (with --data-group), with --state
+    #[arg(long, value_name = "ID_OR_HOST", requires = "state")]
     source: Option<String>,
     /// File containing a JSON object of workflow parameters
     #[arg(long, value_name = "PATH")]
@@ -92,8 +92,15 @@ impl std::fmt::Display for RateLimit {
 impl std::error::Error for RateLimit {}
 
 impl Operation {
+    fn workflow(&self) -> &Workflow {
+        match self {
+            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => workflow,
+        }
+    }
+
     pub fn failure(&self, error: &Fail) -> Value {
-        let mut report = self.report();
+        let resolved = self.workflow().resolve().ok().flatten();
+        let mut report = self.report(resolved.as_ref());
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
         if error.is::<crate::browser::Timeout>() {
@@ -112,23 +119,21 @@ impl Operation {
         report
     }
 
-    fn report(&self) -> Value {
-        let (action, input, workflow) = match self {
-            Self::Fetch { input, workflow, .. } => ("fetch", json!(input), workflow),
-            Self::List { from, to, workflow, .. } => ("list", json!({"from":from,"to":to}), workflow),
+    fn report(&self, script: Option<&ConfigScript>) -> Value {
+        let (action, input) = match self {
+            Self::Fetch { input, .. } => ("fetch", json!(input)),
+            Self::List { from, to, .. } => ("list", json!({"from":from,"to":to})),
         };
         let mut report = json!({"command":"prepare","operation":action,"input":input});
         // a cli-configurations workflow: name what ran, as a failed run's report too
-        if let Some(name) = workflow.name() {
-            if let Ok(found) = crate::scripts::find(&name, "prepare") {
-                report["script"] = found.describe();
-            }
+        if let Some(script) = script {
+            report["script"] = script.describe();
         }
         report
     }
 
-    fn invalid(&self, message: &str) -> Done {
-        let mut json = self.report();
+    fn invalid(&self, script: Option<&ConfigScript>, message: &str) -> Done {
+        let mut json = self.report(script);
         json["error_kind"] = json!("invalid_input");
         json["error"] = json!(message);
         Done { json, text: format!("Prepare failed: {message}\n"), passed: false }
@@ -171,38 +176,55 @@ fn valid_row(row: &Value) -> bool {
 
 pub fn run(operation: &Operation) -> Result<Done, Fail> {
     let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
+    let workflow = operation.workflow();
+    // --state --county --source (manifest) or --state --county --data-group --source (legacy):
+    // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
+    let bundled = workflow.resolve()?;
+    if matches!(operation, Operation::List { .. }) {
+        if let Some(ConfigScript::Manifest(handler)) = &bundled {
+            if let crate::scripts::HandlerKind::Source { id, mode, .. } = &handler.kind {
+                if *mode != elephant_cli::manifest::SourceMode::List {
+                    return Err(format!(
+                        "source \"{id}\" in {}/{} has mode \"{}\"; prepare list requires a list-mode source",
+                        handler.state,
+                        handler.county,
+                        mode.as_str()
+                    )
+                    .into());
+                }
+            }
+        }
+    }
     let prepared = Work::new("prepared")?;
-    let (workflow, action, record, output) = match operation {
-        Operation::Fetch { workflow, input, output_zip } => {
+    let (action, record, output) = match operation {
+        Operation::Fetch { input, output_zip, .. } => {
             let record = if input.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
                 match unpack(input, &prepared.0).and_then(|_| record(&prepared.0)) {
                     Ok(record) => record,
                     Err(error) if error.is::<std::io::Error>() => return Err(error),
-                    Err(error) => return Ok(operation.invalid(&error.to_string())),
+                    Err(error) => return Ok(operation.invalid(bundled.as_ref(), &error.to_string())),
                 }
             } else {
                 match serde_json::from_slice::<Value>(&read(input)?) {
                     Ok(item) if valid_row(&item) => item,
-                    Ok(item) if item.is_object() => return Ok(operation.invalid("request_identifier must be text")),
-                    _ => return Ok(operation.invalid("--input requires one JSON object or a request ZIP")),
+                    Ok(item) if item.is_object() => {
+                        return Ok(operation.invalid(bundled.as_ref(), "request_identifier must be text"))
+                    }
+                    _ => return Ok(operation.invalid(bundled.as_ref(), "--input requires one JSON object or a request ZIP")),
                 }
             };
-            (workflow, "fetch", record, output_zip)
+            ("fetch", record, output_zip)
         }
-        Operation::List { workflow, from, to, output_jsonl } => {
+        Operation::List { from, to, output_jsonl, .. } => {
             let valid =
                 |date: &str| date.len() == 10 && date.parse::<chrono::NaiveDate>().is_ok_and(|day| day.to_string() == date);
             if !valid(from) || !valid(to) || from > to {
-                return Ok(operation.invalid("Expected an inclusive YYYY-MM-DD range with --from no later than --to"));
+                return Ok(
+                    operation.invalid(bundled.as_ref(), "Expected an inclusive YYYY-MM-DD range with --from no later than --to")
+                );
             }
-            (workflow, "list", json!({"from":from,"to":to}), output_jsonl)
+            ("list", json!({"from":from,"to":to}), output_jsonl)
         }
-    };
-    // --state --county --data-group --source: the cli-configurations workflow, written where --prepare-zip would name it, and its default params,
-    // which the caller's --params override key by key
-    let bundled = match workflow.name() {
-        Some(name) => Some(crate::scripts::find(&name, "prepare")?),
-        _ => None,
     };
     let script = Work::new("county-script")?;
     let package = match (&bundled, &workflow.prepare_zip) {
@@ -213,7 +235,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
     let params = match &workflow.params {
         Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
             Ok(value) if value.is_object() => value,
-            _ => return Ok(operation.invalid("--params requires a JSON object")),
+            _ => return Ok(operation.invalid(bundled.as_ref(), "--params requires a JSON object")),
         },
         None => json!({}),
     };
@@ -221,7 +243,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
 
     let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0)?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    let mut report = operation.report();
+    let mut report = operation.report(bundled.as_ref());
     let text = match operation {
         Operation::List { .. } => {
             let rows = result["rows"].take();
@@ -252,17 +274,27 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         return Err(crate::browser::Timeout(format!("Workflow timed out after {}ms", workflow.timeout_ms)).into());
     }
     out.persist(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    let text = text + &bundled.as_ref().map(crate::scripts::Found::line).unwrap_or_default();
+    let text = text + &bundled.as_ref().map(ConfigScript::line).unwrap_or_default();
     Ok(Done { json: report, text, passed: true })
 }
 
 impl Workflow {
-    /// The cli-configurations workflow the four flags name, when --state is given (clap requires the other three with it).
-    fn name(&self) -> Option<crate::scripts::Name<'_>> {
-        match (&self.state, &self.county, &self.data_group, &self.source) {
-            (Some(state), Some(county), Some(group), Some(source)) => Some(crate::scripts::Name { state, county, group, source }),
-            _ => None,
+    /// Resolve either a legacy 4-flag workflow (`--data-group` present) or a manifest v1 source
+    /// (`--data-group` omitted) from the single pinned `scripts::available()` snapshot.
+    fn resolve(&self) -> Result<Option<ConfigScript>, Fail> {
+        let (Some(state), Some(county), Some(source)) = (&self.state, &self.county, &self.source) else {
+            return Ok(None);
+        };
+        if let Some(group) = &self.data_group {
+            let name = crate::scripts::Name { state, county, group, source };
+            return Ok(Some(ConfigScript::Legacy(crate::scripts::find(&name, "prepare")?)));
         }
+        let state = nonempty(state, "--state")?;
+        let county = nonempty(county, "--county")?;
+        if !elephant_cli::manifest::valid_id(source) {
+            return Err(format!("invalid source id \"{source}\"").into());
+        }
+        Ok(Some(ConfigScript::Manifest(crate::scripts::available()?.source(state, county, source)?)))
     }
 
     fn execute(

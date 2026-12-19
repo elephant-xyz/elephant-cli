@@ -274,10 +274,10 @@ Both commands accept these options.
 | Option | Description |
 | --- | --- |
 | `--prepare-zip <PATH>` | A ZIP with a self-contained `handler.js` at its root. Required unless `--state` is given. |
-| `--state <STATE>` | Run the cli-configurations [county workflow](#county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/prepare`, with `--params` passed to it. Needs `--county`, `--data-group` and `--source`. Conflicts with `--prepare-zip`. |
-| `--county <COUNTY>` | With `--state`: the county folder, such as `Bexar`. |
-| `--data-group <LABEL>` | With `--state`: the data group folder, such as `Property_Improvement` (spaces work too). |
-| `--source <HOST>` | With `--state`: the source folder, the host the scripts read from, such as `aca-prod.accela.com`. |
+| `--state <STATE>` | Run a cli-configurations [county workflow](#county-scripts): either a county manifest v1 source at `states/<STATE>/<County>/sources/<id>/prepare` (with `--county` and `--source <ID>`, no `--data-group`), or a legacy 4-flag script at `states/<STATE>/<County>/<Data_group>/<source>/prepare` (with `--county`, `--data-group` and `--source <HOST>`). Conflicts with `--prepare-zip`. |
+| `--county <COUNTY>` | With `--state`: the county folder, such as `Pinal` or `Bexar`. |
+| `--data-group <LABEL>` | With `--state`: the legacy data group folder, such as `Property_Improvement` (spaces work too). Omit when selecting a manifest source ID. |
+| `--source <ID_OR_HOST>` | With `--state`: a manifest source ID (such as `assessor`, without `--data-group`; `list` requires mode `list`, `fetch` accepts `direct`, `list` or `bulk`) or a legacy source hostname (such as `aca-prod.accela.com`, with `--data-group`). |
 | `--params <PATH>` | JSON object passed to the workflow. Defaults to `{}`. |
 | `--cdp-url <WS_URL>` | Attach to the browser-level Chrome DevTools Protocol WebSocket. |
 | `--bidi-url <WS_URL>` | Attach to an existing WebDriver BiDi session WebSocket. |
@@ -531,10 +531,12 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required. | None |
 | `--output-zip <PATH>` | ZIP to write. | `transformed-data.zip` |
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
-| `--state <STATE>` | Run the cli-configurations [county handler](#county-scripts) at `states/<STATE>/<County>/<Data_group>/<source>/transform`, in place of `--transform-zip`. Needs `--county`, `--data-group` and `--source`. | None |
-| `--county <COUNTY>`, `--source <HOST>` | With `--state`: the county and source folders. | None |
+| `--state <STATE>` | Run a cli-configurations [county handler](#county-scripts) in place of `--transform-zip`: either a county manifest v1 handler at `states/<STATE>/<County>/transforms/<id>/handler.js` (with `--county` and `--transform <ID>`, no `--data-group` or `--source`), or a legacy 4-flag handler at `states/<STATE>/<County>/<Data_group>/<source>/transform` (with `--county`, `--data-group` and `--source`). | None |
+| `--county <COUNTY>` | With `--state`: the county folder. | None |
+| `--transform <ID>` | With `--state` and `--county`: the manifest transform ID (such as `property` or `permits_services1`). Runs under its single manifest-bound publication label; conflicts with `--data-group`, `--source`, `--transform-zip` and `--transform-version`. | None |
+| `--source <HOST>` | With `--state`, `--county` and `--data-group`: the legacy source host folder. | None |
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
-| `--data-group <LABEL>` | Label of the data group a handler package builds; refused without `--transform-zip` or `--state`. | `County` |
+| `--data-group <LABEL>` | Label of the data group a handler package or legacy 4-flag script builds; refused with `--transform` or without `--transform-zip`/`--state`. | `County` |
 | `--embed-captures` | Write a [source archive](#embedding-source-captures), an individual `source_document` and a [work ledger](#work-ledgers) for each capture. Link each document to its source request. Requires `--transform-zip` or `--state`. | Off |
 
 **Examples**
@@ -546,7 +548,11 @@ elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 # A handler package with source archives and work ledgers
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip
 
-# The cli-configurations handler for a county and data group
+# A county manifest v1 transform handler (uses its bound publication label automatically)
+elephant-cli transform --state AZ --county Pinal --transform property \
+  --input-zip prepared.zip --embed-captures --offline --output-zip county.zip
+
+# A legacy 4-flag cli-configurations handler
 elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \
   --input-zip prepared.zip --output-zip county.zip
 ```
@@ -1059,7 +1065,18 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 
 ## County scripts
 
-[`prepare list` and `prepare fetch`](#prepare) and [`transform`](#transform) take four flags in place of `--prepare-zip` or `--transform-zip`: `--state`, `--county`, `--data-group` and `--source`, one per folder of the script's path in [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations). The CLI reads that script from cli-configurations when the command runs, so a script merged there is used by the next run, with no new CLI build or release. Nothing is copied into this repository. No Seed is needed.
+[`prepare`](#prepare) and [`transform`](#transform) read county handlers directly from [elephant-xyz/cli-configurations](https://github.com/elephant-xyz/cli-configurations) when the command runs, so a handler merged there is used by the next run with no new CLI build or release. Nothing is copied into this repository. No Seed is needed.
+
+**County manifest v1 layout** (opt-in per county; selected with `--state`, `--county`, and `--source <ID>` on `prepare list`/`fetch` or `--transform <ID>` on `transform`, with no `--data-group`):
+
+```text
+states/<STATE>/<County>/
+  manifest.yaml                    sources, datasets, transforms and publications
+  sources/<id>/prepare/handler.js  prepare list (mode: list only) and prepare fetch (direct, list, bulk)
+  transforms/<id>/handler.js       transform under its single bound publication label
+```
+
+**Legacy 4-flag layout** (selected with `--state`, `--county`, `--data-group` and `--source <HOST>`):
 
 ```text
 states/<STATE>/<County>/<Data_group>/<source host>/
@@ -1067,9 +1084,21 @@ states/<STATE>/<County>/<Data_group>/<source host>/
   transform/handler.js
 ```
 
+Manifest and legacy selectors never fall back to each other.
+
 Parcel-based scripts (County, Tax, most Sales History and Property Improvement) list the parcels you give in `--params`, keeping the sales or permits dated inside `--from`/`--to`. Recorder scripts (most Mortgage) list a day's recordings from the dates alone.
 
 ```bash
+# County manifest v1: plan, prepare once, then run each transform on the shared prepared ZIP
+elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json
+elephant-cli prepare fetch --state AZ --county Pinal --source assessor \
+  --input row.json --output-zip prepared.zip --json
+elephant-cli transform --state AZ --county Pinal --transform property \
+  --embed-captures --offline --input-zip prepared.zip --output-zip county.zip --json
+elephant-cli transform --state AZ --county Pinal --transform taxes \
+  --embed-captures --offline --input-zip prepared.zip --output-zip tax.zip --json
+
+# Legacy 4-flag workflow
 echo '{"parcel_ids":["252529429000010200"]}' > parcels.json
 elephant-cli prepare list  --state FL --county Osceola --data-group "Sales History" --source search.property-appraiser.org \
   --from 2000-01-01 --to 2026-12-16 --params parcels.json --output-jsonl rows.jsonl
@@ -1085,11 +1114,11 @@ elephant-cli hash sales.zip --output-car sales.car
 - **Which version runs.** Each run asks GitHub which commit cli-configurations `main` points to, and downloads that commit once into `~/.elephant-cli/cli-configurations/<commit>/` (caching both `handler.js` scripts and county `manifest.yaml` files; older handlers-only caches are refreshed online); later runs on the same commit read it from there. `ELEPHANT_CLI_CONFIGURATIONS_REF` pins another branch, tag or full 40-hex commit SHA, for example to repeat an old run exactly. An unknown name lists what that commit has.
 - **Offline.** With `--offline` (or `ELEPHANT_OFFLINE=1`), or when GitHub does not answer: without `ELEPHANT_CLI_CONFIGURATIONS_REF`, the commit `main` pointed to when last asked runs (else the newest downloaded), and stderr says which. With an explicit `ELEPHANT_CLI_CONFIGURATIONS_REF`, a 40-hex commit pin runs only that exact commit, and a branch or tag ref runs only the commit that ref last named — neither ever falls back to another cached commit. With nothing matching downloaded yet, the command exits `2`.
 - **GitHub limits.** GitHub answers 60 unauthenticated asks an hour from one address. Set `GITHUB_TOKEN` (any token; no scopes are needed for this public repository) to raise that; past the limit, the CLI runs the commit `main` pointed to when last asked.
-- **Names.** Each flag matches its folder in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). A name that matches no folder exits `2` and lists the folders at that level. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
+- **Names.** Each folder flag matches in any case, with spaces for `_` (`--county "San Diego"`, `--data-group "Property Improvement"`). Logical manifest IDs (`--source`, `--transform`) are exact lowercase ASCII identifiers. A name that matches nothing exits `2` and lists what is declared there. The output's root is labelled as the lexicon spells the data group (`Property Improvement`).
 - **Parameters.** `--params` goes to the script as given: parcel IDs, and operator approvals such as `{"disclaimerApproved": true}`, which you pass yourself after approving the site's terms. Browser-based recorders also need `--cdp-url`.
-- **What ran.** With `--json`, `script` gives `state`, `county`, `data_group`, `source`, `step`, `repository`, `commit` (the full commit that ran), `path` and `sha256`; a failed `prepare` report names it too. The text report adds a `Script:` line.
+- **What ran.** With `--json`, `script` records exact handler provenance (`state`, `county`, `step`, `repository`, `commit`, `path`, `sha256`, plus `source`/`mode`/`host` for manifest sources, `transform`/`dataset`/`data_group` for manifest transforms, or `data_group`/`source` for legacy scripts); a failed `prepare` report names it too. Manifest handlers report `commit: null` on local `ELEPHANT_CLI_CONFIGURATIONS` checkouts (never a fake SHA) and the full 40-hex SHA on remote commits. The text report adds a `Script:` line.
 - **Updating.** Merge the script in cli-configurations. The next run on every machine uses it, so test a cli-configurations pull request end to end before merging it.
-- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch) to run its scripts instead; nothing is downloaded. Setting both `ELEPHANT_CLI_CONFIGURATIONS` and `ELEPHANT_CLI_CONFIGURATIONS_REF` exits `2`. The JSON `script` then reports that path and the commit `local`.
+- **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch) to run its scripts instead; nothing is downloaded. Setting both `ELEPHANT_CLI_CONFIGURATIONS` and `ELEPHANT_CLI_CONFIGURATIONS_REF` exits `2`. Legacy scripts report `commit: "local"`, while manifest commands (`prepare --plan`, manifest `prepare` and manifest `transform`) report `null` for commit provenance so local runs never claim a false revision.
 
 ## Publish a County
 

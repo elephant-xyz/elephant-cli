@@ -181,7 +181,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county, --data-group and --source, the handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform of elephant-xyz/cli-configurations runs, read from the\ncommit main points to when the command runs; a name that matches no folder lists the folders there."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -193,19 +193,22 @@ struct Transform {
     /// Transform v2 handler package
     #[arg(long, value_name = "PATH")]
     transform_zip: Option<PathBuf>,
-    /// Run the bundled handler for this state (such as TX), with --county, --data-group and --source
-    #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"], conflicts_with_all = ["transform_zip", "transform_version"])]
+    /// Run the cli-configurations handler for this state (such as AZ or FL), with --county and either --transform (manifest) or --data-group and --source (legacy)
+    #[arg(long, value_name = "STATE", requires = "county", conflicts_with_all = ["transform_zip", "transform_version"])]
     state: Option<String>,
-    /// County of the built-in handler (such as Osceola), with --state
+    /// County of the cli-configurations handler (such as Pinal or Osceola), with --state
     #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
-    /// Source host of the built-in handler (such as search.property-appraiser.org), with --state
-    #[arg(long, value_name = "HOST", requires = "state")]
+    /// Manifest transform ID (such as property or permits_services1), with --state and --county; uses its single manifest publication label
+    #[arg(long, value_name = "ID", requires = "state", conflicts_with_all = ["source", "data_group", "transform_zip", "transform_version"])]
+    transform: Option<String>,
+    /// Legacy source host (such as search.property-appraiser.org), with --state, --county and --data-group
+    #[arg(long, value_name = "HOST", requires_all = ["state", "data_group"], conflicts_with = "transform")]
     source: Option<String>,
     /// Accepted for compatibility: `2` with --transform-zip
     #[arg(long, value_name = "VERSION")]
     transform_version: Option<String>,
-    /// Label of the data group a handler package builds
+    /// Label of the data group a handler package or legacy 4-flag script builds; refused with --transform
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
     /// Stage one tar.gz per capture (1 byte to 255 MiB) beside its individual source_document
@@ -746,18 +749,71 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
     Ok(Done { json: document("upload", &args.input, &summary), text, passed: true })
 }
 
+pub(crate) enum ConfigScript {
+    Legacy(scripts::Found),
+    Manifest(scripts::Handler),
+}
+
+impl ConfigScript {
+    pub(crate) fn describe(&self) -> Value {
+        match self {
+            Self::Legacy(found) => found.describe(),
+            Self::Manifest(handler) => handler.describe(),
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        match self {
+            Self::Legacy(found) => found.line(),
+            Self::Manifest(handler) => handler.line(),
+        }
+    }
+
+    pub(crate) fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
+        match self {
+            Self::Legacy(found) => found.zip(dir),
+            Self::Manifest(handler) => handler.zip(dir),
+        }
+    }
+}
+
+pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} must not be empty").into());
+    }
+    Ok(trimmed)
+}
+
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
-    // --state --county --data-group --source: the bundled handler, written where --transform-zip would name it
-    let found = match (&args.state, &args.county, &args.data_group, &args.source) {
-        (Some(state), Some(county), Some(group), Some(source)) => {
-            Some(scripts::find(&scripts::Name { state, county, group, source }, "transform")?)
+    let selected = match (&args.state, &args.county, &args.data_group, &args.source, &args.transform) {
+        (Some(state), Some(county), None, None, Some(id)) => {
+            let state = nonempty(state, "--state")?;
+            let county = nonempty(county, "--county")?;
+            if !elephant_cli::manifest::valid_id(id) {
+                return Err(format!("invalid transform id \"{id}\"").into());
+            }
+            Some(ConfigScript::Manifest(scripts::available()?.transform(state, county, id)?))
+        }
+        (Some(state), Some(county), Some(group), Some(source), None) => {
+            Some(ConfigScript::Legacy(scripts::find(&scripts::Name { state, county, group, source }, "transform")?))
+        }
+        (Some(_), Some(_), Some(_), None, None) => return Err("--state with --data-group requires --source".into()),
+        (Some(_), Some(_), None, None, None) => {
+            return Err("--state and --county require either --transform or --data-group and --source".into())
         }
         _ => None,
     };
-    let label = found.as_ref().map(scripts::Found::group);
+    let label = match &selected {
+        Some(ConfigScript::Legacy(found)) => Some(found.group()),
+        Some(ConfigScript::Manifest(handler)) => {
+            Some(handler.publication().ok_or("manifest transform has no bound publication")?.to_string())
+        }
+        None => None,
+    };
     let script = property::Work::new("county-script")?;
-    let package = match &found {
-        Some(found) => Some(found.zip(&script.0)?),
+    let package = match &selected {
+        Some(selected) => Some(selected.zip(&script.0)?),
         None => args.transform_zip.clone(),
     };
     match args.transform_version.as_deref() {
@@ -776,7 +832,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         input: &args.input_zip,
         output: &args.output_zip,
         package: package.as_deref(),
-        // a bundled script runs under its folder's data group (as the lexicon spells the label), not the flag's spelling
+        // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
         group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
     };
@@ -786,18 +842,18 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         done.mode,
         done.files.len(),
         args.output_zip.display(),
-        found.as_ref().map(scripts::Found::line).unwrap_or_default()
+        selected.as_ref().map(ConfigScript::line).unwrap_or_default(),
     );
     let mut json = json!({ "command": "transform", "mode": done.mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": done.files });
-    if let Some(found) = &found {
-        json["script"] = found.describe();
+    if let Some(selected) = &selected {
+        json["script"] = selected.describe();
     }
     Ok(Done { json, text, passed: true })
 }
 
 fn plan(args: &Prepare) -> Result<Done, Fail> {
-    let state = args.state.as_deref().map(str::trim).filter(|value| !value.is_empty()).ok_or("--state must not be empty")?;
-    let county = args.county.as_deref().map(str::trim).filter(|value| !value.is_empty()).ok_or("--county must not be empty")?;
+    let state = nonempty(args.state.as_deref().unwrap_or(""), "--state")?;
+    let county = nonempty(args.county.as_deref().unwrap_or(""), "--county")?;
     let loaded = scripts::available()?.manifest(state, county)?;
     let selected = loaded.manifest.select(&loaded.path, &args.data_group)?;
     let data_groups: Vec<&str> = selected.publications.keys().map(String::as_str).collect();

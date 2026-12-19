@@ -88,7 +88,27 @@ _Avoid_: Static part, template element
 The JSON file `learn-selectors` writes for one county: its **Parts**, the sample count and the threshold.
 _Avoid_: Strip rules, static selectors
 
+**County Manifest**:
+A county's `states/<ST>/<County>/manifest.yaml` (version 1) in `elephant-xyz/cli-configurations` that declares its **Manifest Sources**, **Datasets**, **Manifest Transforms** and **Publications** so shared inputs are fetched once and transformed per data group.
+_Avoid_: County config, workflow manifest when referring to `manifest.yaml`
+
+**Manifest Source**:
+A logical source ID declared in a **County Manifest** (`sources/<id>/prepare/handler.js`) with a hostname and mode (`direct`, `list`, or `bulk`). Selected on `prepare list` (`list` mode only) and `prepare fetch` (`direct`, `list`, or `bulk`) via `--state --county --source <id>` without `--data-group`.
+_Avoid_: Source host when referring to the logical source ID
+
+**Dataset**:
+A named prepared-input grouping in a **County Manifest** backed by one or more **Manifest Sources** (with an offline assembler when multiple sources or bulk splitting are required) and consumed by one or more **Manifest Transforms**.
+
+**Manifest Transform**:
+A logical transform ID declared in a **County Manifest** (`transforms/<id>/handler.js`) bound to one **Dataset** and exactly one **Publication**. Selected on `transform` via `--state --county --transform <id>` without `--data-group` or `--source`.
+
+**Publication**:
+A canonical data-group label (such as `County`, `Tax`, or `Property Improvement`) in a **County Manifest** fed by one or more **Manifest Transforms**.
+
 ## Relationships
+
+- A **County Manifest** maps **Manifest Sources** -> **Datasets** -> **Manifest Transforms** -> **Publications**.
+- Each **Manifest Transform** reads one **Dataset** and produces records for exactly one **Publication**; several **Manifest Transforms** may feed the same **Publication**.
 
 - A request with or without a **Seed Record** can produce a **Capture Manifest**.
 - A **Capture Manifest** lists one or more **Captures**.

@@ -141,6 +141,65 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// The `script` member of a command's JSON result: exact handler identity and commit provenance.
+    /// Local checkouts report `commit: null` rather than a fake SHA.
+    pub fn describe(&self) -> Value {
+        let (repository, commit) = (self.origin.repository(), self.origin.commit());
+        match &self.kind {
+            HandlerKind::Source { id, mode, host } => json!({
+                "state": self.state,
+                "county": self.county,
+                "source": id,
+                "mode": mode,
+                "host": host,
+                "step": "prepare",
+                "repository": repository,
+                "commit": commit,
+                "path": self.path,
+                "sha256": self.sha256,
+            }),
+            HandlerKind::Transform { id, dataset, publication } => json!({
+                "state": self.state,
+                "county": self.county,
+                "transform": id,
+                "dataset": dataset,
+                "data_group": publication,
+                "step": "transform",
+                "repository": repository,
+                "commit": commit,
+                "path": self.path,
+                "sha256": self.sha256,
+            }),
+            HandlerKind::Assembler { id } => json!({
+                "state": self.state,
+                "county": self.county,
+                "assembler": id,
+                "step": "assemble",
+                "repository": repository,
+                "commit": commit,
+                "path": self.path,
+                "sha256": self.sha256,
+            }),
+        }
+    }
+
+    /// One line for a command's text report.
+    pub fn line(&self) -> String {
+        let origin = match &self.origin {
+            Origin::Local { root } => format!("{} local", root.display()),
+            Origin::Remote { repository, commit } => format!("{repository} {}", &commit[..commit.len().min(7)]),
+        };
+        format!("  Script:         {} ({origin})\n", self.path)
+    }
+
+    /// The single manifest-bound publication data group label for a transform handler.
+    pub fn publication(&self) -> Option<&str> {
+        match &self.kind {
+            HandlerKind::Transform { publication, .. } => Some(publication.as_str()),
+            _ => None,
+        }
+    }
+
     /// Write the handler as a one-file ZIP (`handler.js` at its root) in `dir`.
     pub fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
         write_handler_zip(&self.bytes, dir)
