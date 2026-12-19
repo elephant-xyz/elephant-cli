@@ -7,11 +7,16 @@ use crate::{
 use cid::multibase::Base;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ureq::RequestExt;
+
+/// Total decoded byte limit across all `tools.capture.download` calls in one `prepare fetch`
+/// invocation (2 GiB), keeping archives within standard ZIP32 and single-PUT object storage limits.
+const BULK_DOWNLOAD_LIMIT: u64 = 2 << 30;
 
 #[derive(Subcommand)]
 pub enum Operation {
@@ -34,7 +39,7 @@ pub enum Operation {
     },
     /// Fetch one JSON record or request ZIP and save its named captures
     #[command(
-        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes.\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json"
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large HTTP(S) GET captures (up to 2 GiB total) via tools.capture.download(name, { url }).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json"
     )]
     Fetch {
         #[command(flatten)]
@@ -247,8 +252,14 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         None => json!({}),
     };
     let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
+    let bulk_download = action == "fetch"
+        && matches!(
+            &bundled,
+            Some(ConfigScript::Manifest(handler))
+                if matches!(handler.kind, crate::scripts::HandlerKind::Source { mode: elephant_cli::manifest::SourceMode::Bulk, .. })
+        );
 
-    let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0)?;
+    let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0, bulk_download)?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     let mut report = operation.report(bundled.as_ref());
     let text = match operation {
@@ -305,6 +316,7 @@ impl Workflow {
         Ok(Some(ConfigScript::Manifest(crate::scripts::available()?.source(state, county, source)?)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         package: &Path,
@@ -313,6 +325,7 @@ impl Workflow {
         params: &Value,
         deadline: Instant,
         prepared: &Path,
+        bulk_download: bool,
     ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {}ms", self.timeout_ms));
@@ -325,15 +338,21 @@ impl Workflow {
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let mut captures = Vec::new();
         let mut source_url = None;
+        let prior_names = prior_capture_names(prepared);
+        let mut remaining_bulk_bytes = BULK_DOWNLOAD_LIMIT;
         let endpoint = self.cdp_url.as_ref().or(self.bidi_url.as_ref());
         let mut page = endpoint
             .map(|url| crate::attached::Page::connect(url, self.bidi_url.is_some(), self.target_id.as_deref(), deadline))
             .transpose()
             .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
+        let mut timed_out = false;
         let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
             if limited.is_some() {
                 return Err("HTTP 429 Too Many Requests".into());
+            }
+            if timed_out {
+                return Err(timeout().to_string());
             }
             match method {
                 "context" => Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some()})),
@@ -373,22 +392,14 @@ impl Workflow {
                 }
                 "save" => {
                     let name = args[0].as_str().unwrap_or_default();
-                    if !flow::kebab(name) || captures.iter().any(|entry: &Value| entry["name"] == name) {
+                    if !flow::kebab(name)
+                        || prior_names.contains(name)
+                        || captures.iter().any(|entry: &Value| entry["name"] == name)
+                    {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let reply = &args[1];
-                    let kind = match reply["type"].as_str() {
-                        Some("application/json") => "json",
-                        Some("application/pdf") => "pdf",
-                        Some("text/html") | None => "html",
-                        Some("text/csv") => "csv",
-                        Some("text/tab-separated-values") => "tsv",
-                        Some("application/xml" | "text/xml") => "xml",
-                        Some("image/png") => "png",
-                        Some("image/jpeg") => "jpg",
-                        Some("text/plain") => "txt",
-                        _ => "bin",
-                    };
+                    let kind = capture_kind(reply["type"].as_str());
                     let path = format!("captures/{name}.{kind}");
                     let bytes = if let Some(html) = reply["html"].as_str() {
                         html.as_bytes().to_vec()
@@ -415,6 +426,38 @@ impl Workflow {
                     source_url.get_or_insert_with(|| url.to_owned());
                     captures.push(json!({"name":name,"path":path,"type":kind,"request":request}));
                     Ok(Value::Null)
+                }
+                "download" => {
+                    if !bulk_download {
+                        return Err("tools.capture.download is only available for manifest mode: bulk prepare fetch".into());
+                    }
+                    let name = args[0].as_str().unwrap_or_default();
+                    if !flow::kebab(name)
+                        || prior_names.contains(name)
+                        || captures.iter().any(|entry: &Value| entry["name"] == name)
+                    {
+                        return Err(format!("Invalid or duplicate capture name: {name}"));
+                    }
+                    let url = download_url(&args[1], &args[2])?;
+                    match stream_download(&agent, name, &url, prepared, deadline, remaining_bulk_bytes) {
+                        Ok((entry, written)) => {
+                            remaining_bulk_bytes -= written;
+                            source_url.get_or_insert(url);
+                            captures.push(entry);
+                            Ok(Value::Null)
+                        }
+                        Err(DownloadError::RateLimit(delay)) => {
+                            let error = RateLimit(delay);
+                            let message = error.to_string();
+                            limited = Some(error);
+                            Err(message)
+                        }
+                        Err(DownloadError::Timeout(message)) => {
+                            timed_out = true;
+                            Err(message)
+                        }
+                        Err(DownloadError::Other(message)) => Err(message),
+                    }
                 }
                 _ => Err(format!("Unknown workflow call {method}")),
             }
@@ -449,7 +492,7 @@ impl Workflow {
         if let Some(error) = limited {
             return Err(error.into());
         }
-        if Instant::now() >= deadline {
+        if timed_out || Instant::now() >= deadline {
             return Err(timeout().into());
         }
         outcome?;
@@ -549,4 +592,230 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
     }
     let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec()?;
     Ok(json!({"status":status,"headers":headers,"encoded":Base::Base64Pad.encode(bytes),"request":source,"url":url.as_str()}))
+}
+
+fn capture_kind(mime: Option<&str>) -> &'static str {
+    match mime {
+        Some("application/json") => "json",
+        Some("application/pdf") => "pdf",
+        Some("text/html") | None => "html",
+        Some("text/csv") => "csv",
+        Some("text/tab-separated-values") => "tsv",
+        Some("application/xml" | "text/xml") => "xml",
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("text/plain") => "txt",
+        _ => "bin",
+    }
+}
+
+fn prior_capture_names(prepared: &Path) -> HashSet<String> {
+    let path = prepared.join("captures.json");
+    if !path.is_file() {
+        return HashSet::new();
+    }
+    load(&path)
+        .ok()
+        .and_then(|doc| doc["captures"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn raw_mime(header: Option<&str>) -> String {
+    let Some(raw) = header else {
+        return "application/octet-stream".to_string();
+    };
+    let media = raw.split_once(';').map_or(raw, |(head, _)| head).trim().to_ascii_lowercase();
+    let valid = media.split_once('/').is_some_and(|(kind, sub)| !kind.is_empty() && !sub.is_empty() && !sub.contains('/'))
+        && !media.chars().any(|c| c.is_whitespace() || c.is_control());
+    if valid {
+        return media;
+    }
+    "application/octet-stream".to_string()
+}
+
+fn download_url(spec: &Value, keys: &Value) -> Result<String, String> {
+    let obj = spec.as_object().ok_or("tools.capture.download requires an options object with only { url }")?;
+    let key_list = keys.as_array().into_iter().flatten().filter_map(Value::as_str);
+    if let Some(extra) = key_list.chain(obj.keys().map(String::as_str)).find(|key| *key != "url") {
+        return Err(format!("tools.capture.download does not support option \"{extra}\""));
+    }
+    let raw = obj.get("url").and_then(Value::as_str).ok_or("tools.capture.download requires a string url")?;
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("tools.capture.download requires a valid http(s) url string".into());
+    }
+    let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid download url \"{raw}\": {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("Download url \"{raw}\" must use http or https with a host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Download url cannot include credentials".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("Download url cannot include a fragment".into());
+    }
+    Ok(parsed.into())
+}
+
+enum DownloadError {
+    RateLimit(Option<String>),
+    Timeout(String),
+    Other(String),
+}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::TimedOut
+        || err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()).is_some_and(|e| matches!(e, ureq::Error::Timeout(_)))
+}
+
+fn is_body_limit(err: &std::io::Error) -> bool {
+    err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()).is_some_and(|e| matches!(e, ureq::Error::BodyExceedsLimit(_)))
+}
+
+fn stream_download(
+    agent: &ureq::Agent,
+    name: &str,
+    raw_url: &str,
+    prepared: &Path,
+    deadline: Instant,
+    limit: u64,
+) -> Result<(Value, u64), DownloadError> {
+    let request = capture::source_request_from_url(raw_url).map_err(DownloadError::Other)?;
+    let left =
+        deadline.checked_duration_since(Instant::now()).ok_or_else(|| DownloadError::Timeout("Workflow timed out".into()))?;
+    let req =
+        ureq::http::Request::builder().method("GET").uri(raw_url).body(()).map_err(|e| DownloadError::Other(e.to_string()))?;
+    let mut response = req.with_agent(agent).configure().timeout_global(Some(left)).run().map_err(|e| {
+        if matches!(e, ureq::Error::Timeout(_)) {
+            return DownloadError::Timeout(e.to_string());
+        }
+        DownloadError::Other(format!("Download failed for {raw_url}: {e}"))
+    })?;
+    let status = response.status().as_u16();
+    if status == 429 {
+        let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        return Err(DownloadError::RateLimit(retry_after));
+    }
+    if (300..400).contains(&status) {
+        return Err(DownloadError::Other(format!("HTTP {status} redirect is not allowed for {raw_url}")));
+    }
+    if !(200..300).contains(&status) {
+        return Err(DownloadError::Other(format!("HTTP {status} for {raw_url}")));
+    }
+    let mime = raw_mime(response.headers().get("content-type").and_then(|v| v.to_str().ok()));
+    let kind = capture_kind(Some(&mime));
+    let path = format!("captures/{name}.{kind}");
+    let target = prepared.join(&path);
+    if target.symlink_metadata().is_ok() {
+        return Err(DownloadError::Other(format!("{path}: file already exists")));
+    }
+    if response.headers().get("content-encoding").is_none() {
+        if let Some(len) = response.body().content_length() {
+            if len == 0 {
+                return Err(DownloadError::Other(format!("Capture \"{name}\" response body is empty")));
+            }
+            if len > limit {
+                return Err(DownloadError::Other(format!("Bulk download exceeds {limit}-byte limit")));
+            }
+        }
+    }
+    let captures_dir = prepared.join("captures");
+    std::fs::create_dir_all(&captures_dir).map_err(|e| DownloadError::Other(e.to_string()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(&captures_dir).map_err(|e| DownloadError::Other(e.to_string()))?;
+    let mut reader = response.body_mut().with_config().limit(limit).reader();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(DownloadError::Timeout("Workflow timed out".into()));
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                temp.as_file_mut().write_all(&buf[..n]).map_err(|e| DownloadError::Other(format!("{path}: {e}")))?;
+                written += n as u64;
+            }
+            Err(err) => {
+                if is_io_timeout(&err) {
+                    return Err(DownloadError::Timeout(err.to_string()));
+                }
+                if is_body_limit(&err) {
+                    return Err(DownloadError::Other(format!("Bulk download exceeds {limit}-byte limit")));
+                }
+                return Err(DownloadError::Other(format!("Download failed for {raw_url}: {err}")));
+            }
+        }
+    }
+    if written == 0 {
+        return Err(DownloadError::Other(format!("Capture \"{name}\" response body is empty")));
+    }
+    temp.as_file_mut().flush().map_err(|e| DownloadError::Other(format!("{path}: {e}")))?;
+    temp.persist_noclobber(&target).map_err(|e| DownloadError::Other(format!("{path}: {}", e.error)))?;
+    Ok((json!({"name": name, "path": path, "type": kind, "content_type": mime, "request": request}), written))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::net::TcpListener;
+
+    #[test]
+    fn stream_download_enforces_streaming_chunked_limit_and_cleans_up_temp_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                }
+                let total: usize = if path == "/exact" { 16_384 } else { 16_385 };
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let mut rem = total;
+                while rem > 0 {
+                    let chunk = rem.min(4096);
+                    if stream.write_all(format!("{chunk:x}\r\n").as_bytes()).is_err()
+                        || stream.write_all(&vec![b'x'; chunk]).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                    rem -= chunk;
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        let over = stream_download(&agent, "too-big", &format!("http://{addr}/over"), dir.path(), deadline, 16_384);
+        assert!(matches!(over, Err(DownloadError::Other(ref msg)) if msg.contains("limit")), "expected limit error");
+        let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
+        assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
+
+        let (entry, written) = stream_download(&agent, "exact", &format!("http://{addr}/exact"), dir.path(), deadline, 16_384)
+            .map_err(|e| match e {
+                DownloadError::Other(m) | DownloadError::Timeout(m) => m,
+                DownloadError::RateLimit(_) => "429".into(),
+            })
+            .unwrap();
+        assert_eq!(written, 16_384);
+        assert_eq!(entry["name"], "exact");
+        assert_eq!(entry["content_type"], "application/octet-stream");
+        assert_eq!(std::fs::metadata(dir.path().join("captures/exact.bin")).unwrap().len(), 16_384);
+    }
 }
