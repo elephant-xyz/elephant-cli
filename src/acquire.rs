@@ -51,7 +51,7 @@ pub enum Operation {
 #[derive(Args)]
 pub struct Workflow {
     /// Workflow ZIP with handler.js at its root
-    #[arg(long, required_unless_present = "state", conflicts_with = "state")]
+    #[arg(long, required_unless_present = "state", conflicts_with_all = ["state", "county", "data_group", "source"])]
     prepare_zip: Option<PathBuf>,
     /// Run the cli-configurations workflow for this state (such as AZ or FL), with --county and --source (add --data-group for legacy 4-flag scripts)
     #[arg(long, value_name = "STATE", requires_all = ["county", "source"])]

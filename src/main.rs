@@ -191,22 +191,22 @@ struct Transform {
     #[arg(long, value_name = "PATH", default_value = "transformed-data.zip")]
     output_zip: PathBuf,
     /// Transform v2 handler package
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["state", "county", "transform", "source"])]
     transform_zip: Option<PathBuf>,
     /// Run the cli-configurations handler for this state (such as AZ or FL), with --county and either --transform (manifest) or --data-group and --source (legacy)
-    #[arg(long, value_name = "STATE", requires = "county", conflicts_with_all = ["transform_zip", "transform_version"])]
+    #[arg(long, value_name = "STATE", requires = "county")]
     state: Option<String>,
     /// County of the cli-configurations handler (such as Pinal or Osceola), with --state
     #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
     /// Manifest transform ID (such as property or permits_services1), with --state and --county; uses its single manifest publication label
-    #[arg(long, value_name = "ID", requires = "state", conflicts_with_all = ["source", "data_group", "transform_zip", "transform_version"])]
+    #[arg(long, value_name = "ID", requires = "state", conflicts_with_all = ["source", "data_group"])]
     transform: Option<String>,
     /// Legacy source host (such as search.property-appraiser.org), with --state, --county and --data-group
-    #[arg(long, value_name = "HOST", requires_all = ["state", "data_group"], conflicts_with = "transform")]
+    #[arg(long, value_name = "HOST", requires_all = ["state", "data_group"])]
     source: Option<String>,
     /// Accepted for compatibility: `2` with --transform-zip
-    #[arg(long, value_name = "VERSION")]
+    #[arg(long, value_name = "VERSION", conflicts_with_all = ["state", "county", "transform", "source"])]
     transform_version: Option<String>,
     /// Label of the data group a handler package or legacy 4-flag script builds; refused with --transform
     #[arg(long, value_name = "LABEL")]

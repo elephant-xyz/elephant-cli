@@ -7,7 +7,7 @@ mod support;
 use serde_json::{json, Value};
 use support::browser::endpoint;
 use support::http::{ok, serve, status, Reply, Request};
-use support::{entries, mock_github, write_file, zip_of, Scratch, FIRST, REPO};
+use support::{entries, mock_github, pack, write_file, zip_of, Scratch, FIRST, REPO};
 
 fn args(line: &str) -> Vec<&str> {
     line.split(' ').collect()
@@ -765,4 +765,126 @@ publications:
         (&fdoc["error_kind"], &fdoc["script"]["source"], &fdoc["script"]["commit"]),
         (&json!("workflow_failed"), &json!("assessor"), &Value::Null)
     );
+}
+
+fn assert_rejected(scratch: &Scratch, env: &[(&str, &str)], cmd: &str, forbidden_output: &str) {
+    let ran = scratch.run_with(&args(cmd), env);
+    assert_eq!(ran.code, 2, "{cmd} must exit 2:\n{}\n{}", ran.stdout, ran.stderr);
+    assert!(!ran.stderr.is_empty(), "{cmd} must report error on stderr");
+    if cmd.contains("--json") {
+        assert!(ran.json()["error"].is_string(), "{cmd} must emit JSON error: {}", ran.stdout);
+    } else {
+        assert!(ran.stdout.is_empty(), "{cmd} must not write stdout on error: {}", ran.stdout);
+    }
+    assert!(!scratch.path(forbidden_output).exists(), "{cmd} must not write {forbidden_output}");
+}
+
+#[test]
+fn prepare_rejects_package_mixed_with_partial_county_selectors() {
+    let scratch = Scratch::new();
+    let conf = pinal_fixture(&scratch);
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+    let site = serve(|_| json_reply(r#"{"from":"wrong-handler"}"#));
+    zip_of(
+        &[(
+            "handler.js",
+            r#"export async function list() { return [{ request_identifier: 'wrong-handler' }]; }
+export async function fetch({ input, tools }) {
+  await tools.capture.save('wrong-handler', await tools.http.get(input.url));
+}
+"#,
+        )],
+        &scratch.path("legacy.zip"),
+    );
+    std::fs::write(scratch.path("row.json"), json!({"request_identifier":"1","url":format!("{}/p", site.url)}).to_string())
+        .unwrap();
+
+    // Sanity check: standalone --prepare-zip genuinely executes on both list and fetch
+    let ok_list = scratch.run_with(
+        &args("--json prepare list --prepare-zip legacy.zip --from 2026-01-01 --to 2026-01-02 --output-jsonl ok.jsonl"),
+        &env,
+    );
+    assert_eq!(ok_list.code, 0, "{}\n{}", ok_list.stdout, ok_list.stderr);
+    assert!(scratch.text("ok.jsonl").contains("wrong-handler"));
+    let ok_fetch =
+        scratch.run_with(&args("--json prepare fetch --prepare-zip legacy.zip --input row.json --output-zip ok.zip"), &env);
+    assert_eq!(ok_fetch.code, 0, "{}\n{}", ok_fetch.stdout, ok_fetch.stderr);
+    assert!(entries(&scratch.path("ok.zip")).contains_key("captures/wrong-handler.json"));
+    assert_eq!(site.requests().len(), 1);
+
+    let list_base = "prepare list --from 2026-01-01 --to 2026-01-02 --output-jsonl bad.jsonl";
+    let fetch_base = "prepare fetch --input row.json --output-zip bad.zip";
+    let combinations = [
+        "--json {base} --prepare-zip legacy.zip --county Pinal --source assessor",
+        "--json {base} --prepare-zip legacy.zip --county Pinal --source assessor --data-group County",
+        "--json {base} --county Pinal --source assessor --prepare-zip legacy.zip",
+        "{base} --prepare-zip legacy.zip --county Pinal --json",
+        "--json {base} --prepare-zip legacy.zip --source assessor",
+        "--json {base} --prepare-zip legacy.zip --data-group County",
+        "{base} --prepare-zip legacy.zip --county Pinal --source assessor",
+        "--json {base} --county Pinal --source assessor --data-group County",
+        "--json {base} --county Pinal",
+        "--json {base} --data-group County",
+    ];
+    for pattern in combinations {
+        assert_rejected(&scratch, &env, &pattern.replace("{base}", list_base), "bad.jsonl");
+        assert_rejected(&scratch, &env, &pattern.replace("{base}", fetch_base), "bad.zip");
+    }
+    assert_eq!(site.requests().len(), 1, "rejected prepare fetch must never execute handler");
+}
+
+#[test]
+fn transform_rejects_package_or_version_mixed_with_partial_county_selectors() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let conf = pinal_fixture(&scratch);
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+    pack("transform/seed/input", &scratch.path("seed.zip"));
+    zip_of(&[("captures.json", r#"{"version":2,"captures":[]}"#)], &scratch.path("prepared.zip"));
+    zip_of(
+        &[(
+            "handler.js",
+            r#"export async function handler({ writeJson, writeRelationship }) {
+  await writeJson('property', { parcel_identifier: 'wrong-handler', property_type: 'SingleFamily', property_legal_description_text: null });
+  await writeJson('source_http_request', { method: 'GET', url: 'https://wrong.example.org/p/1' });
+  await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_req', from: 'property', to: 'source_http_request' });
+}
+"#,
+        )],
+        &scratch.path("package.zip"),
+    );
+
+    // Sanity checks: legitimate package (+ --transform-version 2 + --data-group) and seed mode execute cleanly
+    let ok_pkg = scratch.run_with(
+        &args("--json transform --transform-zip package.zip --transform-version 2 --data-group County --input-zip prepared.zip --output-zip ok.zip --offline"),
+        &env,
+    );
+    assert_eq!(ok_pkg.code, 0, "{}\n{}", ok_pkg.stdout, ok_pkg.stderr);
+    assert_eq!(root_label(&scratch.path("ok.zip")), "County");
+
+    let ok_seed = scratch.run_with(&args("--json transform --input-zip seed.zip --output-zip ok-seed.zip --offline"), &env);
+    assert_eq!((ok_seed.code, &ok_seed.json()["mode"]), (0, &json!("seed")), "{}\n{}", ok_seed.stdout, ok_seed.stderr);
+
+    let cases = [
+        "--json transform --transform-zip package.zip --county Pinal --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --county Pinal --transform-zip package.zip --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-zip package.zip --county Pinal --source app1.pinal.gov --data-group Tax --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --county Pinal --source app1.pinal.gov --data-group Tax --transform-zip package.zip --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-zip package.zip --source app1.pinal.gov --data-group Tax --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-zip package.zip --transform property --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-zip package.zip --transform-version 2 --county Pinal --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-zip package.zip --transform-version 2 --source app1.pinal.gov --data-group Tax --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-version 2 --county Pinal --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --transform-version 2 --source app1.pinal.gov --data-group Tax --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --state AZ --county Pinal --source app1.pinal.gov --transform property --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --state AZ --county Pinal --data-group Tax --transform property --input-zip prepared.zip --output-zip bad.zip --offline",
+        "transform --transform-zip package.zip --county Pinal --input-zip prepared.zip --output-zip bad.zip --offline --json",
+        "transform --transform-zip package.zip --county Pinal --input-zip prepared.zip --output-zip bad.zip --offline",
+        "--json transform --county Pinal --input-zip seed.zip --output-zip bad.zip --offline",
+        "--json transform --county Pinal --source app1.pinal.gov --data-group Tax --input-zip seed.zip --output-zip bad.zip --offline",
+        "--json transform --source app1.pinal.gov --data-group Tax --input-zip seed.zip --output-zip bad.zip --offline",
+    ];
+    for cmd in cases {
+        assert_rejected(&scratch, &env, cmd, "bad.zip");
+    }
 }
