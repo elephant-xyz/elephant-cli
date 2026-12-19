@@ -109,7 +109,6 @@ A canonical data-group label (such as `County`, `Tax`, or `Property Improvement`
 
 - A **County Manifest** maps **Manifest Sources** -> **Datasets** -> **Manifest Transforms** -> **Publications**.
 - Each **Manifest Transform** reads one **Dataset** and produces records for exactly one **Publication**; several **Manifest Transforms** may feed the same **Publication**.
-
 - A request with or without a **Seed Record** can produce a **Capture Manifest**.
 - A **Capture Manifest** lists one or more **Captures**.
 - A **Transform v2 Handler Package** reads **Captures** and writes **Entity Outputs** and **Relationship Outputs**.

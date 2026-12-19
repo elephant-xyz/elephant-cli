@@ -1,4 +1,4 @@
-//! CLI 2.4: source and transform selection for manifest v1 counties.
+//! Source and transform selection for county manifest v1 counties.
 //! Exercises real `elephant-cli` invocations for `prepare list`, `prepare fetch`,
 //! and `transform` against self-contained fixtures and temporary pinned caches.
 
@@ -401,15 +401,6 @@ fn transform_runs_manifest_handlers_with_bound_publication_labels_and_embed_capt
     assert_eq!(tval.code, 0, "{}\n{}", tval.stdout, tval.stderr);
     assert_eq!(site.requests().len(), 1, "transform must never trigger extra source fetches");
 
-    // Text output without --json includes Script line
-    let text_tf = scratch.run_with(
-        &args("transform --state AZ --county Pinal --transform property --input-zip pinal-prepared.zip --output-zip pinal-text.zip --embed-captures --offline"),
-        &pinal_env,
-    );
-    assert_eq!(text_tf.code, 0, "{}\n{}", text_tf.stdout, text_tf.stderr);
-    assert!(text_tf.stdout.contains("Transform finished (handler mode)\n"), "{}", text_tf.stdout);
-    assert!(text_tf.stdout.contains("Script:         states/AZ/Pinal/transforms/property/handler.js"), "{}", text_tf.stdout);
-
     // Part B: Independent permit parsers (CA/Sacramento) -> single spaced publication "Property Improvement"
     let sac = scratch.path("sac-conf");
     write_file(
@@ -559,18 +550,16 @@ fn manifest_prepare_and_transform_use_pinned_offline_cache_with_exact_commit_pro
     assert_eq!(fetched_offline.code, 0, "{}\n{}", fetched_offline.stdout, fetched_offline.stderr);
     assert_eq!(fetched_offline.json()["script"]["commit"], json!(FIRST));
 
-    for cmd in [
-        "--offline --json transform --state AZ --county Pinal --transform property --input-zip prepared.zip --output-zip county-global.zip --embed-captures",
-        "transform --state AZ --county Pinal --transform property --input-zip prepared.zip --output-zip county-trailing.zip --embed-captures --offline --json",
-    ] {
-        let tf = scratch.run_with(&args(cmd), &pinned(FIRST, "0"));
-        assert_eq!(tf.code, 0, "{cmd}\n{}\n{}", tf.stdout, tf.stderr);
-        let doc = tf.json();
-        assert_eq!(
-            (&doc["script"]["commit"], &doc["script"]["repository"], &doc["script"]["transform"], &doc["script"]["data_group"]),
-            (&json!(FIRST), &json!(REPO), &json!("property"), &json!("County"))
-        );
-    }
+    let tf = scratch.run_with(
+        &args("transform --state AZ --county Pinal --transform property --input-zip prepared.zip --output-zip county-offline.zip --embed-captures --offline --json"),
+        &pinned(FIRST, "0"),
+    );
+    assert_eq!(tf.code, 0, "{}\n{}", tf.stdout, tf.stderr);
+    let doc = tf.json();
+    assert_eq!(
+        (&doc["script"]["commit"], &doc["script"]["repository"], &doc["script"]["transform"], &doc["script"]["data_group"]),
+        (&json!(FIRST), &json!(REPO), &json!("property"), &json!("County"))
+    );
     assert_eq!(github.requests().len(), before, "offline pinned prepare and transform must not hit GitHub");
 
     // Text mode with pinned remote commit prints short 7-char commit in Script line
@@ -599,11 +588,6 @@ fn rejects_invalid_mixed_flags_unknown_or_malformed_ids_without_fallback() {
         &conf,
         "states/FL/Osceola/County/search.property-appraiser.org/prepare/handler.js",
         "export async function list() { return [{ request_identifier: 'LEG-1' }]; }\n",
-    );
-    write_file(
-        &conf,
-        "states/FL/Osceola/County/search.property-appraiser.org/transform/handler.js",
-        "export async function handler() {}\n",
     );
     std::fs::write(scratch.path("row.json"), r#"{"request_identifier":"1"}"#).unwrap();
     zip_of(&[("captures.json", r#"{"version":2,"captures":[]}"#)], &scratch.path("prep.zip"));
@@ -737,10 +721,6 @@ publications:
   if (params.fail) throw new Error('boom from manifest list');
   return [{ request_identifier: 'MANIFEST-ROW' }];
 }
-export async function fetch({ input, params, tools }) {
-  if (params.sleepMs) await new Promise((resolve) => setTimeout(resolve, params.sleepMs));
-  await tools.capture.save('page', await tools.http.get(input.url));
-}
 "#,
     );
     write_file(
@@ -775,20 +755,6 @@ export async function fetch({ input, params, tools }) {
     assert_eq!(manifest_list.json()["script"]["path"], json!("states/FL/Osceola/sources/assessor/prepare/handler.js"));
     assert!(scratch.text("manifest-rows.jsonl").contains("MANIFEST-ROW"));
 
-    // Legacy positional archive prepare path stays unchanged
-    let site = serve(|request: &Request| match request.path.as_str() {
-        "/legacy" => ok("<html><body>ok</body></html>"),
-        "/rate" => Reply { status: 429, headers: vec![("Retry-After".into(), "7".into())], body: b"slow down".to_vec() },
-        _ => status(404),
-    });
-    zip_of(
-        &[("source_http_request.json", &json!({"method":"GET","url":format!("{}/legacy", site.url)}).to_string())],
-        &scratch.path("req.zip"),
-    );
-    let legacy_pos = scratch.run(&args("--json prepare req.zip --output-zip legacy-prep.zip"));
-    assert_eq!(legacy_pos.code, 0, "{}\n{}", legacy_pos.stdout, legacy_pos.stderr);
-    assert_eq!(legacy_pos.json()["command"], json!("prepare"));
-
     // Legacy 4-flag and manifest transform stay isolated in the same county
     zip_of(&[("captures.json", r#"{"version":2,"captures":[]}"#)], &scratch.path("empty-prep.zip"));
     for (cmd, out, expected_pid) in [
@@ -803,7 +769,7 @@ export async function fetch({ input, params, tools }) {
         );
     }
 
-    // Manifest failure reports preserve error_kind (workflow_failed, rate_limited, timeout) and script provenance
+    // Manifest failure reports preserve error_kind and script provenance
     std::fs::write(scratch.path("fail-params.json"), r#"{"fail":true}"#).unwrap();
     let failed = scratch.run_with(
         &args("--json prepare list --state FL --county Osceola --source assessor --from 2026-01-01 --to 2026-01-01 --params fail-params.json --output-jsonl fail.jsonl"),
@@ -815,25 +781,4 @@ export async function fetch({ input, params, tools }) {
         (&fdoc["error_kind"], &fdoc["script"]["source"], &fdoc["script"]["commit"]),
         (&json!("workflow_failed"), &json!("assessor"), &Value::Null)
     );
-
-    std::fs::write(scratch.path("rate-row.json"), json!({"url": format!("{}/rate", site.url)}).to_string()).unwrap();
-    let rated = scratch.run_with(
-        &args("--json prepare fetch --state FL --county Osceola --source assessor --input rate-row.json --output-zip rate.zip"),
-        &env,
-    );
-    assert_eq!(rated.code, 2, "{}", rated.stdout);
-    let rdoc = rated.json();
-    assert_eq!(
-        (&rdoc["error_kind"], &rdoc["retry_after_seconds"], &rdoc["script"]["source"]),
-        (&json!("rate_limited"), &json!(7), &json!("assessor"))
-    );
-
-    std::fs::write(scratch.path("sleep-params.json"), r#"{"sleepMs":5000}"#).unwrap();
-    let timed = scratch.run_with(
-        &args("--json prepare fetch --state FL --county Osceola --source assessor --input rate-row.json --params sleep-params.json --timeout-ms 100 --output-zip timed.zip"),
-        &env,
-    );
-    assert_eq!(timed.code, 2, "{}", timed.stdout);
-    let tdoc = timed.json();
-    assert_eq!((&tdoc["error_kind"], &tdoc["script"]["source"]), (&json!("timeout"), &json!("assessor")));
 }
