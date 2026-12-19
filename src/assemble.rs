@@ -814,20 +814,9 @@ fn invalid(args: &Args, resolved: &Resolved, message: &str) -> Done {
     Done { json, text: format!("Prepare assemble failed: {message}\n"), passed: false }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IndexRow {
-    record_key: String,
-    archive: String,
-    archive_sha256: String,
-    captures: usize,
-    sources: Vec<Value>,
-}
-
-fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
+fn verify_existing_output_top_level(output: &Path) -> Result<(), Fail> {
     let refuse = |why: String| -> Fail { format!("refusing to use non-empty directory {}: {why}", output.display()).into() };
     let mut has_index = false;
-    let mut has_records = false;
     let mut empty = true;
     for entry in std::fs::read_dir(output).map_err(|error| format!("cannot read {}: {error}", output.display()))? {
         empty = false;
@@ -838,85 +827,18 @@ fn verify_existing_output_clean(output: &Path) -> Result<(), Fail> {
         }
         match entry.file_name().to_str() {
             Some("index.jsonl") if ft.is_file() => has_index = true,
-            Some("records") if ft.is_dir() => has_records = true,
+            Some("records") if ft.is_dir() => {}
             _ => return Err(refuse(format!("unexpected entry {}", entry.file_name().to_string_lossy()))),
         }
     }
-    if empty {
-        return Ok(());
-    }
-    if !has_index {
+    if !empty && !has_index {
         return Err(refuse("missing index.jsonl".to_string()));
-    }
-
-    let index_path = output.join("index.jsonl");
-    let reader =
-        BufReader::new(File::open(&index_path).map_err(|error| format!("cannot read {}: {error}", index_path.display()))?);
-    let mut seen_keys = HashSet::new();
-    let mut expected_archives = HashSet::new();
-    let mut expected_shards = HashSet::new();
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line.map_err(|error| format!("cannot read {}: {error}", index_path.display()))?;
-        let row: IndexRow = serde_json::from_str(&line)
-            .map_err(|_| refuse(format!("{} line {} is not a valid assembly index row", index_path.display(), line_no + 1)))?;
-        if !valid_string_key(&row.record_key) || !seen_keys.insert(row.record_key.clone()) {
-            return Err(refuse("invalid or duplicate record_key in index.jsonl".to_string()));
-        }
-        let key_hash = sha256_hex(row.record_key.as_bytes());
-        let shard = &key_hash[..2];
-        let expected_rel = format!("records/{shard}/{key_hash}.zip");
-        if row.archive != expected_rel || !hex_of_len(&row.archive_sha256, 64) || row.captures == 0 || row.sources.is_empty() {
-            return Err(refuse(format!("{} line {} does not match assembly index schema", index_path.display(), line_no + 1)));
-        }
-        expected_shards.insert(shard.to_string());
-        expected_archives.insert(expected_rel);
-    }
-
-    if !has_records {
-        return if expected_archives.is_empty() {
-            Ok(())
-        } else {
-            Err(refuse("index.jsonl references records but records/ is missing".to_string()))
-        };
-    }
-    if expected_archives.is_empty() {
-        return Err(refuse("unexpected records/ directory with empty index.jsonl".to_string()));
-    }
-
-    let records_dir = output.join("records");
-    let mut matched = 0usize;
-    for shard_entry in
-        std::fs::read_dir(&records_dir).map_err(|error| format!("cannot read {}: {error}", records_dir.display()))?
-    {
-        let shard_entry = shard_entry?;
-        let shard_ft = shard_entry.file_type()?;
-        let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else {
-            return Err(refuse("unexpected entry under records/".to_string()));
-        };
-        if shard_ft.is_symlink() || !shard_ft.is_dir() || !expected_shards.contains(&shard_name) {
-            return Err(refuse(format!("unexpected entry records/{shard_name}")));
-        }
-        for file_entry in std::fs::read_dir(shard_entry.path())? {
-            let file_entry = file_entry?;
-            let file_ft = file_entry.file_type()?;
-            let Some(file_name) = file_entry.file_name().to_str().map(str::to_string) else {
-                return Err(refuse(format!("unexpected entry under records/{shard_name}/")));
-            };
-            let rel = format!("records/{shard_name}/{file_name}");
-            if file_ft.is_symlink() || !file_ft.is_file() || !expected_archives.contains(&rel) {
-                return Err(refuse(format!("unexpected entry {rel}")));
-            }
-            matched += 1;
-        }
-    }
-    if matched != expected_archives.len() {
-        return Err(refuse("records/ does not match all entries in index.jsonl".to_string()));
     }
     Ok(())
 }
 
 /// Verify `--output` is safe to target: must not exist yet, be an empty directory,
-/// or be a strictly validated prior assembly output (verified byte-identical at publish time).
+/// or contain only top-level assembly entries (full tree byte-equality is enforced at publish time).
 fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
     let normalized: PathBuf = output.components().collect();
     if normalized.file_name().is_none() {
@@ -930,7 +852,7 @@ fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
             if !meta.is_dir() {
                 return Err(format!("--output {} exists and is not a directory", output.display()).into());
             }
-            verify_existing_output_clean(&normalized)?;
+            verify_existing_output_top_level(&normalized)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("cannot inspect --output {}: {error}", output.display()).into()),
@@ -938,36 +860,6 @@ fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
     let abs = std::path::absolute(&normalized).map_err(|error| format!("invalid --output {}: {error}", output.display()))?;
     let parent = abs.parent().ok_or_else(|| format!("--output {} must have a parent directory", output.display()))?.to_path_buf();
     Ok((abs, parent))
-}
-
-fn check_output_overlap(
-    output_abs: &Path,
-    display: &Path,
-    inputs_file: &Path,
-    params_file: Option<&Path>,
-    inputs: &[LoadedInput],
-) -> Result<(), Fail> {
-    if !output_abs.exists() {
-        return Ok(());
-    }
-    let out_canon = output_abs.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", display.display()))?;
-    let check_path = |path: &Path| -> Result<(), Fail> {
-        let canon = path.canonicalize().map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
-        if canon.starts_with(&out_canon) {
-            return Err(
-                format!("refusing to use --output {}: overlaps with input path {}", display.display(), path.display()).into()
-            );
-        }
-        Ok(())
-    };
-    check_path(inputs_file)?;
-    if let Some(params) = params_file {
-        check_path(params)?;
-    }
-    for input in inputs {
-        check_path(&input.archive_path)?;
-    }
-    Ok(())
 }
 
 fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInputs, String> {
@@ -1394,7 +1286,6 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         Ok(loaded) => loaded,
         Err(reason) => return Ok(invalid(args, &resolved, &reason)),
     };
-    check_output_overlap(&output_abs, &args.output, &args.inputs, args.params.as_deref(), &inputs)?;
     if Instant::now() >= deadline {
         return Err(timeout_err().into());
     }

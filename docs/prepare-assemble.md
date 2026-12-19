@@ -261,9 +261,9 @@ Each element of `captures` is one of two forms:
 - **Publication & retry contract (no destructive overwrites)**:
   - All files are staged in a sibling temporary directory (`.assemble-*`) in the parent of `--output`.
   - **Clean destination** (`--output` does not exist yet, or is an empty directory on POSIX): published in a single atomic `rename` without deleting any existing files.
-  - **Existing non-empty destination**: pre-flight rejects symlinks, non-directories, paths overlapping `--inputs`/`--params`/input archives, and any directory that is not a strictly valid assembly layout (`index.jsonl` + exact matching `records/<2-hex>/<sha256>.zip`, zero extras, zero symlinks). At publish time, the CLI **never** recursively deletes or replaces an existing non-empty `--output`. Instead it verifies the full existing tree (re-checking for symlinks and extra files) is byte-for-byte identical to the staged output:
+  - **Existing non-empty destination**: pre-flight rejects symlinks, non-directories, and non-empty directories containing unexpected top-level entries (anything other than regular `index.jsonl` and directory `records/`). At publish time, the CLI **never** recursively deletes or replaces an existing non-empty `--output`; instead it verifies the full existing tree (with no symlinks or extra files at any depth) is byte-for-byte identical to the staged output:
     - **Identical retry**: succeeds (`exit 0`), cleans up only the temporary staging directory, and leaves `--output` untouched.
-    - **Changed output or concurrent modification**: fails closed (`exit 2`), cleans up only the temporary staging directory, and preserves `--output` intact. Callers (such as `mining-node`) that expect different outputs must pass a fresh clean `--output` directory (or remove the previous output explicitly).
+    - **Changed output, unrelated files, or concurrent modification**: fails closed (`exit 2`), cleans up only the temporary staging directory, and preserves `--output` intact (including nested extras, symlinks, and any overlapping input files). Callers (such as `mining-node`) that expect different outputs must pass a fresh clean `--output` directory (or remove the previous output explicitly).
   - Any input error (`exit 1`), handler failure, unattributed/malformed emit, or timeout (`exit 2`) leaves any existing `--output` directory untouched.
 
 ### Streaming `index.jsonl`
@@ -326,7 +326,7 @@ Success (`exit 0`) with `--json`:
 
 - `exit 0`: assembly succeeded and `--output` was published atomically (or verified byte-identical on retry).
 - `exit 1` (`error_kind: "invalid_input"`): `--inputs` or `--params` failed validation (malformed JSON, duplicate JSON keys, missing/foreign source, duplicate key/archive, pin mismatch, coercion, unsafe path, invalid prepared input ZIP, malformed request metadata).
-- `exit 2` (`error_kind: "workflow_failed"` or `"timeout"`, or clap argument error): command could not run (bad CLI flags, passthrough dataset, missing/uncached configuration, unreadable file, unsafe/overlapping/differing `--output`, sandbox violation, handler throw, duplicate `record_key`, malformed/unattributed `emit()`, missing originating request on emitted capture, timeout).
+- `exit 2` (`error_kind: "workflow_failed"` or `"timeout"`, or clap argument error): command could not run (bad CLI flags, passthrough dataset, missing/uncached configuration, unreadable file, unsafe/differing `--output`, sandbox violation, handler throw, duplicate `record_key`, malformed/unattributed `emit()`, missing originating request on emitted capture, timeout).
 
 ---
 
@@ -472,6 +472,6 @@ export async function assemble({ sources, emit, tools }) {
   - Forwarded complete capture (`{ from }`): 255 MiB max (matching `transform --embed-captures`).
   - Nested ZIP streaming: supports `Stored` and `Deflated` ZIP compression methods; nested ZIPs are spilled once to a private scratch file under the system temp dir (deleted on exit).
   - Concurrent open streams (`openLines` + `openChunks`): 64 max; concurrent spill stores: 4 max (`1..=1024` buckets each, max 16 open bucket writers per store).
-  - Existing non-empty `--output` directories are **never** recursively deleted or overwritten: clean/empty destinations publish via atomic `rename`; existing non-empty destinations succeed only when validated as clean and byte-for-byte identical to the staged output (zero extra files, zero symlinks, no input overlap), and otherwise fail closed with exit code `2` leaving existing contents untouched. Changed outputs require a clean destination directory.
+  - Existing non-empty `--output` directories are **never** recursively deleted or overwritten: clean/empty destinations publish via atomic `rename`; existing non-empty destinations succeed only when the full tree is byte-for-byte identical to the staged output (with no extra files or symlinks at any depth), and otherwise fail closed with exit code `2` leaving existing contents untouched. Changed outputs require a clean destination directory.
   - Empty 0-byte captures are rejected at `emit()` time because `transform --embed-captures` requires non-empty captures.
 - **Current scope**: Single-process local assembly writing to `--output <dir>`. Distributed sharding, remote object-store download/upload, and downstream transform dispatch are owned by `mining-node`.
