@@ -7,20 +7,10 @@ mod support;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
-use support::{entries, write_file, Scratch};
+use support::{entries, write_file, zip_bytes, Scratch};
 
 fn args(line: &str) -> Vec<&str> {
     line.split(' ').collect()
-}
-
-fn zip_bytes(files: &[(&str, &[u8])], to: &Path) {
-    let mut writer = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
-    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, bytes) in files {
-        writer.start_file(*name, opts).unwrap();
-        writer.write_all(bytes).unwrap();
-    }
-    writer.finish().unwrap();
 }
 
 fn prepared_zip(to: &Path, request_identifier: Option<&str>, source_url: &str, captures: &[(&str, &str, &str, Value, &[u8])]) {
@@ -1440,6 +1430,16 @@ module.exports = {
               } catch {}
             }"#,
             "duplicate emitted record_key",
+        ),
+        (
+            "caught JS-side bad emit must still fail run",
+            r#"export async function assemble({ inputs, emit }) {
+              await emit({ record_key: 'GOOD-1', captures: [{ from: inputs[0].captures[0] }] });
+              try {
+                await emit({ record_key: 'GOOD-2', sourceHttpRequest: {}, captures: [{ from: inputs[0].captures[0] }] });
+              } catch {}
+            }"#,
+            "unknown field",
         ),
     ];
 

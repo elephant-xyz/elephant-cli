@@ -336,16 +336,14 @@ impl<'a> Session<'a> {
 
         for (idx, spec) in specs.iter().enumerate() {
             let mode = spec["kind"].as_str().unwrap_or("capture");
-            let (src_cap, src_input, out_name, out_kind, payload, extra_prov) = match mode {
+            let from_id = spec["from"].as_str().ok_or_else(|| format!("captures[{idx}] requires a valid source capture"))?;
+            let &cap_idx =
+                self.by_id.get(from_id).ok_or_else(|| format!("captures[{idx}] references unknown capture \"{from_id}\""))?;
+            let src_cap = &self.captures[cap_idx];
+            let src_input = &self.inputs[src_cap.input_index];
+
+            let (out_name, out_kind, payload, extra_prov) = match mode {
                 "capture" => {
-                    let from_id =
-                        spec["from"].as_str().ok_or_else(|| format!("captures[{idx}] requires a valid source capture"))?;
-                    let &cap_idx = self
-                        .by_id
-                        .get(from_id)
-                        .ok_or_else(|| format!("captures[{idx}] references unknown capture \"{from_id}\""))?;
-                    let src_cap = &self.captures[cap_idx];
-                    let src_input = &self.inputs[src_cap.input_index];
                     if src_cap.size == 0 {
                         return Err(format!("capture \"{}\" in record \"{record_key}\" is empty", src_cap.name));
                     }
@@ -361,8 +359,6 @@ impl<'a> Session<'a> {
                         _ => return Err(format!("captures[{idx}].name must be a string")),
                     };
                     (
-                        src_cap,
-                        src_input,
                         out_name,
                         src_cap.kind.clone(),
                         Payload::Forward { archive: src_input.archive_path.clone(), entry: src_cap.path.clone() },
@@ -372,16 +368,6 @@ impl<'a> Session<'a> {
                 "extract" => {
                     let prov_obj =
                         spec["provenance"].as_object().ok_or_else(|| format!("captures[{idx}] requires a provenance object"))?;
-                    let from_id = prov_obj
-                        .get("from")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| format!("captures[{idx}].provenance.from must reference a source capture"))?;
-                    let &cap_idx = self
-                        .by_id
-                        .get(from_id)
-                        .ok_or_else(|| format!("captures[{idx}] references unknown capture \"{from_id}\""))?;
-                    let src_cap = &self.captures[cap_idx];
-                    let src_input = &self.inputs[src_cap.input_index];
                     let out_name = spec["name"]
                         .as_str()
                         .ok_or_else(|| format!("captures[{idx}] extracted capture requires a string name"))?
@@ -411,7 +397,7 @@ impl<'a> Session<'a> {
                     };
                     let mut extra = Map::new();
                     validate_extract_provenance(prov_obj, &mut extra)?;
-                    (src_cap, src_input, out_name, out_kind, Payload::Bytes(bytes), extra)
+                    (out_name, out_kind, Payload::Bytes(bytes), extra)
                 }
                 other => return Err(format!("unsupported capture mode \"{other}\"")),
             };
@@ -611,18 +597,6 @@ fn default_capture_name(source_id: &str, raw: &str) -> String {
         combined = combined.trim_end_matches(['-', '_']).to_string();
     }
     combined
-}
-
-fn normalize_kind(declared: Option<&str>, path: &str) -> &'static str {
-    if let Some((ext, _)) = declared.and_then(capture::kind) {
-        return ext;
-    }
-    if let Some((_, ext)) = path.rsplit_once('.') {
-        if let Some((found, _)) = capture::kind(ext) {
-            return found;
-        }
-    }
-    "bin"
 }
 
 fn safe_relative_entry(path: &str) -> bool {
@@ -842,10 +816,6 @@ fn invalid(args: &Args, resolved: &Resolved, message: &str) -> Done {
 /// Verify `--output` is safe to write: either does not exist yet, is an empty directory,
 /// or is a prior assembly output directory (containing only `index.jsonl` and optional `records/`).
 fn check_output_target(output: &Path) -> Result<(PathBuf, PathBuf), Fail> {
-    let raw = output.to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Err("--output must be a valid directory path".into());
-    }
     if output == Path::new(".") || output == Path::new("/") {
         return Err("--output must name a subdirectory path, not '.' or '/'".into());
     }
@@ -1034,8 +1004,8 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
             let Some(&size) = entry_sizes.get(cap_path) else {
                 return Err(format!("inputs[{idx}] capture \"{cap_name}\" path \"{cap_path}\" is missing from archive"));
             };
-            let kind = normalize_kind(cap["type"].as_str(), cap_path).to_string();
-            let content_type = capture::content_type(Some(&kind), cap_path).to_string();
+            let (kind, content_type) = capture::kind_for(cap["type"].as_str(), cap_path).unwrap_or(("bin", "text/plain"));
+            let (kind, content_type) = (kind.to_string(), content_type.to_string());
             let request = match cap.get("request") {
                 Some(req) if req.is_object() => Some(req.clone()),
                 Some(Value::Null) | None => default_request.clone(),
@@ -1082,7 +1052,6 @@ fn load_inputs(args: &Args, raw: &[u8], resolved: &Resolved) -> Result<LoadedInp
 fn validate_extract_provenance(prov_obj: &Map<String, Value>, target: &mut Map<String, Value>) -> Result<(), String> {
     for (field, value) in prov_obj {
         match field.as_str() {
-            "from" => {}
             "member" | "selector" | "note" => {
                 let text = value
                     .as_str()

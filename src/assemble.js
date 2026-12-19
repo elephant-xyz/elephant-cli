@@ -133,9 +133,10 @@
     const { from, ...rest } = entry.provenance;
     const spec = {
       kind: 'extract',
+      from: captureIdOf(from),
       name: entry.name ?? null,
       type: entry.type ?? null,
-      provenance: { from: captureIdOf(from), ...rest },
+      provenance: rest,
     };
     if (hasJson) spec.json = entry.json;
     else if (hasText) {
@@ -147,24 +148,31 @@
     }
     return spec;
   };
+  let emitFailure = null;
   const emit = async (record) => {
-    if (!record || typeof record !== 'object' || Array.isArray(record)) {
-      throw new TypeError('emit() requires a record object');
+    try {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new TypeError('emit() requires a record object');
+      }
+      rejectUnknown(record, ALLOWED_RECORD, 'emit() record');
+      if (!Array.isArray(record.captures)) throw new TypeError('emit() requires a non-empty captures array');
+      call('emit', {
+        record_key: record.record_key,
+        parcel: record.parcel ?? null,
+        address: record.address ?? null,
+        source_http_request: record.source_http_request ?? null,
+        captures: record.captures.map(normalizeCapture),
+      });
+    } catch (error) {
+      emitFailure ??= error;
+      throw error;
     }
-    rejectUnknown(record, ALLOWED_RECORD, 'emit() record');
-    if (!Array.isArray(record.captures)) throw new TypeError('emit() requires a non-empty captures array');
-    call('emit', {
-      record_key: record.record_key,
-      parcel: record.parcel ?? null,
-      address: record.address ?? null,
-      source_http_request: record.source_http_request ?? null,
-      captures: record.captures.map(normalizeCapture),
-    });
   };
 
   const handler = module.assemble ?? module.default?.assemble;
   if (typeof handler !== 'function') throw new Error('Assembler handler.js must export assemble');
   const returned = await handler({ dataset, inputs, sources, params, emit, tools });
+  if (emitFailure) throw emitFailure;
   if (returned !== undefined && returned !== null) {
     throw new Error('assemble() must emit records with emit() and return undefined');
   }

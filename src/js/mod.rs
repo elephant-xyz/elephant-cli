@@ -414,9 +414,7 @@ fn build<'js>(
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
     host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
-    if sandbox.ambient {
-        host.set("units", Function::new(ctx.clone(), || UNITS)?)?;
-    }
+    host.set("units", Function::new(ctx.clone(), || UNITS)?)?;
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {

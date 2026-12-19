@@ -173,11 +173,17 @@ pub fn pack(fixture: &str, to: &Path) {
 
 /// Pack files given as (name, content) pairs as a ZIP.
 pub fn zip_of(files: &[(&str, &str)], to: &Path) {
+    let pairs: Vec<(&str, &[u8])> = files.iter().map(|&(name, content)| (name, content.as_bytes())).collect();
+    zip_bytes(&pairs, to);
+}
+
+/// Pack files given as (name, raw bytes) pairs as a ZIP.
+pub fn zip_bytes(files: &[(&str, &[u8])], to: &Path) {
     use std::io::Write;
     let mut writer = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
     for (name, content) in files {
         writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        writer.write_all(content.as_bytes()).unwrap();
+        writer.write_all(content).unwrap();
     }
     writer.finish().unwrap();
 }

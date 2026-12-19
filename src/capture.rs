@@ -26,18 +26,15 @@ pub fn kind(token: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Resolve `(canonical_ext, lexicon_mime)` from a capture's declared `type` or file path extension.
+pub fn kind_for(declared: Option<&str>, path: &str) -> Option<(&'static str, &'static str)> {
+    declared.and_then(kind).or_else(|| path.rsplit_once('.').and_then(|(_, ext)| kind(ext)))
+}
+
 /// Infer a lexicon `source_document.content_type` enum value from the capture's
 /// declared `type` and/or file path extension.
 pub fn content_type(declared: Option<&str>, path: &str) -> &'static str {
-    if let Some((_, mime)) = declared.and_then(kind) {
-        return mime;
-    }
-    if let Some((_, ext)) = path.rsplit_once('.') {
-        if let Some((_, mime)) = kind(ext) {
-            return mime;
-        }
-    }
-    "text/plain"
+    kind_for(declared, path).map_or("text/plain", |(_, mime)| mime)
 }
 
 /// Deterministic snake_case entity stem for a capture name (`source_document_<slug>`),
