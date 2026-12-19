@@ -332,7 +332,7 @@ impl Manifest {
         }
 
         for source_id in sources.keys() {
-            if !datasets.values().any(|dataset| dataset.sources.iter().any(|used| used == source_id)) {
+            if !datasets.values().any(|dataset| dataset.sources.contains(source_id)) {
                 return Err(format!("source \"{source_id}\" is not referenced by any dataset").into());
             }
         }

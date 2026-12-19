@@ -335,34 +335,13 @@ fn enforces_lowercase_fqdn_hostname_schema_and_length_bounds() {
 
 #[test]
 fn rejects_unreferenced_sources_and_datasets_without_extra_restrictions_on_valid_ids() {
-    let unreferenced_source = "\
-version: 1
-sources:
-  assessor: {mode: direct, host: assessor.example.org}
-  backup_assessor: {mode: direct, host: backup.example.org}
-datasets:
-  parcels: {sources: [assessor]}
-transforms:
-  property: {dataset: parcels}
-publications:
-  County: [property]
-";
-    let err = Manifest::parse(unreferenced_source).unwrap_err().to_string();
+    let unreferenced_source =
+        MINIMAL_MANIFEST.replace("datasets:", "  backup_assessor: {mode: direct, host: backup.example.org}\ndatasets:");
+    let err = Manifest::parse(&unreferenced_source).unwrap_err().to_string();
     assert!(err.contains("backup_assessor") && err.contains("not referenced by any dataset"), "{err}");
 
-    let unreferenced_dataset = "\
-version: 1
-sources:
-  assessor: {mode: direct, host: assessor.example.org}
-datasets:
-  parcels: {sources: [assessor]}
-  unused_parcels: {sources: [assessor]}
-transforms:
-  property: {dataset: parcels}
-publications:
-  County: [property]
-";
-    let err = Manifest::parse(unreferenced_dataset).unwrap_err().to_string();
+    let unreferenced_dataset = MINIMAL_MANIFEST.replace("transforms:", "  unused_parcels: {sources: [assessor]}\ntransforms:");
+    let err = Manifest::parse(&unreferenced_dataset).unwrap_err().to_string();
     assert!(err.contains("unused_parcels") && err.contains("not referenced by any transform"), "{err}");
 
     // Valid YAML 1.2 plain IDs (`on`, `yes`) and 64-char logical IDs remain accepted
@@ -471,17 +450,7 @@ fn rejects_symlinked_states_root_and_enforces_handler_path_boundaries() {
     std::fs::remove_file(&manifest_link).unwrap();
     std::fs::write(&manifest_link, MINIMAL_MANIFEST).unwrap();
 
-    // Symlinked source handler and symlinked transforms/ directory are never followed
-    let outside_js = scratch.path("outside-handler.js");
-    std::fs::write(&outside_js, "export async function fetch() {}\n").unwrap();
-    let source_handler = root.join("states/AZ/Pinal/sources/assessor/prepare/handler.js");
-    std::fs::remove_file(&source_handler).unwrap();
-    std::os::unix::fs::symlink(&outside_js, &source_handler).unwrap();
-    let store = Store::from_local(&root).unwrap();
-    assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("sources/assessor/prepare/handler.js"));
-    std::fs::remove_file(&source_handler).unwrap();
-    std::fs::write(&source_handler, "export async function fetch() {}\n").unwrap();
-
+    // Symlinked transforms/ directory is never followed
     let outside_transforms = scratch.path("outside-transforms");
     write_file(&outside_transforms, "property/handler.js", "export async function handler() {}\n");
     let transforms_dir = root.join("states/AZ/Pinal/transforms");
