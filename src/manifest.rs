@@ -165,19 +165,23 @@ fn valid_id(id: &str) -> bool {
         && bytes[1..].iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
 }
 
-/// Valid DNS hostname (at least two dot-separated RFC 1123 labels, non-numeric TLD).
+/// Lowercase ASCII FQDN matching manifest v1 (`4..=253` chars, at least two labels, alphabetic TLD).
 fn valid_hostname(host: &str) -> bool {
+    let is_alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
     let label_ok = |label: &str| {
         let bytes = label.as_bytes();
         (1..=63).contains(&bytes.len())
-            && bytes[0].is_ascii_alphanumeric()
-            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-            && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            && is_alnum(bytes[0])
+            && is_alnum(bytes[bytes.len() - 1])
+            && bytes.iter().all(|&byte| is_alnum(byte) || byte == b'-')
     };
-    host.len() <= 253
-        && host.contains('.')
-        && host.split('.').all(label_ok)
-        && host.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().any(|byte| byte.is_ascii_alphabetic()))
+    let Some((prefix, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    (4..=253).contains(&host.len())
+        && (2..=63).contains(&tld.len())
+        && tld.bytes().all(|byte| byte.is_ascii_lowercase())
+        && prefix.split('.').all(label_ok)
 }
 
 fn canonical_group(group: &str) -> String {
@@ -185,9 +189,11 @@ fn canonical_group(group: &str) -> String {
 }
 
 fn valid_group_name(group: &str) -> bool {
-    group == group.trim()
-        && group.bytes().any(|byte| byte.is_ascii_alphabetic())
-        && group.chars().all(|ch| !ch.is_control() && ch != '/' && ch != '\\' && (!ch.is_whitespace() || ch == ' '))
+    let bytes = group.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphabetic()
+        && !group.eq_ignore_ascii_case("seed")
+        && group.split(' ').all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
 impl Manifest {
@@ -325,6 +331,16 @@ impl Manifest {
             publications.insert(group.clone(), list);
         }
 
+        for source_id in sources.keys() {
+            if !datasets.values().any(|dataset| dataset.sources.iter().any(|used| used == source_id)) {
+                return Err(format!("source \"{source_id}\" is not referenced by any dataset").into());
+            }
+        }
+        for dataset_id in datasets.keys() {
+            if !transforms.values().any(|transform| transform.dataset == *dataset_id) {
+                return Err(format!("dataset \"{dataset_id}\" is not referenced by any transform").into());
+            }
+        }
         for transform_id in transforms.keys() {
             if !owners.contains_key(transform_id) {
                 return Err(format!("transform \"{transform_id}\" is not bound to any publication").into());

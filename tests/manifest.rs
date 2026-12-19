@@ -2,9 +2,21 @@
 
 mod support;
 
-use elephant_cli::manifest::SourceMode;
+use elephant_cli::manifest::{Manifest, SourceMode};
 use elephant_cli::scripts::{HandlerKind, Name, Origin, Remote, Store};
 use support::http::{ok, serve, status, Reply, Request, Server};
+
+const MINIMAL_MANIFEST: &str = "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+";
 
 #[test]
 fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
@@ -223,7 +235,7 @@ fn rejects_malformed_manifests_unknown_dependencies_and_ambiguous_bindings() {
         ),
         (
             "colliding publication names",
-            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\n  taxes: {dataset: parcels}\npublications:\n  Sales History: [property]\n  Sales_History: [taxes]\n",
+            "version: 1\nsources:\n  assessor: {mode: direct, host: assessor.example.org}\ndatasets:\n  parcels: {sources: [assessor]}\ntransforms:\n  property: {dataset: parcels}\n  taxes: {dataset: parcels}\npublications:\n  Sales History: [property]\n  sales history: [taxes]\n",
             "ambiguous publication",
         ),
     ];
@@ -234,6 +246,131 @@ fn rejects_malformed_manifests_unknown_dependencies_and_ambiguous_bindings() {
         let store = Store::from_local(&root).expect("tree read should succeed");
         let error = store.manifest("AZ", "Pinal").expect_err(&format!("case '{label}' must fail validation")).to_string();
         assert!(error.contains(expected), "case '{label}' error '{error}' did not contain '{expected}'");
+    }
+}
+
+#[test]
+fn enforces_publication_group_schema_while_preserving_cli_lookup_aliases() {
+    let overlong = format!("\"{}\":", "A".repeat(65));
+    for (label, replacement) in [
+        ("underscore in declaration key", "Sales_History:"),
+        ("reserved Seed", "Seed:"),
+        ("reserved seed lowercase", "seed:"),
+        ("reserved SEED uppercase", "SEED:"),
+        ("punctuation", "County!:"),
+        ("hyphen", "Tax-Roll:"),
+        ("repeated spaces", "\"Bad  Group\":"),
+        ("leading space", "\" County\":"),
+        ("trailing space", "\"County \":"),
+        ("leading digit", "1County:"),
+        ("overlong 65 chars", overlong.as_str()),
+        ("trailing newline", "\"County\\n\":"),
+    ] {
+        let yaml = MINIMAL_MANIFEST.replace("County:", replacement);
+        let error = Manifest::parse(&yaml).expect_err(&format!("publication group case '{label}' must fail")).to_string();
+        assert!(error.contains("invalid publication data group"), "case '{label}' gave unexpected error: {error}");
+    }
+
+    // Valid schema boundary group names remain accepted
+    let max_group = "A".repeat(64);
+    for group in [max_group.as_str(), "Tax 2024", "Seed Data", "Sales History"] {
+        let yaml = MINIMAL_MANIFEST.replace("County:", &format!("{group}:"));
+        let parsed = Manifest::parse(&yaml).unwrap_or_else(|error| panic!("valid group '{group}' must parse: {error}"));
+        assert!(parsed.publications.contains_key(group));
+    }
+
+    // CLI lookup still matches case-insensitively and across space/underscore aliases
+    let parsed = Manifest::parse(&MINIMAL_MANIFEST.replace("County:", "Sales History:")).unwrap();
+    for query in ["Sales History", "sales_history", "SALES_HISTORY", "sales history"] {
+        assert_eq!(parsed.publication(query), Some(("Sales History", ["property".to_string()].as_slice())));
+    }
+}
+
+#[test]
+fn enforces_lowercase_fqdn_hostname_schema_and_length_bounds() {
+    let label_64 = format!("{}.org", "a".repeat(64));
+    let tld_64 = format!("a.{}", "b".repeat(64));
+    let host_254 = format!("{}.{}.{}.{}.org", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(58));
+    assert_eq!(host_254.len(), 254);
+
+    for (label, host) in [
+        ("mixed-case host", "Assessor.example.org"),
+        ("uppercase TLD", "assessor.example.ORG"),
+        ("alphanumeric TLD", "example.a7"),
+        ("hyphenated TLD", "example.a-b"),
+        ("numeric IP", "127.0.0.1"),
+        ("single-char TLD / too short", "a.b"),
+        ("leading dot", ".example.org"),
+        ("trailing dot", "example.org."),
+        ("empty label", "a..example.org"),
+        ("leading hyphen label", "-a.example.org"),
+        ("trailing hyphen label", "a-.example.org"),
+        ("underscore in host", "my_host.example.org"),
+        ("port suffix", "\"assessor.example.org:443\""),
+        ("path suffix", "\"assessor.example.org/search\""),
+        ("trailing newline", "\"assessor.example.org\\n\""),
+        ("label exceeds 63 chars", label_64.as_str()),
+        ("TLD exceeds 63 chars", tld_64.as_str()),
+        ("host exceeds 253 chars", host_254.as_str()),
+    ] {
+        let yaml = MINIMAL_MANIFEST.replace("assessor.example.org", host);
+        let error = Manifest::parse(&yaml).expect_err(&format!("hostname case '{label}' must fail")).to_string();
+        assert!(error.contains("invalid hostname"), "case '{label}' gave unexpected error: {error}");
+    }
+
+    // Valid schema boundary hostnames remain accepted
+    let label_63 = format!("{}.org", "a".repeat(63));
+    let tld_63 = format!("a.{}", "b".repeat(63));
+    let host_253 = format!("{}.{}.{}.{}.org", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(57));
+    assert_eq!(host_253.len(), 253);
+
+    for host in
+        ["a.bc", "123.example.org", "services1.arcgis.com", "a-1.b-2.gov", label_63.as_str(), tld_63.as_str(), host_253.as_str()]
+    {
+        let yaml = MINIMAL_MANIFEST.replace("assessor.example.org", host);
+        let parsed = Manifest::parse(&yaml).unwrap_or_else(|error| panic!("valid hostname '{host}' must parse: {error}"));
+        assert_eq!(parsed.sources["assessor"].host, host);
+    }
+}
+
+#[test]
+fn rejects_unreferenced_sources_and_datasets_without_extra_restrictions_on_valid_ids() {
+    let unreferenced_source = "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+  backup_assessor: {mode: direct, host: backup.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+";
+    let err = Manifest::parse(unreferenced_source).unwrap_err().to_string();
+    assert!(err.contains("backup_assessor") && err.contains("not referenced by any dataset"), "{err}");
+
+    let unreferenced_dataset = "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+  unused_parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+";
+    let err = Manifest::parse(unreferenced_dataset).unwrap_err().to_string();
+    assert!(err.contains("unused_parcels") && err.contains("not referenced by any transform"), "{err}");
+
+    // Valid YAML 1.2 plain IDs (`on`, `yes`) and 64-char logical IDs remain accepted
+    let id_64 = format!("a{}", "b".repeat(63));
+    for id in ["on", "yes", id_64.as_str()] {
+        let yaml = MINIMAL_MANIFEST.replace("assessor:", &format!("{id}:")).replace("[assessor]", &format!("[{id}]"));
+        let parsed = Manifest::parse(&yaml).unwrap_or_else(|error| panic!("valid logical id '{id}' must parse: {error}"));
+        assert!(parsed.sources.contains_key(id));
     }
 }
 
@@ -293,6 +430,65 @@ publications:
         let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
         assert!(error.contains("missing or empty handler states/AZ/Pinal/assemblers/by_parcel/handler.js"), "{error}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_states_root_and_enforces_handler_path_boundaries() {
+    let scratch = support::Scratch::new();
+    let root = minimal_county(&scratch, MINIMAL_MANIFEST);
+
+    // Symlinked states/ root pointing to a valid states/ tree must be rejected and never traversed
+    let alt_root = scratch.path("alt-root");
+    std::fs::create_dir_all(&alt_root).unwrap();
+    std::os::unix::fs::symlink(root.join("states"), alt_root.join("states")).unwrap();
+    let error = Store::from_local(&alt_root).expect_err("symlinked states/ root must be rejected").to_string();
+    assert!(error.contains("symlink"), "{error}");
+
+    // Dangling symlinked states/ root must also be rejected as a symlink
+    let dangling_root = scratch.path("dangling-root");
+    std::fs::create_dir_all(&dangling_root).unwrap();
+    std::os::unix::fs::symlink(scratch.path("does-not-exist"), dangling_root.join("states")).unwrap();
+    let error = Store::from_local(&dangling_root).expect_err("dangling states/ symlink must be rejected").to_string();
+    assert!(error.contains("symlink"), "{error}");
+
+    // Symlinked state and county directories are never followed, while real counties remain readable
+    std::os::unix::fs::symlink(root.join("states/AZ"), root.join("states/NV")).unwrap();
+    std::os::unix::fs::symlink(root.join("states/AZ/Pinal"), root.join("states/AZ/Linked_County")).unwrap();
+    let store = Store::from_local(&root).unwrap();
+    assert!(store.manifest("AZ", "Pinal").is_ok());
+    assert!(store.manifest("NV", "Pinal").unwrap_err().to_string().contains("has no manifest.yaml"));
+    assert!(store.manifest("AZ", "Linked_County").unwrap_err().to_string().contains("has no manifest.yaml"));
+
+    // Symlinked manifest.yaml (pointing outside or to a sibling county) is never read
+    let sibling_manifest = scratch.path("sibling-manifest.yaml");
+    std::fs::write(&sibling_manifest, MINIMAL_MANIFEST).unwrap();
+    let manifest_link = root.join("states/AZ/Pinal/manifest.yaml");
+    std::fs::remove_file(&manifest_link).unwrap();
+    std::os::unix::fs::symlink(&sibling_manifest, &manifest_link).unwrap();
+    let store = Store::from_local(&root).unwrap();
+    assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("has no manifest.yaml"));
+    std::fs::remove_file(&manifest_link).unwrap();
+    std::fs::write(&manifest_link, MINIMAL_MANIFEST).unwrap();
+
+    // Symlinked source handler and symlinked transforms/ directory are never followed
+    let outside_js = scratch.path("outside-handler.js");
+    std::fs::write(&outside_js, "export async function fetch() {}\n").unwrap();
+    let source_handler = root.join("states/AZ/Pinal/sources/assessor/prepare/handler.js");
+    std::fs::remove_file(&source_handler).unwrap();
+    std::os::unix::fs::symlink(&outside_js, &source_handler).unwrap();
+    let store = Store::from_local(&root).unwrap();
+    assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("sources/assessor/prepare/handler.js"));
+    std::fs::remove_file(&source_handler).unwrap();
+    std::fs::write(&source_handler, "export async function fetch() {}\n").unwrap();
+
+    let outside_transforms = scratch.path("outside-transforms");
+    write_file(&outside_transforms, "property/handler.js", "export async function handler() {}\n");
+    let transforms_dir = root.join("states/AZ/Pinal/transforms");
+    std::fs::remove_dir_all(&transforms_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_transforms, &transforms_dir).unwrap();
+    let store = Store::from_local(&root).unwrap();
+    assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("transforms/property/handler.js"));
 }
 
 const REPO: &str = "elephant-xyz/cli-configurations";

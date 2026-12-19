@@ -192,6 +192,10 @@ fn ref_ok(value: &str) -> bool {
 
 /// Collect every non-empty `handler.js` and every `manifest.yaml` under `dir`, skipping symlinks.
 fn walk_tree(root: &Path, dir: &Path) -> Result<Files, Fail> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to follow symlink {}", dir.display()).into());
+    }
     let mut files = Files::new();
     for entry in std::fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))? {
         let entry = entry?;
