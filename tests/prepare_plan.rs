@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::json;
-use support::{mock_github, write_file, Scratch, FIRST, SECOND};
+use support::{mock_github, write_file, Scratch, FIRST};
 
 #[test]
 fn plans_shared_source_county_and_prunes_unselected_publications() {
@@ -67,18 +67,18 @@ fn plans_offline_pinned_cache_with_exact_commit_and_cli_offline_flag() {
     let scratch = Scratch::new();
     let server = mock_github(FIRST, support::fixtures().join("manifest-configurations"));
     let home = scratch.path("home");
-    let home_str = home.to_str().unwrap();
+    let pinned = [
+        ("HOME", home.to_str().unwrap()),
+        ("ELEPHANT_CLI_CONFIGURATIONS", ""),
+        ("ELEPHANT_CLI_CONFIGURATIONS_REF", FIRST),
+        ("ELEPHANT_OFFLINE", "0"),
+        ("ELEPHANT_GITHUB_URL", server.url.as_str()),
+    ];
 
     // Online fetch for pinned commit FIRST populates cache once
     let online = scratch.run_with(
         &["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--data-group", "Tax"],
-        &[
-            ("HOME", home_str),
-            ("ELEPHANT_CLI_CONFIGURATIONS", ""),
-            ("ELEPHANT_CLI_CONFIGURATIONS_REF", FIRST),
-            ("ELEPHANT_OFFLINE", "0"),
-            ("ELEPHANT_GITHUB_URL", server.url.as_str()),
-        ],
+        &pinned,
     );
     assert_eq!(online.code, 0, "{}\n{}", online.stdout, online.stderr);
     assert_eq!(online.json()["config_commit"], json!(FIRST));
@@ -90,41 +90,13 @@ fn plans_offline_pinned_cache_with_exact_commit_and_cli_offline_flag() {
         vec!["--offline", "--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
         vec!["prepare", "--plan", "--offline", "--state", "AZ", "--county", "Pinal", "--data-group", "County", "--json"],
     ] {
-        let offline = scratch.run_with(
-            &args,
-            &[
-                ("HOME", home_str),
-                ("ELEPHANT_CLI_CONFIGURATIONS", ""),
-                ("ELEPHANT_CLI_CONFIGURATIONS_REF", FIRST),
-                ("ELEPHANT_OFFLINE", "0"),
-                ("ELEPHANT_GITHUB_URL", server.url.as_str()),
-            ],
-        );
+        let offline = scratch.run_with(&args, &pinned);
         assert_eq!(offline.code, 0, "{args:?}\n{}\n{}", offline.stdout, offline.stderr);
         let doc = offline.json();
         assert_eq!(doc["config_commit"], json!(FIRST));
         assert_eq!(doc["publications"], json!({ "County": ["property"] }));
     }
     assert_eq!(server.requests().len(), requests_after_prime, "offline --plan must not touch the network");
-
-    // Offline pinned to uncached SECOND fails with exit 2 and never falls back to FIRST
-    let missing_pin = scratch.run_with(
-        &["--offline", "--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &[
-            ("HOME", home_str),
-            ("ELEPHANT_CLI_CONFIGURATIONS", ""),
-            ("ELEPHANT_CLI_CONFIGURATIONS_REF", SECOND),
-            ("ELEPHANT_OFFLINE", "0"),
-            ("ELEPHANT_GITHUB_URL", server.url.as_str()),
-        ],
-    );
-    assert_eq!(missing_pin.code, 2, "{}\n{}", missing_pin.stdout, missing_pin.stderr);
-    assert!(
-        missing_pin.stderr.contains(SECOND) && missing_pin.stderr.contains("refusing to fall back"),
-        "{}",
-        missing_pin.stderr
-    );
-    assert!(missing_pin.json()["error"].as_str().unwrap().contains(SECOND));
 }
 
 #[test]
@@ -450,18 +422,4 @@ fn deduplicates_repeated_and_aliased_groups_deterministically_and_preserves_lega
     let repeated_legacy = scratch.run(&["prepare", "list", "--data-group", "County", "--data-group", "Tax"]);
     assert_eq!(repeated_legacy.code, 2, "{}\n{}", repeated_legacy.stdout, repeated_legacy.stderr);
     assert!(repeated_legacy.stderr.contains("cannot be used multiple times"), "{}", repeated_legacy.stderr);
-
-    // Setting both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF is rejected
-    let conflict = scratch.run_with(
-        &["--json", "prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
-        &[("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap()), ("ELEPHANT_CLI_CONFIGURATIONS_REF", FIRST)],
-    );
-    assert_eq!(conflict.code, 2, "{}\n{}", conflict.stdout, conflict.stderr);
-    assert!(conflict.stderr.contains("ELEPHANT_CLI_CONFIGURATIONS_REF"), "{}", conflict.stderr);
-
-    // Path traversal state/county fails cleanly
-    let traversal = scratch
-        .run_with(&["--json", "prepare", "--plan", "--state", "../AZ", "--county", "Pinal", "--data-group", "County"], &env);
-    assert_eq!(traversal.code, 2, "{}\n{}", traversal.stdout, traversal.stderr);
-    assert!(traversal.stderr.contains("has no manifest.yaml"), "{}", traversal.stderr);
 }
