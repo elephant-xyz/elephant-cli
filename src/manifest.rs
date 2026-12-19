@@ -2,6 +2,7 @@
 
 use crate::Fail;
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 const MAX_YAML_DEPTH: usize = 32;
@@ -15,26 +16,38 @@ pub struct Manifest {
     pub publications: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SourceMode {
     Direct,
     List,
     Bulk,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl SourceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::List => "list",
+            Self::Bulk => "bulk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Source {
     pub mode: SourceMode,
     pub host: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Dataset {
     pub sources: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub assemble: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Transform {
     pub dataset: String,
 }
@@ -365,5 +378,40 @@ impl Manifest {
             .iter()
             .find(|(_, transforms)| transforms.iter().any(|id| id == transform_id))
             .map(|(group, _)| group.as_str())
+    }
+
+    /// Return the transitive dependency subgraph for the requested publication `groups`.
+    pub fn select<S: AsRef<str>>(&self, groups: &[S]) -> Result<Self, Fail> {
+        if groups.is_empty() {
+            return Err("at least one data group is required".into());
+        }
+        let mut sources = BTreeMap::new();
+        let mut datasets = BTreeMap::new();
+        let mut transforms = BTreeMap::new();
+        let mut publications = BTreeMap::new();
+        for group in groups {
+            let raw = group.as_ref();
+            if !valid_group_name(&raw.replace('_', " ")) {
+                return Err(format!("invalid data group \"{raw}\"").into());
+            }
+            let Some((name, transform_ids)) = self.publication(raw) else {
+                let known: Vec<&str> = self.publications.keys().map(String::as_str).collect();
+                return Err(format!("has no publication data group \"{raw}\"; it has: {}", known.join(", ")).into());
+            };
+            publications.insert(name.to_string(), transform_ids.to_vec());
+            for transform_id in transform_ids {
+                let transform =
+                    self.transforms.get(transform_id).ok_or_else(|| format!("unknown transform \"{transform_id}\""))?;
+                transforms.insert(transform_id.clone(), transform.clone());
+                let dataset =
+                    self.datasets.get(&transform.dataset).ok_or_else(|| format!("unknown dataset \"{}\"", transform.dataset))?;
+                datasets.insert(transform.dataset.clone(), dataset.clone());
+                for source_id in &dataset.sources {
+                    let source = self.sources.get(source_id).ok_or_else(|| format!("unknown source \"{source_id}\""))?;
+                    sources.insert(source_id.clone(), source.clone());
+                }
+            }
+        }
+        Ok(Self { version: self.version, sources, datasets, transforms, publications })
     }
 }
