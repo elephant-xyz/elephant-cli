@@ -679,21 +679,11 @@ mod tests {
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut reader = std::io::BufReader::new(&mut stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    continue;
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                loop {
-                    let mut hdr = String::new();
-                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
-                        break;
-                    }
-                }
-                let total: usize = if path == "/exact" { 16_384 } else { 16_385 };
+                while reader.read_line(&mut String::new()).is_ok_and(|n| n > 2) {}
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{total:x}\r\n{}\r\n0\r\n\r\n",
-                    "x".repeat(total)
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    16_385,
+                    "x".repeat(16_385)
                 );
                 let _ = stream.write_all(reply.as_bytes());
             }
@@ -703,7 +693,7 @@ mod tests {
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let deadline = Instant::now() + Duration::from_secs(10);
 
-        let over = stream_download(&agent, "too-big", &format!("http://{addr}/over"), dir.path(), deadline, 16_384)
+        let over = stream_download(&agent, "too-big", &format!("http://{addr}/blob"), dir.path(), deadline, 16_384)
             .unwrap_err()
             .to_string();
         assert!(over.contains("limit"), "expected limit error, got: {over}");
@@ -711,10 +701,10 @@ mod tests {
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
         let (entry, written) =
-            stream_download(&agent, "exact", &format!("http://{addr}/exact"), dir.path(), deadline, 16_384).unwrap();
-        assert_eq!(written, 16_384);
+            stream_download(&agent, "exact", &format!("http://{addr}/blob"), dir.path(), deadline, 16_385).unwrap();
+        assert_eq!(written, 16_385);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");
-        assert_eq!(std::fs::metadata(dir.path().join("captures/exact.bin")).unwrap().len(), 16_384);
+        assert_eq!(std::fs::metadata(dir.path().join("captures/exact.bin")).unwrap().len(), 16_385);
     }
 }

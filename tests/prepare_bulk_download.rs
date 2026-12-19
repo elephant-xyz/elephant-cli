@@ -8,19 +8,17 @@ use std::path::Path;
 use support::{entries, http, write_file, Ran, Scratch};
 
 fn fetch(dir: &Scratch, conf: &Path, county: &str, source: &str, input: &str, out: &str, extra: &[&str]) -> Ran {
-    let conf_str = conf.to_string_lossy().to_string();
     let cmd = format!("prepare fetch --state FL --county {county} --source {source} --input {input} --output-zip {out} --json");
     let args: Vec<&str> = cmd.split(' ').chain(extra.iter().copied()).collect();
-    dir.run_with(&args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())])
+    dir.run_with(&args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())])
 }
 
 fn assemble(dir: &Scratch, conf: &Path, county: &str, dataset: &str) -> Ran {
-    let conf_str = conf.to_string_lossy().to_string();
     let cmd = format!(
         "prepare assemble --state FL --county {county} --dataset {dataset} --inputs inputs.json --output assembled --offline --json"
     );
     let args: Vec<&str> = cmd.split(' ').collect();
-    dir.run_with(&args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())])
+    dir.run_with(&args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())])
 }
 
 fn bulk_county(conf: &Path, county: &str, handler: &str) {
@@ -272,7 +270,6 @@ export async function fetch({ input, tools }) {
     support::zip_of(&[("handler.js", call_download)], &dir.path("flow.zip"));
 
     std::fs::write(dir.path("row.json"), json!({ "url": format!("{}/file", site.url) }).to_string()).unwrap();
-    let conf_str = conf.to_string_lossy().to_string();
 
     for (source, out) in [("direct_src", "out-direct.zip"), ("list_src", "out-list.zip")] {
         let ran = fetch(&dir, &conf, "ScopeTest", source, "row.json", out, &[]);
@@ -298,7 +295,7 @@ export async function fetch({ input, tools }) {
         "prepare list --state FL --county ScopeTest --source list_src --from 2026-01-01 --to 2026-01-02 --output-jsonl rows.jsonl --json"
             .split(' ')
             .collect();
-    let r_list = dir.run_with(&list_args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf_str.as_str())]);
+    let r_list = dir.run_with(&list_args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())]);
     assert_eq!(r_list.code, 0, "{}\n{}", r_list.stdout, r_list.stderr);
     assert_eq!(site.requests().len(), 0, "forbidden scopes must never issue HTTP requests");
 
