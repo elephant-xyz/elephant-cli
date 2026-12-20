@@ -446,15 +446,7 @@ fn handled(
             written.insert(name.clone());
             Ok(name)
         };
-        if matches!(name, "writing" | "writeJson" | "writeRelationship") {
-            wrote = true;
-            if let Some(previous) = &decision {
-                return Err(note(format!(
-                    "cannot write transform output after emitting {} ({})",
-                    previous.outcome, previous.reason
-                )));
-            }
-        }
+        wrote |= matches!(name, "writing" | "writeJson" | "writeRelationship");
         match name {
             "allowOutcomes" => Ok(json!(allow_outcomes)),
             "writing" => Ok(Value::Null),
@@ -470,20 +462,14 @@ fn handled(
                     "retry" => "retryable",
                     _ => return Err(note("unknown transform outcome".to_string())),
                 };
-                if wrote {
-                    return Err(note(format!("cannot emit {outcome} outcome after writing transform output")));
-                }
                 if let Some(previous) = &decision {
                     return Err(note(format!(
                         "conflicting transform outcomes: already emitted {} ({}), cannot also emit {outcome}",
                         previous.outcome, previous.reason
                     )));
                 }
-                if arguments[1] != 1 {
-                    return Err(note(format!("{kind}() requires exactly one reason code argument")));
-                }
-                let Some(reason) = arguments[2].as_str().filter(|reason| REASON.is_match(reason)) else {
-                    return Err(note(format!("{kind}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$")));
+                let Some(reason) = arguments[2].as_str().filter(|reason| arguments[1] == 1 && REASON.is_match(reason)) else {
+                    return Err(note(format!("{kind}() takes exactly one reason matching {}", *REASON)));
                 };
                 decision = Some(Decision { outcome, reason: reason.to_string() });
                 Ok(Value::Null)
@@ -641,7 +627,7 @@ fn handled(
         return Err(message.into());
     }
     if let Some(decided) = decision {
-        if names(&data) != staged {
+        if wrote || names(&data) != staged {
             return Err("cannot combine transform output writes with an explicit outcome".into());
         }
         return Ok(Some(decided));
