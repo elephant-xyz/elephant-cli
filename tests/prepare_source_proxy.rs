@@ -488,16 +488,15 @@ fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_downloa
     let record = hellos.clone();
     std::thread::spawn(move || {
         for mut stream in tls_peer.incoming().flatten() {
-            let mut buf = [0u8; 512];
+            let mut buf = [0u8; 2048];
             let n = stream.read(&mut buf).unwrap_or(0);
             record.lock().unwrap().push(buf[..n].to_vec());
         }
     });
 
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
-    for (source, host, port) in
-        [("list_src", "tls-http.county.invalid", 8443u16), ("bulk_src", "tls-bulk.county.invalid", 9443u16)]
-    {
+    let cases = [("list_src", "tls-http.county.invalid", 8443u16), ("bulk_src", "tls-bulk.county.invalid", 9443u16)];
+    for (source, host, port) in cases {
         std::fs::write(dir.path("tls-row.json"), json!({ "url": format!("https://{host}:{port}/doc") }).to_string()).unwrap();
         let ran = fetch(&dir, source, "tls-row.json", "tls.zip", &["--source-proxy", &proxy.url], &env);
         assert_eq!(ran.code, 2, "closed TLS peer must fail closed:\n{}\n{}", ran.stdout, ran.stderr);
@@ -508,9 +507,7 @@ fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_downloa
     let captured = hellos.lock().unwrap().clone();
     assert_eq!(connects.len(), 2);
     assert_eq!(captured.len(), 2);
-    for ((connect, hello), (want_host, want_port)) in
-        connects.iter().zip(&captured).zip([("tls-http.county.invalid", 8443u16), ("tls-bulk.county.invalid", 9443u16)])
-    {
+    for ((connect, hello), (_, want_host, want_port)) in connects.iter().zip(&captured).zip(cases) {
         assert_eq!(*connect, SocksConnect { atyp: 3, host: want_host.into(), port: want_port });
         assert!(hello.len() > 5 && hello[0] == 0x16 && hello[1] == 0x03, "expected TLS ClientHello inside SOCKS5 tunnel");
         assert!(
