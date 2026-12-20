@@ -14,11 +14,15 @@ use crate::ledger;
 use crate::property::{load, names, unzip, Property, Work};
 use crate::schemas::Schemas;
 use crate::Fail;
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static REASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,63}$").expect("static regex"));
 
 pub struct Options<'a> {
     pub input: &'a Path,
@@ -41,14 +45,6 @@ pub enum Done {
         files: Vec<String>,
     },
     Decided(Decision),
-}
-
-/// Exact manifest transform outcome reason code: `^[A-Z][A-Z0-9_]{0,63}$`.
-fn valid_reason(reason: &str) -> bool {
-    let bytes = reason.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1..].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 /// Write a value the way 1.x did: compact, as `JSON.stringify` prints it.
@@ -431,11 +427,11 @@ fn handled(
     let mut wrote = false;
     let mut decision: Option<Decision> = None;
     let mut misuse: Option<String> = None;
-    let note = |misuse: &mut Option<String>, message: String| -> String {
-        misuse.get_or_insert_with(|| message.clone());
-        message
-    };
     let mut bridge = |name: &str, mut arguments: Value| -> Result<Value, String> {
+        let mut note = |message: String| -> String {
+            misuse.get_or_insert_with(|| message.clone());
+            message
+        };
         let text = |at: usize| arguments[at].as_str().unwrap_or_default().to_string();
         let mut claim = |name: String| -> Result<String, String> {
             if !stem(&name) {
@@ -453,10 +449,10 @@ fn handled(
         if matches!(name, "writing" | "writeJson" | "writeRelationship") {
             wrote = true;
             if let Some(previous) = &decision {
-                return Err(note(
-                    &mut misuse,
-                    format!("cannot write transform output after emitting {} ({})", previous.outcome, previous.reason),
-                ));
+                return Err(note(format!(
+                    "cannot write transform output after emitting {} ({})",
+                    previous.outcome, previous.reason
+                )));
             }
         }
         match name {
@@ -464,7 +460,7 @@ fn handled(
             "writing" => Ok(Value::Null),
             "outcome" => {
                 if !allow_outcomes {
-                    return Err(note(&mut misuse, "transform outcomes are only available to manifest transforms".to_string()));
+                    return Err(note("transform outcomes are only available to manifest transforms".to_string()));
                 }
                 let kind = text(0);
                 let outcome = match kind.as_str() {
@@ -472,25 +468,22 @@ fn handled(
                     "reject" => "rejected",
                     "block" => "blocked",
                     "retry" => "retryable",
-                    _ => return Err(note(&mut misuse, "unknown transform outcome".to_string())),
+                    _ => return Err(note("unknown transform outcome".to_string())),
                 };
                 if wrote {
-                    return Err(note(&mut misuse, format!("cannot emit {outcome} outcome after writing transform output")));
+                    return Err(note(format!("cannot emit {outcome} outcome after writing transform output")));
                 }
                 if let Some(previous) = &decision {
-                    return Err(note(
-                        &mut misuse,
-                        format!(
-                            "conflicting transform outcomes: already emitted {} ({}), cannot also emit {outcome}",
-                            previous.outcome, previous.reason
-                        ),
-                    ));
+                    return Err(note(format!(
+                        "conflicting transform outcomes: already emitted {} ({}), cannot also emit {outcome}",
+                        previous.outcome, previous.reason
+                    )));
                 }
                 if arguments[1] != 1 {
-                    return Err(note(&mut misuse, format!("{kind}() requires exactly one reason code argument")));
+                    return Err(note(format!("{kind}() requires exactly one reason code argument")));
                 }
-                let Some(reason) = arguments[2].as_str().filter(|reason| valid_reason(reason)) else {
-                    return Err(note(&mut misuse, format!("{kind}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$")));
+                let Some(reason) = arguments[2].as_str().filter(|reason| REASON.is_match(reason)) else {
+                    return Err(note(format!("{kind}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$")));
                 };
                 decision = Some(Decision { outcome, reason: reason.to_string() });
                 Ok(Value::Null)
