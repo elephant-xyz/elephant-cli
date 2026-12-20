@@ -828,7 +828,6 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
-    let allow_outcomes = matches!(selected, Some(ConfigScript::Manifest(_)));
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
@@ -836,7 +835,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
         group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
-        allow_outcomes,
+        allow_outcomes: matches!(selected, Some(ConfigScript::Manifest(_))),
     };
     let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;
     match done {
@@ -853,12 +852,10 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
             }
             Ok(Done { json, text, passed: true })
         }
-        transform::Done::Decided(decision) => {
+        transform::Done::Decided(transform::Decision { outcome, reason }) => {
             let Some(selected @ ConfigScript::Manifest(_)) = &selected else {
                 return Err("Transform failed: outcomes are only valid for manifest transforms".into());
             };
-            let outcome = decision.outcome;
-            let reason = decision.reason;
             let text = format!(
                 "Transform {outcome} (handler mode)\n  Outcome:        {outcome}\n  Reason:         {reason}\n{}",
                 selected.line(),

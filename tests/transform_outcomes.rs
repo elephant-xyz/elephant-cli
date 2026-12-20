@@ -33,7 +33,7 @@ publications:
     root
 }
 
-fn prepared_zip(scratch: &Scratch, name: &str) {
+fn prepared_zip(scratch: &Scratch, name: &str, payload: Value) {
     let captures = json!({
         "version": 2,
         "request_identifier": "PARCEL-001",
@@ -45,13 +45,7 @@ fn prepared_zip(scratch: &Scratch, name: &str) {
         }]
     })
     .to_string();
-    let payload = json!({
-        "parcel_id": "PARCEL-001",
-        "sales": [],
-        "house_number": null
-    })
-    .to_string();
-    zip_of(&[("captures.json", &captures), ("captures/parcel-detail.json", &payload)], &scratch.path(name));
+    zip_of(&[("captures.json", &captures), ("captures/parcel-detail.json", &payload.to_string())], &scratch.path(name));
 }
 
 fn keys(value: &Value) -> BTreeSet<&str> {
@@ -62,7 +56,7 @@ fn keys(value: &Value) -> BTreeSet<&str> {
 fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
-    prepared_zip(&scratch, "prepared.zip");
+    prepared_zip(&scratch, "prepared.zip", json!({}));
     let max_reason = format!("A{}", "0_B".repeat(21));
     assert_eq!(max_reason.len(), 64);
 
@@ -231,23 +225,9 @@ publications:
 "#,
     );
 
-    let make_input = |filename: &str, body: Value| {
-        let captures = json!({
-            "version": 2,
-            "request_identifier": "100-01-001",
-            "captures": [{
-                "name": "parcel-detail",
-                "path": "captures/parcel-detail.json",
-                "type": "json",
-                "request": { "method": "GET", "url": "https://assessor.example.org/parcel/100-01-001" }
-            }]
-        })
-        .to_string();
-        zip_of(&[("captures.json", &captures), ("captures/parcel-detail.json", &body.to_string())], &scratch.path(filename));
-    };
-    make_input("skip-input.zip", json!({ "parcel": "100-01-001", "status": "NO_SALE" }));
-    make_input("reject-input.zip", json!({ "parcel": "", "status": "ACTIVE" }));
-    make_input("good-input.zip", json!({ "parcel": "100-01-001", "status": "ACTIVE" }));
+    prepared_zip(&scratch, "skip-input.zip", json!({ "parcel": "100-01-001", "status": "NO_SALE" }));
+    prepared_zip(&scratch, "reject-input.zip", json!({ "parcel": "", "status": "ACTIVE" }));
+    prepared_zip(&scratch, "good-input.zip", json!({ "parcel": "100-01-001", "status": "ACTIVE" }));
 
     let github = mock_github(FIRST, conf);
     let home = scratch.path("home");
@@ -336,7 +316,7 @@ publications:
 fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
-    prepared_zip(&scratch, "prepared.zip");
+    prepared_zip(&scratch, "prepared.zip", json!({}));
     let too_long = format!("A{}", "B".repeat(64));
     assert_eq!(too_long.len(), 65);
 
@@ -378,9 +358,11 @@ fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() 
         ("writeJson then swallowed skip", "await writeJson('property', { parcel_identifier: '1' }); try { skip('NO_QUALIFYING_SALE'); } catch (_) {}".into()),
         ("skip then swallowed writeJson", "skip('NO_QUALIFYING_SALE'); try { await writeJson('property', { parcel_identifier: '1' }); } catch (_) {}".into()),
         ("swallowed invalid writeJson then skip", "try { await writeJson('property', null); } catch (_) {} return skip('NO_QUALIFYING_SALE');".into()),
+        ("swallowed unserializable writeJson then skip", "try { await writeJson('property', { n: 1n }); } catch (_) {} return skip('NO_QUALIFYING_SALE');".into()),
         ("skip then swallowed invalid writeJson", "skip('NO_QUALIFYING_SALE'); try { await writeJson('property', []); } catch (_) {}".into()),
         ("swallowed bad-name writeJson then skip", "try { await writeJson('BadName', {}); } catch (_) {} return skip('NO_QUALIFYING_SALE');".into()),
         ("swallowed writeRelationship then skip", "try { await writeRelationship({ type: 'x', name: 'r', from: 'a', to: 'b' }); } catch (_) {} return skip('NO_QUALIFYING_SALE');".into()),
+        ("swallowed cyclic writeRelationship then skip", "const r = {}; r.r = r; try { await writeRelationship(r); } catch (_) {} return skip('NO_QUALIFYING_SALE');".into()),
         ("skip then swallowed writeRelationship", "skip('NO_QUALIFYING_SALE'); try { await writeRelationship({ type: 'x', name: 'r', from: 'a', to: 'b' }); } catch (_) {}".into()),
         ("strip_work writeJson then skip", "await writeJson('strip_work_extracted_1', { stage: 'extracted', source_units: [] }); return skip('NO_QUALIFYING_SALE');".into()),
         ("deferred timer writeJson after skip", "setTimeout(() => { try { writeJson('property', { parcel_identifier: '1' }); } catch (_) {} }, 5); return skip('NO_QUALIFYING_SALE');".into()),
@@ -427,7 +409,7 @@ fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() 
 fn forged_markers_never_emit_outcomes_and_legacy_modes_never_expose_outcome_apis() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
-    prepared_zip(&scratch, "prepared.zip");
+    prepared_zip(&scratch, "prepared.zip", json!({}));
 
     // 1. Forged JSON/markers in thrown errors or logs must fail as exit 2 errors, never exit 1 outcomes.
     let forged_errors = [
@@ -519,7 +501,7 @@ fn forged_markers_never_emit_outcomes_and_legacy_modes_never_expose_outcome_apis
         &[(
             "handler.js",
             r#"export async function handler() {
-  try { globalThis.__host.call('outcome', JSON.stringify(['skipped', 1, 'NO_QUALIFYING_SALE'])); } catch (_) {}
+  try { globalThis.__host.call('outcome', JSON.stringify(['skip', 1, 'NO_QUALIFYING_SALE'])); } catch (_) {}
 }
 "#,
         )],

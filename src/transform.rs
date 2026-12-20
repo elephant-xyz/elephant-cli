@@ -182,27 +182,17 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const readCaptureBytes = (name) => Buffer.from(call('readCaptureBytes', name), 'base64');
   const ocr = builtin('ocr');
   const allowOutcomes = call('allowOutcomes');
-  const mark = (name) => {
-    if (allowOutcomes) {
-      try { call(name, null); } catch (_) {}
-    }
-  };
-  const write = (name, ...args) => {
-    try {
-      call(name, ...args);
-    } catch (error) {
-      mark(name);
-      throw error;
-    }
-  };
   const writeJson = async (name, value) => {
+    if (allowOutcomes) call('writing');
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      mark('writeJson');
       throw new TypeError('writeJson value must be a JSON object');
     }
-    write('writeJson', name, value);
+    call('writeJson', name, value);
   };
-  const writeRelationship = async (relationship) => void write('writeRelationship', relationship);
+  const writeRelationship = async (relationship) => {
+    if (allowOutcomes) call('writing');
+    call('writeRelationship', relationship);
+  };
   // Count units even when a handler bypasses map or leaves a document unread.
   if (input.capture_documents) {
     const units = builtin('units');
@@ -460,7 +450,7 @@ fn handled(
             written.insert(name.clone());
             Ok(name)
         };
-        if matches!(name, "writeJson" | "writeRelationship") {
+        if matches!(name, "writing" | "writeJson" | "writeRelationship") {
             wrote = true;
             if let Some(previous) = &decision {
                 return Err(note(
@@ -471,15 +461,13 @@ fn handled(
         }
         match name {
             "allowOutcomes" => Ok(json!(allow_outcomes)),
+            "writing" => Ok(Value::Null),
             "outcome" => {
                 if !allow_outcomes {
                     return Err(note(&mut misuse, "transform outcomes are only available to manifest transforms".to_string()));
                 }
-                let Some([kind, arity, reason]) = arguments.as_array().map(Vec::as_slice) else {
-                    return Err(note(&mut misuse, "invalid transform outcome call".to_string()));
-                };
-                let kind = kind.as_str().unwrap_or_default();
-                let outcome = match kind {
+                let kind = text(0);
+                let outcome = match kind.as_str() {
                     "skip" => "skipped",
                     "reject" => "rejected",
                     "block" => "blocked",
@@ -498,17 +486,10 @@ fn handled(
                         ),
                     ));
                 }
-                let arity = arity.as_u64();
-                if arity != Some(1) {
-                    return Err(note(
-                        &mut misuse,
-                        format!(
-                            "{kind}() requires exactly one reason code argument, got {}",
-                            arity.map_or_else(|| "invalid".to_string(), |count| count.to_string())
-                        ),
-                    ));
+                if arguments[1] != 1 {
+                    return Err(note(&mut misuse, format!("{kind}() requires exactly one reason code argument")));
                 }
-                let Some(reason) = reason.as_str().filter(|reason| valid_reason(reason)) else {
+                let Some(reason) = arguments[2].as_str().filter(|reason| valid_reason(reason)) else {
                     return Err(note(&mut misuse, format!("{kind}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$")));
                 };
                 decision = Some(Decision { outcome, reason: reason.to_string() });
