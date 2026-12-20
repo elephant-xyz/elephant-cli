@@ -182,7 +182,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -828,6 +828,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
+    let allow_outcomes = matches!(selected, Some(ConfigScript::Manifest(_)));
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
@@ -835,20 +836,44 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
         group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
+        allow_outcomes,
     };
     let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;
-    let text = format!(
-        "Transform finished ({} mode)\n  Files written:  {}\n  Output ZIP:     {}\n{}",
-        done.mode,
-        done.files.len(),
-        args.output_zip.display(),
-        selected.as_ref().map(ConfigScript::line).unwrap_or_default(),
-    );
-    let mut json = json!({ "command": "transform", "mode": done.mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": done.files });
-    if let Some(selected) = &selected {
-        json["script"] = selected.describe();
+    match done {
+        transform::Done::Produced { mode, files } => {
+            let text = format!(
+                "Transform finished ({mode} mode)\n  Files written:  {}\n  Output ZIP:     {}\n{}",
+                files.len(),
+                args.output_zip.display(),
+                selected.as_ref().map(ConfigScript::line).unwrap_or_default(),
+            );
+            let mut json = json!({ "command": "transform", "mode": mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": files });
+            if let Some(selected) = &selected {
+                json["script"] = selected.describe();
+            }
+            Ok(Done { json, text, passed: true })
+        }
+        transform::Done::Decided(decision) => {
+            let Some(selected @ ConfigScript::Manifest(_)) = &selected else {
+                return Err("Transform failed: outcomes are only valid for manifest transforms".into());
+            };
+            let outcome = decision.outcome.as_str();
+            let reason = decision.reason;
+            let text = format!(
+                "Transform {outcome} (handler mode)\n  Outcome:        {outcome}\n  Reason:         {reason}\n{}",
+                selected.line(),
+            );
+            let json = json!({
+                "command": "transform",
+                "mode": "handler",
+                "input_zip": args.input_zip,
+                "script": selected.describe(),
+                "outcome": outcome,
+                "reason": reason,
+            });
+            Ok(Done { json, text, passed: false })
+        }
     }
-    Ok(Done { json, text, passed: true })
 }
 
 fn plan(args: &Prepare) -> Result<Done, Fail> {

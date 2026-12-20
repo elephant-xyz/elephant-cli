@@ -21,6 +21,7 @@
     - [Attach a browser](#attach-a-browser)
     - [Legacy ZIP and CSV usage](#legacy-zip-and-csv-usage)
   - [transform](#transform)
+    - [Manifest transform outcomes](#manifest-transform-outcomes)
     - [Embedding source captures](#embedding-source-captures)
   - [validate](#validate)
   - [hash](#hash)
@@ -589,6 +590,60 @@ elephant-cli transform --state FL --county Osceola --data-group County --source 
 ```
 
 The CLI sends handler logs to stderr. On failure, it reports the reason and up to 60 lines from the end of the handler’s stderr. A timeout reports the time limit instead.
+
+#### Manifest transform outcomes
+
+County manifest v1 transforms (`--state --county --transform <ID>`) receive four host-provided outcome functions alongside `writeJson` and `writeRelationship`: `skip(reason)`, `reject(reason)`, `block(reason)`, and `retry(reason)`. Legacy 4-flag handlers and `--transform-zip` packages do not receive these functions.
+
+| Function | JSON `outcome` | Meaning |
+| --- | --- | --- |
+| `skip(reason)` | `"skipped"` | Expected absence of publishable records after checking evidence (for example, no qualifying sale). |
+| `reject(reason)` | `"rejected"` | Deterministic invalid record or missing/contradictory required evidence. |
+| `block(reason)` | `"blocked"` | Handler or configuration incompatibility requiring intervention. |
+| `retry(reason)` | `"retryable"` | Known temporary failure that may succeed on a later attempt. |
+
+Each `reason` must be a single string matching `^[A-Z][A-Z0-9_]{0,63}$` with no free-form diagnostics, PII, or secrets.
+
+```js
+export async function handler({ map, writeJson, writeRelationship, skip, reject, block, retry }) {
+  const parcel = map('parcel-detail', ['parcel_id'], { entity: 'property', field: 'parcel_identifier' });
+  const sales = map('parcel-detail', ['sales'], { entity: 'sales_history', field: 'purchase_date_date' });
+  if (!parcel) return reject('NO_PARCEL_ID');
+  if (!Array.isArray(sales) || sales.length === 0) return skip('NO_QUALIFYING_SALE');
+  // ... writeJson / writeRelationship for producing records
+}
+```
+
+When a manifest transform emits a valid explicit outcome:
+
+- The command exits `1` so callers never mistake a stale output ZIP for new output.
+- No output ZIP is written, and any existing file at `--output-zip` is left untouched (even with `--embed-captures`).
+- With `--json` (leading or trailing), stdout is exactly one JSON object with `command`, `mode`, `input_zip`, `script` (full manifest provenance), `outcome`, and `reason` — with no `error`, `files`, or `output_zip`:
+
+```json
+{
+  "command": "transform",
+  "mode": "handler",
+  "input_zip": "prepared.zip",
+  "script": {
+    "transform": "sales",
+    "dataset": "parcels",
+    "data_group": "Sales History",
+    "step": "transform",
+    "state": "FL",
+    "county": "Example",
+    "repository": "elephant-xyz/cli-configurations",
+    "commit": "1111111111111111111111111111111111111111",
+    "path": "states/FL/Example/transforms/sales/handler.js",
+    "sha256": "..."
+  },
+  "outcome": "skipped",
+  "reason": "NO_QUALIFYING_SALE"
+}
+```
+
+- Normal producing transforms remain exit `0` with `output_zip` and `files` and no `outcome` field.
+- Misuse (malformed reason, extra arguments, conflicting or repeated outcomes, mixing `writeJson`/`writeRelationship` with an outcome, or throwing after an outcome) fails closed with exit `2` and leaves `--output-zip` untouched. Outcomes are never inferred from thrown errors, log lines, filenames, or plain returned objects.
 
 #### Reading scanned documents (OCR)
 

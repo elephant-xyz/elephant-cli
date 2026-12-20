@@ -26,12 +26,67 @@ pub struct Options<'a> {
     pub package: Option<&'a Path>,
     pub group: Option<&'a str>,
     pub embed_captures: bool,
+    pub allow_outcomes: bool,
 }
 
-pub struct Done {
-    pub mode: &'static str,
-    /// The files written under `data/` in the output ZIP.
-    pub files: Vec<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Skipped,
+    Rejected,
+    Blocked,
+    Retryable,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Rejected => "rejected",
+            Self::Blocked => "blocked",
+            Self::Retryable => "retryable",
+        }
+    }
+
+    fn js_name(self) -> &'static str {
+        match self {
+            Self::Skipped => "skip",
+            Self::Rejected => "reject",
+            Self::Blocked => "block",
+            Self::Retryable => "retry",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "skipped" => Some(Self::Skipped),
+            "rejected" => Some(Self::Rejected),
+            "blocked" => Some(Self::Blocked),
+            "retryable" => Some(Self::Retryable),
+            _ => None,
+        }
+    }
+}
+
+pub struct Decision {
+    pub outcome: Outcome,
+    pub reason: String,
+}
+
+pub enum Done {
+    Produced {
+        mode: &'static str,
+        /// The files written under `data/` in the output ZIP.
+        files: Vec<String>,
+    },
+    Decided(Decision),
+}
+
+/// Exact manifest transform outcome reason code: `^[A-Z][A-Z0-9_]{0,63}$`.
+fn valid_reason(reason: &str) -> bool {
+    let bytes = reason.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1..].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 /// Write a value the way 1.x did: compact, as `JSON.stringify` prints it.
@@ -164,13 +219,28 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   // the bytes of a capture as they are on disk, for a PDF or an image; `ocr(bytes)` reads its text, page by page
   const readCaptureBytes = (name) => Buffer.from(call('readCaptureBytes', name), 'base64');
   const ocr = builtin('ocr');
+  const allowOutcomes = call('allowOutcomes');
+  const freeze = Object.freeze;
+  const write = (name, ...args) => {
+    try {
+      call(name, ...args);
+    } catch (error) {
+      if (allowOutcomes) {
+        try { call(name, null); } catch (_) {}
+      }
+      throw error;
+    }
+  };
   const writeJson = async (name, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      if (allowOutcomes) {
+        try { call('writeJson', name, null); } catch (_) {}
+      }
       throw new TypeError('writeJson value must be a JSON object');
     }
-    call('writeJson', name, value);
+    write('writeJson', name, value);
   };
-  const writeRelationship = async (relationship) => void call('writeRelationship', relationship);
+  const writeRelationship = async (relationship) => void write('writeRelationship', relationship);
   // Count units even when a handler bypasses map or leaves a document unread.
   if (input.capture_documents) {
     const units = builtin('units');
@@ -261,7 +331,18 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
     return selection.text().trim();
   };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
-  await exported.handler({ input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger });
+  const context = { input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger };
+  if (allowOutcomes) {
+    const emit = (kind) => (...args) => {
+      call('outcome', kind, args.length, typeof args[0] === 'string' ? args[0] : null);
+      return freeze({ outcome: kind, reason: args[0] });
+    };
+    context.skip = emit('skipped');
+    context.reject = emit('rejected');
+    context.block = emit('blocked');
+    context.retry = emit('retryable');
+  }
+  await exported.handler(context);
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
@@ -364,7 +445,13 @@ fn write_ledgers(
 }
 
 /// Handler mode: run the package's handler and build the data-group root from the relationships it wrote.
-fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas) -> Result<(), Fail> {
+fn handled(
+    work: &Path,
+    label: &str,
+    embed_captures: bool,
+    allow_outcomes: bool,
+    schemas: &mut Schemas,
+) -> Result<Option<Decision>, Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
     let entry = work.join("handler").join("handler.js");
     if !entry.is_file() {
@@ -388,11 +475,27 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     let mut reserved: HashSet<String> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
     let staged_captures = embed_captures.then(|| capture::stage_manifest(&captures, &input, &data, &mut reserved)).transpose()?;
+    let entries_of = |dir: &Path| -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let initial_data = entries_of(&data);
     let mut entities = reserved.clone();
     let mut ledgers: BTreeMap<String, Coverage> = BTreeMap::new();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut strips = BTreeMap::new();
     let mut timeout = 120_000u64;
+    let mut wrote = false;
+    let mut decision: Option<Decision> = None;
+    let mut misuse: Option<String> = None;
+    let note = |misuse: &mut Option<String>, message: String| -> String {
+        misuse.get_or_insert_with(|| message.clone());
+        message
+    };
     let mut bridge = |name: &str, mut arguments: Value| -> Result<Value, String> {
         let text = |at: usize| arguments[at].as_str().unwrap_or_default().to_string();
         let mut claim = |name: String| -> Result<String, String> {
@@ -409,6 +512,61 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
             Ok(name)
         };
         match name {
+            "allowOutcomes" => Ok(json!(allow_outcomes)),
+            "outcome" => {
+                if !allow_outcomes {
+                    return Err(note(&mut misuse, "transform outcomes are only available to manifest transforms".to_string()));
+                }
+                let Some([kind_val, arity_val, reason_val]) = arguments.as_array().map(Vec::as_slice) else {
+                    return Err(note(&mut misuse, "invalid transform outcome call".to_string()));
+                };
+                let kind = kind_val.as_str().unwrap_or_default();
+                let Some(outcome) = Outcome::parse(kind) else {
+                    return Err(note(&mut misuse, format!("unknown transform outcome \"{kind}\"")));
+                };
+                if let Some(existing) = &misuse {
+                    return Err(existing.clone());
+                }
+                if wrote {
+                    return Err(note(
+                        &mut misuse,
+                        format!("cannot emit {} outcome after writing transform output", outcome.as_str()),
+                    ));
+                }
+                if let Some(previous) = &decision {
+                    return Err(note(
+                        &mut misuse,
+                        format!(
+                            "conflicting transform outcomes: already emitted {} ({}), cannot also emit {}",
+                            previous.outcome.as_str(),
+                            previous.reason,
+                            outcome.as_str()
+                        ),
+                    ));
+                }
+                let arity = arity_val.as_u64();
+                if arity != Some(1) {
+                    return Err(note(
+                        &mut misuse,
+                        format!(
+                            "{}() requires exactly one reason code argument, got {}",
+                            outcome.js_name(),
+                            arity.map_or_else(|| "invalid".to_string(), |count| count.to_string())
+                        ),
+                    ));
+                }
+                let Some(reason) = reason_val.as_str() else {
+                    return Err(note(
+                        &mut misuse,
+                        format!("{}() reason must be a string matching ^[A-Z][A-Z0-9_]{{0,63}}$", outcome.js_name()),
+                    ));
+                };
+                if !valid_reason(reason) {
+                    return Err(note(&mut misuse, format!("{}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$", outcome.js_name())));
+                }
+                decision = Some(Decision { outcome, reason: reason.to_string() });
+                Ok(Value::Null)
+            }
             "limit" => {
                 let asked = arguments[0].as_f64();
                 if asked.is_some_and(|asked| asked.fract() != 0.0 || !(1000.0..=600_000.0).contains(&asked))
@@ -490,6 +648,17 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 Ok(json!(String::from_utf8_lossy(&bytes)))
             }
             "writeJson" => {
+                wrote = true;
+                if let Some(previous) = &decision {
+                    return Err(note(
+                        &mut misuse,
+                        format!(
+                            "cannot write transform output after emitting {} ({})",
+                            previous.outcome.as_str(),
+                            previous.reason
+                        ),
+                    ));
+                }
                 let name = claim(text(0))?;
                 if !arguments[1].is_object() {
                     return Err("writeJson value must be a JSON object".to_string());
@@ -514,6 +683,17 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
                 Ok(Value::Null)
             }
             "writeRelationship" => {
+                wrote = true;
+                if let Some(previous) = &decision {
+                    return Err(note(
+                        &mut misuse,
+                        format!(
+                            "cannot write transform output after emitting {} ({})",
+                            previous.outcome.as_str(),
+                            previous.reason
+                        ),
+                    ));
+                }
                 let field = |key: &str| arguments[0][key].as_str().unwrap_or_default().to_string();
                 let name = claim(field("name"))?;
                 let (from, to, kind) = (field("from"), field("to"), field("type"));
@@ -558,8 +738,17 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         let tail = lines[lines.len().saturating_sub(60)..].join("\n");
         return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
     }
+    if let Some(message) = misuse {
+        return Err(message.into());
+    }
+    if let Some(decided) = decision {
+        if wrote || entries_of(&data) != initial_data {
+            return Err("cannot combine transform output writes with an explicit outcome".into());
+        }
+        return Ok(Some(decided));
+    }
     if relations.is_empty() && staged_captures.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let cid = schemas.group(label)?.ok_or(format!("Schema not found for data group type: {label}"))?;
     let schema = schemas.get(&cid)?;
@@ -581,7 +770,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         )?;
     }
     if relations.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut relationships = Map::new();
     for (kind, files) in relations {
@@ -598,7 +787,8 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         relationships.insert(kind, if many { Value::Array(links) } else { links[0].clone() });
     }
     let root = json!({ "label": label, "relationships": relationships });
-    Ok(std::fs::write(data.join(format!("{cid}.json")), serde_json::to_string_pretty(&root)?)?)
+    std::fs::write(data.join(format!("{cid}.json")), serde_json::to_string_pretty(&root)?)?;
+    Ok(None)
 }
 
 pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
@@ -610,12 +800,16 @@ pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
     unzip(options.input, &input)?;
     let mode = if let Some(package) = options.package {
         unzip(package, &work.0.join("handler"))?;
-        handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, schemas)?;
+        if let Some(decided) =
+            handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, options.allow_outcomes, schemas)?
+        {
+            return Ok(Done::Decided(decided));
+        }
         "handler"
     } else {
         std::fs::create_dir_all(&data)?;
         seed(&input, &data, schemas)?;
         "seed"
     };
-    Ok(Done { mode, files: pack(&data, options.output)? })
+    Ok(Done::Produced { mode, files: pack(&data, options.output)? })
 }
