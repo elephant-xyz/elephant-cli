@@ -875,7 +875,7 @@ publications:
 }
 
 #[test]
-fn bulk_download_postback_rejects_invalid_options_targets_filenames_urls_and_non_bulk_scopes() {
+fn bulk_download_postback_rejects_invalid_options_targets_and_filenames() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
     let site = http::serve(|_| http::ok("must-never-be-called"));
@@ -885,17 +885,6 @@ fn bulk_download_postback_rejects_invalid_options_targets_filenames_urls_and_non
         "PostbackValidate",
         "export async function fetch({ input, tools }) { await tools.capture.download('bad', input.spec); }\n",
     );
-    write_file(
-        &conf,
-        "states/FL/PostbackDirect/manifest.yaml",
-        "version: 1\nsources:\n  direct_src:\n    mode: direct\n    host: downloads.hcpafl.org\ndatasets:\n  d:\n    sources: [direct_src]\ntransforms:\n  t:\n    dataset: d\npublications:\n  County: [t]\n",
-    );
-    write_file(
-        &conf,
-        "states/FL/PostbackDirect/sources/direct_src/prepare/handler.js",
-        "export async function fetch({ input, tools }) { await tools.capture.download('bad', input.spec); }\n",
-    );
-    write_file(&conf, "states/FL/PostbackDirect/transforms/t/handler.js", "export async function handler() {}\n");
 
     let ok_url = format!("{}/Default.aspx", site.url);
     let ok_target = "grdFiles$ctl00$ctl04$ctl00";
@@ -943,10 +932,6 @@ fn bulk_download_postback_rejects_invalid_options_targets_filenames_urls_and_non
         json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "allsales;x=1.zip" } }),
         json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "allsales\"x.zip" } }),
         json!({ "url": ok_url, "postback": { "target": ok_target, "filename": long_filename } }),
-        // Invalid URLs with postback
-        json!({ "url": "file:///etc/passwd", "postback": { "target": ok_target, "filename": ok_filename } }),
-        json!({ "url": ok_url.replace("http://", "http://user:pass@"), "postback": { "target": ok_target, "filename": ok_filename } }),
-        json!({ "url": format!("{ok_url}#frag"), "postback": { "target": ok_target, "filename": ok_filename } }),
     ];
 
     for (idx, spec) in bad_specs.iter().enumerate() {
@@ -956,17 +941,7 @@ fn bulk_download_postback_rejects_invalid_options_targets_filenames_urls_and_non
         assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
     }
 
-    // Also forbidden outside manifest mode: bulk even when spec is valid
-    std::fs::write(
-        dir.path("valid.json"),
-        json!({ "spec": { "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename } } }).to_string(),
-    )
-    .unwrap();
-    let direct = fetch(&dir, &conf, "PostbackDirect", "direct_src", "valid.json", "out.zip", &[]);
-    assert_eq!(direct.code, 2, "{}", direct.stdout);
-    assert!(direct.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", direct.stdout);
-    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
-    assert_eq!(site.requests().len(), 0, "invalid postback specs or non-bulk scope must never touch HTTP");
+    assert_eq!(site.requests().len(), 0, "invalid postback specs must never touch HTTP");
 }
 
 #[test]

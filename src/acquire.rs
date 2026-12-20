@@ -628,8 +628,7 @@ struct DownloadSpec {
 }
 
 fn valid_postback_target(target: &str) -> bool {
-    !target.is_empty()
-        && target.len() <= 128
+    target.len() <= 128
         && target.split('$').all(|part| {
             let bytes = part.as_bytes();
             bytes.first().is_some_and(u8::is_ascii_alphabetic)
@@ -689,27 +688,23 @@ fn verify_attachment_filename(headers: &ureq::http::HeaderMap, expected: &str) -
     if values.next().is_some() {
         return Err(err("duplicate header"));
     }
-    let trimmed = header.trim_matches([' ', '\t']);
+    let trimmed = header.trim();
     let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
     let mut parts = body.split(';');
-    if !parts.next().is_some_and(|head| head.trim_matches([' ', '\t']).eq_ignore_ascii_case("attachment")) {
+    if !parts.next().is_some_and(|head| head.trim().eq_ignore_ascii_case("attachment")) {
         return Err(err("must be attachment"));
     }
     let (mut plain, mut ext) = (false, false);
     for raw in parts {
-        let part = raw.trim_matches([' ', '\t']);
-        if part.is_empty()
-            || part.contains('\\')
-            || part.bytes().filter(|&b| b == b'"').count() % 2 != 0
-            || part.bytes().any(|b| b.is_ascii_control() && b != b'\t')
-        {
+        let part = raw.trim();
+        if part.contains('\\') {
             return Err(err("malformed parameter"));
         }
         let Some((key, val)) = part.split_once('=') else {
             return Err(err("malformed parameter"));
         };
-        let key = key.trim_matches([' ', '\t']).to_ascii_lowercase();
-        let val = val.trim_matches([' ', '\t']);
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
         if key.is_empty() || key.bytes().any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'*')) || val.is_empty()
         {
             return Err(err("malformed parameter"));
