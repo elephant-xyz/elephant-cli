@@ -102,9 +102,7 @@ struct Watch {
 
 impl Watch {
     fn note(watched: &Option<Self>, target: &Path, removing: bool) {
-        let Some(watch) = watched.as_ref().filter(|watch| !watch.out.borrow().mutated) else {
-            return;
-        };
+        let Some(watch) = watched else { return };
         // the deepest part that exists says where the call really lands
         let hit = target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
             real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))

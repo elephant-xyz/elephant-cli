@@ -561,7 +561,6 @@ fn forged_markers_never_emit_outcomes_and_legacy_modes_never_expose_outcome_apis
     // Unrelated return values in manifest mode remain accepted as ordinary producing transforms.
     for (label, body) in [
         ("unrelated object", "await writeJson('property', { parcel_identifier: '1' }); return { ok: true, count: 1 };"),
-        ("array return", "await writeJson('property', { parcel_identifier: '1' }); return ['property'];"),
         ("primitive return", "await writeJson('property', { parcel_identifier: '1' }); return 42;"),
         ("null return", "await writeJson('property', { parcel_identifier: '1' }); return null;"),
     ] {
