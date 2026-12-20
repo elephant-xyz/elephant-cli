@@ -194,14 +194,6 @@ fn fetch(dir: &Scratch, source: &str, input: &str, out: &str, extra: &[&str], en
     dir.run_with(&args, env)
 }
 
-fn list(dir: &Scratch, source: &str, out: &str, extra: &[&str], env: &[(&str, &str)]) -> Ran {
-    let cmd = format!(
-        "prepare list --state AZ --county ProxyTest --source {source} --from 2026-01-01 --to 2026-01-31 --output-jsonl {out} --json"
-    );
-    let args: Vec<&str> = cmd.split(' ').chain(extra.iter().copied()).collect();
-    dir.run_with(&args, env)
-}
-
 #[test]
 fn manifest_direct_prepare_fetch_routes_domain_http_through_source_proxy_and_preserves_provenance() {
     let dir = Scratch::new();
@@ -421,7 +413,12 @@ fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_sourc
 
     // 1. prepare list (list mode) over SOCKS5 with domain routing
     std::fs::write(dir.path("params.json"), json!({ "baseUrl": "http://permits.county.invalid:8081" }).to_string()).unwrap();
-    let listed = list(&dir, "list_src", "rows.jsonl", &["--params", "params.json", "--source-proxy", &proxy.url], &env);
+    let list_cmd = format!(
+        "prepare list --state AZ --county ProxyTest --source list_src --from 2026-01-01 --to 2026-01-31 --params params.json --output-jsonl rows.jsonl --source-proxy {} --json",
+        proxy.url
+    );
+    let list_argv: Vec<&str> = list_cmd.split(' ').collect();
+    let listed = dir.run_with(&list_argv, &env);
     assert_eq!(listed.code, 0, "{}\n{}", listed.stdout, listed.stderr);
     assert_eq!(listed.json()["count"], json!(1));
     assert_eq!(
@@ -485,24 +482,15 @@ fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_downloa
     let conf = dir.path("conf");
     write_proxy_county(&conf);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_url = format!("socks5://{}", listener.local_addr().unwrap());
-    let seen = Arc::new(Mutex::new(Vec::<(SocksConnect, Vec<u8>)>::new()));
-    let record = seen.clone();
+    let tls_peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = start_socks5_forwarder(tls_peer.local_addr().unwrap());
+    let hellos = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let record = hellos.clone();
     std::thread::spawn(move || {
-        for mut client in listener.incoming().flatten() {
-            let record = record.clone();
-            std::thread::spawn(move || {
-                let Ok(connect) = read_socks5_connect(&mut client) else {
-                    return;
-                };
-                if client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).is_err() {
-                    return;
-                }
-                let mut buf = [0u8; 512];
-                let n = client.read(&mut buf).unwrap_or(0);
-                record.lock().unwrap().push((connect, buf[..n].to_vec()));
-            });
+        for mut stream in tls_peer.incoming().flatten() {
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            record.lock().unwrap().push(buf[..n].to_vec());
         }
     });
 
@@ -511,15 +499,17 @@ fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_downloa
         [("list_src", "tls-http.county.invalid", 8443u16), ("bulk_src", "tls-bulk.county.invalid", 9443u16)]
     {
         std::fs::write(dir.path("tls-row.json"), json!({ "url": format!("https://{host}:{port}/doc") }).to_string()).unwrap();
-        let ran = fetch(&dir, source, "tls-row.json", "tls.zip", &["--source-proxy", &proxy_url], &env);
+        let ran = fetch(&dir, source, "tls-row.json", "tls.zip", &["--source-proxy", &proxy.url], &env);
         assert_eq!(ran.code, 2, "closed TLS peer must fail closed:\n{}\n{}", ran.stdout, ran.stderr);
         assert!(!dir.path("tls.zip").exists());
     }
 
-    let captured = seen.lock().unwrap().clone();
+    let connects = proxy.requests();
+    let captured = hellos.lock().unwrap().clone();
+    assert_eq!(connects.len(), 2);
     assert_eq!(captured.len(), 2);
     for ((connect, hello), (want_host, want_port)) in
-        captured.iter().zip([("tls-http.county.invalid", 8443u16), ("tls-bulk.county.invalid", 9443u16)])
+        connects.iter().zip(&captured).zip([("tls-http.county.invalid", 8443u16), ("tls-bulk.county.invalid", 9443u16)])
     {
         assert_eq!(*connect, SocksConnect { atyp: 3, host: want_host.into(), port: want_port });
         assert!(hello.len() > 5 && hello[0] == 0x16 && hello[1] == 0x03, "expected TLS ClientHello inside SOCKS5 tunnel");

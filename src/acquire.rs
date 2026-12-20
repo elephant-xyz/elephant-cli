@@ -339,9 +339,7 @@ impl Workflow {
         }
         let mut config = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false);
         if let Some(port) = self.source_proxy.as_deref().map(parse_source_proxy).transpose()? {
-            let proxy =
-                ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}")).map_err(|_| "Failed to configure --source-proxy")?;
-            config = config.proxy(Some(proxy));
+            config = config.proxy(Some(ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))?));
         }
         let agent = config.build().new_agent();
         let mut captures = Vec::new();
