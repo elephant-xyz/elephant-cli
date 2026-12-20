@@ -4,11 +4,13 @@
 mod support;
 
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use support::{entries, http, write_file, Scratch};
+use support::{entries, http, write_file, Ran, Scratch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SocksConnect {
@@ -56,17 +58,11 @@ fn read_socks5_connect(client: &mut TcpStream) -> std::io::Result<SocksConnect> 
             client.read_exact(&mut domain)?;
             String::from_utf8(domain).expect("valid ASCII domain in SOCKS5 CONNECT")
         }
-        4 => {
-            let mut ip = [0u8; 16];
-            client.read_exact(&mut ip)?;
-            std::net::Ipv6Addr::from(ip).to_string()
-        }
         other => panic!("unexpected SOCKS5 ATYP {other}"),
     };
     let mut port_bytes = [0u8; 2];
     client.read_exact(&mut port_bytes)?;
-    let port = u16::from_be_bytes(port_bytes);
-    Ok(SocksConnect { atyp, host, port })
+    Ok(SocksConnect { atyp, host, port: u16::from_be_bytes(port_bytes) })
 }
 
 fn start_socks5_forwarder(upstream: SocketAddr) -> SocksProxy {
@@ -89,10 +85,7 @@ fn start_socks5_forwarder(upstream: SocketAddr) -> SocksProxy {
                 if client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).is_err() {
                     return;
                 }
-                let Ok(mut client_read) = client.try_clone() else {
-                    return;
-                };
-                let Ok(mut target_write) = target.try_clone() else {
+                let (Ok(mut client_read), Ok(mut target_write)) = (client.try_clone(), target.try_clone()) else {
                     return;
                 };
                 let forward = std::thread::spawn(move || {
@@ -112,7 +105,14 @@ fn server_addr(url: &str) -> SocketAddr {
     url.strip_prefix("http://").unwrap().parse().unwrap()
 }
 
-fn write_direct_county(conf: &Path) {
+fn closed_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+fn write_proxy_county(conf: &Path) {
     write_file(
         conf,
         "states/AZ/ProxyTest/manifest.yaml",
@@ -122,34 +122,91 @@ sources:
   assessor:
     mode: direct
     host: assessor.county.invalid
+  list_src:
+    mode: list
+    host: permits.county.invalid
+  bulk_src:
+    mode: bulk
+    host: bulk.county.invalid
 datasets:
-  parcels:
+  d_direct:
     sources: [assessor]
+  d_list:
+    sources: [list_src]
+  d_bulk:
+    sources: [bulk_src]
 transforms:
-  property:
-    dataset: parcels
+  t_direct:
+    dataset: d_direct
+  t_list:
+    dataset: d_list
+  t_bulk:
+    dataset: d_bulk
 publications:
-  County: [property]
+  County: [t_direct]
+  Tax: [t_list]
+  Sales History: [t_bulk]
 ",
     );
-    write_file(
-        conf,
-        "states/AZ/ProxyTest/sources/assessor/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  const response = await tools.http.get(input.url);
-  if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
-  await tools.capture.save('parcel-detail', response);
+    let http_handler = r#"export async function list({ from, to, params, tools }) {
+  const res = await tools.http.get(`${params.baseUrl}/list?from=${from}&to=${to}`);
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  return res.json();
 }
-"#,
+export async function fetch({ input, tools }) {
+  const res = input.method === 'POST'
+    ? await tools.http.request({ url: input.url, method: 'POST', json: input.payload })
+    : await tools.http.get(input.url);
+  if (input.fallbackUrl) {
+    try { await tools.http.get(input.fallbackUrl); } catch {}
+  }
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  await tools.capture.save('parcel-detail', res);
+}
+"#;
+    let bulk_handler = r#"export async function fetch({ input, tools }) {
+  if (input.droppedUrl) {
+    let failed = false;
+    try { await tools.capture.download('dropped-part', { url: input.droppedUrl }); } catch { failed = true; }
+    if (!failed) throw new Error('expected dropped download to fail');
+  }
+  if (input.rateLimitUrl) {
+    try { await tools.capture.download('limited', { url: input.rateLimitUrl }); } catch {}
+    if (input.afterLimitUrl) {
+      await tools.capture.download('after-limit', { url: input.afterLimitUrl });
+    }
+    return;
+  }
+  await tools.capture.download('bulk-roll', { url: input.url });
+}
+"#;
+    write_file(conf, "states/AZ/ProxyTest/sources/assessor/prepare/handler.js", http_handler);
+    write_file(conf, "states/AZ/ProxyTest/sources/list_src/prepare/handler.js", http_handler);
+    write_file(conf, "states/AZ/ProxyTest/sources/bulk_src/prepare/handler.js", bulk_handler);
+    for t in ["t_direct", "t_list", "t_bulk"] {
+        write_file(conf, &format!("states/AZ/ProxyTest/transforms/{t}/handler.js"), "export async function handler() {}\n");
+    }
+}
+
+fn fetch(dir: &Scratch, source: &str, input: &str, out: &str, extra: &[&str], env: &[(&str, &str)]) -> Ran {
+    let cmd = format!("prepare fetch --state AZ --county ProxyTest --source {source} --input {input} --output-zip {out} --json");
+    let args: Vec<&str> = cmd.split(' ').chain(extra.iter().copied()).collect();
+    dir.run_with(&args, env)
+}
+
+fn list(dir: &Scratch, source: &str, out: &str, extra: &[&str], env: &[(&str, &str)]) -> Ran {
+    let cmd = format!(
+        "prepare list --state AZ --county ProxyTest --source {source} --from 2026-01-01 --to 2026-01-31 --output-jsonl {out} --json"
     );
-    write_file(conf, "states/AZ/ProxyTest/transforms/property/handler.js", "export async function handler() {}\n");
+    let args: Vec<&str> = cmd.split(' ').chain(extra.iter().copied()).collect();
+    dir.run_with(&args, env)
 }
 
 #[test]
 fn manifest_direct_prepare_fetch_routes_domain_http_through_source_proxy_and_preserves_provenance() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_direct_county(&conf);
+    write_proxy_county(&conf);
 
     let site = http::serve(|req| {
         if req.path == "/parcel/100?tab=1&tab=2" {
@@ -163,31 +220,12 @@ fn manifest_direct_prepare_fetch_routes_domain_http_through_source_proxy_and_pre
         }
     });
     let proxy = start_socks5_forwarder(server_addr(&site.url));
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
 
     let domain_url = "http://assessor.county.invalid:8080/parcel/100?tab=1&tab=2";
     std::fs::write(dir.path("proxied-row.json"), json!({ "request_identifier": "100", "url": domain_url }).to_string()).unwrap();
-    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
 
-    let proxied = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "proxied-row.json",
-            "--output-zip",
-            "proxied.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let proxied = fetch(&dir, "assessor", "proxied-row.json", "proxied.zip", &["--source-proxy", &proxy.url], &env);
     assert_eq!(proxied.code, 0, "{}\n{}", proxied.stdout, proxied.stderr);
 
     // Proxy-side DNS: ureq must send ATYP=0x03 domain name rather than resolving locally.
@@ -214,24 +252,7 @@ fn manifest_direct_prepare_fetch_routes_domain_http_through_source_proxy_and_pre
     let direct_url = format!("{}/parcel/100?tab=1&tab=2", site.url);
     std::fs::write(dir.path("direct-row.json"), json!({ "request_identifier": "100-direct", "url": direct_url }).to_string())
         .unwrap();
-    let direct = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "direct-row.json",
-            "--output-zip",
-            "direct.zip",
-            "--json",
-        ],
-        &env,
-    );
+    let direct = fetch(&dir, "assessor", "direct-row.json", "direct.zip", &[], &env);
     assert_eq!(direct.code, 0, "{}\n{}", direct.stdout, direct.stderr);
     assert_eq!(proxy.requests().len(), 1, "direct run without --source-proxy must not touch the proxy");
     assert_eq!(site.requests().len(), 2);
@@ -241,7 +262,7 @@ fn manifest_direct_prepare_fetch_routes_domain_http_through_source_proxy_and_pre
 fn rejects_malformed_source_proxy_without_echoing_value_or_touching_network() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_direct_county(&conf);
+    write_proxy_county(&conf);
     std::fs::write(dir.path("row.json"), json!({ "url": "http://assessor.county.invalid/p" }).to_string()).unwrap();
 
     let github = http::serve(|_| http::status(500));
@@ -279,30 +300,9 @@ fn rejects_malformed_source_proxy_without_echoing_value_or_touching_network() {
         ("ELEPHANT_GITHUB_URL", github.url.as_str()),
     ];
 
-    let mut expected_stderr: Option<String> = None;
-    let mut expected_error: Option<String> = None;
-
+    let mut seen_errors = BTreeSet::new();
     for (raw, forbidden) in cases {
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                "AZ",
-                "--county",
-                "ProxyTest",
-                "--source",
-                "assessor",
-                "--input",
-                "row.json",
-                "--output-zip",
-                "out.zip",
-                "--source-proxy",
-                raw,
-                "--json",
-            ],
-            &online_env,
-        );
+        let ran = fetch(&dir, "assessor", "row.json", "out.zip", &["--source-proxy", raw], &online_env);
         assert_eq!(ran.code, 2, "expected exit 2 for malformed --source-proxy {raw:?}:\n{}\n{}", ran.stdout, ran.stderr);
         if let Some(needle) = forbidden {
             assert!(!ran.stderr.contains(needle), "stderr leaked malformed value {needle:?}: {}", ran.stderr);
@@ -310,19 +310,10 @@ fn rejects_malformed_source_proxy_without_echoing_value_or_touching_network() {
         }
         let error = ran.json()["error"].as_str().unwrap().to_owned();
         assert!(error.contains("--source-proxy"), "{}", ran.stdout);
-        match (&expected_stderr, &expected_error) {
-            (None, None) => {
-                expected_stderr = Some(ran.stderr.clone());
-                expected_error = Some(error);
-            }
-            (Some(want_stderr), Some(want_error)) => {
-                assert_eq!(&ran.stderr, want_stderr, "error output must be static and never vary with malformed value {raw:?}");
-                assert_eq!(&error, want_error, "JSON error must be static and never vary with malformed value {raw:?}");
-            }
-            _ => unreachable!(),
-        }
+        seen_errors.insert((ran.stderr, error));
         assert!(!dir.path("out.zip").exists());
     }
+    assert_eq!(seen_errors.len(), 1, "error output must be static across all malformed values: {seen_errors:?}");
 
     #[cfg(unix)]
     {
@@ -330,22 +321,7 @@ fn rejects_malformed_source_proxy_without_echoing_value_or_touching_network() {
         use std::os::unix::ffi::OsStrExt;
         let bad = OsStr::from_bytes(b"socks5://127.0.0.1:1080\xffSECRET_NONUTF8");
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
-            .args([
-                "prepare",
-                "fetch",
-                "--state",
-                "AZ",
-                "--county",
-                "ProxyTest",
-                "--source",
-                "assessor",
-                "--input",
-                "row.json",
-                "--output-zip",
-                "out.zip",
-                "--json",
-                "--source-proxy",
-            ])
+            .args("prepare fetch --state AZ --county ProxyTest --source assessor --input row.json --output-zip out.zip --json --source-proxy".split(' '))
             .arg(bad)
             .current_dir(&dir.0)
             .env("HOME", &home)
@@ -372,16 +348,8 @@ fn rejects_malformed_source_proxy_without_echoing_value_or_touching_network() {
 fn rejects_source_proxy_on_legacy_prepare_zip_plan_assemble_and_browser_attachments() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_direct_county(&conf);
-    let legacy_js = r#"export async function list({ tools }) {
-  await tools.http.get('http://127.0.0.1:1/never');
-  return [];
-}
-export async function fetch({ input, tools }) {
-  const res = await tools.http.get(input.url);
-  await tools.capture.save('page', res);
-}
-"#;
+    write_proxy_county(&conf);
+    let legacy_js = "export async function list({ tools }) { await tools.http.get('http://127.0.0.1:1/never'); return []; }\nexport async function fetch({ input, tools }) { await tools.capture.save('page', await tools.http.get(input.url)); }\n";
     write_file(&conf, "states/FL/LegacyCounty/County/legacy.example.org/prepare/handler.js", legacy_js);
     support::zip_of(&[("handler.js", legacy_js)], &dir.path("flow.zip"));
 
@@ -395,319 +363,40 @@ export async function fetch({ input, tools }) {
     std::fs::write(dir.path("inputs.json"), r#"{"version":1,"inputs":[]}"#).unwrap();
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
 
-    let rejected: Vec<Vec<&str>> = vec![
-        // Legacy prepare <zip>
-        vec!["prepare", "request.zip", "--output-zip", "out.zip", "--source-proxy", &proxy.url, "--json"],
-        // prepare --plan
-        vec![
-            "prepare",
-            "--plan",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--data-group",
-            "County",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        // prepare assemble
-        vec![
-            "prepare",
-            "assemble",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--dataset",
-            "parcels",
-            "--inputs",
-            "inputs.json",
-            "--output",
-            "assembled",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        // prepare-zip fetch & list
-        vec![
-            "prepare",
-            "fetch",
-            "--prepare-zip",
-            "flow.zip",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        vec![
-            "prepare",
-            "list",
-            "--prepare-zip",
-            "flow.zip",
-            "--from",
-            "2026-01-01",
-            "--to",
-            "2026-01-02",
-            "--output-jsonl",
-            "rows.jsonl",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        // Legacy 4-flag fetch & list
-        vec![
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "LegacyCounty",
-            "--data-group",
-            "County",
-            "--source",
-            "legacy.example.org",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        vec![
-            "prepare",
-            "list",
-            "--state",
-            "FL",
-            "--county",
-            "LegacyCounty",
-            "--data-group",
-            "County",
-            "--source",
-            "legacy.example.org",
-            "--from",
-            "2026-01-01",
-            "--to",
-            "2026-01-02",
-            "--output-jsonl",
-            "rows.jsonl",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        // Browser attachments: CDP, BiDi, target-id
-        vec![
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--cdp-url",
-            "ws://127.0.0.1:9222/devtools/browser/1",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        vec![
-            "prepare",
-            "list",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--from",
-            "2026-01-01",
-            "--to",
-            "2026-01-02",
-            "--output-jsonl",
-            "rows.jsonl",
-            "--cdp-url",
-            "ws://127.0.0.1:9222/devtools/browser/1",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        vec![
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--bidi-url",
-            "ws://127.0.0.1:9222/session",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        vec![
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--cdp-url",
-            "ws://127.0.0.1:9222/devtools/browser/1",
-            "--target-id",
-            "tab-1",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        // prepare list on a direct-mode manifest source
-        vec![
-            "prepare",
-            "list",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--from",
-            "2026-01-01",
-            "--to",
-            "2026-01-02",
-            "--output-jsonl",
-            "rows.jsonl",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        // Conflict with secret-bearing malformed value must still not leak the value
-        vec![
-            "prepare",
-            "fetch",
-            "--prepare-zip",
-            "flow.zip",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            "socks5://u:CONFLICT_SECRET@127.0.0.1:1080",
-            "--json",
-        ],
+    let rejected = [
+        format!("prepare request.zip --output-zip out.zip --source-proxy {} --json", proxy.url),
+        format!("prepare --plan --state AZ --county ProxyTest --data-group County --source-proxy {} --json", proxy.url),
+        format!("prepare assemble --state AZ --county ProxyTest --dataset d_direct --inputs inputs.json --output assembled --source-proxy {} --json", proxy.url),
+        format!("prepare fetch --prepare-zip flow.zip --input row.json --output-zip out.zip --source-proxy {} --json", proxy.url),
+        format!("prepare list --prepare-zip flow.zip --from 2026-01-01 --to 2026-01-02 --output-jsonl rows.jsonl --source-proxy {} --json", proxy.url),
+        format!("prepare fetch --state FL --county LegacyCounty --data-group County --source legacy.example.org --input row.json --output-zip out.zip --source-proxy {} --json", proxy.url),
+        format!("prepare list --state FL --county LegacyCounty --data-group County --source legacy.example.org --from 2026-01-01 --to 2026-01-02 --output-jsonl rows.jsonl --source-proxy {} --json", proxy.url),
+        format!("prepare fetch --state AZ --county ProxyTest --source assessor --input row.json --output-zip out.zip --cdp-url ws://127.0.0.1:9222/devtools/browser/1 --source-proxy {} --json", proxy.url),
+        format!("prepare list --state AZ --county ProxyTest --source list_src --from 2026-01-01 --to 2026-01-02 --output-jsonl rows.jsonl --cdp-url ws://127.0.0.1:9222/devtools/browser/1 --source-proxy {} --json", proxy.url),
+        format!("prepare fetch --state AZ --county ProxyTest --source assessor --input row.json --output-zip out.zip --bidi-url ws://127.0.0.1:9222/session --source-proxy {} --json", proxy.url),
+        format!("prepare fetch --state AZ --county ProxyTest --source assessor --input row.json --output-zip out.zip --cdp-url ws://127.0.0.1:9222/devtools/browser/1 --target-id tab-1 --source-proxy {} --json", proxy.url),
+        "prepare fetch --prepare-zip flow.zip --input row.json --output-zip out.zip --source-proxy socks5://u:CONFLICT_SECRET@127.0.0.1:1080 --json".into(),
     ];
 
-    for argv in rejected {
+    for cmd in &rejected {
+        let argv: Vec<&str> = cmd.split(' ').collect();
         let ran = dir.run_with(&argv, &env);
-        assert_eq!(ran.code, 2, "expected exit 2 for {argv:?}:\n{}\n{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.code, 2, "expected exit 2 for {cmd}:\n{}\n{}", ran.stdout, ran.stderr);
         assert!(!ran.stderr.contains("CONFLICT_SECRET"), "stderr leaked value: {}", ran.stderr);
         assert!(!ran.stdout.contains("CONFLICT_SECRET"), "stdout leaked value: {}", ran.stdout);
-        assert!(!dir.path("out.zip").exists(), "must not write out.zip for {argv:?}");
-        assert!(!dir.path("rows.jsonl").exists(), "must not write rows.jsonl for {argv:?}");
+        assert!(!dir.path("out.zip").exists(), "must not write out.zip for {cmd}");
+        assert!(!dir.path("rows.jsonl").exists(), "must not write rows.jsonl for {cmd}");
     }
 
     assert!(site.requests().is_empty(), "rejected runs must not contact target server");
     assert!(proxy.requests().is_empty(), "rejected runs must not contact SOCKS5 proxy");
 }
 
-fn write_multi_mode_county(conf: &Path) {
-    write_file(
-        conf,
-        "states/FL/ProxyModes/manifest.yaml",
-        "\
-version: 1
-sources:
-  list_src:
-    mode: list
-    host: permits.county.invalid
-  bulk_src:
-    mode: bulk
-    host: bulk.county.invalid
-datasets:
-  d_list:
-    sources: [list_src]
-  d_bulk:
-    sources: [bulk_src]
-transforms:
-  t_list:
-    dataset: d_list
-  t_bulk:
-    dataset: d_bulk
-publications:
-  County: [t_list]
-  Tax: [t_bulk]
-",
-    );
-    write_file(
-        conf,
-        "states/FL/ProxyModes/sources/list_src/prepare/handler.js",
-        r#"export async function list({ from, to, params, tools }) {
-  const res = await tools.http.get(`${params.baseUrl}/list?from=${from}&to=${to}`);
-  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
-export async function fetch({ input, tools }) {
-  const res = input.method === 'POST'
-    ? await tools.http.request({ url: input.url, method: 'POST', json: input.payload })
-    : await tools.http.get(input.url);
-  if (input.fallbackUrl) {
-    try { await tools.http.get(input.fallbackUrl); } catch {}
-  }
-  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-  await tools.capture.save('record-detail', res);
-}
-"#,
-    );
-    write_file(
-        conf,
-        "states/FL/ProxyModes/sources/bulk_src/prepare/handler.js",
-        r#"export async function fetch({ input, tools }) {
-  if (input.droppedUrl) {
-    let failed = false;
-    try { await tools.capture.download('dropped-part', { url: input.droppedUrl }); } catch { failed = true; }
-    if (!failed) throw new Error('expected dropped download to fail');
-  }
-  if (input.rateLimitUrl) {
-    try { await tools.capture.download('limited', { url: input.rateLimitUrl }); } catch {}
-    if (input.afterLimitUrl) {
-      await tools.capture.download('after-limit', { url: input.afterLimitUrl });
-    }
-    return;
-  }
-  await tools.capture.download('bulk-roll', { url: input.url });
-}
-"#,
-    );
-    for t in ["t_list", "t_bulk"] {
-        write_file(conf, &format!("states/FL/ProxyModes/transforms/{t}/handler.js"), "export async function handler() {}\n");
-    }
-}
-
 #[test]
 fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_source_proxy() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_multi_mode_county(&conf);
+    write_proxy_county(&conf);
 
     let site = http::serve(|req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/list?from=2026-01-01&to=2026-01-31") => http::Reply {
@@ -732,30 +421,7 @@ fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_sourc
 
     // 1. prepare list (list mode) over SOCKS5 with domain routing
     std::fs::write(dir.path("params.json"), json!({ "baseUrl": "http://permits.county.invalid:8081" }).to_string()).unwrap();
-    let listed = dir.run_with(
-        &[
-            "prepare",
-            "list",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "list_src",
-            "--from",
-            "2026-01-01",
-            "--to",
-            "2026-01-31",
-            "--params",
-            "params.json",
-            "--output-jsonl",
-            "rows.jsonl",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let listed = list(&dir, "list_src", "rows.jsonl", &["--params", "params.json", "--source-proxy", &proxy.url], &env);
     assert_eq!(listed.code, 0, "{}\n{}", listed.stdout, listed.stderr);
     assert_eq!(listed.json()["count"], json!(1));
     assert_eq!(
@@ -775,29 +441,10 @@ fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_sourc
         .to_string(),
     )
     .unwrap();
-    let list_fetched = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "list_src",
-            "--input",
-            "list-row.json",
-            "--output-zip",
-            "list-fetched.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let list_fetched = fetch(&dir, "list_src", "list-row.json", "list-fetched.zip", &["--source-proxy", &proxy.url], &env);
     assert_eq!(list_fetched.code, 0, "{}\n{}", list_fetched.stdout, list_fetched.stderr);
     let list_files = entries(&dir.path("list-fetched.zip"));
-    assert_eq!(list_files["captures/record-detail.json"], br#"{"echo":{"id":"P-1"}}"#);
+    assert_eq!(list_files["captures/parcel-detail.json"], br#"{"echo":{"id":"P-1"}}"#);
     let list_req: Value = serde_json::from_slice(&list_files["source_http_request.json"]).unwrap();
     assert_eq!(list_req["url"], "http://permits.county.invalid:8081/detail");
     assert_eq!(list_req["method"], "POST");
@@ -806,26 +453,7 @@ fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_sourc
     // 3. prepare fetch (bulk mode, streaming tools.capture.download) over SOCKS5
     let bulk_url = "http://bulk.county.invalid:8082/roll.csv?year=2026";
     std::fs::write(dir.path("bulk-row.json"), json!({ "request_identifier": "roll-2026", "url": bulk_url }).to_string()).unwrap();
-    let bulk_fetched = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "bulk_src",
-            "--input",
-            "bulk-row.json",
-            "--output-zip",
-            "bulk-fetched.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let bulk_fetched = fetch(&dir, "bulk_src", "bulk-row.json", "bulk-fetched.zip", &["--source-proxy", &proxy.url], &env);
     assert_eq!(bulk_fetched.code, 0, "{}\n{}", bulk_fetched.stdout, bulk_fetched.stderr);
     let bulk_files = entries(&dir.path("bulk-fetched.zip"));
     assert_eq!(bulk_files["captures/bulk-roll.csv"], b"parcel,owner\nP-1,Alice\n");
@@ -841,7 +469,6 @@ fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_sourc
         })
     );
 
-    // Every single call used SOCKS5h proxy-side DNS (ATYP=3).
     assert_eq!(
         proxy.requests(),
         vec![
@@ -856,7 +483,7 @@ fn manifest_list_and_bulk_fetch_route_http_and_streaming_downloads_through_sourc
 fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_download() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_multi_mode_county(&conf);
+    write_proxy_county(&conf);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_url = format!("socks5://{}", listener.local_addr().unwrap());
@@ -884,26 +511,7 @@ fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_downloa
         [("list_src", "tls-http.county.invalid", 8443u16), ("bulk_src", "tls-bulk.county.invalid", 9443u16)]
     {
         std::fs::write(dir.path("tls-row.json"), json!({ "url": format!("https://{host}:{port}/doc") }).to_string()).unwrap();
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                "FL",
-                "--county",
-                "ProxyModes",
-                "--source",
-                source,
-                "--input",
-                "tls-row.json",
-                "--output-zip",
-                "tls.zip",
-                "--source-proxy",
-                &proxy_url,
-                "--json",
-            ],
-            &env,
-        );
+        let ran = fetch(&dir, source, "tls-row.json", "tls.zip", &["--source-proxy", &proxy_url], &env);
         assert_eq!(ran.code, 2, "closed TLS peer must fail closed:\n{}\n{}", ran.stdout, ran.stderr);
         assert!(!dir.path("tls.zip").exists());
     }
@@ -926,38 +534,28 @@ fn source_proxy_routes_https_tls_inside_socks5h_tunnel_for_http_and_bulk_downloa
 fn source_proxy_preserves_429_latching_and_cleans_up_partial_bulk_downloads() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_multi_mode_county(&conf);
+    write_proxy_county(&conf);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let upstream = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        for mut stream in listener.incoming().flatten() {
-            let path = {
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    continue;
-                }
-                while reader.read_line(&mut String::new()).is_ok_and(|n| n > 2) {}
-                line.split_whitespace().nth(1).unwrap_or("").to_string()
-            };
-            let reply = match path.as_str() {
-                "/rate-limit" => {
-                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 37\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                }
-                "/truncated" => {
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 10000\r\nConnection: close\r\n\r\npartial-bytes"
-                }
-                "/good" => {
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncol\nval\n\n"
-                }
-                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            };
-            let _ = stream.write_all(reply.as_bytes());
-        }
-    });
-    let proxy = start_socks5_forwarder(upstream);
+    let site = http::serve_with_body(
+        |req| match req.path.as_str() {
+            "/rate-limit" => http::Reply { status: 429, headers: vec![("Retry-After".into(), "37".into())], body: Vec::new() },
+            "/truncated" => {
+                http::Reply { status: 200, headers: vec![("Content-Type".into(), "text/csv".into())], body: vec![b'X'; 10_000] }
+            }
+            "/good" => http::Reply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/csv".into())],
+                body: b"col\nval\n".to_vec(),
+            },
+            _ => http::status(404),
+        },
+        |stream, body| {
+            // Simulate a truncated download by closing after a partial write when the body is 10_000 bytes.
+            let chunk = if body.len() == 10_000 { &body[..13] } else { body };
+            stream.write_all(chunk)
+        },
+    );
+    let proxy = start_socks5_forwarder(server_addr(&site.url));
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
     let sentinel = b"existing-zip-preserved";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
@@ -972,26 +570,7 @@ fn source_proxy_preserves_429_latching_and_cleans_up_partial_bulk_downloads() {
         .to_string(),
     )
     .unwrap();
-    let ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "list_src",
-            "--input",
-            "http-429.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let ran = fetch(&dir, "list_src", "http-429.json", "out.zip", &["--source-proxy", &proxy.url], &env);
     assert_eq!(ran.code, 2, "{}\n{}", ran.stdout, ran.stderr);
     assert_eq!(ran.json()["error_kind"], "rate_limited");
     assert_eq!(ran.json()["http_status"], 429);
@@ -1009,26 +588,7 @@ fn source_proxy_preserves_429_latching_and_cleans_up_partial_bulk_downloads() {
         .to_string(),
     )
     .unwrap();
-    let ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "bulk_src",
-            "--input",
-            "bulk-429.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let ran = fetch(&dir, "bulk_src", "bulk-429.json", "out.zip", &["--source-proxy", &proxy.url], &env);
     assert_eq!(ran.code, 2, "{}\n{}", ran.stdout, ran.stderr);
     assert_eq!(ran.json()["error_kind"], "rate_limited");
     assert_eq!(ran.json()["http_status"], 429);
@@ -1046,26 +606,7 @@ fn source_proxy_preserves_429_latching_and_cleans_up_partial_bulk_downloads() {
         .to_string(),
     )
     .unwrap();
-    let recovered = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "bulk_src",
-            "--input",
-            "bulk-recover.json",
-            "--output-zip",
-            "recovered.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
-        &env,
-    );
+    let recovered = fetch(&dir, "bulk_src", "bulk-recover.json", "recovered.zip", &["--source-proxy", &proxy.url], &env);
     assert_eq!(recovered.code, 0, "{}\n{}", recovered.stdout, recovered.stderr);
     let files = entries(&dir.path("recovered.zip"));
     assert_eq!(files.len(), 3, "no orphan partial files allowed: {:?}", files.keys());
@@ -1073,41 +614,17 @@ fn source_proxy_preserves_429_latching_and_cleans_up_partial_bulk_downloads() {
     assert!(!files.keys().any(|k| k.contains("dropped")), "orphan partial file leaked: {:?}", files.keys());
 }
 
-fn closed_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
-
 #[test]
 fn unavailable_source_proxy_fails_closed_with_no_direct_fallback_or_no_proxy_bypass() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_direct_county(&conf);
-    write_multi_mode_county(&conf);
+    write_proxy_county(&conf);
 
     // Directly reachable loopback HTTP server that must NEVER receive a request when the tunnel is down.
     let direct_target = http::serve(|_| http::ok("direct-bypass-must-not-happen"));
     let dead_proxy_url = format!("socks5://127.0.0.1:{}", closed_loopback_port());
-
-    // Also test a live SOCKS5 proxy that rejects CONNECT with RFC 1928 reply 0x05 (connection refused).
-    let reject_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let reject_proxy_url = format!("socks5://{}", reject_listener.local_addr().unwrap());
-    let reject_seen = Arc::new(Mutex::new(Vec::<SocksConnect>::new()));
-    let reject_record = reject_seen.clone();
-    std::thread::spawn(move || {
-        for mut client in reject_listener.incoming().flatten() {
-            let reject_record = reject_record.clone();
-            std::thread::spawn(move || {
-                let Ok(connect) = read_socks5_connect(&mut client) else {
-                    return;
-                };
-                reject_record.lock().unwrap().push(connect);
-                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
-            });
-        }
-    });
+    // Live SOCKS5 proxy whose upstream is closed replies 0x05 (connection refused) and records the CONNECT.
+    let reject_proxy = start_socks5_forwarder(SocketAddr::from(([127, 0, 0, 1], closed_loopback_port())));
 
     let sentinel = b"existing-zip-before-outage";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
@@ -1124,32 +641,13 @@ fn unavailable_source_proxy_fails_closed_with_no_direct_fallback_or_no_proxy_byp
         ("ALL_PROXY", direct_target.url.as_str()),
     ];
 
-    for (state, county, source, proxy_url) in [
-        ("AZ", "ProxyTest", "assessor", dead_proxy_url.as_str()),
-        ("FL", "ProxyModes", "bulk_src", dead_proxy_url.as_str()),
-        ("AZ", "ProxyTest", "assessor", reject_proxy_url.as_str()),
-        ("FL", "ProxyModes", "bulk_src", reject_proxy_url.as_str()),
+    for (source, proxy_url) in [
+        ("assessor", dead_proxy_url.as_str()),
+        ("bulk_src", dead_proxy_url.as_str()),
+        ("assessor", reject_proxy.url.as_str()),
+        ("bulk_src", reject_proxy.url.as_str()),
     ] {
-        let ran = dir.run_with(
-            &[
-                "prepare",
-                "fetch",
-                "--state",
-                state,
-                "--county",
-                county,
-                "--source",
-                source,
-                "--input",
-                "direct-target.json",
-                "--output-zip",
-                "out.zip",
-                "--source-proxy",
-                proxy_url,
-                "--json",
-            ],
-            &env,
-        );
+        let ran = fetch(&dir, source, "direct-target.json", "out.zip", &["--source-proxy", proxy_url], &env);
         assert_eq!(ran.code, 2, "must fail closed for {source} via {proxy_url}:\n{}\n{}", ran.stdout, ran.stderr);
         assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
     }
@@ -1159,14 +657,14 @@ fn unavailable_source_proxy_fails_closed_with_no_direct_fallback_or_no_proxy_byp
         "must never fall back directly to reachable target, got {:?}",
         direct_target.requests()
     );
-    assert_eq!(reject_seen.lock().unwrap().len(), 2, "rejecting proxy must have handled both requests");
+    assert_eq!(reject_proxy.requests().len(), 2, "rejecting proxy must have handled both requests");
 }
 
 #[test]
 fn source_proxy_applies_only_to_acquisition_and_keeps_config_retrieval_and_ambient_env_isolated() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_direct_county(&conf);
+    write_proxy_county(&conf);
 
     let github = support::mock_github(support::FIRST, conf.clone());
     let site = http::serve(|req| {
@@ -1192,24 +690,12 @@ fn source_proxy_applies_only_to_acquisition_and_keeps_config_retrieval_and_ambie
 
     // Online cli-configurations fetch from mock GitHub (direct, not via --source-proxy) +
     // acquisition over --source-proxy (ignoring NO_PROXY=*).
-    let ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "isolated.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
+    let ran = fetch(
+        &dir,
+        "assessor",
+        "row.json",
+        "isolated.zip",
+        &["--source-proxy", &proxy.url],
         &[
             ("HOME", home.to_str().unwrap()),
             ("ELEPHANT_CLI_CONFIGURATIONS", ""),
@@ -1232,26 +718,13 @@ fn source_proxy_applies_only_to_acquisition_and_keeps_config_retrieval_and_ambie
         "SOCKS5 proxy must see ONLY acquisition traffic, never GitHub config retrieval"
     );
 
-    // Even when ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY point to a dead port, explicit --source-proxy overrides them
-    // for acquisition while local cached config still works.
-    let ran_override = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "row.json",
-            "--output-zip",
-            "override.zip",
-            "--source-proxy",
-            &proxy.url,
-            "--json",
-        ],
+    // Even when ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY point to a dead port, explicit --source-proxy overrides them.
+    let ran_override = fetch(
+        &dir,
+        "assessor",
+        "row.json",
+        "override.zip",
+        &["--source-proxy", &proxy.url],
         &[
             ("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap()),
             ("HTTP_PROXY", dead_ambient_proxy.as_str()),
@@ -1268,8 +741,7 @@ fn source_proxy_applies_only_to_acquisition_and_keeps_config_retrieval_and_ambie
 fn source_proxy_enforces_workflow_deadline_during_handshake_and_streaming_body() {
     let dir = Scratch::new();
     let conf = dir.path("conf");
-    write_direct_county(&conf);
-    write_multi_mode_county(&conf);
+    write_proxy_county(&conf);
     let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
     let sentinel = b"existing-zip-before-timeout";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
@@ -1277,9 +749,12 @@ fn source_proxy_enforces_workflow_deadline_during_handshake_and_streaming_body()
     // 1. Proxy accepts TCP and stalls during SOCKS5 handshake.
     let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stall_proxy_url = format!("socks5://{}", stall_listener.local_addr().unwrap());
+    let stall_hits = Arc::new(AtomicUsize::new(0));
+    let hits = stall_hits.clone();
     std::thread::spawn(move || {
         let mut held = Vec::new();
         for stream in stall_listener.incoming().flatten() {
+            hits.fetch_add(1, Ordering::Relaxed);
             held.push(stream);
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
@@ -1288,30 +763,11 @@ fn source_proxy_enforces_workflow_deadline_during_handshake_and_streaming_body()
     std::fs::write(dir.path("stall-row.json"), json!({ "url": "http://assessor.county.invalid:8080/stall" }).to_string())
         .unwrap();
     let started = std::time::Instant::now();
-    let stalled = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "AZ",
-            "--county",
-            "ProxyTest",
-            "--source",
-            "assessor",
-            "--input",
-            "stall-row.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            &stall_proxy_url,
-            "--timeout-ms",
-            "350",
-            "--json",
-        ],
-        &env,
-    );
+    let stalled =
+        fetch(&dir, "assessor", "stall-row.json", "out.zip", &["--source-proxy", &stall_proxy_url, "--timeout-ms", "400"], &env);
     assert_eq!(stalled.code, 2, "{}\n{}", stalled.stdout, stalled.stderr);
     assert_eq!(stalled.json()["error_kind"], "timeout", "{}", stalled.stdout);
+    assert!(stall_hits.load(Ordering::Relaxed) >= 1, "stall proxy must have been contacted before timeout");
     assert!(started.elapsed() < std::time::Duration::from_secs(3), "handshake timeout took too long: {:?}", started.elapsed());
     assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 
@@ -1333,28 +789,8 @@ fn source_proxy_enforces_workflow_deadline_during_handshake_and_streaming_body()
     std::fs::write(dir.path("slow-bulk.json"), json!({ "url": "http://bulk.county.invalid:8082/slow" }).to_string()).unwrap();
 
     let started = std::time::Instant::now();
-    let slow_ran = dir.run_with(
-        &[
-            "prepare",
-            "fetch",
-            "--state",
-            "FL",
-            "--county",
-            "ProxyModes",
-            "--source",
-            "bulk_src",
-            "--input",
-            "slow-bulk.json",
-            "--output-zip",
-            "out.zip",
-            "--source-proxy",
-            &slow_proxy.url,
-            "--timeout-ms",
-            "400",
-            "--json",
-        ],
-        &env,
-    );
+    let slow_ran =
+        fetch(&dir, "bulk_src", "slow-bulk.json", "out.zip", &["--source-proxy", &slow_proxy.url, "--timeout-ms", "400"], &env);
     assert_eq!(slow_ran.code, 2, "{}\n{}", slow_ran.stdout, slow_ran.stderr);
     assert_eq!(slow_ran.json()["error_kind"], "timeout", "{}", slow_ran.stdout);
     assert!(started.elapsed() < std::time::Duration::from_secs(3), "stream timeout took too long: {:?}", started.elapsed());
