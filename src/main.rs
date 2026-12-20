@@ -857,7 +857,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
             let Some(selected @ ConfigScript::Manifest(_)) = &selected else {
                 return Err("Transform failed: outcomes are only valid for manifest transforms".into());
             };
-            let outcome = decision.outcome.as_str();
+            let outcome = decision.outcome;
             let reason = decision.reason;
             let text = format!(
                 "Transform {outcome} (handler mode)\n  Outcome:        {outcome}\n  Reason:         {reason}\n{}",

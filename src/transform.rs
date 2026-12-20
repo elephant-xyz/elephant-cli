@@ -29,46 +29,8 @@ pub struct Options<'a> {
     pub allow_outcomes: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Skipped,
-    Rejected,
-    Blocked,
-    Retryable,
-}
-
-impl Outcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Skipped => "skipped",
-            Self::Rejected => "rejected",
-            Self::Blocked => "blocked",
-            Self::Retryable => "retryable",
-        }
-    }
-
-    fn js_name(self) -> &'static str {
-        match self {
-            Self::Skipped => "skip",
-            Self::Rejected => "reject",
-            Self::Blocked => "block",
-            Self::Retryable => "retry",
-        }
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        match text {
-            "skipped" => Some(Self::Skipped),
-            "rejected" => Some(Self::Rejected),
-            "blocked" => Some(Self::Blocked),
-            "retryable" => Some(Self::Retryable),
-            _ => None,
-        }
-    }
-}
-
 pub struct Decision {
-    pub outcome: Outcome,
+    pub outcome: &'static str,
     pub reason: String,
 }
 
@@ -220,22 +182,22 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const readCaptureBytes = (name) => Buffer.from(call('readCaptureBytes', name), 'base64');
   const ocr = builtin('ocr');
   const allowOutcomes = call('allowOutcomes');
-  const freeze = Object.freeze;
+  const mark = (name) => {
+    if (allowOutcomes) {
+      try { call(name, null); } catch (_) {}
+    }
+  };
   const write = (name, ...args) => {
     try {
       call(name, ...args);
     } catch (error) {
-      if (allowOutcomes) {
-        try { call(name, null); } catch (_) {}
-      }
+      mark(name);
       throw error;
     }
   };
   const writeJson = async (name, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      if (allowOutcomes) {
-        try { call('writeJson', name, null); } catch (_) {}
-      }
+      mark('writeJson');
       throw new TypeError('writeJson value must be a JSON object');
     }
     write('writeJson', name, value);
@@ -333,14 +295,9 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
   const context = { input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger };
   if (allowOutcomes) {
-    const emit = (kind) => (...args) => {
-      call('outcome', kind, args.length, typeof args[0] === 'string' ? args[0] : null);
-      return freeze({ outcome: kind, reason: args[0] });
-    };
-    context.skip = emit('skipped');
-    context.reject = emit('rejected');
-    context.block = emit('blocked');
-    context.retry = emit('retryable');
+    for (const kind of ['skip', 'reject', 'block', 'retry']) {
+      context[kind] = (...args) => void call('outcome', kind, args.length, typeof args[0] === 'string' ? args[0] : null);
+    }
   }
   await exported.handler(context);
 })"#;
@@ -475,15 +432,7 @@ fn handled(
     let mut reserved: HashSet<String> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
     let staged_captures = embed_captures.then(|| capture::stage_manifest(&captures, &input, &data, &mut reserved)).transpose()?;
-    let entries_of = |dir: &Path| -> BTreeSet<String> {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect()
-    };
-    let initial_data = entries_of(&data);
+    let staged = names(&data);
     let mut entities = reserved.clone();
     let mut ledgers: BTreeMap<String, Coverage> = BTreeMap::new();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
@@ -511,59 +460,57 @@ fn handled(
             written.insert(name.clone());
             Ok(name)
         };
+        if matches!(name, "writeJson" | "writeRelationship") {
+            wrote = true;
+            if let Some(previous) = &decision {
+                return Err(note(
+                    &mut misuse,
+                    format!("cannot write transform output after emitting {} ({})", previous.outcome, previous.reason),
+                ));
+            }
+        }
         match name {
             "allowOutcomes" => Ok(json!(allow_outcomes)),
             "outcome" => {
                 if !allow_outcomes {
                     return Err(note(&mut misuse, "transform outcomes are only available to manifest transforms".to_string()));
                 }
-                let Some([kind_val, arity_val, reason_val]) = arguments.as_array().map(Vec::as_slice) else {
+                let Some([kind, arity, reason]) = arguments.as_array().map(Vec::as_slice) else {
                     return Err(note(&mut misuse, "invalid transform outcome call".to_string()));
                 };
-                let kind = kind_val.as_str().unwrap_or_default();
-                let Some(outcome) = Outcome::parse(kind) else {
-                    return Err(note(&mut misuse, format!("unknown transform outcome \"{kind}\"")));
+                let kind = kind.as_str().unwrap_or_default();
+                let outcome = match kind {
+                    "skip" => "skipped",
+                    "reject" => "rejected",
+                    "block" => "blocked",
+                    "retry" => "retryable",
+                    _ => return Err(note(&mut misuse, "unknown transform outcome".to_string())),
                 };
-                if let Some(existing) = &misuse {
-                    return Err(existing.clone());
-                }
                 if wrote {
-                    return Err(note(
-                        &mut misuse,
-                        format!("cannot emit {} outcome after writing transform output", outcome.as_str()),
-                    ));
+                    return Err(note(&mut misuse, format!("cannot emit {outcome} outcome after writing transform output")));
                 }
                 if let Some(previous) = &decision {
                     return Err(note(
                         &mut misuse,
                         format!(
-                            "conflicting transform outcomes: already emitted {} ({}), cannot also emit {}",
-                            previous.outcome.as_str(),
-                            previous.reason,
-                            outcome.as_str()
+                            "conflicting transform outcomes: already emitted {} ({}), cannot also emit {outcome}",
+                            previous.outcome, previous.reason
                         ),
                     ));
                 }
-                let arity = arity_val.as_u64();
+                let arity = arity.as_u64();
                 if arity != Some(1) {
                     return Err(note(
                         &mut misuse,
                         format!(
-                            "{}() requires exactly one reason code argument, got {}",
-                            outcome.js_name(),
+                            "{kind}() requires exactly one reason code argument, got {}",
                             arity.map_or_else(|| "invalid".to_string(), |count| count.to_string())
                         ),
                     ));
                 }
-                let Some(reason) = reason_val.as_str() else {
-                    return Err(note(
-                        &mut misuse,
-                        format!("{}() reason must be a string matching ^[A-Z][A-Z0-9_]{{0,63}}$", outcome.js_name()),
-                    ));
+                let Some(reason) = reason.as_str().filter(|reason| valid_reason(reason)) else {
+                    return Err(note(&mut misuse, format!("{kind}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$")));
                 };
-                if !valid_reason(reason) {
-                    return Err(note(&mut misuse, format!("{}() reason must match ^[A-Z][A-Z0-9_]{{0,63}}$", outcome.js_name())));
-                }
                 decision = Some(Decision { outcome, reason: reason.to_string() });
                 Ok(Value::Null)
             }
@@ -648,17 +595,6 @@ fn handled(
                 Ok(json!(String::from_utf8_lossy(&bytes)))
             }
             "writeJson" => {
-                wrote = true;
-                if let Some(previous) = &decision {
-                    return Err(note(
-                        &mut misuse,
-                        format!(
-                            "cannot write transform output after emitting {} ({})",
-                            previous.outcome.as_str(),
-                            previous.reason
-                        ),
-                    ));
-                }
                 let name = claim(text(0))?;
                 if !arguments[1].is_object() {
                     return Err("writeJson value must be a JSON object".to_string());
@@ -683,17 +619,6 @@ fn handled(
                 Ok(Value::Null)
             }
             "writeRelationship" => {
-                wrote = true;
-                if let Some(previous) = &decision {
-                    return Err(note(
-                        &mut misuse,
-                        format!(
-                            "cannot write transform output after emitting {} ({})",
-                            previous.outcome.as_str(),
-                            previous.reason
-                        ),
-                    ));
-                }
                 let field = |key: &str| arguments[0][key].as_str().unwrap_or_default().to_string();
                 let name = claim(field("name"))?;
                 let (from, to, kind) = (field("from"), field("to"), field("type"));
@@ -742,7 +667,7 @@ fn handled(
         return Err(message.into());
     }
     if let Some(decided) = decision {
-        if wrote || entries_of(&data) != initial_data {
+        if names(&data) != staged {
             return Err("cannot combine transform output writes with an explicit outcome".into());
         }
         return Ok(Some(decided));

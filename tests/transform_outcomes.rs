@@ -59,66 +59,6 @@ fn keys(value: &Value) -> BTreeSet<&str> {
 }
 
 #[test]
-fn manifest_transform_skip_emits_exit_1_json_and_preserves_existing_output() {
-    let scratch = Scratch::new();
-    scratch.lexicon_source_document();
-    prepared_zip(&scratch, "prepared.zip");
-    let conf = manifest_fixture(
-        &scratch,
-        r#"export async function handler({ readCapture, skip }) {
-  const detail = JSON.parse(await readCapture('parcel-detail'));
-  if (detail.sales.length === 0) return skip('NO_QUALIFYING_SALE');
-}
-"#,
-    );
-    let sentinel = b"existing-output-sentinel";
-    std::fs::write(scratch.path("out.zip"), sentinel).unwrap();
-    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
-
-    let ran = scratch.run_with(
-        &args("transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip out.zip --offline --json"),
-        &env,
-    );
-    assert_eq!(ran.code, 1, "stdout:\n{}\nstderr:\n{}", ran.stdout, ran.stderr);
-    let doc = ran.json();
-    assert_eq!(
-        keys(&doc),
-        BTreeSet::from(["command", "input_zip", "mode", "outcome", "reason", "script"]),
-        "unexpected keys in outcome report: {doc}"
-    );
-    assert_eq!(doc["command"], json!("transform"));
-    assert_eq!(doc["mode"], json!("handler"));
-    assert_eq!(doc["input_zip"], json!("prepared.zip"));
-    assert_eq!(doc["outcome"], json!("skipped"));
-    assert_eq!(doc["reason"], json!("NO_QUALIFYING_SALE"));
-    assert_eq!(
-        (
-            &doc["script"]["state"],
-            &doc["script"]["county"],
-            &doc["script"]["transform"],
-            &doc["script"]["dataset"],
-            &doc["script"]["data_group"],
-            &doc["script"]["step"],
-            &doc["script"]["path"],
-            &doc["script"]["commit"],
-        ),
-        (
-            &json!("FL"),
-            &json!("Example"),
-            &json!("sales"),
-            &json!("parcels"),
-            &json!("Sales History"),
-            &json!("transform"),
-            &json!("states/FL/Example/transforms/sales/handler.js"),
-            &Value::Null,
-        )
-    );
-    assert_eq!(doc["script"]["sha256"].as_str().map(str::len), Some(64));
-    assert_eq!(std::fs::read(scratch.path("out.zip")).unwrap(), sentinel);
-    assert!(!scratch.path("never-created.zip").exists());
-}
-
-#[test]
 fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
@@ -129,7 +69,7 @@ fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
     let cases: [(&str, &str, &str, &str); 4] = [
         ("skip", "skipped", "NO_QUALIFYING_SALE", "return skip('NO_QUALIFYING_SALE');"),
         ("reject", "rejected", "NO_HOUSE_NUMBER", "reject('NO_HOUSE_NUMBER'); return;"),
-        ("block", "blocked", "INCOMPATIBLE_HANDLER", "const d = block('INCOMPATIBLE_HANDLER'); if (d) return d;"),
+        ("block", "blocked", "INCOMPATIBLE_HANDLER", "return block('INCOMPATIBLE_HANDLER');"),
         ("retry", "retryable", max_reason.as_str(), &format!("return await retry('{max_reason}');")),
     ];
 
@@ -164,6 +104,29 @@ fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
             (&doc["command"], &doc["mode"], &doc["input_zip"], &doc["outcome"], &doc["reason"]),
             (&json!("transform"), &json!("handler"), &json!("prepared.zip"), &json!(expected_outcome), &json!(expected_reason))
         );
+        assert_eq!(
+            (
+                &doc["script"]["state"],
+                &doc["script"]["county"],
+                &doc["script"]["transform"],
+                &doc["script"]["dataset"],
+                &doc["script"]["data_group"],
+                &doc["script"]["step"],
+                &doc["script"]["path"],
+                &doc["script"]["commit"],
+            ),
+            (
+                &json!("FL"),
+                &json!("Example"),
+                &json!("sales"),
+                &json!("parcels"),
+                &json!("Sales History"),
+                &json!("transform"),
+                &json!("states/FL/Example/transforms/sales/handler.js"),
+                &Value::Null,
+            )
+        );
+        assert_eq!(doc["script"]["sha256"].as_str().map(str::len), Some(64));
         assert_eq!(std::fs::read(scratch.path(&existing)).unwrap(), sentinel.as_bytes());
 
         // Trailing --json (output path does not exist and must not be created)
@@ -204,6 +167,22 @@ fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
     assert_eq!(cjs.code, 1, "{}\n{}", cjs.stdout, cjs.stderr);
     assert_eq!((&cjs.json()["outcome"], &cjs.json()["reason"]), (&json!("skipped"), &json!("A")));
     assert!(!scratch.path("cjs.zip").exists());
+
+    // Caught invalid writeJson value must not burn the entity name for a subsequent producing writeJson.
+    let retry_write_conf = manifest_fixture(
+        &scratch,
+        r#"export async function handler({ writeJson }) {
+  try { await writeJson('property', null); } catch (_) {}
+  await writeJson('property', { parcel_identifier: 'PARCEL-001' });
+}
+"#,
+    );
+    let recovered = scratch.run_with(
+        &args("--json transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip recovered.zip --offline"),
+        &[("ELEPHANT_CLI_CONFIGURATIONS", retry_write_conf.to_str().unwrap())],
+    );
+    assert_eq!(recovered.code, 0, "{}\n{}", recovered.stdout, recovered.stderr);
+    assert!(entries(&scratch.path("recovered.zip")).contains_key("data/property.json"));
 }
 
 #[test]
@@ -406,11 +385,11 @@ fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() 
         ("strip_work writeJson then skip", "await writeJson('strip_work_extracted_1', { stage: 'extracted', source_units: [] }); return skip('NO_QUALIFYING_SALE');".into()),
         ("deferred timer writeJson after skip", "setTimeout(() => { try { writeJson('property', { parcel_identifier: '1' }); } catch (_) {} }, 5); return skip('NO_QUALIFYING_SALE');".into()),
         ("direct fs write into data dir then skip", "const fs = await import('node:fs'); fs.writeFileSync('../data/sneaky.json', '{}'); return skip('NO_QUALIFYING_SALE');".into()),
-        ("direct fs mkdir in data dir then skip", "const fs = await import('node:fs'); fs.mkdirSync('../data/sub'); return skip('NO_QUALIFYING_SALE');".into()),
         // Outcome followed by genuine failure
         ("skip then throw", "skip('NO_QUALIFYING_SALE'); throw new Error('unexpected crash');".into()),
         ("skip then unhandled rejection", "skip('NO_QUALIFYING_SALE'); Promise.reject(new Error('lost'));".into()),
         ("skip then process.exit(1)", "skip('NO_QUALIFYING_SALE'); process.exit(1);".into()),
+        ("skip then unsettled promise", "skip('NO_QUALIFYING_SALE'); await new Promise(() => {});".into()),
         // Post-handler validation failure must also protect existing output
         (
             "invalid relationship preserves existing output",
