@@ -285,6 +285,7 @@ Both commands accept these options.
 | `--bidi-url <WS_URL>` | Attach to an existing WebDriver BiDi session WebSocket. |
 | `--target-id <ID>` | Reuse an existing CDP target or BiDi browsing context and leave it open. Requires one endpoint. |
 | `--timeout-ms <N>` | Workflow deadline in milliseconds. Defaults to `300000`. |
+| `--source-proxy <URL>` | Manifest sources only (without `--prepare-zip`, `--data-group`, `--cdp-url`, `--bidi-url`, or `--target-id`): route this invocation's acquisition HTTP(S) traffic (`tools.http.*` and `tools.capture.download`) through a local SOCKS5 tunnel at exact `socks5://127.0.0.1:<port>` (decimal port `1..65535`, no leading zero, userinfo, path, or extra components) with proxy-side DNS. Does not mutate ambient proxy environment variables or proxy `cli-configurations` retrieval. Fails closed with no direct fallback or `NO_PROXY` bypass. |
 | `--json` | Print a JSON report with `command`, `operation`, `input` and the result or error. Place this flag before `prepare` or after `list` or `fetch`. |
 
 Each input ZIP can have up to 256 entries and at most 64 MiB of data both compressed and expanded. Use regular files with unique relative paths.

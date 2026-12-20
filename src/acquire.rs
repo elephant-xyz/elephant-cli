@@ -7,6 +7,7 @@ use crate::{
 use cid::multibase::Base;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ const BULK_DOWNLOAD_LIMIT: u64 = 2 << 30;
 pub enum Operation {
     /// List records in an inclusive calendar date range
     #[command(
-        after_help = "Manifest sources require mode `list`.\n\nelephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json"
+        after_help = "Manifest sources require mode `list`.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --source-proxy socks5://127.0.0.1:1080 --output-jsonl rows.jsonl --json"
     )]
     List {
         #[command(flatten)]
@@ -38,7 +39,7 @@ pub enum Operation {
     },
     /// Fetch one JSON record or request ZIP and save its named captures
     #[command(
-        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large HTTP(S) GET captures (up to 2 GiB total) via tools.capture.download(name, { url }).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json"
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large HTTP(S) GET captures (up to 2 GiB total) via tools.capture.download(name, { url }).\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
     )]
     Fetch {
         #[command(flatten)]
@@ -89,6 +90,14 @@ pub struct Workflow {
     /// Total workflow deadline in milliseconds
     #[arg(long, default_value_t = 300_000, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_ms: u64,
+    /// Route manifest workflow acquisition HTTP(S) traffic through a local SOCKS5 proxy (socks5://127.0.0.1:<port>)
+    #[arg(
+        long,
+        value_name = "URL",
+        requires = "state",
+        conflicts_with_all = ["prepare_zip", "data_group", "cdp_url", "bidi_url", "target_id"]
+    )]
+    source_proxy: Option<OsString>,
 }
 
 #[derive(Debug)]
@@ -106,7 +115,11 @@ impl Operation {
             Self::Assemble(args) => return crate::assemble::failure(args, error),
             Self::Fetch { workflow, .. } | Self::List { workflow, .. } => workflow,
         };
-        let resolved = workflow.resolve().ok().flatten();
+        let resolved = if workflow.source_proxy.as_deref().is_some_and(|raw| parse_source_proxy(raw).is_err()) {
+            None
+        } else {
+            workflow.resolve().ok().flatten()
+        };
         let mut report = self.report(resolved.as_ref());
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
@@ -187,6 +200,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         Operation::Assemble(args) => return crate::assemble::run(args),
         Operation::Fetch { workflow, .. } | Operation::List { workflow, .. } => workflow,
     };
+    let source_proxy = workflow.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
     let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
     // --state --county --source (manifest) or --state --county --data-group --source (legacy):
     // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
@@ -257,7 +271,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
             if matches!(handler.kind, crate::scripts::HandlerKind::Source { mode: elephant_cli::manifest::SourceMode::Bulk, .. })
     );
 
-    let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0, bulk_download)?;
+    let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0, bulk_download, source_proxy)?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     let mut report = operation.report(bundled.as_ref());
     let text = match operation {
@@ -324,6 +338,7 @@ impl Workflow {
         deadline: Instant,
         prepared: &Path,
         bulk_download: bool,
+        source_proxy: Option<u16>,
     ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {}ms", self.timeout_ms));
@@ -333,7 +348,7 @@ impl Workflow {
         if !entry.is_file() {
             return Err("--prepare-zip needs handler.js at its root".into());
         }
-        let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
+        let agent = acquisition_agent(source_proxy)?;
         let mut captures = Vec::new();
         let mut source_url = None;
         let prior = load(&prepared.join("captures.json")).unwrap_or_default();
@@ -496,6 +511,27 @@ impl Workflow {
         }
         Ok(result)
     }
+}
+
+const INVALID_SOURCE_PROXY: &str = "Invalid --source-proxy: expected socks5://127.0.0.1:<port> with decimal port 1..65535 (no leading zeros, userinfo, path, or extra components)";
+
+fn parse_source_proxy(raw: &OsStr) -> Result<u16, Fail> {
+    let port = raw
+        .to_str()
+        .and_then(|text| text.strip_prefix("socks5://127.0.0.1:"))
+        .filter(|port| !port.is_empty() && !port.starts_with('0') && port.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|port| port.parse::<u16>().ok())
+        .ok_or(INVALID_SOURCE_PROXY)?;
+    Ok(port)
+}
+
+fn acquisition_agent(source_proxy: Option<u16>) -> Result<ureq::Agent, Fail> {
+    let mut config = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false);
+    if let Some(port) = source_proxy {
+        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}")).map_err(|_| "Failed to configure --source-proxy")?;
+        config = config.proxy(Some(proxy));
+    }
+    Ok(config.build().new_agent())
 }
 
 fn record(dir: &Path) -> Result<Value, Fail> {
