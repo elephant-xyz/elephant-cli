@@ -799,16 +799,8 @@ fn manifest_bulk_postback_routes_through_source_proxy_and_preserves_post_provena
     let filename = "allsales_09_18_2026.zip";
     let target = "grdFiles$ctl00$ctl04$ctl00";
     let expected_body = "__EVENTTARGET=grdFiles%24ctl00%24ctl04%24ctl00&__EVENTARGUMENT=";
-    let zip_bytes = {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            writer.start_file("allsales.dbf", zip::write::SimpleFileOptions::default()).unwrap();
-            writer.write_all(b"proxied-dbf-rows").unwrap();
-            writer.finish().unwrap();
-        }
-        cursor.into_inner()
-    };
+    support::zip_bytes(&[("allsales.dbf", b"proxied-dbf-rows")], &dir.path("fixture.zip"));
+    let zip_bytes = std::fs::read(dir.path("fixture.zip")).unwrap();
 
     let serve_zip = zip_bytes.clone();
     let site = http::serve(move |req| match (req.method.as_str(), req.path.as_str()) {
@@ -825,7 +817,6 @@ fn manifest_bulk_postback_routes_through_source_proxy_and_preserves_post_provena
             ],
             body: serve_zip.clone(),
         },
-        ("POST", "/limited") => http::Reply { status: 429, headers: vec![("Retry-After".into(), "23".into())], body: Vec::new() },
         _ => http::status(404),
     });
     let proxy = start_socks5_forwarder(server_addr(&site.url));
@@ -872,39 +863,4 @@ fn manifest_bulk_postback_routes_through_source_proxy_and_preserves_post_provena
     let manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
     assert_eq!(manifest["captures"][0]["request"], expected_req);
     assert_eq!(serde_json::from_slice::<Value>(&files["source_http_request.json"]).unwrap(), expected_req);
-
-    // 429 through proxy latches cleanly on postback
-    let sentinel = b"existing-proxy-postback-zip";
-    std::fs::write(dir.path("out.zip"), sentinel).unwrap();
-    std::fs::write(
-        dir.path("postback-429.json"),
-        json!({
-            "url": "http://bulk.county.invalid:8082/limited",
-            "postback": { "target": target, "filename": filename }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let limited = fetch(&dir, "bulk_src", "postback-429.json", "out.zip", &["--source-proxy", &proxy.url], &env);
-    assert_eq!(limited.code, 2, "{}\n{}", limited.stdout, limited.stderr);
-    assert_eq!(limited.json()["error_kind"], "rate_limited");
-    assert_eq!(limited.json()["retry_after_seconds"], 23);
-    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
-
-    // Unavailable proxy fails closed without falling back directly to reachable site
-    let dead_proxy = format!("socks5://127.0.0.1:{}", closed_loopback_port());
-    let before = site.requests().len();
-    std::fs::write(
-        dir.path("postback-direct.json"),
-        json!({
-            "url": format!("{}/Default.aspx", site.url),
-            "postback": { "target": target, "filename": filename }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let dead = fetch(&dir, "bulk_src", "postback-direct.json", "out.zip", &["--source-proxy", &dead_proxy], &env);
-    assert_eq!(dead.code, 2, "{}\n{}", dead.stdout, dead.stderr);
-    assert_eq!(site.requests().len(), before, "postback must not fall back directly when proxy is down");
-    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 }

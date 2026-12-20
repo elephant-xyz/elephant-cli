@@ -139,6 +139,7 @@ publications:
     assert_eq!(fetched.code, 0, "prepare fetch failed:\n{}\n{}", fetched.stdout, fetched.stderr);
     assert_eq!(site.requests().len(), 1, "must fetch exactly once without re-fetching");
     assert_eq!(site.requests()[0].path, "/bulk/roll.zip?year=2026&part=1&part=2");
+    assert_eq!(site.requests()[0].header("content-length"), None, "bulk GET must not send Content-Length");
 
     let files = entries(&dir.path("prepared.zip"));
     let cap_manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
@@ -725,20 +726,6 @@ fn bulk_download_rejects_empty_truncated_non_2xx_and_over_limit_without_leaving_
     assert!(!files.keys().any(|k| k.contains("bad")), "no partial/orphan file allowed: {:?}", files.keys());
 }
 
-fn make_zip_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    {
-        let mut writer = zip::ZipWriter::new(&mut cursor);
-        let opts = zip::write::SimpleFileOptions::default();
-        for (name, data) in members {
-            writer.start_file(*name, opts).unwrap();
-            writer.write_all(data).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-    cursor.into_inner()
-}
-
 #[test]
 fn bulk_download_postback_streams_zip_with_post_provenance_into_offline_assemble() {
     let dir = Scratch::new();
@@ -746,7 +733,8 @@ fn bulk_download_postback_streams_zip_with_post_provenance_into_offline_assemble
     let filename = "allsales_09_18_2026.zip";
     let target = "grdFiles$ctl00$ctl04$ctl00";
     let expected_body = "__EVENTTARGET=grdFiles%24ctl00%24ctl04%24ctl00&__EVENTARGUMENT=";
-    let zip_payload = make_zip_bytes(&[("allsales.csv", b"parcel_id,price\nP-1,250000\nP-2,375000\n")]);
+    support::zip_bytes(&[("allsales.csv", b"parcel_id,price\nP-1,250000\nP-2,375000\n")], &dir.path("fixture.zip"));
+    let zip_payload = std::fs::read(dir.path("fixture.zip")).unwrap();
 
     let serve_zip = zip_payload.clone();
     let site = http::serve(move |req| {
@@ -843,6 +831,7 @@ publications:
     assert_eq!(reqs[1].method, "POST");
     assert_eq!(reqs[1].path, "/Default.aspx");
     assert_eq!(reqs[1].header("content-type"), Some("application/x-www-form-urlencoded"));
+    assert_eq!(reqs[1].header("cookie"), Some("ASP.NET_SessionId=secret-session-cookie"));
     assert_eq!(reqs[1].body, expected_body.as_bytes());
 
     let files = entries(&dir.path("prepared.zip"));
@@ -986,254 +975,112 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
     let conf = dir.path("conf");
     let filename = "allsales_09_18_2026.zip";
     let target = "grdFiles$ctl00$ctl04$ctl00";
-    let valid_zip = make_zip_bytes(&[("allsales.dbf", b"fixture-dbf-rows")]);
-    let empty_zip = make_zip_bytes(&[]);
-    // Valid local file header + payload, truncated before central directory / EOCD
+    support::zip_bytes(&[("allsales.dbf", b"fixture-dbf-rows")], &dir.path("valid.zip"));
+    support::zip_bytes(&[], &dir.path("empty.zip"));
+    let valid_zip = std::fs::read(dir.path("valid.zip")).unwrap();
+    let empty_zip = std::fs::read(dir.path("empty.zip")).unwrap();
     let truncated_zip = valid_zip[..valid_zip.len() - 20].to_vec();
-    // Corrupt local header signature while keeping EOCD/CD intact
     let mut bad_local_zip = valid_zip.clone();
     bad_local_zip[0] = b'X';
+    let mut trailing_junk_zip = valid_zip.clone();
+    trailing_junk_zip.extend_from_slice(b"trailing");
 
-    let (vz, ez, tz, blz) = (valid_zip.clone(), empty_zip.clone(), truncated_zip.clone(), bad_local_zip.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let path = {
-                let mut reader = BufReader::new(&mut stream);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_err() {
-                    continue;
-                }
-                let mut content_len = 0usize;
-                loop {
-                    let mut hdr = String::new();
-                    match reader.read_line(&mut hdr) {
-                        Ok(0..=2) | Err(_) => break,
-                        Ok(_) => {
-                            if let Some((k, v)) = hdr.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                }
-                if content_len > 0 {
-                    let mut body = vec![0u8; content_len];
-                    let _ = std::io::Read::read_exact(&mut reader, &mut body);
-                }
-                req_line.split_whitespace().nth(1).unwrap_or("").to_string()
-            };
-
-            let write_resp = |stream: &mut std::net::TcpStream, status: &str, headers: &[(&str, &str)], body: &[u8]| {
-                let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
-                for (k, v) in headers {
-                    head.push_str(&format!("{k}: {v}\r\n"));
-                }
-                head.push_str("\r\n");
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(body);
-            };
-
-            let ok_cd = format!("attachment; filename={filename}");
-            match path.as_str() {
-                "/cd-quoted" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &format!("Attachment; Filename=\"{filename}\"; size=42")),
-                    ],
-                    &vz,
-                ),
-                "/cd-rfc5987" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "application/zip"),
-                        ("Content-Disposition", &format!("attachment; filename*=UTF-8''{filename}")),
-                    ],
-                    &vz,
-                ),
-                "/cd-both-match" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "application/octet-stream"),
-                        ("Content-Disposition", &format!("attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}")),
-                    ],
-                    &vz,
-                ),
-                "/cd-missing" => write_resp(&mut stream, "200 OK", &[("Content-Type", "Application/octet-stream")], &vz),
-                "/cd-dup-header" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &ok_cd),
-                        ("Content-Disposition", &ok_cd),
-                    ],
-                    &vz,
-                ),
-                "/cd-inline" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &format!("inline; filename={filename}")),
-                    ],
-                    &vz,
-                ),
-                "/cd-no-filename" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", "attachment")],
-                    &vz,
-                ),
-                "/cd-wrong" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", "attachment; filename=different.zip"),
-                    ],
-                    &vz,
-                ),
-                "/cd-path" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &format!("attachment; filename=\"sub/{filename}\"")),
-                    ],
-                    &vz,
-                ),
-                "/cd-dup-param" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &format!("attachment; filename={filename}; filename={filename}")),
-                    ],
-                    &vz,
-                ),
-                "/cd-conflict" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &format!("attachment; filename=\"{filename}\"; filename*=UTF-8''other.zip")),
-                    ],
-                    &vz,
-                ),
-                "/cd-bad-quote" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &format!("attachment; filename=\"{filename}")),
-                    ],
-                    &vz,
-                ),
-                "/body-html" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
-                    b"<html>not a ZIP</html>",
-                ),
-                "/body-truncated-zip" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
-                    &tz,
-                ),
-                "/body-bad-local-zip" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
-                    &blz,
-                ),
-                "/body-empty-zip" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
-                    &ez,
-                ),
-                "/body-zero" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
-                    b"",
-                ),
-                "/mime-html" => write_resp(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "text/html; charset=utf-8"), ("Content-Disposition", &ok_cd)],
-                    &vz,
-                ),
-                "/redirect-302" => write_resp(&mut stream, "302 Found", &[("Location", "/cd-quoted")], b""),
-                "/status-206" => write_resp(
-                    &mut stream,
-                    "206 Partial Content",
-                    &[
-                        ("Content-Range", "bytes 0-10/100"),
-                        ("Content-Type", "Application/octet-stream"),
-                        ("Content-Disposition", &ok_cd),
-                    ],
-                    &vz,
-                ),
-                "/status-429" => write_resp(
-                    &mut stream,
-                    "429 Too Many Requests",
-                    &[("Retry-After", "19"), ("Content-Type", "Application/octet-stream")],
-                    b"",
-                ),
-                "/slow" => {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: Application/octet-stream\r\nContent-Disposition: {ok_cd}\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&vz[..10]);
-                    let _ = stream.flush();
-                    std::thread::sleep(std::time::Duration::from_secs(4));
-                }
-                _ => write_resp(&mut stream, "404 Not Found", &[], b"not found"),
+    let ok_cd = format!("attachment; filename={filename}");
+    let oct = "Application/octet-stream";
+    let mk = |status: u16, headers: Vec<(&str, String)>, body: Vec<u8>| http::Reply {
+        status,
+        headers: headers.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        body,
+    };
+    let ok = |ct: &str, cd: String, body: &[u8]| {
+        mk(200, vec![("Content-Type", ct.into()), ("Content-Disposition", cd)], body.to_vec())
+    };
+    let routes: Vec<(&'static str, http::Reply)> = vec![
+        ("/cd-quoted", ok(oct, format!("Attachment; Filename=\"{filename}\"; size=42"), &valid_zip)),
+        ("/cd-trailing-semi", ok(oct, format!("{ok_cd};"), &valid_zip)),
+        ("/cd-rfc5987", ok("application/zip", format!("attachment; filename*=UTF-8''{filename}"), &valid_zip)),
+        ("/cd-both-match", ok(oct, format!("attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}"), &valid_zip)),
+        ("/cd-missing", mk(200, vec![("Content-Type", oct.into())], valid_zip.clone())),
+        (
+            "/cd-dup-header",
+            mk(
+                200,
+                vec![
+                    ("Content-Type", oct.into()),
+                    ("Content-Disposition", ok_cd.clone()),
+                    ("Content-Disposition", ok_cd.clone()),
+                ],
+                valid_zip.clone(),
+            ),
+        ),
+        ("/cd-inline", ok(oct, format!("inline; filename={filename}"), &valid_zip)),
+        ("/cd-no-filename", ok(oct, "attachment".into(), &valid_zip)),
+        ("/cd-wrong", ok(oct, "attachment; filename=different.zip".into(), &valid_zip)),
+        ("/cd-path", ok(oct, format!("attachment; filename=\"sub/{filename}\""), &valid_zip)),
+        ("/cd-dup-param", ok(oct, format!("attachment; filename={filename}; filename={filename}"), &valid_zip)),
+        ("/cd-conflict", ok(oct, format!("attachment; filename=\"{filename}\"; filename*=UTF-8''other.zip"), &valid_zip)),
+        ("/cd-bad-quote", ok(oct, format!("attachment; filename=\"{filename}"), &valid_zip)),
+        ("/body-html", ok(oct, ok_cd.clone(), b"<html>not a ZIP</html>")),
+        ("/body-truncated-zip", ok(oct, ok_cd.clone(), &truncated_zip)),
+        ("/body-bad-local-zip", ok(oct, ok_cd.clone(), &bad_local_zip)),
+        ("/body-trailing-junk", ok(oct, ok_cd.clone(), &trailing_junk_zip)),
+        ("/body-empty-zip", ok(oct, ok_cd.clone(), &empty_zip)),
+        ("/body-zero", ok(oct, ok_cd.clone(), b"")),
+        ("/mime-html", ok("text/html; charset=utf-8", ok_cd.clone(), &valid_zip)),
+        ("/mime-gif", ok("image/gif", ok_cd.clone(), &valid_zip)),
+        ("/redirect-302", mk(302, vec![("Location", "/cd-quoted".into())], Vec::new())),
+        (
+            "/status-206",
+            mk(
+                206,
+                vec![
+                    ("Content-Range", "bytes 0-10/100".into()),
+                    ("Content-Type", oct.into()),
+                    ("Content-Disposition", ok_cd.clone()),
+                ],
+                valid_zip.clone(),
+            ),
+        ),
+        ("/status-429", mk(429, vec![("Retry-After", "19".into()), ("Content-Type", oct.into())], Vec::new())),
+        ("/slow", ok(oct, ok_cd, &vec![b'Z'; 100_000])),
+    ];
+    let site = http::serve_with_body(
+        move |req| {
+            routes
+                .iter()
+                .find(|(path, _)| *path == req.path)
+                .map(|(_, r)| http::Reply { status: r.status, headers: r.headers.clone(), body: r.body.clone() })
+                .unwrap_or_else(|| http::status(404))
+        },
+        |stream, body| {
+            if body.len() == 100_000 {
+                let _ = stream.write_all(&body[..10]);
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                return Ok(());
             }
-        }
-    });
+            stream.write_all(body)
+        },
+    );
+    let base_url = site.url.as_str();
 
     bulk_county(
         &conf,
         "PostbackResp",
-        r#"export async function fetch({ input, tools }) {
-  await tools.capture.download('sales', { url: input.url, postback: { target: input.target, filename: input.filename } });
-}
-"#,
+        "export async function fetch({ input, tools }) { await tools.capture.download('sales', { url: input.url, postback: { target: input.target, filename: input.filename } }); }\n",
     );
     bulk_county(
         &conf,
         "PostbackRate",
-        r#"export async function fetch({ input, tools }) {
-  try { await tools.capture.download('first', { url: input.first, postback: { target: input.target, filename: input.filename } }); } catch {}
-  await tools.capture.download('second', { url: input.second, postback: { target: input.target, filename: input.filename } });
-}
-"#,
+        "export async function fetch({ input, tools }) {\n  try { await tools.capture.download('first', { url: input.first, postback: { target: input.target, filename: input.filename } }); } catch {}\n  await tools.capture.download('second', { url: input.second, postback: { target: input.target, filename: input.filename } });\n}\n",
     );
     bulk_county(
         &conf,
         "PostbackRecover",
-        r#"export async function fetch({ input, tools }) {
-  let failed = false;
-  try { await tools.capture.download('bad', { url: input.badUrl, postback: { target: input.target, filename: input.filename } }); } catch { failed = true; }
-  if (!failed) throw Error('expected bad postback to fail');
-  await tools.capture.download('good', { url: input.goodUrl, postback: { target: input.target, filename: input.filename } });
-}
-"#,
+        "export async function fetch({ input, tools }) {\n  let failed = false;\n  try { await tools.capture.download('bad', { url: input.badUrl, postback: { target: input.target, filename: input.filename } }); } catch { failed = true; }\n  if (!failed) throw Error('expected bad postback to fail');\n  await tools.capture.download('good', { url: input.goodUrl, postback: { target: input.target, filename: input.filename } });\n}\n",
     );
 
-    // Valid Content-Disposition variants all succeed
-    for (idx, path) in ["/cd-quoted", "/cd-rfc5987", "/cd-both-match"].into_iter().enumerate() {
+    for (idx, path) in ["/cd-quoted", "/cd-trailing-semi", "/cd-rfc5987", "/cd-both-match"].into_iter().enumerate() {
         let out = format!("ok-{idx}.zip");
         std::fs::write(
             dir.path("row.json"),
@@ -1245,7 +1092,6 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
         assert_eq!(entries(&dir.path(&out))["captures/sales.bin"], valid_zip);
     }
 
-    // All invalid / ambiguous / non-ZIP / redirect / non-200 responses fail without clobbering out.zip
     let sentinel = b"existing-zip-must-remain";
     std::fs::write(dir.path("out.zip"), sentinel).unwrap();
     for path in [
@@ -1261,9 +1107,11 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
         "/body-html",
         "/body-truncated-zip",
         "/body-bad-local-zip",
+        "/body-trailing-junk",
         "/body-empty-zip",
         "/body-zero",
         "/mime-html",
+        "/mime-gif",
         "/redirect-302",
         "/status-206",
     ] {
@@ -1277,16 +1125,10 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
         assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel, "case {path} clobbered out.zip");
     }
 
-    // 429 latches even if caught in JS
     std::fs::write(
         dir.path("rate.json"),
-        json!({
-            "first": format!("{base_url}/status-429"),
-            "second": format!("{base_url}/cd-quoted"),
-            "target": target,
-            "filename": filename
-        })
-        .to_string(),
+        json!({ "first": format!("{base_url}/status-429"), "second": format!("{base_url}/cd-quoted"), "target": target, "filename": filename })
+            .to_string(),
     )
     .unwrap();
     let limited = fetch(&dir, &conf, "PostbackRate", "bulk", "rate.json", "out.zip", &[]);
@@ -1297,7 +1139,6 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
     assert_eq!(report["retry_after_seconds"], 19);
     assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 
-    // Timeout during postback body streaming
     std::fs::write(
         dir.path("slow.json"),
         json!({ "url": format!("{base_url}/slow"), "target": target, "filename": filename }).to_string(),
@@ -1310,16 +1151,10 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
     assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 
-    // Failed postback (corrupt/HTML body) leaves zero orphan partial files in prepared ZIP
     std::fs::write(
         dir.path("recover.json"),
-        json!({
-            "badUrl": format!("{base_url}/body-html"),
-            "goodUrl": format!("{base_url}/cd-quoted"),
-            "target": target,
-            "filename": filename
-        })
-        .to_string(),
+        json!({ "badUrl": format!("{base_url}/body-html"), "goodUrl": format!("{base_url}/cd-quoted"), "target": target, "filename": filename })
+            .to_string(),
     )
     .unwrap();
     let recovered = fetch(&dir, &conf, "PostbackRecover", "bulk", "recover.json", "recovered.zip", &[]);

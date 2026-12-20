@@ -616,8 +616,6 @@ fn capture_kind(mime: Option<&str>) -> &'static str {
 }
 
 const FORM_MIME: &str = "application/x-www-form-urlencoded";
-const MAX_POSTBACK_TARGET_LEN: usize = 128;
-const MAX_POSTBACK_FILENAME_LEN: usize = 255;
 
 struct Postback {
     target: String,
@@ -631,7 +629,7 @@ struct DownloadSpec {
 
 fn valid_postback_target(target: &str) -> bool {
     !target.is_empty()
-        && target.len() <= MAX_POSTBACK_TARGET_LEN
+        && target.len() <= 128
         && target.split('$').all(|part| {
             let bytes = part.as_bytes();
             bytes.first().is_some_and(u8::is_ascii_alphabetic)
@@ -641,7 +639,7 @@ fn valid_postback_target(target: &str) -> bool {
 
 fn valid_zip_basename(filename: &str) -> bool {
     filename.len() > 4
-        && filename.len() <= MAX_POSTBACK_FILENAME_LEN
+        && filename.len() <= 255
         && !filename.starts_with('.')
         && !filename.contains("..")
         && filename.as_bytes()[filename.len() - 4..].eq_ignore_ascii_case(b".zip")
@@ -661,10 +659,7 @@ fn parse_download_spec(spec: &Value) -> Result<DownloadSpec, String> {
     if parsed.fragment().is_some() {
         return Err("Download url cannot include a fragment".into());
     }
-    let postback = match obj.get("postback") {
-        None => None,
-        Some(value) => Some(parse_postback(value)?),
-    };
+    let postback = obj.get("postback").map(parse_postback).transpose()?;
     Ok(DownloadSpec { url: parsed.into(), postback })
 }
 
@@ -687,154 +682,75 @@ fn parse_postback(value: &Value) -> Result<Postback, String> {
     Ok(Postback { target: target.to_owned(), filename: filename.to_owned() })
 }
 
-fn postback_body(target: &str) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("__EVENTTARGET", target)
-        .append_pair("__EVENTARGUMENT", "")
-        .finish()
-}
-
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-}
-
-fn decode_ext_value(raw: &str) -> Option<String> {
-    let (charset, rest) = raw.split_once('\'')?;
-    let (_lang, encoded) = rest.split_once('\'')?;
-    let utf8 = charset.eq_ignore_ascii_case("utf-8");
-    if !utf8 && !charset.eq_ignore_ascii_case("iso-8859-1") {
-        return None;
-    }
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
-            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else if !b.is_ascii() || b.is_ascii_control() || b == b' ' {
-            return None;
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    if utf8 {
-        String::from_utf8(out).ok()
-    } else {
-        Some(out.into_iter().map(char::from).collect())
-    }
-}
-
 fn verify_attachment_filename(headers: &ureq::http::HeaderMap, expected: &str) -> Result<(), Fail> {
+    let err = |msg: &str| -> Fail { format!("Content-Disposition {msg} for \"{expected}\"").into() };
     let mut values = headers.get_all("content-disposition").iter();
-    let raw =
-        values.next().ok_or_else(|| format!("Postback download missing Content-Disposition attachment for \"{expected}\""))?;
+    let header = values.next().ok_or_else(|| err("missing"))?.to_str().map_err(|_| err("invalid"))?;
     if values.next().is_some() {
-        return Err(format!("Postback download returned multiple Content-Disposition headers for \"{expected}\"").into());
+        return Err(err("duplicate header"));
     }
-    let mut rest = raw
-        .to_str()
-        .map_err(|_| format!("Postback download returned invalid Content-Disposition header for \"{expected}\""))?
-        .trim_matches([' ', '\t']);
-    let type_end = rest.bytes().position(|b| !is_http_token_byte(b)).unwrap_or(rest.len());
-    let disp_type = &rest[..type_end];
-    if !disp_type.eq_ignore_ascii_case("attachment") {
-        return Err(format!("Postback download requires Content-Disposition attachment for \"{expected}\"").into());
+    let trimmed = header.trim_matches([' ', '\t']);
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    let mut parts = body.split(';');
+    if !parts.next().is_some_and(|head| head.trim_matches([' ', '\t']).eq_ignore_ascii_case("attachment")) {
+        return Err(err("must be attachment"));
     }
-    rest = rest[type_end..].trim_start_matches([' ', '\t']);
-
-    let mut filename = None;
-    let mut filename_star = None;
-    while !rest.is_empty() {
-        rest = rest
-            .strip_prefix(';')
-            .ok_or_else(|| format!("Malformed Content-Disposition header for \"{expected}\""))?
-            .trim_start_matches([' ', '\t']);
-        let name_end = rest.bytes().position(|b| !is_http_token_byte(b)).unwrap_or(rest.len());
-        if name_end == 0 {
-            return Err(format!("Malformed Content-Disposition parameter for \"{expected}\"").into());
+    let (mut plain, mut ext) = (false, false);
+    for raw in parts {
+        let part = raw.trim_matches([' ', '\t']);
+        if part.is_empty()
+            || part.contains('\\')
+            || part.bytes().filter(|&b| b == b'"').count() % 2 != 0
+            || part.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(err("malformed parameter"));
         }
-        let param_name = rest[..name_end].to_ascii_lowercase();
-        rest = rest[name_end..].trim_start_matches([' ', '\t']);
-        rest = rest
-            .strip_prefix('=')
-            .ok_or_else(|| format!("Malformed Content-Disposition parameter \"{param_name}\" for \"{expected}\""))?
-            .trim_start_matches([' ', '\t']);
-
-        let (quoted, value) = if let Some(after_open) = rest.strip_prefix('"') {
-            let mut decoded = String::new();
-            let mut chars = after_open.char_indices();
-            let mut closed_at = None;
-            while let Some((idx, ch)) = chars.next() {
-                if ch == '"' {
-                    closed_at = Some(idx + 1);
-                    break;
-                }
-                if ch == '\\' {
-                    let (_, escaped) =
-                        chars.next().ok_or_else(|| format!("Unclosed Content-Disposition quote for \"{expected}\""))?;
-                    if escaped.is_control() && escaped != '\t' {
-                        return Err(format!("Invalid escaped character in Content-Disposition for \"{expected}\"").into());
-                    }
-                    decoded.push(escaped);
-                } else if ch.is_control() && ch != '\t' {
-                    return Err(format!("Invalid control character in Content-Disposition for \"{expected}\"").into());
-                } else {
-                    decoded.push(ch);
-                }
-            }
-            let end = closed_at.ok_or_else(|| format!("Unclosed Content-Disposition quote for \"{expected}\""))?;
-            rest = after_open[end..].trim_start_matches([' ', '\t']);
-            (true, decoded)
-        } else {
-            let val_end = rest.bytes().position(|b| !is_http_token_byte(b)).unwrap_or(rest.len());
-            if val_end == 0 {
-                return Err(format!("Empty Content-Disposition value for \"{param_name}\"").into());
-            }
-            let token = rest[..val_end].to_owned();
-            rest = rest[val_end..].trim_start_matches([' ', '\t']);
-            (false, token)
+        let Some((key, val)) = part.split_once('=') else {
+            return Err(err("malformed parameter"));
         };
-
-        match param_name.as_str() {
-            "filename" => {
-                if filename.replace(value).is_some() {
-                    return Err(format!("Ambiguous duplicate filename in Content-Disposition for \"{expected}\"").into());
-                }
+        let key = key.trim_matches([' ', '\t']).to_ascii_lowercase();
+        let val = val.trim_matches([' ', '\t']);
+        if key.is_empty() || key.bytes().any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'*')) || val.is_empty()
+        {
+            return Err(err("malformed parameter"));
+        }
+        let quoted = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        let bad = match quoted {
+            Some(inner) => inner.contains('"'),
+            None => val.bytes().any(|b| b.is_ascii_whitespace() || b == b'"'),
+        };
+        if bad {
+            return Err(err("malformed parameter value"));
+        }
+        if key == "filename" {
+            if plain || quoted.unwrap_or(val) != expected {
+                return Err(err("filename mismatch or duplicate"));
             }
-            "filename*" => {
-                if quoted {
-                    return Err(format!("Invalid quoted filename* in Content-Disposition for \"{expected}\"").into());
-                }
-                let decoded = decode_ext_value(&value)
-                    .ok_or_else(|| format!("Malformed filename* in Content-Disposition for \"{expected}\""))?;
-                if filename_star.replace(decoded).is_some() {
-                    return Err(format!("Ambiguous duplicate filename* in Content-Disposition for \"{expected}\"").into());
-                }
+            plain = true;
+            continue;
+        }
+        if key == "filename*" {
+            let matched = quoted.is_none()
+                && val
+                    .split_once('\'')
+                    .and_then(|(charset, rest)| rest.split_once('\'').map(|(_, name)| (charset, name)))
+                    .is_some_and(|(charset, name)| charset.eq_ignore_ascii_case("utf-8") && name == expected);
+            if ext || !matched {
+                return Err(err("filename* mismatch or duplicate"));
             }
-            _ => {}
+            ext = true;
         }
     }
-
-    if filename.is_none() && filename_star.is_none() {
-        return Err(format!("Content-Disposition attachment is missing filename for \"{expected}\"").into());
-    }
-    for actual in filename.iter().chain(filename_star.iter()) {
-        if actual != expected {
-            return Err(
-                format!("Content-Disposition attachment filename \"{actual}\" does not match expected \"{expected}\"").into()
-            );
-        }
+    if !plain && !ext {
+        return Err(err("missing filename"));
     }
     Ok(())
 }
 
 fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
+    use std::io::{Seek, SeekFrom};
+    // ZipArchive::new indexes the central directory in memory (bounded by BULK_DOWNLOAD_LIMIT on
+    // official public hosts); by_index_raw checks local headers and bounds without decompressing.
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Postback download is not a complete valid ZIP archive: {e}"))?;
     if archive.offset() != 0 {
@@ -855,6 +771,16 @@ fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
             return Err(format!("Postback download ZIP entry {index} extends past end of file").into());
         }
     }
+    let eocd_at = written
+        .checked_sub(22 + archive.comment().len() as u64)
+        .ok_or("Postback download ZIP end-of-central-directory is truncated")?;
+    let mut file = archive.into_inner();
+    file.seek(SeekFrom::Start(eocd_at))?;
+    let mut sig = [0u8; 4];
+    file.read_exact(&mut sig)?;
+    if sig != *b"PK\x05\x06" {
+        return Err("Postback download contains unexpected trailing data after ZIP archive".into());
+    }
     Ok(())
 }
 
@@ -867,23 +793,40 @@ fn stream_download(
     limit: u64,
 ) -> Result<(Value, u64), Fail> {
     let raw_url = spec.url.as_str();
-    let mut request = capture::source_request_from_url(raw_url)?;
-    let (builder, body) = match &spec.postback {
-        None => (ureq::http::Request::builder().method("GET").uri(raw_url), String::new()),
+    let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
+    let (request, mut response) = match &spec.postback {
+        None => (
+            capture::source_request_from_url(raw_url)?,
+            ureq::http::Request::builder()
+                .method("GET")
+                .uri(raw_url)
+                .body(())?
+                .with_agent(agent)
+                .configure()
+                .timeout_global(Some(left))
+                .run()
+                .map_err(|e| format!("Download failed for {raw_url}: {e}"))?,
+        ),
         Some(pb) => {
-            let body = postback_body(&pb.target);
-            request = post(request, FORM_MIME, &body)?;
-            (ureq::http::Request::builder().method("POST").uri(raw_url).header("content-type", FORM_MIME), body)
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("__EVENTTARGET", &pb.target)
+                .append_pair("__EVENTARGUMENT", "")
+                .finish();
+            (
+                post(capture::source_request_from_url(raw_url)?, FORM_MIME, &body)?,
+                ureq::http::Request::builder()
+                    .method("POST")
+                    .uri(raw_url)
+                    .header("content-type", FORM_MIME)
+                    .body(body.as_bytes())?
+                    .with_agent(agent)
+                    .configure()
+                    .timeout_global(Some(left))
+                    .run()
+                    .map_err(|e| format!("Download failed for {raw_url}: {e}"))?,
+            )
         }
     };
-    let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
-    let mut response = builder
-        .body(body)?
-        .with_agent(agent)
-        .configure()
-        .timeout_global(Some(left))
-        .run()
-        .map_err(|e| format!("Download failed for {raw_url}: {e}"))?;
     let status = response.status().as_u16();
     if status == 429 {
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -905,10 +848,15 @@ fn stream_download(
                 && !m.contains(char::is_whitespace)
         })
         .unwrap_or_else(|| "application/octet-stream".into());
-    let kind = capture_kind(Some(&mime));
-    if spec.postback.is_some() && (kind != "bin" || mime.starts_with("text/") || mime == "application/xhtml+xml") {
+    if spec.postback.is_some()
+        && !matches!(
+            mime.as_str(),
+            "application/octet-stream" | "application/zip" | "application/x-zip-compressed" | "application/x-zip"
+        )
+    {
         return Err(format!("Postback download expected binary/ZIP response, got Content-Type \"{mime}\"").into());
     }
+    let kind = capture_kind(Some(&mime));
     let path = format!("captures/{name}.{kind}");
     if response.body().content_length().is_some_and(|len| len > limit) {
         return Err(format!("Bulk download exceeds {limit}-byte limit").into());
