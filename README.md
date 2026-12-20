@@ -607,9 +607,7 @@ Each `reason` must be a single string matching `^[A-Z][A-Z0-9_]{0,63}$` with no 
 ```js
 export async function handler({ readCapture, map, writeJson, writeRelationship, skip, reject }) {
   const detail = JSON.parse(await readCapture('parcel-detail'));
-  if (!detail || typeof detail !== 'object' || !Array.isArray(detail.sales)) {
-    return reject('MALFORMED_SALES_DATA');
-  }
+  if (!Array.isArray(detail?.sales)) return reject('MALFORMED_SALES_DATA');
   const parcel = map('parcel-detail', ['parcel_id'], { entity: 'property', field: 'parcel_identifier' });
   if (!parcel) return reject('NO_PARCEL_ID');
   if (detail.sales.length === 0) return skip('NO_QUALIFYING_SALE');

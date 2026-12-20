@@ -616,29 +616,28 @@ fn handled(
         ambient: true,
         watch: allow_outcomes.then(|| data.clone()),
     };
-    let done = match js::run(&entry, HANDLER, &sandbox, &mut bridge) {
-        Ok(done) => {
-            // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
-            eprint!("{}{}", done.stdout, done.stderr);
-            done
+    let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
+    // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
+    if let Ok(done) = &ran {
+        eprint!("{}{}", done.stdout, done.stderr);
+    }
+    let mutated = ran.as_ref().is_ok_and(|done| done.mutated);
+    if let Err(failed) = ran {
+        if failed.timed_out {
+            return Err(format!("Transform v2 timed out after {timeout}ms").into());
         }
-        Err(failed) => {
-            if failed.timed_out {
-                return Err(format!("Transform v2 timed out after {timeout}ms").into());
-            }
-            // the error's own line first, then whatever the handler printed
-            let stderr = failed.stderr.trim_end();
-            let reason = stderr.rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
-            let lines: Vec<_> = stderr.lines().collect();
-            let tail = lines[lines.len().saturating_sub(60)..].join("\n");
-            return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
-        }
-    };
+        // the error's own line first, then whatever the handler printed
+        let stderr = failed.stderr.trim_end();
+        let reason = stderr.rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
+        let lines: Vec<_> = stderr.lines().collect();
+        let tail = lines[lines.len().saturating_sub(60)..].join("\n");
+        return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
+    }
     if let Some(message) = misuse {
         return Err(message.into());
     }
     if let Some(decided) = decision {
-        if wrote || done.mutated {
+        if wrote || mutated {
             return Err("cannot combine transform output writes with an explicit outcome".into());
         }
         return Ok(Some(decided));

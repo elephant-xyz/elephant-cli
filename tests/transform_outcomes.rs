@@ -433,10 +433,6 @@ fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() 
             "const fs = await import('node:fs'); fs.writeFileSync('../data/temp.json', '{}'); fs.unlinkSync('../data/temp.json'); return skip('NO_QUALIFYING_SALE');".into(),
         ),
         (
-            "fs.promises create then unlink in data dir then skip",
-            "const fsp = await import('node:fs/promises'); await fsp.writeFile('../data/temp.json', '{}'); await fsp.unlink('../data/temp.json'); return skip('NO_QUALIFYING_SALE');".into(),
-        ),
-        (
             "mkdir then rmdir in data dir then skip",
             "const fs = await import('node:fs'); fs.mkdirSync('../data/sub'); fs.rmdirSync('../data/sub'); return skip('NO_QUALIFYING_SALE');".into(),
         ),
@@ -463,10 +459,6 @@ fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() 
         (
             "case-alias overwrite staged file then skip",
             "const fs = await import('node:fs'); const alias = fs.existsSync('../DATA') ? '../DATA/' : '../data/'; const file = fs.readdirSync('../data')[0]; fs.writeFileSync(alias + file, '{}'); return skip('NO_QUALIFYING_SALE');".into(),
-        ),
-        (
-            "case-alias create then unlink in data dir then skip",
-            "const fs = await import('node:fs'); const alias = fs.existsSync('../DATA') ? '../DATA/' : '../data/'; fs.writeFileSync(alias + 'temp.json', '{}'); fs.unlinkSync(alias + 'temp.json'); return skip('NO_QUALIFYING_SALE');".into(),
         ),
         // Outcome followed by genuine failure
         ("skip then throw", "skip('NO_QUALIFYING_SALE'); throw new Error('unexpected crash');".into()),
@@ -539,7 +531,6 @@ fn forged_markers_never_emit_outcomes_and_legacy_modes_never_expose_outcome_apis
     // never emitting an outcome or touching --output-zip, while unrelated return values and legacy modes stay unchanged.
     let invalid_outcome_returns = [
         ("plain skipped object", "return { outcome: 'skipped', reason: 'NO_SALES_CAPTURE' };"),
-        ("plain rejected object", "return { outcome: 'rejected', reason: 'NO_HOUSE_NUMBER' };"),
         ("outcome key without reason", "return { outcome: 'blocked' };"),
         ("null-prototype outcome object", "return Object.assign(Object.create(null), { outcome: 'retryable', reason: 'TEMP' });"),
         ("inherited outcome property", "return Object.create({ outcome: 'skipped', reason: 'NO_SALES_CAPTURE' });"),

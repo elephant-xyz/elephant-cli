@@ -96,69 +96,20 @@ pub struct Ran {
 
 #[derive(Clone)]
 struct Watch {
-    root: PathBuf,
     dir: PathBuf,
-    #[cfg(unix)]
-    id: Option<(u64, u64)>,
-    #[cfg(unix)]
-    ancestors: Vec<(u64, u64)>,
     out: Rc<RefCell<Ran>>,
 }
 
-#[cfg(unix)]
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
 impl Watch {
-    fn new(root: &Path, dir: &Path, out: Rc<RefCell<Ran>>) -> Self {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        #[cfg(unix)]
-        let (id, ancestors) =
-            (file_id(&dir), dir.ancestors().take_while(|path| path.starts_with(&root)).filter_map(file_id).collect());
-        Self {
-            root,
-            dir,
-            #[cfg(unix)]
-            id,
-            #[cfg(unix)]
-            ancestors,
-            out,
-        }
-    }
-
     fn note(watched: &Option<Self>, target: &Path, removing: bool) {
-        let Some(watch) = watched else {
+        let Some(watch) = watched.as_ref().filter(|watch| !watch.out.borrow().mutated) else {
             return;
         };
-        if watch.out.borrow().mutated {
-            return;
-        }
-        if target.starts_with(&watch.dir) || (removing && watch.dir.starts_with(target)) {
-            watch.out.borrow_mut().mutated = true;
-            return;
-        }
-        for ancestor in target.ancestors() {
-            #[cfg(unix)]
-            if let Some(id) = file_id(ancestor) {
-                if watch.id == Some(id) || (removing && ancestor == target && watch.ancestors.contains(&id)) {
-                    watch.out.borrow_mut().mutated = true;
-                    return;
-                }
-            }
-            if let Ok(real) = ancestor.canonicalize() {
-                if real.starts_with(&watch.dir) || (removing && ancestor == target && watch.dir.starts_with(&real)) {
-                    watch.out.borrow_mut().mutated = true;
-                    return;
-                }
-                if real == watch.root {
-                    break;
-                }
-            }
-        }
+        // the deepest part that exists says where the call really lands
+        let hit = target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
+            real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))
+        });
+        watch.out.borrow_mut().mutated |= hit;
     }
 }
 
@@ -670,7 +621,10 @@ fn build<'js>(
                 TypedArray::<u8>::new(ctx, bytes)
             })?,
         )?;
-        let watch = sandbox.watch.as_deref().map(|dir| Watch::new(&sandbox.root, dir, out.clone()));
+        let watch = sandbox
+            .watch
+            .as_deref()
+            .map(|dir| Watch { dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()), out: out.clone() });
         let (root, watched) = (sandbox.root.clone(), watch.clone());
         host.set(
             "writeText",
