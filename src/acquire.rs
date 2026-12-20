@@ -38,7 +38,7 @@ pub enum Operation {
     },
     /// Fetch one JSON record or request ZIP and save its named captures
     #[command(
-        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large HTTP(S) GET captures (up to 2 GiB total) via tools.capture.download(name, { url }).\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large captures (up to 2 GiB total) via tools.capture.download(name, { url }) for HTTP(S) GET or tools.capture.download(name, { url, postback: { target, filename } }) for a single public ASP.NET __EVENTTARGET form POST that returns a matching attachment ZIP.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
     )]
     Fetch {
         #[command(flatten)]
@@ -438,11 +438,11 @@ impl Workflow {
                     if taken(name, &captures) {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
-                    let url = download_url(&args[1])?;
-                    match stream_download(&agent, name, &url, prepared, deadline, remaining_bulk_bytes) {
+                    let spec = parse_download_spec(&args[1])?;
+                    match stream_download(&agent, name, &spec, prepared, deadline, remaining_bulk_bytes) {
                         Ok((entry, written)) => {
                             remaining_bulk_bytes -= written;
-                            source_url.get_or_insert(url);
+                            source_url.get_or_insert(spec.url);
                             captures.push(entry);
                             Ok(Value::Null)
                         }
@@ -615,9 +615,42 @@ fn capture_kind(mime: Option<&str>) -> &'static str {
     }
 }
 
-fn download_url(spec: &Value) -> Result<String, String> {
-    let obj = spec.as_object().ok_or("tools.capture.download requires an options object with only { url }")?;
-    if let Some(extra) = obj.keys().find(|key| key.as_str() != "url") {
+const FORM_MIME: &str = "application/x-www-form-urlencoded";
+const MAX_POSTBACK_TARGET_LEN: usize = 128;
+const MAX_POSTBACK_FILENAME_LEN: usize = 255;
+
+struct Postback {
+    target: String,
+    filename: String,
+}
+
+struct DownloadSpec {
+    url: String,
+    postback: Option<Postback>,
+}
+
+fn valid_postback_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= MAX_POSTBACK_TARGET_LEN
+        && target.split('$').all(|part| {
+            let bytes = part.as_bytes();
+            bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+}
+
+fn valid_zip_basename(filename: &str) -> bool {
+    filename.len() > 4
+        && filename.len() <= MAX_POSTBACK_FILENAME_LEN
+        && !filename.starts_with('.')
+        && !filename.contains("..")
+        && filename.as_bytes()[filename.len() - 4..].eq_ignore_ascii_case(b".zip")
+        && filename.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn parse_download_spec(spec: &Value) -> Result<DownloadSpec, String> {
+    let obj = spec.as_object().ok_or("tools.capture.download requires an options object with { url } or { url, postback }")?;
+    if let Some(extra) = obj.keys().find(|key| !matches!(key.as_str(), "url" | "postback")) {
         return Err(format!("tools.capture.download does not support option \"{extra}\""));
     }
     let raw = obj.get("url").and_then(Value::as_str).ok_or("tools.capture.download requires a string url")?;
@@ -628,23 +661,224 @@ fn download_url(spec: &Value) -> Result<String, String> {
     if parsed.fragment().is_some() {
         return Err("Download url cannot include a fragment".into());
     }
-    Ok(parsed.into())
+    let postback = match obj.get("postback") {
+        None => None,
+        Some(value) => Some(parse_postback(value)?),
+    };
+    Ok(DownloadSpec { url: parsed.into(), postback })
+}
+
+fn parse_postback(value: &Value) -> Result<Postback, String> {
+    let obj =
+        value.as_object().ok_or("tools.capture.download postback requires an object with exact keys { target, filename }")?;
+    if let Some(extra) = obj.keys().find(|key| !matches!(key.as_str(), "target" | "filename")) {
+        return Err(format!("tools.capture.download postback does not support option \"{extra}\""));
+    }
+    let target = obj
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|target| valid_postback_target(target))
+        .ok_or("tools.capture.download postback requires a valid ASP.NET control target")?;
+    let filename = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|filename| valid_zip_basename(filename))
+        .ok_or("tools.capture.download postback requires a safe .zip basename filename")?;
+    Ok(Postback { target: target.to_owned(), filename: filename.to_owned() })
+}
+
+fn postback_body(target: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("__EVENTTARGET", target)
+        .append_pair("__EVENTARGUMENT", "")
+        .finish()
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
+fn decode_ext_value(raw: &str) -> Option<String> {
+    let (charset, rest) = raw.split_once('\'')?;
+    let (_lang, encoded) = rest.split_once('\'')?;
+    let utf8 = charset.eq_ignore_ascii_case("utf-8");
+    if !utf8 && !charset.eq_ignore_ascii_case("iso-8859-1") {
+        return None;
+    }
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else if !b.is_ascii() || b.is_ascii_control() || b == b' ' {
+            return None;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    if utf8 {
+        String::from_utf8(out).ok()
+    } else {
+        Some(out.into_iter().map(char::from).collect())
+    }
+}
+
+fn verify_attachment_filename(headers: &ureq::http::HeaderMap, expected: &str) -> Result<(), Fail> {
+    let mut values = headers.get_all("content-disposition").iter();
+    let raw =
+        values.next().ok_or_else(|| format!("Postback download missing Content-Disposition attachment for \"{expected}\""))?;
+    if values.next().is_some() {
+        return Err(format!("Postback download returned multiple Content-Disposition headers for \"{expected}\"").into());
+    }
+    let mut rest = raw
+        .to_str()
+        .map_err(|_| format!("Postback download returned invalid Content-Disposition header for \"{expected}\""))?
+        .trim_matches([' ', '\t']);
+    let type_end = rest.bytes().position(|b| !is_http_token_byte(b)).unwrap_or(rest.len());
+    let disp_type = &rest[..type_end];
+    if !disp_type.eq_ignore_ascii_case("attachment") {
+        return Err(format!("Postback download requires Content-Disposition attachment for \"{expected}\"").into());
+    }
+    rest = rest[type_end..].trim_start_matches([' ', '\t']);
+
+    let mut filename = None;
+    let mut filename_star = None;
+    while !rest.is_empty() {
+        rest = rest
+            .strip_prefix(';')
+            .ok_or_else(|| format!("Malformed Content-Disposition header for \"{expected}\""))?
+            .trim_start_matches([' ', '\t']);
+        let name_end = rest.bytes().position(|b| !is_http_token_byte(b)).unwrap_or(rest.len());
+        if name_end == 0 {
+            return Err(format!("Malformed Content-Disposition parameter for \"{expected}\"").into());
+        }
+        let param_name = rest[..name_end].to_ascii_lowercase();
+        rest = rest[name_end..].trim_start_matches([' ', '\t']);
+        rest = rest
+            .strip_prefix('=')
+            .ok_or_else(|| format!("Malformed Content-Disposition parameter \"{param_name}\" for \"{expected}\""))?
+            .trim_start_matches([' ', '\t']);
+
+        let (quoted, value) = if let Some(after_open) = rest.strip_prefix('"') {
+            let mut decoded = String::new();
+            let mut chars = after_open.char_indices();
+            let mut closed_at = None;
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '"' {
+                    closed_at = Some(idx + 1);
+                    break;
+                }
+                if ch == '\\' {
+                    let (_, escaped) =
+                        chars.next().ok_or_else(|| format!("Unclosed Content-Disposition quote for \"{expected}\""))?;
+                    if escaped.is_control() && escaped != '\t' {
+                        return Err(format!("Invalid escaped character in Content-Disposition for \"{expected}\"").into());
+                    }
+                    decoded.push(escaped);
+                } else if ch.is_control() && ch != '\t' {
+                    return Err(format!("Invalid control character in Content-Disposition for \"{expected}\"").into());
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            let end = closed_at.ok_or_else(|| format!("Unclosed Content-Disposition quote for \"{expected}\""))?;
+            rest = after_open[end..].trim_start_matches([' ', '\t']);
+            (true, decoded)
+        } else {
+            let val_end = rest.bytes().position(|b| !is_http_token_byte(b)).unwrap_or(rest.len());
+            if val_end == 0 {
+                return Err(format!("Empty Content-Disposition value for \"{param_name}\"").into());
+            }
+            let token = rest[..val_end].to_owned();
+            rest = rest[val_end..].trim_start_matches([' ', '\t']);
+            (false, token)
+        };
+
+        match param_name.as_str() {
+            "filename" => {
+                if filename.replace(value).is_some() {
+                    return Err(format!("Ambiguous duplicate filename in Content-Disposition for \"{expected}\"").into());
+                }
+            }
+            "filename*" => {
+                if quoted {
+                    return Err(format!("Invalid quoted filename* in Content-Disposition for \"{expected}\"").into());
+                }
+                let decoded = decode_ext_value(&value)
+                    .ok_or_else(|| format!("Malformed filename* in Content-Disposition for \"{expected}\""))?;
+                if filename_star.replace(decoded).is_some() {
+                    return Err(format!("Ambiguous duplicate filename* in Content-Disposition for \"{expected}\"").into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if filename.is_none() && filename_star.is_none() {
+        return Err(format!("Content-Disposition attachment is missing filename for \"{expected}\"").into());
+    }
+    for actual in filename.iter().chain(filename_star.iter()) {
+        if actual != expected {
+            return Err(
+                format!("Content-Disposition attachment filename \"{actual}\" does not match expected \"{expected}\"").into()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Postback download is not a complete valid ZIP archive: {e}"))?;
+    if archive.offset() != 0 {
+        return Err("Postback download contains unexpected data before ZIP header".into());
+    }
+    if archive.is_empty() {
+        return Err("Postback download ZIP archive contains no entries".into());
+    }
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|e| format!("Postback download ZIP entry {index} is invalid or truncated: {e}"))?;
+        let end = entry
+            .data_start()
+            .and_then(|start| start.checked_add(entry.compressed_size()))
+            .ok_or("Postback download ZIP entry offset is invalid")?;
+        if end > written {
+            return Err(format!("Postback download ZIP entry {index} extends past end of file").into());
+        }
+    }
+    Ok(())
 }
 
 fn stream_download(
     agent: &ureq::Agent,
     name: &str,
-    raw_url: &str,
+    spec: &DownloadSpec,
     prepared: &Path,
     deadline: Instant,
     limit: u64,
 ) -> Result<(Value, u64), Fail> {
-    let request = capture::source_request_from_url(raw_url)?;
+    let raw_url = spec.url.as_str();
+    let mut request = capture::source_request_from_url(raw_url)?;
+    let (builder, body) = match &spec.postback {
+        None => (ureq::http::Request::builder().method("GET").uri(raw_url), String::new()),
+        Some(pb) => {
+            let body = postback_body(&pb.target);
+            request = post(request, FORM_MIME, &body)?;
+            (ureq::http::Request::builder().method("POST").uri(raw_url).header("content-type", FORM_MIME), body)
+        }
+    };
     let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
-    let mut response = ureq::http::Request::builder()
-        .method("GET")
-        .uri(raw_url)
-        .body(())?
+    let mut response = builder
+        .body(body)?
         .with_agent(agent)
         .configure()
         .timeout_global(Some(left))
@@ -655,9 +889,12 @@ fn stream_download(
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
         return Err(RateLimit(retry_after).into());
     }
-    // Bulk GETs never request ranges. A partial body cannot stand in for the source file.
+    // Bulk downloads never request ranges. A partial body cannot stand in for the source file.
     if status != 200 || response.headers().contains_key("content-range") {
         return Err(format!("Expected a complete download, got HTTP {status} for {raw_url}").into());
+    }
+    if let Some(pb) = &spec.postback {
+        verify_attachment_filename(response.headers(), &pb.filename)?;
     }
     let mime = response
         .body()
@@ -669,6 +906,9 @@ fn stream_download(
         })
         .unwrap_or_else(|| "application/octet-stream".into());
     let kind = capture_kind(Some(&mime));
+    if spec.postback.is_some() && (kind != "bin" || mime.starts_with("text/") || mime == "application/xhtml+xml") {
+        return Err(format!("Postback download expected binary/ZIP response, got Content-Type \"{mime}\"").into());
+    }
     let path = format!("captures/{name}.{kind}");
     if response.body().content_length().is_some_and(|len| len > limit) {
         return Err(format!("Bulk download exceeds {limit}-byte limit").into());
@@ -680,6 +920,9 @@ fn stream_download(
     let written = std::io::copy(&mut reader, &mut temp).map_err(|e| format!("Download failed for {raw_url}: {e}"))?;
     if written == 0 {
         return Err(format!("Capture \"{name}\" response body is empty").into());
+    }
+    if spec.postback.is_some() {
+        verify_complete_zip(temp.reopen()?, written)?;
     }
     temp.persist_noclobber(prepared.join(&path)).map_err(|e| format!("{path}: {}", e.error))?;
     Ok((json!({"name": name, "path": path, "type": kind, "content_type": mime, "request": request}), written))
@@ -711,16 +954,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let deadline = Instant::now() + Duration::from_secs(10);
+        let blob = DownloadSpec { url: format!("http://{addr}/blob"), postback: None };
 
-        let over = stream_download(&agent, "too-big", &format!("http://{addr}/blob"), dir.path(), deadline, 16_384)
-            .unwrap_err()
-            .to_string();
+        let over = stream_download(&agent, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
         assert!(over.contains("limit"), "expected limit error, got: {over}");
         let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
-        let (entry, written) =
-            stream_download(&agent, "exact", &format!("http://{addr}/blob"), dir.path(), deadline, 16_385).unwrap();
+        let (entry, written) = stream_download(&agent, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
         assert_eq!(written, 16_385);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");

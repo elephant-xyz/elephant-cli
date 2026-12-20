@@ -724,3 +724,608 @@ fn bulk_download_rejects_empty_truncated_non_2xx_and_over_limit_without_leaving_
     assert_eq!(files["captures/good.txt"], b"good-ok");
     assert!(!files.keys().any(|k| k.contains("bad")), "no partial/orphan file allowed: {:?}", files.keys());
 }
+
+fn make_zip_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in members {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn bulk_download_postback_streams_zip_with_post_provenance_into_offline_assemble() {
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    let filename = "allsales_09_18_2026.zip";
+    let target = "grdFiles$ctl00$ctl04$ctl00";
+    let expected_body = "__EVENTTARGET=grdFiles%24ctl00%24ctl04%24ctl00&__EVENTARGUMENT=";
+    let zip_payload = make_zip_bytes(&[("allsales.csv", b"parcel_id,price\nP-1,250000\nP-2,375000\n")]);
+
+    let serve_zip = zip_payload.clone();
+    let site = http::serve(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/Default.aspx") => http::Reply {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                ("Set-Cookie".into(), "ASP.NET_SessionId=secret-session-cookie; HttpOnly".into()),
+            ],
+            body: format!(
+                r#"<html><body><form id="form1" method="post" action="./Default.aspx"><input type="hidden" name="__VIEWSTATE" value="hidden-secret"/><a href="javascript:__doPostBack('{target}','')"> {filename}</a></form></body></html>"#
+            )
+            .into_bytes(),
+        },
+        ("POST", "/Default.aspx") => http::Reply {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "Application/octet-stream".into()),
+                ("Content-Disposition".into(), format!("attachment; filename={filename}")),
+            ],
+            body: serve_zip.clone(),
+        },
+        _ => http::status(404),
+    }
+    });
+
+    write_file(
+        &conf,
+        "states/FL/PostbackTest/manifest.yaml",
+        "\
+version: 1
+sources:
+  hcpa_sales:
+    mode: bulk
+    host: downloads.hcpafl.org
+datasets:
+  sales:
+    sources: [hcpa_sales]
+    assemble: split_sales
+transforms:
+  t_sales:
+    dataset: sales
+publications:
+  Sales History: [t_sales]
+",
+    );
+    write_file(
+        &conf,
+        "states/FL/PostbackTest/sources/hcpa_sales/prepare/handler.js",
+        r#"export async function fetch({ input, tools }) {
+  const page = await tools.http.get(input.url);
+  if (page.status !== 200) throw Error(`GET failed: ${page.status}`);
+  const res = await tools.capture.download('sales-09-18-2026', {
+    url: input.url,
+    postback: { target: input.target, filename: input.filename },
+  });
+  if (res !== undefined) throw Error(`expected undefined, got ${typeof res}`);
+}
+"#,
+    );
+    write_file(
+        &conf,
+        "states/FL/PostbackTest/assemblers/split_sales/handler.js",
+        r#"export async function assemble({ sources, emit, tools }) {
+  const cap = sources.hcpa_sales[0].captures[0];
+  if (cap.content_type !== 'application/octet-stream') throw Error(`bad content_type: ${cap.content_type}`);
+  for (const row of tools.openLines({ capture: cap, member: 'allsales.csv' })) {
+    if (row.line === 1) continue;
+    const [parcelId, price] = row.text.split(',');
+    await emit({
+      record_key: parcelId,
+      captures: [{ name: 'sale-row', type: 'json', json: { parcel_id: parcelId, price: Number(price) }, provenance: { from: cap, member: 'allsales.csv', line: row.line } }],
+    });
+  }
+}
+"#,
+    );
+    write_file(&conf, "states/FL/PostbackTest/transforms/t_sales/handler.js", "export async function handler() {}\n");
+
+    let portal_url = format!("{}/Default.aspx", site.url);
+    std::fs::write(
+        dir.path("row.json"),
+        json!({ "request_identifier": "hcpa_sales", "url": portal_url, "target": target, "filename": filename }).to_string(),
+    )
+    .unwrap();
+
+    let fetched = fetch(&dir, &conf, "PostbackTest", "hcpa_sales", "row.json", "prepared.zip", &[]);
+    assert_eq!(fetched.code, 0, "prepare fetch failed:\n{}\n{}", fetched.stdout, fetched.stderr);
+
+    let reqs = site.requests();
+    assert_eq!(reqs.len(), 2, "expected 1 GET + 1 POST");
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[1].method, "POST");
+    assert_eq!(reqs[1].path, "/Default.aspx");
+    assert_eq!(reqs[1].header("content-type"), Some("application/x-www-form-urlencoded"));
+    assert_eq!(reqs[1].body, expected_body.as_bytes());
+
+    let files = entries(&dir.path("prepared.zip"));
+    let cap_manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
+    let expected_req = json!({
+        "method": "POST",
+        "url": portal_url,
+        "headers": { "content-type": "application/x-www-form-urlencoded" },
+        "body": expected_body,
+    });
+    assert_eq!(cap_manifest["sourceUrl"], portal_url);
+    assert_eq!(cap_manifest["captures"].as_array().unwrap().len(), 1);
+    assert_eq!(cap_manifest["captures"][0]["name"], "sales-09-18-2026");
+    assert_eq!(cap_manifest["captures"][0]["path"], "captures/sales-09-18-2026.bin");
+    assert_eq!(cap_manifest["captures"][0]["type"], "bin");
+    assert_eq!(cap_manifest["captures"][0]["content_type"], "application/octet-stream");
+    assert_eq!(cap_manifest["captures"][0]["request"], expected_req);
+    assert_eq!(serde_json::from_slice::<Value>(&files["source_http_request.json"]).unwrap(), expected_req);
+    assert_eq!(files["captures/sales-09-18-2026.bin"], zip_payload);
+    for (name, bytes) in &files {
+        assert!(!bytes.windows(b"hidden-secret".len()).any(|w| w == b"hidden-secret"), "leaked viewstate in {name}");
+        assert!(!bytes.windows(b"secret-session-cookie".len()).any(|w| w == b"secret-session-cookie"), "leaked cookie in {name}");
+    }
+
+    std::fs::write(
+        dir.path("inputs.json"),
+        json!({ "version": 1, "inputs": [{ "source_id": "hcpa_sales", "key": "hcpa-2026", "archive": "prepared.zip" }] })
+            .to_string(),
+    )
+    .unwrap();
+    let assembled = assemble(&dir, &conf, "PostbackTest", "sales");
+    assert_eq!(assembled.code, 0, "prepare assemble failed:\n{}\n{}", assembled.stdout, assembled.stderr);
+    assert_eq!(site.requests().len(), 2, "assemble must make 0 network requests");
+    let index_rows: Vec<Value> =
+        dir.text("assembled/index.jsonl").lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(index_rows.len(), 2);
+    let rec_zip = dir.path(&format!("assembled/{}", index_rows[0]["archive"].as_str().unwrap()));
+    let rec_manifest: Value = serde_json::from_slice(&entries(&rec_zip)["captures.json"]).unwrap();
+    assert_eq!(rec_manifest["captures"][0]["provenance"]["original_request"], expected_req);
+    assert_eq!(rec_manifest["captures"][0]["provenance"]["original_content_type"], "application/octet-stream");
+}
+
+#[test]
+fn bulk_download_postback_rejects_invalid_options_targets_filenames_urls_and_non_bulk_scopes() {
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    let site = http::serve(|_| http::ok("must-never-be-called"));
+
+    bulk_county(
+        &conf,
+        "PostbackValidate",
+        "export async function fetch({ input, tools }) { await tools.capture.download('bad', input.spec); }\n",
+    );
+    write_file(
+        &conf,
+        "states/FL/PostbackDirect/manifest.yaml",
+        "version: 1\nsources:\n  direct_src:\n    mode: direct\n    host: downloads.hcpafl.org\ndatasets:\n  d:\n    sources: [direct_src]\ntransforms:\n  t:\n    dataset: d\npublications:\n  County: [t]\n",
+    );
+    write_file(
+        &conf,
+        "states/FL/PostbackDirect/sources/direct_src/prepare/handler.js",
+        "export async function fetch({ input, tools }) { await tools.capture.download('bad', input.spec); }\n",
+    );
+    write_file(&conf, "states/FL/PostbackDirect/transforms/t/handler.js", "export async function handler() {}\n");
+
+    let ok_url = format!("{}/Default.aspx", site.url);
+    let ok_target = "grdFiles$ctl00$ctl04$ctl00";
+    let ok_filename = "allsales_09_18_2026.zip";
+    let sentinel = b"existing-postback-zip-must-stay";
+    std::fs::write(dir.path("out.zip"), sentinel).unwrap();
+
+    let long_target = format!("grdFiles${}", "a".repeat(121));
+    let long_filename = format!("{}.zip", "a".repeat(252));
+    let bad_specs = [
+        // Invalid postback shapes and extra/missing keys
+        json!({ "url": ok_url, "postback": null }),
+        json!({ "url": ok_url, "postback": "grdFiles$ctl00" }),
+        json!({ "url": ok_url, "postback": [ok_target, ok_filename] }),
+        json!({ "url": ok_url, "postback": {} }),
+        json!({ "url": ok_url, "postback": { "target": ok_target } }),
+        json!({ "url": ok_url, "postback": { "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename, "argument": "" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename, "viewstate": "x" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename }, "headers": { "Cookie": "a=b" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename }, "method": "POST" }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename }, "body": "x=1" }),
+        // Invalid ASP.NET control targets
+        json!({ "url": ok_url, "postback": { "target": "", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "$ctl00", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "grdFiles$", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "grdFiles$$ctl00", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "__VIEWSTATE", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "_ctl0$btn", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "1ctl$btn", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "grdFiles$1ctl", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "grdFiles&__VIEWSTATE=1", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "grdFiles%24ctl00", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": "grdFiles$ctl00 ", "filename": ok_filename } }),
+        json!({ "url": ok_url, "postback": { "target": long_target, "filename": ok_filename } }),
+        // Invalid zip basenames
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": ".zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "../allsales.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "dir/allsales.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": r"dir\allsales.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "all..sales.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "allsales.dbf" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "allsales 1.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "allsales;x=1.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": "allsales\"x.zip" } }),
+        json!({ "url": ok_url, "postback": { "target": ok_target, "filename": long_filename } }),
+        // Invalid URLs with postback
+        json!({ "url": "file:///etc/passwd", "postback": { "target": ok_target, "filename": ok_filename } }),
+        json!({ "url": ok_url.replace("http://", "http://user:pass@"), "postback": { "target": ok_target, "filename": ok_filename } }),
+        json!({ "url": format!("{ok_url}#frag"), "postback": { "target": ok_target, "filename": ok_filename } }),
+    ];
+
+    for (idx, spec) in bad_specs.iter().enumerate() {
+        std::fs::write(dir.path("row.json"), json!({ "spec": spec }).to_string()).unwrap();
+        let ran = fetch(&dir, &conf, "PostbackValidate", "bulk", "row.json", "out.zip", &[]);
+        assert_eq!(ran.code, 2, "bad spec case {idx} ({spec}) must fail:\n{}", ran.stdout);
+        assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
+    }
+
+    // Also forbidden outside manifest mode: bulk even when spec is valid
+    std::fs::write(
+        dir.path("valid.json"),
+        json!({ "spec": { "url": ok_url, "postback": { "target": ok_target, "filename": ok_filename } } }).to_string(),
+    )
+    .unwrap();
+    let direct = fetch(&dir, &conf, "PostbackDirect", "direct_src", "valid.json", "out.zip", &[]);
+    assert_eq!(direct.code, 2, "{}", direct.stdout);
+    assert!(direct.json()["error"].as_str().unwrap().contains("mode: bulk"), "{}", direct.stdout);
+    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
+    assert_eq!(site.requests().len(), 0, "invalid postback specs or non-bulk scope must never touch HTTP");
+}
+
+#[test]
+fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout_and_cleanup() {
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    let filename = "allsales_09_18_2026.zip";
+    let target = "grdFiles$ctl00$ctl04$ctl00";
+    let valid_zip = make_zip_bytes(&[("allsales.dbf", b"fixture-dbf-rows")]);
+    let empty_zip = make_zip_bytes(&[]);
+    // Valid local file header + payload, truncated before central directory / EOCD
+    let truncated_zip = valid_zip[..valid_zip.len() - 20].to_vec();
+    // Corrupt local header signature while keeping EOCD/CD intact
+    let mut bad_local_zip = valid_zip.clone();
+    bad_local_zip[0] = b'X';
+
+    let (vz, ez, tz, blz) = (valid_zip.clone(), empty_zip.clone(), truncated_zip.clone(), bad_local_zip.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let path = {
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    match reader.read_line(&mut hdr) {
+                        Ok(0..=2) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some((k, v)) = hdr.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                }
+                req_line.split_whitespace().nth(1).unwrap_or("").to_string()
+            };
+
+            let write_resp = |stream: &mut std::net::TcpStream, status: &str, headers: &[(&str, &str)], body: &[u8]| {
+                let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+                for (k, v) in headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            };
+
+            let ok_cd = format!("attachment; filename={filename}");
+            match path.as_str() {
+                "/cd-quoted" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &format!("Attachment; Filename=\"{filename}\"; size=42")),
+                    ],
+                    &vz,
+                ),
+                "/cd-rfc5987" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "application/zip"),
+                        ("Content-Disposition", &format!("attachment; filename*=UTF-8''{filename}")),
+                    ],
+                    &vz,
+                ),
+                "/cd-both-match" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "application/octet-stream"),
+                        ("Content-Disposition", &format!("attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}")),
+                    ],
+                    &vz,
+                ),
+                "/cd-missing" => write_resp(&mut stream, "200 OK", &[("Content-Type", "Application/octet-stream")], &vz),
+                "/cd-dup-header" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &ok_cd),
+                        ("Content-Disposition", &ok_cd),
+                    ],
+                    &vz,
+                ),
+                "/cd-inline" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &format!("inline; filename={filename}")),
+                    ],
+                    &vz,
+                ),
+                "/cd-no-filename" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", "attachment")],
+                    &vz,
+                ),
+                "/cd-wrong" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", "attachment; filename=different.zip"),
+                    ],
+                    &vz,
+                ),
+                "/cd-path" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &format!("attachment; filename=\"sub/{filename}\"")),
+                    ],
+                    &vz,
+                ),
+                "/cd-dup-param" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &format!("attachment; filename={filename}; filename={filename}")),
+                    ],
+                    &vz,
+                ),
+                "/cd-conflict" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &format!("attachment; filename=\"{filename}\"; filename*=UTF-8''other.zip")),
+                    ],
+                    &vz,
+                ),
+                "/cd-bad-quote" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &format!("attachment; filename=\"{filename}")),
+                    ],
+                    &vz,
+                ),
+                "/body-html" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
+                    b"<html>not a ZIP</html>",
+                ),
+                "/body-truncated-zip" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
+                    &tz,
+                ),
+                "/body-bad-local-zip" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
+                    &blz,
+                ),
+                "/body-empty-zip" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
+                    &ez,
+                ),
+                "/body-zero" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "Application/octet-stream"), ("Content-Disposition", &ok_cd)],
+                    b"",
+                ),
+                "/mime-html" => write_resp(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "text/html; charset=utf-8"), ("Content-Disposition", &ok_cd)],
+                    &vz,
+                ),
+                "/redirect-302" => write_resp(&mut stream, "302 Found", &[("Location", "/cd-quoted")], b""),
+                "/status-206" => write_resp(
+                    &mut stream,
+                    "206 Partial Content",
+                    &[
+                        ("Content-Range", "bytes 0-10/100"),
+                        ("Content-Type", "Application/octet-stream"),
+                        ("Content-Disposition", &ok_cd),
+                    ],
+                    &vz,
+                ),
+                "/status-429" => write_resp(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    &[("Retry-After", "19"), ("Content-Type", "Application/octet-stream")],
+                    b"",
+                ),
+                "/slow" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: Application/octet-stream\r\nContent-Disposition: {ok_cd}\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&vz[..10]);
+                    let _ = stream.flush();
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                }
+                _ => write_resp(&mut stream, "404 Not Found", &[], b"not found"),
+            }
+        }
+    });
+
+    bulk_county(
+        &conf,
+        "PostbackResp",
+        r#"export async function fetch({ input, tools }) {
+  await tools.capture.download('sales', { url: input.url, postback: { target: input.target, filename: input.filename } });
+}
+"#,
+    );
+    bulk_county(
+        &conf,
+        "PostbackRate",
+        r#"export async function fetch({ input, tools }) {
+  try { await tools.capture.download('first', { url: input.first, postback: { target: input.target, filename: input.filename } }); } catch {}
+  await tools.capture.download('second', { url: input.second, postback: { target: input.target, filename: input.filename } });
+}
+"#,
+    );
+    bulk_county(
+        &conf,
+        "PostbackRecover",
+        r#"export async function fetch({ input, tools }) {
+  let failed = false;
+  try { await tools.capture.download('bad', { url: input.badUrl, postback: { target: input.target, filename: input.filename } }); } catch { failed = true; }
+  if (!failed) throw Error('expected bad postback to fail');
+  await tools.capture.download('good', { url: input.goodUrl, postback: { target: input.target, filename: input.filename } });
+}
+"#,
+    );
+
+    // Valid Content-Disposition variants all succeed
+    for (idx, path) in ["/cd-quoted", "/cd-rfc5987", "/cd-both-match"].into_iter().enumerate() {
+        let out = format!("ok-{idx}.zip");
+        std::fs::write(
+            dir.path("row.json"),
+            json!({ "url": format!("{base_url}{path}"), "target": target, "filename": filename }).to_string(),
+        )
+        .unwrap();
+        let ran = fetch(&dir, &conf, "PostbackResp", "bulk", "row.json", &out, &[]);
+        assert_eq!(ran.code, 0, "valid case {path} failed:\n{}\n{}", ran.stdout, ran.stderr);
+        assert_eq!(entries(&dir.path(&out))["captures/sales.bin"], valid_zip);
+    }
+
+    // All invalid / ambiguous / non-ZIP / redirect / non-200 responses fail without clobbering out.zip
+    let sentinel = b"existing-zip-must-remain";
+    std::fs::write(dir.path("out.zip"), sentinel).unwrap();
+    for path in [
+        "/cd-missing",
+        "/cd-dup-header",
+        "/cd-inline",
+        "/cd-no-filename",
+        "/cd-wrong",
+        "/cd-path",
+        "/cd-dup-param",
+        "/cd-conflict",
+        "/cd-bad-quote",
+        "/body-html",
+        "/body-truncated-zip",
+        "/body-bad-local-zip",
+        "/body-empty-zip",
+        "/body-zero",
+        "/mime-html",
+        "/redirect-302",
+        "/status-206",
+    ] {
+        std::fs::write(
+            dir.path("row.json"),
+            json!({ "url": format!("{base_url}{path}"), "target": target, "filename": filename }).to_string(),
+        )
+        .unwrap();
+        let ran = fetch(&dir, &conf, "PostbackResp", "bulk", "row.json", "out.zip", &[]);
+        assert_eq!(ran.code, 2, "case {path} must fail:\n{}", ran.stdout);
+        assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel, "case {path} clobbered out.zip");
+    }
+
+    // 429 latches even if caught in JS
+    std::fs::write(
+        dir.path("rate.json"),
+        json!({
+            "first": format!("{base_url}/status-429"),
+            "second": format!("{base_url}/cd-quoted"),
+            "target": target,
+            "filename": filename
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let limited = fetch(&dir, &conf, "PostbackRate", "bulk", "rate.json", "out.zip", &[]);
+    assert_eq!(limited.code, 2, "{}", limited.stdout);
+    let report = limited.json();
+    assert_eq!(report["error_kind"], "rate_limited");
+    assert_eq!(report["http_status"], 429);
+    assert_eq!(report["retry_after_seconds"], 19);
+    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
+
+    // Timeout during postback body streaming
+    std::fs::write(
+        dir.path("slow.json"),
+        json!({ "url": format!("{base_url}/slow"), "target": target, "filename": filename }).to_string(),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let timed_out = fetch(&dir, &conf, "PostbackResp", "bulk", "slow.json", "out.zip", &["--timeout-ms", "400"]);
+    assert_eq!(timed_out.code, 2, "{}", timed_out.stdout);
+    assert_eq!(timed_out.json()["error_kind"], "timeout", "{}", timed_out.stdout);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
+
+    // Failed postback (corrupt/HTML body) leaves zero orphan partial files in prepared ZIP
+    std::fs::write(
+        dir.path("recover.json"),
+        json!({
+            "badUrl": format!("{base_url}/body-html"),
+            "goodUrl": format!("{base_url}/cd-quoted"),
+            "target": target,
+            "filename": filename
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let recovered = fetch(&dir, &conf, "PostbackRecover", "bulk", "recover.json", "recovered.zip", &[]);
+    assert_eq!(recovered.code, 0, "{}\n{}", recovered.stdout, recovered.stderr);
+    let files = entries(&dir.path("recovered.zip"));
+    assert_eq!(files.len(), 3, "no orphan partial files allowed: {:?}", files.keys());
+    assert_eq!(files["captures/good.bin"], valid_zip);
+    assert!(!files.keys().any(|k| k.contains("bad")), "orphan file left behind: {:?}", files.keys());
+}

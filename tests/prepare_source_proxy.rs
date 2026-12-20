@@ -165,6 +165,11 @@ export async function fetch({ input, tools }) {
 }
 "#;
     let bulk_handler = r#"export async function fetch({ input, tools }) {
+  if (input.postback) {
+    if (input.portalGet) await tools.http.get(input.url);
+    await tools.capture.download('bulk-postback', { url: input.url, postback: input.postback });
+    return;
+  }
   if (input.droppedUrl) {
     let failed = false;
     try { await tools.capture.download('dropped-part', { url: input.droppedUrl }); } catch { failed = true; }
@@ -783,4 +788,123 @@ fn source_proxy_enforces_workflow_deadline_during_handshake_and_streaming_body()
     assert!(started.elapsed() < std::time::Duration::from_secs(3), "stream timeout took too long: {:?}", started.elapsed());
     assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
     assert_eq!(slow_proxy.requests().len(), 1);
+}
+
+#[test]
+fn manifest_bulk_postback_routes_through_source_proxy_and_preserves_post_provenance() {
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    write_proxy_county(&conf);
+
+    let filename = "allsales_09_18_2026.zip";
+    let target = "grdFiles$ctl00$ctl04$ctl00";
+    let expected_body = "__EVENTTARGET=grdFiles%24ctl00%24ctl04%24ctl00&__EVENTARGUMENT=";
+    let zip_bytes = {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            writer.start_file("allsales.dbf", zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(b"proxied-dbf-rows").unwrap();
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+
+    let serve_zip = zip_bytes.clone();
+    let site = http::serve(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/Default.aspx") => http::Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/html".into())],
+            body: b"<html><body>portal</body></html>".to_vec(),
+        },
+        ("POST", "/Default.aspx") => http::Reply {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "Application/octet-stream".into()),
+                ("Content-Disposition".into(), format!("attachment; filename={filename}")),
+            ],
+            body: serve_zip.clone(),
+        },
+        ("POST", "/limited") => http::Reply { status: 429, headers: vec![("Retry-After".into(), "23".into())], body: Vec::new() },
+        _ => http::status(404),
+    });
+    let proxy = start_socks5_forwarder(server_addr(&site.url));
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+
+    let portal_url = "http://bulk.county.invalid:8082/Default.aspx";
+    std::fs::write(
+        dir.path("postback-row.json"),
+        json!({
+            "request_identifier": "hcpa_sales",
+            "url": portal_url,
+            "portalGet": true,
+            "postback": { "target": target, "filename": filename }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ran = fetch(&dir, "bulk_src", "postback-row.json", "postback-proxied.zip", &["--source-proxy", &proxy.url], &env);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+
+    assert_eq!(
+        proxy.requests(),
+        vec![
+            SocksConnect { atyp: 3, host: "bulk.county.invalid".into(), port: 8082 },
+            SocksConnect { atyp: 3, host: "bulk.county.invalid".into(), port: 8082 },
+        ]
+    );
+    let reqs = site.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[1].method, "POST");
+    assert_eq!(reqs[1].header("content-type"), Some("application/x-www-form-urlencoded"));
+    assert_eq!(reqs[1].body, expected_body.as_bytes());
+
+    let files = entries(&dir.path("postback-proxied.zip"));
+    assert_eq!(files["captures/bulk-postback.bin"], zip_bytes);
+    let expected_req = json!({
+        "method": "POST",
+        "url": portal_url,
+        "headers": { "content-type": "application/x-www-form-urlencoded" },
+        "body": expected_body,
+    });
+    let manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
+    assert_eq!(manifest["captures"][0]["request"], expected_req);
+    assert_eq!(serde_json::from_slice::<Value>(&files["source_http_request.json"]).unwrap(), expected_req);
+
+    // 429 through proxy latches cleanly on postback
+    let sentinel = b"existing-proxy-postback-zip";
+    std::fs::write(dir.path("out.zip"), sentinel).unwrap();
+    std::fs::write(
+        dir.path("postback-429.json"),
+        json!({
+            "url": "http://bulk.county.invalid:8082/limited",
+            "postback": { "target": target, "filename": filename }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let limited = fetch(&dir, "bulk_src", "postback-429.json", "out.zip", &["--source-proxy", &proxy.url], &env);
+    assert_eq!(limited.code, 2, "{}\n{}", limited.stdout, limited.stderr);
+    assert_eq!(limited.json()["error_kind"], "rate_limited");
+    assert_eq!(limited.json()["retry_after_seconds"], 23);
+    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
+
+    // Unavailable proxy fails closed without falling back directly to reachable site
+    let dead_proxy = format!("socks5://127.0.0.1:{}", closed_loopback_port());
+    let before = site.requests().len();
+    std::fs::write(
+        dir.path("postback-direct.json"),
+        json!({
+            "url": format!("{}/Default.aspx", site.url),
+            "postback": { "target": target, "filename": filename }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dead = fetch(&dir, "bulk_src", "postback-direct.json", "out.zip", &["--source-proxy", &dead_proxy], &env);
+    assert_eq!(dead.code, 2, "{}\n{}", dead.stdout, dead.stderr);
+    assert_eq!(site.requests().len(), before, "postback must not fall back directly when proxy is down");
+    assert_eq!(std::fs::read(dir.path("out.zip")).unwrap(), sentinel);
 }
