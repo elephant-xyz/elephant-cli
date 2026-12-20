@@ -35,6 +35,8 @@ pub struct Sandbox {
     /// Whether ambient Node shims (`fs`, `http`, `https`, `vm`, `ocr`, `units`) are exposed.
     /// Offline dataset assemblers set this to `false`.
     pub ambient: bool,
+    /// Optional directory under `root` whose filesystem mutations are tracked in `Ran::mutated`.
+    pub watch: Option<PathBuf>,
 }
 
 /// One HTTP exchange for a script: status, reason, headers and body.
@@ -88,6 +90,76 @@ mod tests {
 pub struct Ran {
     pub stdout: String,
     pub stderr: String,
+    /// Whether any ambient filesystem mutation targeted `Sandbox::watch` (or removed an ancestor of it).
+    pub mutated: bool,
+}
+
+#[derive(Clone)]
+struct Watch {
+    root: PathBuf,
+    dir: PathBuf,
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+    #[cfg(unix)]
+    ancestors: Vec<(u64, u64)>,
+    out: Rc<RefCell<Ran>>,
+}
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+impl Watch {
+    fn new(root: &Path, dir: &Path, out: Rc<RefCell<Ran>>) -> Self {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        #[cfg(unix)]
+        let (id, ancestors) =
+            (file_id(&dir), dir.ancestors().take_while(|path| path.starts_with(&root)).filter_map(file_id).collect());
+        Self {
+            root,
+            dir,
+            #[cfg(unix)]
+            id,
+            #[cfg(unix)]
+            ancestors,
+            out,
+        }
+    }
+
+    fn note(watched: &Option<Self>, target: &Path, removing: bool) {
+        let Some(watch) = watched else {
+            return;
+        };
+        if watch.out.borrow().mutated {
+            return;
+        }
+        if target.starts_with(&watch.dir) || (removing && watch.dir.starts_with(target)) {
+            watch.out.borrow_mut().mutated = true;
+            return;
+        }
+        for ancestor in target.ancestors() {
+            #[cfg(unix)]
+            if let Some(id) = file_id(ancestor) {
+                if watch.id == Some(id) || (removing && ancestor == target && watch.ancestors.contains(&id)) {
+                    watch.out.borrow_mut().mutated = true;
+                    return;
+                }
+            }
+            if let Ok(real) = ancestor.canonicalize() {
+                if real.starts_with(&watch.dir) || (removing && ancestor == target && watch.dir.starts_with(&real)) {
+                    watch.out.borrow_mut().mutated = true;
+                    return;
+                }
+                if real == watch.root {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -598,27 +670,31 @@ fn build<'js>(
                 TypedArray::<u8>::new(ctx, bytes)
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let watch = sandbox.watch.as_deref().map(|dir| Watch::new(&sandbox.root, dir, out.clone()));
+        let (root, watched) = (sandbox.root.clone(), watch.clone());
         host.set(
             "writeText",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, text: String| -> rquickjs::Result<()> {
                 let file = reach(&ctx, &root, "open", &path)?;
+                Watch::note(&watched, &file, false);
                 std::fs::write(file, text).map_err(|error| refuse(&ctx, &error, "open", &path))
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let (root, watched) = (sandbox.root.clone(), watch.clone());
         host.set(
             "writeBytes",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
                 let file = reach(&ctx, &root, "open", &path)?;
+                Watch::note(&watched, &file, false);
                 std::fs::write(file, bytes_of(&bytes)).map_err(|error| refuse(&ctx, &error, "open", &path))
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let (root, watched) = (sandbox.root.clone(), watch.clone());
         host.set(
             "mkdir",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, recursive: bool| -> rquickjs::Result<()> {
                 let dir = reach(&ctx, &root, "mkdir", &path)?;
+                Watch::note(&watched, &dir, false);
                 let made = if recursive { std::fs::create_dir_all(dir) } else { std::fs::create_dir(dir) };
                 made.map_err(|error| refuse(&ctx, &error, "mkdir", &path))
             })?,
@@ -635,13 +711,14 @@ fn build<'js>(
                 Ok(names)
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let (root, watched) = (sandbox.root.clone(), watch);
         host.set(
             "remove",
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String, recursive: bool, force: bool| -> rquickjs::Result<()> {
                     let target = reach(&ctx, &root, "unlink", &path)?;
+                    Watch::note(&watched, &target, true);
                     let removed = match (target.is_dir(), recursive) {
                         (true, true) => std::fs::remove_dir_all(&target),
                         (true, false) => std::fs::remove_dir(&target),

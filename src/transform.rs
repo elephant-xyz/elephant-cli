@@ -285,7 +285,10 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
       context[kind] = (...args) => void call('outcome', kind, args.length, typeof args[0] === 'string' ? args[0] : null);
     }
   }
-  await exported.handler(context);
+  const returned = await exported.handler(context);
+  if (allowOutcomes && returned !== null && typeof returned === 'object' && 'outcome' in returned) {
+    call('outcome', 'return');
+  }
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
@@ -418,7 +421,6 @@ fn handled(
     let mut reserved: HashSet<String> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
     let staged_captures = embed_captures.then(|| capture::stage_manifest(&captures, &input, &data, &mut reserved)).transpose()?;
-    let staged = names(&data);
     let mut entities = reserved.clone();
     let mut ledgers: BTreeMap<String, Coverage> = BTreeMap::new();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
@@ -460,6 +462,12 @@ fn handled(
                     "reject" => "rejected",
                     "block" => "blocked",
                     "retry" => "retryable",
+                    "return" => {
+                        return Err(note(
+                            "transform outcomes must be emitted with skip(), reject(), block(), or retry(), not by returning an object"
+                                .to_string(),
+                        ))
+                    }
                     _ => return Err(note("unknown transform outcome".to_string())),
                 };
                 if let Some(previous) = &decision {
@@ -606,28 +614,31 @@ fn handled(
         timeout: Duration::from_secs(600),
         network: !schemas.offline(),
         ambient: true,
+        watch: allow_outcomes.then(|| data.clone()),
     };
-    let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
-    // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
-    if let Ok(done) = &ran {
-        eprint!("{}{}", done.stdout, done.stderr);
-    }
-    if let Err(failed) = ran {
-        if failed.timed_out {
-            return Err(format!("Transform v2 timed out after {timeout}ms").into());
+    let done = match js::run(&entry, HANDLER, &sandbox, &mut bridge) {
+        Ok(done) => {
+            // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
+            eprint!("{}{}", done.stdout, done.stderr);
+            done
         }
-        // the error's own line first, then whatever the handler printed
-        let stderr = failed.stderr.trim_end();
-        let reason = stderr.rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
-        let lines: Vec<_> = stderr.lines().collect();
-        let tail = lines[lines.len().saturating_sub(60)..].join("\n");
-        return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
-    }
+        Err(failed) => {
+            if failed.timed_out {
+                return Err(format!("Transform v2 timed out after {timeout}ms").into());
+            }
+            // the error's own line first, then whatever the handler printed
+            let stderr = failed.stderr.trim_end();
+            let reason = stderr.rsplit("\n\n").next().unwrap_or_default().lines().next().unwrap_or("the handler failed");
+            let lines: Vec<_> = stderr.lines().collect();
+            let tail = lines[lines.len().saturating_sub(60)..].join("\n");
+            return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
+        }
+    };
     if let Some(message) = misuse {
         return Err(message.into());
     }
     if let Some(decided) = decision {
-        if wrote || names(&data) != staged {
+        if wrote || done.mutated {
             return Err("cannot combine transform output writes with an explicit outcome".into());
         }
         return Ok(Some(decided));

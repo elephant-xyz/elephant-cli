@@ -460,6 +460,7 @@ pub fn package(browser: &mut Browser, package: &Path, work: &Path, input: &Value
         timeout: Duration::from_secs(300),
         network: true,
         ambient: true,
+        watch: None,
     };
     if let Err(failed) = js::run(&entry, PAGE, &sandbox, &mut bridge) {
         if failed.timed_out {

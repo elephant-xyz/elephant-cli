@@ -177,6 +177,59 @@ fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
     );
     assert_eq!(recovered.code, 0, "{}\n{}", recovered.stdout, recovered.stderr);
     assert!(entries(&scratch.path("recovered.zip")).contains_key("data/property.json"));
+
+    // Ordinary reads under ../data and unrelated scratch writes outside ../data must not poison explicit outcomes.
+    let reads_and_scratch_conf = manifest_fixture(
+        &scratch,
+        r#"export async function handler({ readCapture, skip }) {
+  const fs = await import('node:fs');
+  await readCapture('parcel-detail');
+  const staged = fs.readdirSync('../data');
+  if (staged.length > 0) {
+    fs.statSync('../data/' + staged[0]);
+    fs.readFileSync('../data/' + staged[0], 'utf8');
+  }
+  fs.writeFileSync('./scratch.txt', 'ok');
+  fs.mkdirSync('./scratch_dir');
+  fs.rmSync('./scratch_dir', { recursive: true });
+  fs.unlinkSync('./scratch.txt');
+  fs.writeFileSync('../scratch.txt', 'ok');
+  fs.unlinkSync('../scratch.txt');
+  fs.mkdirSync('../data_sibling');
+  fs.writeFileSync('../data_sibling/note.json', '{}');
+  fs.rmSync('../data_sibling', { recursive: true });
+  return skip('NO_QUALIFYING_SALE');
+}
+"#,
+    );
+    let reads_and_scratch = scratch.run_with(
+        &args("--json transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip scratch-skip.zip --embed-captures --offline"),
+        &[("ELEPHANT_CLI_CONFIGURATIONS", reads_and_scratch_conf.to_str().unwrap())],
+    );
+    assert_eq!(reads_and_scratch.code, 1, "{}\n{}", reads_and_scratch.stdout, reads_and_scratch.stderr);
+    assert_eq!(
+        (&reads_and_scratch.json()["outcome"], &reads_and_scratch.json()["reason"]),
+        (&json!("skipped"), &json!("NO_QUALIFYING_SALE"))
+    );
+    assert!(!scratch.path("scratch-skip.zip").exists());
+
+    // Direct fs mutations in a valid producing manifest handler (no outcome) continue to succeed.
+    let direct_producing_conf = manifest_fixture(
+        &scratch,
+        r#"export async function handler({ writeJson }) {
+  const fs = await import('node:fs');
+  fs.writeFileSync('../data/temp.json', '{}');
+  fs.unlinkSync('../data/temp.json');
+  await writeJson('property', { parcel_identifier: 'PARCEL-001' });
+}
+"#,
+    );
+    let direct_producing = scratch.run_with(
+        &args("--json transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip direct-producing.zip --embed-captures --offline"),
+        &[("ELEPHANT_CLI_CONFIGURATIONS", direct_producing_conf.to_str().unwrap())],
+    );
+    assert_eq!(direct_producing.code, 0, "{}\n{}", direct_producing.stdout, direct_producing.stderr);
+    assert!(entries(&scratch.path("direct-producing.zip")).contains_key("data/property.json"));
 }
 
 #[test]
@@ -367,6 +420,54 @@ fn fails_closed_on_malformed_reasons_misuse_conflicts_mixed_writes_and_errors() 
         ("strip_work writeJson then skip", "await writeJson('strip_work_extracted_1', { stage: 'extracted', source_units: [] }); return skip('NO_QUALIFYING_SALE');".into()),
         ("deferred timer writeJson after skip", "setTimeout(() => { try { writeJson('property', { parcel_identifier: '1' }); } catch (_) {} }, 5); return skip('NO_QUALIFYING_SALE');".into()),
         ("direct fs write into data dir then skip", "const fs = await import('node:fs'); fs.writeFileSync('../data/sneaky.json', '{}'); return skip('NO_QUALIFYING_SALE');".into()),
+        (
+            "overwrite staged embed-captures file then skip",
+            "const fs = await import('node:fs'); const file = fs.readdirSync('../data')[0]; fs.writeFileSync('../data/' + file, '{}'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "writeBytes overwrite staged file then skip",
+            "const fs = await import('node:fs'); const file = fs.readdirSync('../data')[0]; fs.writeFileSync('../data/' + file, Buffer.from('{}')); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "create then unlink in data dir then skip",
+            "const fs = await import('node:fs'); fs.writeFileSync('../data/temp.json', '{}'); fs.unlinkSync('../data/temp.json'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "fs.promises create then unlink in data dir then skip",
+            "const fsp = await import('node:fs/promises'); await fsp.writeFile('../data/temp.json', '{}'); await fsp.unlink('../data/temp.json'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "mkdir then rmdir in data dir then skip",
+            "const fs = await import('node:fs'); fs.mkdirSync('../data/sub'); fs.rmdirSync('../data/sub'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "unlink staged capture file then skip",
+            "const fs = await import('node:fs'); const file = fs.readdirSync('../data')[0]; fs.unlinkSync('../data/' + file); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "rmSync data dir then skip",
+            "const fs = await import('node:fs'); fs.rmSync('../data', { recursive: true, force: true }); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "rmSync workspace parent of data dir then skip",
+            "const fs = await import('node:fs'); try { fs.rmSync('..', { recursive: true, force: true }); } catch (_) {} return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "normalized alias path write then unlink in data dir then skip",
+            "const fs = await import('node:fs'); const p = '../handler/../data/./temp.json'; fs.writeFileSync(p, '{}'); fs.unlinkSync(p); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "direct host writeText overwrite staged file then skip",
+            "const fs = await import('node:fs'); const path = await import('node:path'); const file = fs.readdirSync('../data')[0]; globalThis.__host.writeText(path.resolve('../data', file), '{}'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "case-alias overwrite staged file then skip",
+            "const fs = await import('node:fs'); const alias = fs.existsSync('../DATA') ? '../DATA/' : '../data/'; const file = fs.readdirSync('../data')[0]; fs.writeFileSync(alias + file, '{}'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
+        (
+            "case-alias create then unlink in data dir then skip",
+            "const fs = await import('node:fs'); const alias = fs.existsSync('../DATA') ? '../DATA/' : '../data/'; fs.writeFileSync(alias + 'temp.json', '{}'); fs.unlinkSync(alias + 'temp.json'); return skip('NO_QUALIFYING_SALE');".into(),
+        ),
         // Outcome followed by genuine failure
         ("skip then throw", "skip('NO_QUALIFYING_SALE'); throw new Error('unexpected crash');".into()),
         ("skip then unhandled rejection", "skip('NO_QUALIFYING_SALE'); Promise.reject(new Error('lost'));".into()),
@@ -434,19 +535,105 @@ fn forged_markers_never_emit_outcomes_and_legacy_modes_never_expose_outcome_apis
         assert_eq!(std::fs::read(scratch.path("out.zip")).unwrap(), sentinel);
     }
 
-    // 2. Returning a forged plain object { outcome, reason } without calling host functions is never honored as an outcome.
-    let forged_return_conf = manifest_fixture(
-        &scratch,
-        "export async function handler() { return { outcome: 'skipped', reason: 'NO_QUALIFYING_SALE' }; }\n",
+    // 2. Returning an outcome-shaped object without calling host functions fails closed (exit 2) in manifest mode,
+    // never emitting an outcome or touching --output-zip, while unrelated return values and legacy modes stay unchanged.
+    let invalid_outcome_returns = [
+        ("plain skipped object", "return { outcome: 'skipped', reason: 'NO_SALES_CAPTURE' };"),
+        ("plain rejected object", "return { outcome: 'rejected', reason: 'NO_HOUSE_NUMBER' };"),
+        ("outcome key without reason", "return { outcome: 'blocked' };"),
+        ("null-prototype outcome object", "return Object.assign(Object.create(null), { outcome: 'retryable', reason: 'TEMP' });"),
+        ("inherited outcome property", "return Object.create({ outcome: 'skipped', reason: 'NO_SALES_CAPTURE' });"),
+        (
+            "skip then return outcome object",
+            "skip('NO_SALES_CAPTURE'); return { outcome: 'skipped', reason: 'NO_SALES_CAPTURE' };",
+        ),
+        (
+            "timer exit(0) with outcome object",
+            "setTimeout(() => process.exit(0), 0); return { outcome: 'skipped', reason: 'NO_SALES_CAPTURE' };",
+        ),
+        ("pii in returned outcome object", "return { outcome: 'rejected', reason: 'SECRET_PII_john@example.com' };"),
+    ];
+    for (label, body) in invalid_outcome_returns {
+        let conf = manifest_fixture(&scratch, &format!("export async function handler({{ skip }}) {{ {body} }}\n"));
+        let env = [("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())];
+        for embed in ["", "--embed-captures "] {
+            let sentinel = format!("sentinel-{label}-{embed}");
+            std::fs::write(scratch.path("forged-ret.zip"), sentinel.as_bytes()).unwrap();
+            let leading = scratch.run_with(
+                &args(&format!(
+                    "--json transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip forged-ret.zip {embed}--offline"
+                )),
+                &env,
+            );
+            assert_eq!(leading.code, 2, "{label} ({embed}) leading:\n{}\n{}", leading.stdout, leading.stderr);
+            let ldoc = leading.json();
+            assert!(ldoc["error"].is_string(), "{label} ({embed}) leading: {ldoc}");
+            assert!(ldoc.get("outcome").is_none(), "{label} ({embed}) leading: {ldoc}");
+            assert!(ldoc.get("reason").is_none(), "{label} ({embed}) leading: {ldoc}");
+            assert_eq!(std::fs::read(scratch.path("forged-ret.zip")).unwrap(), sentinel.as_bytes());
+            if label.contains("pii") {
+                assert!(!leading.stdout.contains("john@example.com"), "PII leaked to stdout: {}", leading.stdout);
+                assert!(!leading.stderr.contains("john@example.com"), "PII leaked to stderr: {}", leading.stderr);
+            }
+
+            let fresh = "forged-ret-fresh.zip";
+            let _ = std::fs::remove_file(scratch.path(fresh));
+            let trailing = scratch.run_with(
+                &args(&format!(
+                    "transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip {fresh} {embed}--offline --json"
+                )),
+                &env,
+            );
+            assert_eq!(trailing.code, 2, "{label} ({embed}) trailing:\n{}\n{}", trailing.stdout, trailing.stderr);
+            let tdoc = trailing.json();
+            assert!(tdoc["error"].is_string(), "{label} ({embed}) trailing: {tdoc}");
+            assert!(tdoc.get("outcome").is_none(), "{label} ({embed}) trailing: {tdoc}");
+            assert!(tdoc.get("reason").is_none(), "{label} ({embed}) trailing: {tdoc}");
+            assert!(!scratch.path(fresh).exists(), "{label} ({embed}) trailing must not create output zip");
+        }
+    }
+
+    // Unrelated return values in manifest mode remain accepted as ordinary producing transforms.
+    for (label, body) in [
+        ("unrelated object", "await writeJson('property', { parcel_identifier: '1' }); return { ok: true, count: 1 };"),
+        ("array return", "await writeJson('property', { parcel_identifier: '1' }); return ['property'];"),
+        ("primitive return", "await writeJson('property', { parcel_identifier: '1' }); return 42;"),
+        ("null return", "await writeJson('property', { parcel_identifier: '1' }); return null;"),
+    ] {
+        let conf = manifest_fixture(&scratch, &format!("export async function handler({{ writeJson }}) {{ {body} }}\n"));
+        let ran = scratch.run_with(
+            &args("--json transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip unrelated-ret.zip --offline"),
+            &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())],
+        );
+        assert_eq!(ran.code, 0, "{label}:\n{}\n{}", ran.stdout, ran.stderr);
+        let doc = ran.json();
+        assert!(doc.get("outcome").is_none(), "{label}: {doc}");
+        assert!(entries(&scratch.path("unrelated-ret.zip")).contains_key("data/property.json"));
+    }
+
+    // Legacy --transform-zip and legacy 4-flag handlers returning a plain object with `outcome` keep legacy exit 0.
+    zip_of(
+        &[("handler.js", "export async function handler() { return { outcome: 'skipped', reason: 'NO_SALES_CAPTURE' }; }\n")],
+        &scratch.path("legacy-return.zip"),
     );
-    let forged_return = scratch.run_with(
-        &args("--json transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip forged-ret.zip --offline"),
-        &[("ELEPHANT_CLI_CONFIGURATIONS", forged_return_conf.to_str().unwrap())],
+    let legacy_ret = scratch.run(&args(
+        "--json transform --input-zip prepared.zip --transform-zip legacy-return.zip --output-zip legacy-ret-out.zip --offline",
+    ));
+    assert_eq!(legacy_ret.code, 0, "{}\n{}", legacy_ret.stdout, legacy_ret.stderr);
+    assert!(legacy_ret.json().get("outcome").is_none());
+
+    let legacy_ret_conf = scratch.path("legacy-ret-conf");
+    write_file(
+        &legacy_ret_conf,
+        "states/FL/Osceola/County/search.property-appraiser.org/transform/handler.js",
+        "export async function handler() { return { outcome: 'skipped', reason: 'NO_SALES_CAPTURE' }; }\n",
     );
-    assert_eq!(forged_return.code, 0, "{}\n{}", forged_return.stdout, forged_return.stderr);
-    let rdoc = forged_return.json();
-    assert!(rdoc.get("outcome").is_none(), "forged plain object must not emit outcome: {rdoc}");
-    assert!(rdoc.get("reason").is_none(), "forged plain object must not emit reason: {rdoc}");
+    let legacy_4flag_ret = scratch.run_with(
+        &args("--json transform --state FL --county Osceola --data-group County --source search.property-appraiser.org --input-zip prepared.zip --output-zip legacy-4flag-ret.zip --offline"),
+        &[("ELEPHANT_CLI_CONFIGURATIONS", legacy_ret_conf.to_str().unwrap())],
+    );
+    assert_eq!(legacy_4flag_ret.code, 0, "{}\n{}", legacy_4flag_ret.stdout, legacy_4flag_ret.stderr);
+    assert!(legacy_4flag_ret.json().get("outcome").is_none());
 
     // 3. Standalone --transform-zip does NOT receive skip/reject/block/retry and fails closed if called.
     zip_of(

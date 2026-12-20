@@ -605,12 +605,29 @@ County manifest v1 transforms (`--state --county --transform <ID>`) receive four
 Each `reason` must be a single string matching `^[A-Z][A-Z0-9_]{0,63}$` with no free-form diagnostics, PII, or secrets.
 
 ```js
-export async function handler({ map, writeJson, writeRelationship, skip, reject, block, retry }) {
+export async function handler({ readCapture, map, writeJson, writeRelationship, skip, reject }) {
+  const detail = JSON.parse(await readCapture('parcel-detail'));
+  if (!detail || typeof detail !== 'object' || !Array.isArray(detail.sales)) {
+    return reject('MALFORMED_SALES_DATA');
+  }
   const parcel = map('parcel-detail', ['parcel_id'], { entity: 'property', field: 'parcel_identifier' });
-  const sales = map('parcel-detail', ['sales'], { entity: 'sales_history', field: 'purchase_date_date' });
   if (!parcel) return reject('NO_PARCEL_ID');
-  if (!Array.isArray(sales) || sales.length === 0) return skip('NO_QUALIFYING_SALE');
-  // ... writeJson / writeRelationship for producing records
+  if (detail.sales.length === 0) return skip('NO_QUALIFYING_SALE');
+
+  const transferDate = map('parcel-detail', ['sales', 0, 'date'], {
+    entity: 'sales_history',
+    field: 'ownership_transfer_date',
+  });
+  if (!transferDate) return reject('MISSING_TRANSFER_DATE');
+
+  await writeJson('property', { parcel_identifier: parcel });
+  await writeJson('sales_history', { ownership_transfer_date: transferDate });
+  await writeRelationship({
+    type: 'property_has_sales_history',
+    name: 'property_has_sales_history',
+    from: 'property',
+    to: 'sales_history',
+  });
 }
 ```
 
@@ -643,7 +660,7 @@ When a manifest transform emits a valid explicit outcome:
 ```
 
 - Normal producing transforms remain exit `0` with `output_zip` and `files` and no `outcome` field.
-- Misuse (malformed reason, extra arguments, conflicting or repeated outcomes, mixing `writeJson`/`writeRelationship` with an outcome, or throwing after an outcome) fails closed with exit `2` and leaves `--output-zip` untouched. Outcomes are never inferred from thrown errors, log lines, filenames, or plain returned objects.
+- Misuse (malformed reason, extra arguments, conflicting or repeated outcomes, mixing `writeJson`/`writeRelationship` or direct output-directory mutations with an outcome, returning an object with an `outcome` field instead of calling a host helper, or throwing after an outcome) fails closed with exit `2` and leaves `--output-zip` untouched. Outcomes are never inferred from thrown errors, log lines, filenames, or plain returned objects.
 
 #### Reading scanned documents (OCR)
 

@@ -1547,6 +1547,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         timeout: deadline.saturating_duration_since(Instant::now()),
         network: false,
         ambient: false,
+        watch: None,
     };
     let ran = js::run(&entry, include_str!("assemble.js"), &sandbox, &mut bridge);
     match ran {

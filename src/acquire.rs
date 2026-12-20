@@ -456,6 +456,7 @@ impl Workflow {
             timeout: deadline.saturating_duration_since(Instant::now()),
             network: false,
             ambient: true,
+            watch: None,
         };
         let ran = js::run(&entry, include_str!("prepare.js"), &sandbox, &mut bridge);
         let outcome = match ran {
