@@ -40,6 +40,7 @@ fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
     assert_eq!(loaded.manifest.transforms["property"].dataset, "parcels");
     assert_eq!(loaded.manifest.publications["County"], vec!["property"]);
     assert_eq!(loaded.manifest.publications["Tax"], vec!["taxes"]);
+    assert!(loaded.manifest.publication_identities.is_empty());
 
     let source = store.source("AZ", "Pinal", "assessor").expect("assessor source handler should load");
     assert_eq!(source.path, "states/AZ/Pinal/sources/assessor/prepare/handler.js");
@@ -731,4 +732,124 @@ fn rejects_unknown_lookup_ids_missing_manifest_and_unsafe_tar_entries() {
     let err =
         Store::from_remote(&remote_opts(scratch.path("cache"), &dup_server.url, Some(FIRST), false)).unwrap_err().to_string();
     assert!(err.contains("cannot unpack") || err.contains("exists"), "{err}");
+}
+
+#[test]
+fn parses_optional_publication_identities_preserving_field_order() {
+    assert!(Manifest::parse(MINIMAL_MANIFEST).expect("minimal manifest should parse").publication_identities.is_empty());
+
+    let yaml = "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+  sales: {dataset: parcels}
+  taxes: {dataset: parcels}
+publications:
+  County: [property]
+  Sales History: [sales]
+  Tax: [taxes]
+publication_identities:
+  County: [parcel_identifier]
+  Sales History: [sale_date, parcel_identifier, Instrument_Number, instrument_number]
+";
+    let parsed = Manifest::parse(yaml).expect("manifest with publication_identities should parse");
+    assert_eq!(parsed.publication_identities.len(), 2);
+    assert_eq!(parsed.publication_identities["County"], vec!["parcel_identifier"]);
+    assert_eq!(
+        parsed.publication_identities["Sales History"],
+        vec!["sale_date", "parcel_identifier", "Instrument_Number", "instrument_number"]
+    );
+    assert!(!parsed.publication_identities.contains_key("Tax"));
+}
+
+#[test]
+fn validates_publication_identities_keys_types_field_names_and_duplicates() {
+    let base = "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+  sales: {dataset: parcels}
+publications:
+  County: [property]
+  Sales History: [sales]
+";
+    let field_129 = format!("publication_identities:\n  County: [{}]\n", "a".repeat(129));
+    let cases: &[(&str, &str, &str)] = &[
+        ("empty explicit map", "publication_identities: {}\n", "must not be empty"),
+        ("null map", "publication_identities: null\n", "must be a mapping"),
+        ("empty scalar map", "publication_identities:\n", "must be a mapping"),
+        ("list instead of map", "publication_identities: [parcel_identifier]\n", "must be a mapping"),
+        ("scalar instead of map", "publication_identities: parcel_identifier\n", "must be a mapping"),
+        ("unknown group", "publication_identities:\n  Tax: [parcel_identifier]\n", "unknown publication \"Tax\""),
+        ("reserved Seed group", "publication_identities:\n  Seed: [parcel_identifier]\n", "unknown publication \"Seed\""),
+        (
+            "wrong case for declared group",
+            "publication_identities:\n  county: [parcel_identifier]\n",
+            "must exactly match declared publication \"County\"",
+        ),
+        (
+            "underscore alias for spaced group",
+            "publication_identities:\n  Sales_History: [parcel_identifier]\n",
+            "must exactly match declared publication \"Sales History\"",
+        ),
+        (
+            "lowercase alias for spaced group",
+            "publication_identities:\n  sales history: [parcel_identifier]\n",
+            "must exactly match declared publication \"Sales History\"",
+        ),
+        ("duplicate group key", "publication_identities:\n  County: [a]\n  County: [b]\n", "duplicate key"),
+        ("numeric group key", "publication_identities:\n  123: [parcel_identifier]\n", "mapping keys must be strings"),
+        ("empty field array", "publication_identities:\n  County: []\n", "at least one field"),
+        ("scalar instead of array", "publication_identities:\n  County: parcel_identifier\n", "must be a list"),
+        ("map instead of array", "publication_identities:\n  County: {field: parcel_identifier}\n", "must be a list"),
+        ("null instead of array", "publication_identities:\n  County: null\n", "must be a list"),
+        ("unquoted null item", "publication_identities:\n  County: [null]\n", "must be a string"),
+        ("unquoted tilde item", "publication_identities:\n  County: [~]\n", "must be a string"),
+        ("unquoted bool item", "publication_identities:\n  County: [true]\n", "must be a string"),
+        ("unquoted int item", "publication_identities:\n  County: [123]\n", "must be a string"),
+        ("unquoted hex int item", "publication_identities:\n  County: [0x10]\n", "must be a string"),
+        ("unquoted octal int item", "publication_identities:\n  County: [0o7]\n", "must be a string"),
+        ("unquoted sci float item", "publication_identities:\n  County: [1e5]\n", "must be a string"),
+        ("nested list item", "publication_identities:\n  County: [[parcel_identifier]]\n", "must be a string"),
+        ("nested map item", "publication_identities:\n  County: [{field: parcel_identifier}]\n", "must be a string"),
+        ("empty field string", "publication_identities:\n  County: [\"\"]\n", "invalid identity field"),
+        ("whitespace field", "publication_identities:\n  County: [\"parcel id\"]\n", "invalid identity field"),
+        ("leading space field", "publication_identities:\n  County: [\" parcel_id\"]\n", "invalid identity field"),
+        ("hyphen field", "publication_identities:\n  County: [parcel-id]\n", "invalid identity field"),
+        ("dot field", "publication_identities:\n  County: [parcel.id]\n", "invalid identity field"),
+        ("slash field", "publication_identities:\n  County: [\"parcel/id\"]\n", "invalid identity field"),
+        ("newline field", "publication_identities:\n  County: [\"parcel_id\\n\"]\n", "invalid identity field"),
+        ("non-ascii field", "publication_identities:\n  County: [\"parçel_id\"]\n", "invalid identity field"),
+        ("overlong 129-char field", field_129.as_str(), "invalid identity field"),
+        (
+            "duplicate field",
+            "publication_identities:\n  County: [parcel_identifier, tax_year, parcel_identifier]\n",
+            "duplicate identity field \"parcel_identifier\"",
+        ),
+    ];
+
+    for (label, suffix, expected) in cases {
+        let yaml = format!("{base}{suffix}");
+        let err = Manifest::parse(&yaml).expect_err(&format!("case '{label}' must fail")).to_string();
+        assert!(err.contains(expected), "case '{label}' error '{err}' did not contain '{expected}'");
+    }
+
+    // Valid schema boundary field names (1-char, 128-char, digits/underscores, quoted YAML primitives, case-distinct)
+    let field_128 = "A".repeat(128);
+    let boundary_yaml = format!(
+        "{base}publication_identities:\n  County: [a, _, \"0\", \"123\", \"true\", \"null\", {field_128}, Parcel_ID, parcel_id]\n"
+    );
+    let parsed = Manifest::parse(&boundary_yaml).expect("valid boundary identity fields should parse");
+    assert_eq!(
+        parsed.publication_identities["County"],
+        vec!["a", "_", "0", "123", "true", "null", field_128.as_str(), "Parcel_ID", "parcel_id"]
+    );
 }

@@ -104,7 +104,7 @@ enum Command {
 #[derive(Args)]
 #[command(
     args_conflicts_with_subcommands = true,
-    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups (including selected\npublication_identities when declared) without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
     #[command(subcommand)]
@@ -940,7 +940,7 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
     let loaded = scripts::available()?.manifest(state, county)?;
     let selected = loaded.manifest.select(&loaded.path, &args.data_group)?;
     let data_groups: Vec<&str> = selected.publications.keys().map(String::as_str).collect();
-    let json = json!({
+    let mut json = json!({
         "command": "prepare",
         "operation": "plan",
         "input": {
@@ -955,6 +955,9 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
         "transforms": selected.transforms,
         "publications": selected.publications,
     });
+    if !selected.publication_identities.is_empty() {
+        json["publication_identities"] = json!(selected.publication_identities);
+    }
     let mut text = format!(
         "Prepare plan ({}/{})\n  Config commit:  {}\n  Manifest:       {}\n  Data groups:    {}\n  Sources ({}):\n",
         loaded.state,
@@ -979,6 +982,12 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
     text += &format!("  Publications ({}):\n", selected.publications.len());
     for (group, transforms) in &selected.publications {
         text += &format!("    {group} -> {}\n", transforms.join(", "));
+    }
+    if !selected.publication_identities.is_empty() {
+        text += &format!("  Publication identities ({}):\n", selected.publication_identities.len());
+        for (group, fields) in &selected.publication_identities {
+            text += &format!("    {group}: {}\n", fields.join(", "));
+        }
     }
     Ok(Done { json, text, passed: true })
 }

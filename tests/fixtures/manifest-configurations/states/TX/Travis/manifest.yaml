@@ -1,0 +1,18 @@
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.travis.example.org}
+  clerk: {mode: list, host: clerk.travis.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+  deeds: {sources: [clerk]}
+transforms:
+  property: {dataset: parcels}
+  sales: {dataset: deeds}
+  taxes: {dataset: parcels}
+publications:
+  County: [property]
+  Sales History: [sales]
+  Tax: [taxes]
+publication_identities:
+  County: [parcel_identifier]
+  Sales History: [sale_date, parcel_identifier, instrument_number]

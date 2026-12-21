@@ -229,7 +229,7 @@ elephant-cli --json prepare --plan --state ca --county "san diego" --data-group 
 ```
 
 - **Required inputs:** `--plan`, `--state <STATE>`, `--county <COUNTY>` and at least one `--data-group <LABEL>` (repeatable on `--plan` only).
-- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), and the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape.
+- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape, and optional `publication_identities` (mapping each selected canonical publication label that declares identity fields in `manifest.yaml` to its ordered nonempty array of distinct case-sensitive `[A-Za-z0-9_]{1,128}` field names; omitted when no selected data group declares one).
 - **Matching and determinism:** `--state` and `--county` match folder names case-insensitively with spaces or `_`. Repeated or aliased `--data-group` selectors (case, spaces or `_`) are deduplicated into canonical sorted publication names; unknown, empty or malformed data groups exit `2`.
 - **Offline and pinning:** Pin one revision with `ELEPHANT_CLI_CONFIGURATIONS_REF`; add `--offline` (or `ELEPHANT_OFFLINE=1`) to read only the cached revision with no network call.
 
@@ -1190,7 +1190,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 
 ```text
 states/<STATE>/<County>/
-  manifest.yaml                    sources, datasets, transforms and publications
+  manifest.yaml                    sources, datasets, transforms, publications and optional publication_identities
   sources/<id>/prepare/handler.js  prepare list (mode: list only) and prepare fetch (direct, list, bulk)
   transforms/<id>/handler.js       transform under its single bound publication label
 ```
