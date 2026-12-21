@@ -1096,3 +1096,130 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
     assert_eq!(compact_val.code, 0, "{}", scratch.text("cmp.csv"));
     assert_eq!(compact_val.json()["lookups"], json!(0));
 }
+
+#[test]
+fn guards_baseline_from_all_outputs_hostile_count_and_bad_tmpdir() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    write_county_record(&scratch, "v1/p1", "P-100", json!("R-1"), json!("R-1"), 1990, "100 Main St");
+    write_county_record(&scratch, "v2/p2", "P-200", json!("R-2"), json!("R-2"), 2000, "200 Oak Ave");
+
+    // 1. Identity mode must stage alongside --output-car, never depending on $TMPDIR.
+    let boot = scratch.run_with(
+        &[
+            "--json",
+            "hash",
+            "v1",
+            "--no-output-zip",
+            "--output-csv",
+            "v1.csv",
+            "--output-car",
+            "base.car",
+            "--identity-field",
+            "parcel_identifier",
+        ],
+        &[("TMPDIR", "/nonexistent-elephant-tmpdir")],
+    );
+    assert_eq!(boot.code, 0, "stderr={} stdout={}", boot.stderr, boot.stdout);
+    let base_cid = boot.json()["car"]["root"].as_str().unwrap().to_string();
+    let base_bytes = std::fs::read(scratch.path("base.car")).unwrap();
+
+    // 2. --output-csv and --output-zip must never overwrite --base-car (single or batch).
+    let csv_clash = scratch.run(&[
+        "hash",
+        "v2",
+        "--no-output-zip",
+        "--output-csv",
+        "base.car",
+        "--output-car",
+        "out.car",
+        "--identity-field",
+        "parcel_identifier",
+        "--base-car",
+        "base.car",
+        "--base-cid",
+        &base_cid,
+    ]);
+    assert_eq!(csv_clash.code, 2, "stdout={}", csv_clash.stdout);
+    assert_eq!(std::fs::read(scratch.path("base.car")).unwrap(), base_bytes);
+    assert!(!scratch.path("out.car").exists());
+
+    let zip_clash = scratch.run(&[
+        "hash",
+        "v2/p2",
+        "--output-zip",
+        "base.car",
+        "--output-csv",
+        "out.csv",
+        "--output-car",
+        "out.car",
+        "--identity-field",
+        "parcel_identifier",
+        "--base-car",
+        "base.car",
+        "--base-cid",
+        &base_cid,
+    ]);
+    assert_eq!(zip_clash.code, 2, "stdout={}", zip_clash.stdout);
+    assert_eq!(std::fs::read(scratch.path("base.car")).unwrap(), base_bytes);
+    assert!(!scratch.path("out.car").exists());
+
+    // Batch ZIP destination colliding with --base-car (e.g. out_zips/p2.zip IS the baseline file).
+    std::fs::create_dir_all(scratch.path("out_zips")).unwrap();
+    std::fs::copy(scratch.path("base.car"), scratch.path("out_zips/p2.zip")).unwrap();
+    let batch_zip_clash = scratch.run(&[
+        "hash",
+        "v2",
+        "--output-zip",
+        "out_zips",
+        "--output-csv",
+        "out.csv",
+        "--output-car",
+        "out.car",
+        "--identity-field",
+        "parcel_identifier",
+        "--base-car",
+        "out_zips/p2.zip",
+        "--base-cid",
+        &base_cid,
+    ]);
+    assert_eq!(batch_zip_clash.code, 2, "stdout={}", batch_zip_clash.stdout);
+    assert_eq!(std::fs::read(scratch.path("out_zips/p2.zip")).unwrap(), base_bytes);
+    assert!(!scratch.path("out.car").exists());
+
+    // 3. Hostile index.count (2^62) must fail cleanly with exit 2 instead of panicking on allocation.
+    let (index, _) = support::read_car(&scratch.path("base.car"));
+    let (_, raw_blocks) = read_all_blocks(&scratch.path("base.car"));
+    let hostile_root = support::node(&json!({
+        "count": 1u64 << 62,
+        "label": "DataGroupIndex",
+        "schema": index["schema"],
+        "shards": index["shards"],
+        "version": 2
+    }));
+    let mut hostile_blocks: Vec<support::Block> = raw_blocks
+        .iter()
+        .filter(|(k, _)| **k != base_cid)
+        .map(|(_, (cid, bytes))| support::Block { cid: *cid, bytes: bytes.clone() })
+        .collect();
+    hostile_blocks.push(hostile_root.clone());
+    support::write_car(&scratch.path("hostile.car"), &hostile_root.cid, &hostile_blocks);
+    let hostile = scratch.run(&[
+        "hash",
+        "v2",
+        "--no-output-zip",
+        "--output-csv",
+        "hostile.csv",
+        "--output-car",
+        "hostile_out.car",
+        "--identity-field",
+        "parcel_identifier",
+        "--base-car",
+        "hostile.car",
+        "--base-cid",
+        &hostile_root.cid.to_string(),
+    ]);
+    assert_eq!(hostile.code, 2, "stderr={} stdout={}", hostile.stderr, hostile.stdout);
+    assert!(!hostile.stderr.contains("panicked"), "{}", hostile.stderr);
+    assert!(!scratch.path("hostile_out.car").exists());
+}

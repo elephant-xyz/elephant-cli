@@ -292,9 +292,9 @@ struct ExportTables {
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
     input: PathBuf,
-    /// Hashed ZIP to write, or a directory for one ZIP per batch input [default: hashed-data.zip]
-    #[arg(short = 'o', long, value_name = "PATH", conflicts_with = "no_output_zip")]
-    output_zip: Option<PathBuf>,
+    /// Hashed ZIP to write, or a directory for one ZIP per batch input
+    #[arg(short = 'o', long, value_name = "PATH", default_value = "hashed-data.zip")]
+    output_zip: PathBuf,
     /// Skip writing hashed ZIP output(s)
     #[arg(long, conflicts_with = "output_zip")]
     no_output_zip: bool,
@@ -591,18 +591,10 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         let base = args.base_car.as_deref().zip(base_cid);
         Some(hash::IdentityOptions { fields: &args.identity_field, base })
     };
-    let output_zip =
-        if args.no_output_zip { None } else { Some(args.output_zip.clone().unwrap_or_else(|| PathBuf::from("hashed-data.zip"))) };
+    let output_zip = (!args.no_output_zip).then_some(args.output_zip.as_path());
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-    let outcome = hash::run(
-        &args.input,
-        output_zip.as_deref(),
-        &args.output_csv,
-        args.output_car.as_deref(),
-        identity.as_ref(),
-        &shared,
-        threads(),
-    )?;
+    let outcome =
+        hash::run(&args.input, output_zip, &args.output_csv, args.output_car.as_deref(), identity.as_ref(), &shared, threads())?;
     for error in &outcome.errors {
         eprintln!("error: {error}");
     }

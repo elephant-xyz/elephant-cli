@@ -20,14 +20,10 @@ pub fn parses(text: &str) -> bool {
 
 /// Parse a CID string in its canonical textual form.
 pub fn parse_exact(text: &str, flag: &str) -> Result<Cid, crate::Fail> {
-    if !parses(text) {
-        return Err(format!("{flag} must be a valid CID, got {text}").into());
-    }
-    let cid = Cid::try_from(text).map_err(|error| format!("{flag} must be a valid CID: {error}"))?;
-    if cid.to_string() != text {
-        return Err(format!("{flag} must be a canonical CID string, got {text}").into());
-    }
-    Ok(cid)
+    Cid::try_from(text)
+        .ok()
+        .filter(|cid| cid.to_string() == text)
+        .ok_or_else(|| format!("{flag} must be a canonical CID, got {text}").into())
 }
 
 pub fn of(codec: u64, bytes: &[u8]) -> Cid {

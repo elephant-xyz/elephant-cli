@@ -409,7 +409,7 @@ impl Archive {
 
     /// Write the last shard and the index, and put the index CID in the header.
     /// Returns the number of blocks in the file and the root.
-    pub(crate) fn close_with_schema(mut self, schema: &str) -> Result<(u64, String), Fail> {
+    pub(crate) fn finish(mut self, schema: &str) -> Result<(u64, String), Fail> {
         if !self.pending.is_empty() {
             self.shard()?;
         }
@@ -432,11 +432,12 @@ impl Archive {
 
     pub fn close(mut self) -> Result<(u64, String), Fail> {
         let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
-        self.close_with_schema(&schema)
+        self.finish(&schema)
     }
 }
 
 /// What a `hash` run produced.
+#[derive(Default)]
 pub struct Outcome {
     pub properties: usize,
     /// Properties that failed entirely or had a root that could not be hashed.
@@ -468,7 +469,7 @@ pub struct IdentityOptions<'a> {
 
 type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
 
-fn prepare_inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
+fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
     let children = crate::property::children(input);
     let single = children.is_empty();
     let names = match single {
@@ -482,7 +483,7 @@ fn prepare_inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs,
         )
         .into());
     }
-    let inputs = match single {
+    let items = match single {
         true => vec![(input.to_path_buf(), output_zip.map(Path::to_path_buf))],
         false => children
             .iter()
@@ -490,7 +491,7 @@ fn prepare_inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs,
             .map(|(child, name)| (child.clone(), output_zip.map(|dir| dir.join(format!("{name}.zip")))))
             .collect(),
     };
-    Ok((single, names, inputs))
+    Ok((single, names, items))
 }
 
 fn hash_one((from, to): &(PathBuf, Option<PathBuf>), shared: &Mutex<Shared>) -> Result<Hashed, String> {
@@ -516,7 +517,7 @@ pub fn run(
         let output_car = output_car.ok_or("--identity-field requires --output-car")?;
         return run_identity(input, output_zip, output_csv, output_car, identity, shared, threads);
     }
-    let (single, names, inputs) = prepare_inputs(input, output_zip)?;
+    let (single, names, items) = inputs(input, output_zip)?;
     if let Some(parent) = output_csv.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -524,24 +525,11 @@ pub fn run(
         BufWriter::new(File::create(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
     let mut archive = output_car.map(Archive::create).transpose()?;
-    let mut outcome = Outcome {
-        properties: names.len(),
-        failed: Vec::new(),
-        errors: Vec::new(),
-        groups: 0,
-        batch: !single,
-        property_cid: None,
-        group_cids: Vec::new(),
-        car: None,
-        records: None,
-        packed: 0,
-        left: 0,
-        first: Vec::new(),
-    };
+    let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     // Each result holds its source archives until written. Keep only one
     // property per worker in memory, preserving the order of the inputs.
-    for slice in inputs.chunks(threads) {
+    for slice in items.chunks(threads) {
         let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
         for result in results {
             let name = &names[done];
@@ -601,27 +589,18 @@ fn run_identity(
     shared: &Mutex<Shared>,
     threads: usize,
 ) -> Result<Outcome, Fail> {
-    let (single, names, inputs) = prepare_inputs(input, output_zip)?;
-    let mut builder = incremental::Builder::new(identity.fields.to_vec(), identity.base, output_car, shared, threads)?;
+    let (single, names, items) = inputs(input, output_zip)?;
+    let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
+        .into_iter()
+        .chain(output_zip.map(|path| ("--output-zip", path)))
+        .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
+    let mut builder = incremental::Builder::new(identity.fields.to_vec(), identity.base, output_car, outputs, shared, threads)?;
     let mut csv =
         BufWriter::new(crate::temporary(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
-    let mut outcome = Outcome {
-        properties: names.len(),
-        failed: Vec::new(),
-        errors: Vec::new(),
-        groups: 0,
-        batch: !single,
-        property_cid: None,
-        group_cids: Vec::new(),
-        car: None,
-        records: None,
-        packed: 0,
-        left: 0,
-        first: Vec::new(),
-    };
+    let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
-    for slice in inputs.chunks(threads) {
+    for slice in items.chunks(threads) {
         let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
         for result in results {
             let name = &names[done];
@@ -652,12 +631,10 @@ fn run_identity(
             outcome.packed += hashed.packed;
         }
     }
-    let (car, counts) = builder.finish(output_car)?;
     csv.flush()?;
-    csv.into_inner()
-        .map_err(|e| e.into_error())?
-        .persist(output_csv)
-        .map_err(|e| format!("cannot write {}: {e}", output_csv.display()))?;
+    let csv = csv.into_inner().map_err(|e| e.into_error())?;
+    let (car, counts) = builder.finish(output_car)?;
+    csv.persist(output_csv).map_err(|e| format!("cannot write {}: {e}", output_csv.display()))?;
     outcome.car = Some(car);
     outcome.records = Some(counts);
     Ok(outcome)
