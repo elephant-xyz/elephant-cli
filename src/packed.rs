@@ -173,7 +173,7 @@ pub fn unpack(packed: Value) -> Result<Unpacked, Value> {
 
 /// `unpack` for a root that is checked: also the finding only hashing shows,
 /// an entity filed under a key that is not its CID. `None` when the root is not packed.
-fn verify(packed: &Value) -> Option<Unpacked> {
+pub(crate) fn verify(packed: &Value) -> Option<Unpacked> {
     let held = packed.as_object()?.get("entities")?;
     let mut renamed = Vec::new();
     for (key, entity) in held.as_object().into_iter().flatten() {

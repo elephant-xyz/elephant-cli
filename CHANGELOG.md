@@ -1,3 +1,15 @@
+# [2.12.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.11.0...v2.12.0) (2026-12-21)
+
+### Features
+
+* `prepare --plan` includes publication identities declared by the selected county manifest.
+* `hash` can rebuild a complete county CAR from a verified base CAR and a batch of new or replacement records. A matching identity replaces the whole record. Records absent from the batch stay in the result.
+* `validate --expected-root` checks the CAR against the expected CID. `hash --no-output-zip` skips intermediate ZIP output.
+
+### Upgrade notes
+
+* Install this CLI before activating a county manifest with `publication_identities`. Groups without identities continue to use full builds.
+
 # [2.11.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.10.0...v2.11.0) (2026-12-21)
 
 ### Features

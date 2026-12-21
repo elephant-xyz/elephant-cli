@@ -429,3 +429,64 @@ fn requires_real_links_for_relationships_and_both_endpoints() {
         assert_eq!(summary["errors"], errors(&[("lexicon", 1)]));
     }
 }
+
+#[test]
+fn verifies_expected_root_on_a_county_car() {
+    let scratch = Scratch::new();
+    let ids = schemas(&scratch);
+    let county = build(&scratch.path("county.car"), &ids, Tweaks::default());
+    let root = county.root.to_string();
+
+    // Matching --expected-root passes and reports the verified root CID.
+    let ok = scratch.run(&["--json", "validate", "county.car", "--expected-root", &root, "--output-csv", "ok.csv"]);
+    assert_eq!(ok.code, 0, "stderr={} stdout={}", ok.stderr, ok.stdout);
+    assert_eq!(ok.json()["valid"], json!(true));
+    assert_eq!(ok.json()["root"], json!(root));
+    assert_eq!(ok.json()["expected_root"], json!(root));
+    assert_eq!(ok.json()["errors"], clean());
+
+    // Expected-root consumers may fetch a replacement for damaged content,
+    // but must retry local setup failures without discarding the cached CAR.
+    let mut bytes = std::fs::read(scratch.path("county.car")).unwrap();
+    bytes.pop();
+    for damaged in [&bytes[..3], bytes.as_slice()] {
+        std::fs::write(scratch.path("damaged.car"), damaged).unwrap();
+        let bad = scratch.run(&["--json", "validate", "damaged.car", "--expected-root", &root, "--output-csv", "damaged.csv"]);
+        assert_eq!(bad.code, 1, "{}", bad.stdout);
+        assert_eq!(bad.json()["errors"]["integrity"], json!(1));
+    }
+    let absent = scratch.run(&["--json", "validate", "absent.car", "--expected-root", &root]);
+    assert_eq!(absent.code, 2);
+    assert!(absent.json().get("valid").is_none());
+
+    // Mismatched --expected-root fails with exit 1 and a root finding.
+    let other = county.blocks[0].cid.to_string();
+    let wrong = scratch.run(&["--json", "validate", "county.car", "--expected-root", &other, "--output-csv", "wrong.csv"]);
+    assert_eq!(wrong.code, 1, "stderr={} stdout={}", wrong.stderr, wrong.stdout);
+    assert_eq!(wrong.json()["valid"], json!(false));
+    assert_eq!(wrong.json()["errors"]["root"], json!(1));
+    let rows = scratch.rows("wrong.csv");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][3], "root");
+    assert!(rows[0][4].contains(&other), "{}", rows[0][4]);
+
+    // Invalid CID syntax fails with exit 2.
+    let bad_cid = scratch.run(&["validate", "county.car", "--expected-root", "not-a-cid", "--output-csv", "bad.csv"]);
+    assert_eq!(bad_cid.code, 2, "stdout={}", bad_cid.stdout);
+    assert!(bad_cid.stderr.contains("--expected-root"), "{}", bad_cid.stderr);
+
+    // Non-CAR input with --expected-root fails with exit 2.
+    scratch.copy("validate/clean", "clean");
+    let non_car = scratch.run(&["validate", "clean", "--expected-root", &root, "--output-csv", "non_car.csv"]);
+    assert_eq!(non_car.code, 2, "stdout={}", non_car.stdout);
+    assert!(non_car.stderr.contains("--expected-root"), "{}", non_car.stderr);
+
+    // Tampered referenced block still fails even when --expected-root matches the header root.
+    let mut bytes = std::fs::read(scratch.path("county.car")).unwrap();
+    let at = bytes.windows(8).position(|window| window == b"parcel-a").unwrap();
+    bytes[at + 7] = b'z';
+    std::fs::write(scratch.path("county.car"), bytes).unwrap();
+    let tampered = scratch.run(&["--json", "validate", "county.car", "--expected-root", &root, "--output-csv", "tampered.csv"]);
+    assert_eq!(tampered.code, 1, "stderr={} stdout={}", tampered.stderr, tampered.stdout);
+    assert_eq!(tampered.json()["errors"]["integrity"], json!(1));
+}

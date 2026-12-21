@@ -14,6 +14,7 @@ pub struct Manifest {
     pub datasets: BTreeMap<String, Dataset>,
     pub transforms: BTreeMap<String, Transform>,
     pub publications: BTreeMap<String, Vec<String>>,
+    pub publication_identities: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,13 +59,39 @@ enum Node {
     Map(BTreeMap<String, Node>),
 }
 
+fn plain_yaml_number(text: &str) -> bool {
+    if text.eq_ignore_ascii_case(".nan") {
+        return true;
+    }
+    if let Some(oct) = text.strip_prefix("0o") {
+        return !oct.is_empty() && oct.bytes().all(|byte| matches!(byte, b'0'..=b'7'));
+    }
+    if let Some(hex) = text.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if unsigned.eq_ignore_ascii_case(".inf") {
+        return true;
+    }
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).map_or((unsigned, None), |(m, e)| (m, Some(e)));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit());
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some(("", frac)) => digits(frac),
+        Some((whole, frac)) => digits(whole) && frac.bytes().all(|byte| byte.is_ascii_digit()),
+        None => digits(mantissa),
+    };
+    let exponent_ok = exponent.is_none_or(|exp| digits(exp.strip_prefix(['+', '-']).unwrap_or(exp)));
+    mantissa_ok && exponent_ok
+}
+
 fn plain_non_string(text: &str, style: ScalarStyle) -> bool {
     style == ScalarStyle::Plain
         && (text.is_empty()
             || text == "~"
             || text.eq_ignore_ascii_case("null")
             || text.eq_ignore_ascii_case("true")
-            || text.eq_ignore_ascii_case("false"))
+            || text.eq_ignore_ascii_case("false")
+            || plain_yaml_number(text))
 }
 
 /// Parse a single YAML 1.2 document into a strict tree with no duplicate keys, anchors, aliases, or tags.
@@ -209,11 +236,20 @@ fn valid_group_name(group: &str) -> bool {
         && group.split(' ').all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
+fn valid_identity_field(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    (1..=128).contains(&bytes.len()) && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
 impl Manifest {
     pub fn parse(yaml: &str) -> Result<Self, Fail> {
         let root_node = parse_yaml(yaml)?;
         let root = as_map(&root_node, "manifest")?;
-        reject_unknown(root, &["version", "sources", "datasets", "transforms", "publications"], "manifest")?;
+        reject_unknown(
+            root,
+            &["version", "sources", "datasets", "transforms", "publications", "publication_identities"],
+            "manifest",
+        )?;
 
         let version = match root.get("version").ok_or("manifest is missing required field \"version\"")? {
             Node::Scalar(text, ScalarStyle::Plain) => {
@@ -360,7 +396,43 @@ impl Manifest {
             }
         }
 
-        Ok(Self { version, sources, datasets, transforms, publications })
+        let mut publication_identities: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(identities_node) = root.get("publication_identities") {
+            let identities_map = as_map(identities_node, "publication_identities")?;
+            if identities_map.is_empty() {
+                return Err("manifest publication_identities must not be empty".into());
+            }
+            for (group, node) in identities_map {
+                if !publications.contains_key(group) {
+                    if let Some(declared) = publications.keys().find(|known| canonical_group(known) == canonical_group(group)) {
+                        return Err(format!(
+                            "publication_identities key \"{group}\" must exactly match declared publication \"{declared}\""
+                        )
+                        .into());
+                    }
+                    return Err(format!("publication_identities references unknown publication \"{group}\"").into());
+                }
+                let owner = format!("publication_identities \"{group}\"");
+                let items = as_seq(node, &owner)?;
+                if items.is_empty() {
+                    return Err(format!("{owner} must list at least one field").into());
+                }
+                let mut fields = Vec::with_capacity(items.len());
+                for item in items {
+                    let field = as_str(item, &format!("{owner} field"))?;
+                    if !valid_identity_field(field) {
+                        return Err(format!("{owner} has invalid identity field \"{field}\"").into());
+                    }
+                    if fields.iter().any(|known| known == field) {
+                        return Err(format!("{owner} lists duplicate identity field \"{field}\"").into());
+                    }
+                    fields.push(field.to_string());
+                }
+                publication_identities.insert(group.clone(), fields);
+            }
+        }
+
+        Ok(Self { version, sources, datasets, transforms, publications, publication_identities })
     }
 
     /// Resolve a publication key matching `group` (case-insensitive, spaces and `_` interchangeable).
@@ -393,6 +465,7 @@ impl Manifest {
             };
             plan.publications.insert(name.to_string(), ids.to_vec());
         }
+        plan.publication_identities.retain(|group, _| plan.publications.contains_key(group));
         plan.transforms.retain(|id, _| plan.publications.values().flatten().any(|used| used == id));
         plan.datasets.retain(|id, _| plan.transforms.values().any(|transform| transform.dataset == *id));
         plan.sources.retain(|id, _| plan.datasets.values().any(|dataset| dataset.sources.contains(id)));

@@ -8,7 +8,7 @@ use crate::Fail;
 use cid::Cid;
 use std::io::Read;
 
-const CHUNK: usize = 262_144;
+pub(crate) const CHUNK: usize = 262_144;
 const WIDTH: usize = 174;
 pub const DAG_PB: u64 = 0x70;
 

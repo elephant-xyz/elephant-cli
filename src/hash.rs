@@ -12,6 +12,7 @@ use crate::archive;
 use crate::canonical::canonical;
 use crate::car;
 use crate::cids::{self, RAW};
+use crate::incremental;
 use crate::property::Property;
 use crate::validate::{scan, Shared};
 use crate::Fail;
@@ -28,7 +29,7 @@ use tempfile::NamedTempFile;
 const SEED: &str = "bafkreif7ywbjxu3s6jfi6ginvmsufeux3cd5eujuivg2y7tmqt2qk4rsoe";
 const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
 /// Records per shard of the data-group index.
-const SHARD: usize = 5000;
+pub(crate) const SHARD: usize = 5000;
 /// Packing failures that a run names; a county may have one per property.
 const NAMED: usize = 20;
 
@@ -306,7 +307,7 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
 }
 
 /// Publish only after all records have agreed on a single schema.
-struct Archive {
+pub(crate) struct Archive {
     path: PathBuf,
     out: BufWriter<NamedTempFile>,
     schema: Option<String>,
@@ -314,6 +315,7 @@ struct Archive {
     /// UnixFS blocks already written for this shard.
     written: HashSet<cid::Cid>,
     shards: Vec<String>,
+    shard_limit: usize,
     count: u64,
     blocks: u64,
 }
@@ -323,7 +325,11 @@ fn linked(cid: &str) -> String {
 }
 
 impl Archive {
-    pub fn create(path: &Path) -> Result<Archive, Fail> {
+    pub(crate) fn create(path: &Path) -> Result<Archive, Fail> {
+        Self::with_shard_limit(path, SHARD)
+    }
+
+    pub(crate) fn with_shard_limit(path: &Path, shard_limit: usize) -> Result<Archive, Fail> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -335,19 +341,29 @@ impl Archive {
         Ok(Archive {
             path: path.to_path_buf(),
             out,
+            schema: None,
             pending: Vec::new(),
             written: HashSet::new(),
             shards: Vec::new(),
-            schema: None,
+            shard_limit,
             count: 0,
             blocks: 0,
         })
     }
 
+    pub(crate) fn put_block(&mut self, cid: &cid::Cid, bytes: &[u8]) -> Result<(), Fail> {
+        car::put(&mut self.out, cid, bytes)?;
+        self.blocks += 1;
+        Ok(())
+    }
+
+    pub(crate) fn mark_written(&mut self, cid: cid::Cid) -> bool {
+        self.written.insert(cid)
+    }
+
     fn put(&mut self, json: String) -> Result<String, Fail> {
         let cid = cids::of(cids::DAG_JSON, json.as_bytes());
-        car::put(&mut self.out, &cid, json.as_bytes())?;
-        self.blocks += 1;
+        self.put_block(&cid, json.as_bytes())?;
         Ok(cid.to_string())
     }
 
@@ -356,6 +372,15 @@ impl Archive {
         self.shards.push(shard);
         self.pending.clear();
         self.written.clear();
+        Ok(())
+    }
+
+    pub(crate) fn record_group(&mut self, cid: &str) -> Result<(), Fail> {
+        self.pending.push(linked(cid));
+        self.count += 1;
+        if self.pending.len() == self.shard_limit {
+            self.shard()?;
+        }
         Ok(())
     }
 
@@ -370,33 +395,25 @@ impl Archive {
             .into());
         }
         let bytes = blocks.get(cid).ok_or_else(|| format!("missing packed block {cid} for {file}"))?;
-        car::put(&mut self.out, &cid::Cid::try_from(cid.as_str())?, bytes)?;
-        self.blocks += 1;
+        self.put_block(&cid::Cid::try_from(cid.as_str())?, bytes)?;
         for bytes in archives.values() {
             crate::unixfs::blocks(bytes.as_slice(), |cid, chunk| {
-                if self.written.insert(*cid) {
-                    car::put(&mut self.out, cid, chunk)?;
-                    self.blocks += 1;
+                if self.mark_written(*cid) {
+                    self.put_block(cid, chunk)?;
                 }
                 Ok(())
             })?;
         }
-        self.pending.push(linked(cid));
-        self.count += 1;
-        if self.pending.len() == SHARD {
-            self.shard()?;
-        }
-        Ok(())
+        self.record_group(cid)
     }
 
     /// Write the last shard and the index, and put the index CID in the header.
     /// Returns the number of blocks in the file and the root.
-    pub fn close(mut self) -> Result<(u64, String), Fail> {
+    pub(crate) fn finish(mut self, schema: &str) -> Result<(u64, String), Fail> {
         if !self.pending.is_empty() {
             self.shard()?;
         }
         let shards: Vec<String> = self.shards.iter().map(|shard| linked(shard)).collect();
-        let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
         let root = self.put(format!(
             "{{\"count\":{},\"label\":\"DataGroupIndex\",\"schema\":\"{schema}\",\"shards\":[{}],\"version\":2}}",
             self.count,
@@ -412,9 +429,15 @@ impl Archive {
             .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
         Ok((self.blocks, root))
     }
+
+    pub fn close(mut self) -> Result<(u64, String), Fail> {
+        let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
+        self.finish(&schema)
+    }
 }
 
 /// What a `hash` run produced.
+#[derive(Default)]
 pub struct Outcome {
     pub properties: usize,
     /// Properties that failed entirely or had a root that could not be hashed.
@@ -429,6 +452,8 @@ pub struct Outcome {
     pub group_cids: Vec<String>,
     /// Blocks in the CAR and its root, when one was asked for.
     pub car: Option<(u64, String)>,
+    /// Record-level counts when running in identity mode.
+    pub records: Option<incremental::Counts>,
     /// Data groups written packed.
     pub packed: usize,
     /// Data groups that could not be packed, and `<property>: <file>` for the first `NAMED` of them.
@@ -436,40 +461,63 @@ pub struct Outcome {
     pub first: Vec<String>,
 }
 
-/// Hash a single property or every property of a batch directory.
-pub fn run(
-    input: &Path,
-    output_zip: &Path,
-    output_csv: &Path,
-    output_car: Option<&Path>,
-    shared: &Mutex<Shared>,
-    threads: usize,
-) -> Result<Outcome, Fail> {
+/// Optional identity-mode settings for `hash`.
+pub struct IdentityOptions<'a> {
+    pub fields: &'a [String],
+    pub base: Option<(&'a Path, cid::Cid)>,
+}
+
+type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
+
+fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
     let children = crate::property::children(input);
     let single = children.is_empty();
     let names = match single {
         true => vec![crate::property::stem(input)],
         false => crate::property::stems(&children, input)?,
     };
-    if !single && output_zip.is_file() {
+    if let Some(zip_dir) = output_zip.filter(|zip_dir| !single && zip_dir.is_file()) {
         return Err(format!(
             "Output ZIP path {} is a file; with a directory input it must be a directory that receives one ZIP per property",
-            output_zip.display()
+            zip_dir.display()
         )
         .into());
     }
-    let inputs: Vec<(PathBuf, PathBuf)> = match single {
-        true => vec![(input.to_path_buf(), output_zip.to_path_buf())],
-        false => {
-            children.iter().zip(&names).map(|(child, name)| (child.clone(), output_zip.join(format!("{name}.zip")))).collect()
-        }
+    let items = match single {
+        true => vec![(input.to_path_buf(), output_zip.map(Path::to_path_buf))],
+        false => children
+            .iter()
+            .zip(&names)
+            .map(|(child, name)| (child.clone(), output_zip.map(|dir| dir.join(format!("{name}.zip")))))
+            .collect(),
     };
-    let work = |(from, to): &(PathBuf, PathBuf)| -> Result<Hashed, String> {
-        let opened = Property::open(from)?;
-        let hashed = property(&opened, shared)?;
+    Ok((single, names, items))
+}
+
+fn hash_one((from, to): &(PathBuf, Option<PathBuf>), shared: &Mutex<Shared>) -> Result<Hashed, String> {
+    let opened = Property::open(from)?;
+    let hashed = property(&opened, shared)?;
+    if let Some(to) = to {
         zip(to, &opened, &hashed)?;
-        Ok(hashed)
-    };
+    }
+    Ok(hashed)
+}
+
+/// Hash a single property or every property of a batch directory.
+pub fn run(
+    input: &Path,
+    output_zip: Option<&Path>,
+    output_csv: &Path,
+    output_car: Option<&Path>,
+    identity: Option<&IdentityOptions<'_>>,
+    shared: &Mutex<Shared>,
+    threads: usize,
+) -> Result<Outcome, Fail> {
+    if let Some(identity) = identity {
+        let output_car = output_car.ok_or("--identity-field requires --output-car")?;
+        return run_identity(input, output_zip, output_csv, output_car, identity, shared, threads);
+    }
+    let (single, names, items) = inputs(input, output_zip)?;
     if let Some(parent) = output_csv.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -477,24 +525,12 @@ pub fn run(
         BufWriter::new(File::create(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
     let mut archive = output_car.map(Archive::create).transpose()?;
-    let mut outcome = Outcome {
-        properties: names.len(),
-        failed: Vec::new(),
-        errors: Vec::new(),
-        groups: 0,
-        batch: !single,
-        property_cid: None,
-        group_cids: Vec::new(),
-        car: None,
-        packed: 0,
-        left: 0,
-        first: Vec::new(),
-    };
+    let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     // Each result holds its source archives until written. Keep only one
     // property per worker in memory, preserving the order of the inputs.
-    for slice in inputs.chunks(threads) {
-        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, work);
+    for slice in items.chunks(threads) {
+        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
         for result in results {
             let name = &names[done];
             done += 1;
@@ -539,5 +575,65 @@ pub fn run(
     if let Some(archive) = archive.filter(|a| a.count > 0 || outcome.failed.is_empty()) {
         outcome.car = Some(archive.close()?);
     }
+    Ok(outcome)
+}
+
+/// Fail-safe identity-keyed CAR build: any invalid input, identity error, duplicate identity,
+/// or schema mismatch aborts before persisting the output CAR or CSV.
+fn run_identity(
+    input: &Path,
+    output_zip: Option<&Path>,
+    output_csv: &Path,
+    output_car: &Path,
+    identity: &IdentityOptions<'_>,
+    shared: &Mutex<Shared>,
+    threads: usize,
+) -> Result<Outcome, Fail> {
+    let (single, names, items) = inputs(input, output_zip)?;
+    let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
+        .into_iter()
+        .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
+    let mut builder = incremental::Builder::new(identity.fields.to_vec(), identity.base, output_car, outputs, shared, threads)?;
+    let mut csv =
+        BufWriter::new(crate::temporary(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
+    writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
+    let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
+    let mut done = 0;
+    for slice in items.chunks(threads) {
+        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
+        for result in results {
+            let name = &names[done];
+            done += 1;
+            let hashed = result.map_err(|reason| format!("{name}: {reason}"))?;
+            if let Some((file, reason)) = hashed.errors.first() {
+                return Err(format!("{name}: {file}: {reason}").into());
+            }
+            let owner = hashed.property_cid.as_deref().unwrap_or_default();
+            outcome.groups += hashed.entries.len();
+            for entry in hashed.entries {
+                writeln!(csv, "{owner},{},{},{},", entry.schema, entry.cid, entry.file)?;
+                if !entry.seed {
+                    let bytes = entry
+                        .blocks
+                        .get(&entry.cid)
+                        .ok_or_else(|| format!("missing packed block {} for {}", entry.cid, entry.file))?;
+                    let cid = cid::Cid::try_from(entry.cid.as_str())?;
+                    builder.add(&entry.schema, cid, bytes, &entry.archives, &format!("{name}: {}", entry.file))?;
+                }
+                if single && hashed.property_cid.is_none() {
+                    outcome.group_cids.push(entry.cid);
+                }
+            }
+            if single {
+                outcome.property_cid = hashed.property_cid;
+            }
+            outcome.packed += hashed.packed;
+        }
+    }
+    let csv = csv.into_inner().map_err(|e| e.into_error())?;
+    let (car, counts) = builder.finish(output_car)?;
+    csv.persist(output_csv).map_err(|e| format!("cannot write {}: {e}", output_csv.display()))?;
+    outcome.car = Some(car);
+    outcome.records = Some(counts);
     Ok(outcome)
 }

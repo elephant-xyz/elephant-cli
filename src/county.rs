@@ -22,7 +22,6 @@ use crate::schemas::Schemas;
 use crate::Fail;
 use cid::Cid;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -42,6 +41,7 @@ const ORPHANS: usize = 5;
 
 #[derive(Default)]
 pub struct Summary {
+    pub root: Option<Cid>,
     pub blocks: u64,
     pub properties: u64,
     pub groups: u64,
@@ -615,13 +615,17 @@ struct Head {
 }
 
 /// Check the county index block at the single CAR root.
-fn head(roots: &[Cid], bytes: Option<&[u8]>, check: &mut Check) -> Result<Option<Head>, Fail> {
+fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: &mut Check) -> Result<Option<Head>, Fail> {
     if roots.len() != 1 {
         let listed = roots.iter().map(Cid::to_string).collect::<Vec<_>>().join(" ");
         check.note(ROOT, &listed, format!("expected exactly one root, found {}", roots.len()))?;
         return Ok(None);
     }
     let root = roots[0];
+    if let Some(expected) = expected_root.filter(|expected| *expected != root) {
+        check.note(ROOT, &root.to_string(), format!("CAR root {root} does not match --expected-root {expected}"))?;
+        return Ok(None);
+    }
     if root.codec() != DAG_JSON {
         check.note(ROOT, &root.to_string(), "root must be a dag-json block".to_string())?;
         return Ok(None);
@@ -661,12 +665,11 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, check: &mut Check) -> Result<Option
 }
 
 /// The CIDs among `blocks` whose bytes do not hash to them, checked on `threads` cores.
-fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
-    let intact = |(cid, place): &(Cid, Place)| {
-        let hash = cid.hash();
-        hash.code() == 0x12 && hash.digest() == Sha256::digest(car.bytes(*place)).as_slice()
-    };
-    crate::spread(blocks, threads, |block| (!intact(block)).then_some(block.0)).into_iter().flatten().collect()
+pub(crate) fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
+    crate::spread(blocks, threads, |(cid, place)| (!crate::cids::intact(cid, car.bytes(*place))).then_some(*cid))
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 pub fn validate(
@@ -675,8 +678,29 @@ pub fn validate(
     report: &mut Report,
     threads: usize,
     max_archive_uris: u64,
+    expected_root: Option<Cid>,
 ) -> Result<Summary, Fail> {
-    let car = Car::open(file)?;
+    // With an expected root the caller can recover a corrupt cached CAR.
+    // A malformed header or block is a finding. I/O and schema failures
+    // still propagate as operational errors, so they never trigger recovery.
+    let mut malformed = |error: Fail| -> Result<Summary, Fail> {
+        if expected_root.is_none() || error.is::<std::io::Error>() {
+            return Err(error);
+        }
+        report.write(&Row {
+            file: file.display().to_string(),
+            path: CHECKS[INTEGRITY].into(),
+            message: error.to_string(),
+            ..Row::default()
+        })?;
+        let mut summary = Summary::default();
+        summary.errors[INTEGRITY] = 1;
+        Ok(summary)
+    };
+    let car = match Car::open(file) {
+        Ok(car) => car,
+        Err(error) => return malformed(error),
+    };
     let roots = car.roots.clone();
     let mut bloom = Bloom::new(car.size());
     let mut twins = HashSet::new();
@@ -688,7 +712,10 @@ pub fn validate(
     let mut batch = Vec::with_capacity(1 << 16);
     let mut all = car.blocks();
     loop {
-        let next = all.next().transpose()?;
+        let next = match all.next().transpose() {
+            Ok(next) => next,
+            Err(error) => return malformed(error),
+        };
         if let Some((cid, place)) = next {
             blocks += 1;
             if bloom.add(&cid) {
@@ -726,8 +753,8 @@ pub fn validate(
     for cid in altered {
         check.note(INTEGRITY, &cid.to_string(), "block bytes do not hash to their cid".to_string())?;
     }
-    let mut summary = Summary { blocks, ..Summary::default() };
-    let Some(head) = head(&roots, top.map(|place| car.bytes(place)), &mut check)? else {
+    let mut summary = Summary { root: (roots.len() == 1).then(|| roots[0]), blocks, ..Summary::default() };
+    let Some(head) = head(&roots, top.map(|place| car.bytes(place)), expected_root, &mut check)? else {
         summary.errors = check.errors;
         return Ok(summary);
     };

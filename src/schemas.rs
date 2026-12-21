@@ -10,7 +10,6 @@ mod manifest;
 
 use cid::Cid;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -84,7 +83,7 @@ impl Schemas {
             let Ok(bytes) = fetched else {
                 continue;
             };
-            if parsed.hash().code() == 0x12 && parsed.hash().digest() == Sha256::digest(&bytes).as_slice() {
+            if crate::cids::intact(&parsed, &bytes) {
                 return Ok(bytes);
             }
         }

@@ -304,4 +304,103 @@ fn deduplicates_repeated_and_aliased_groups_deterministically() {
     assert_eq!(canonical.code, 0, "{}\n{}", canonical.stdout, canonical.stderr);
     assert_eq!(repeated_aliased.code, 0, "{}\n{}", repeated_aliased.stdout, repeated_aliased.stderr);
     assert_eq!(canonical.stdout, repeated_aliased.stdout, "plan JSON must be byte-for-byte deterministic");
+
+    let tx_canonical = scratch.run_with(&plan_args("TX", "Travis", &["County", "Sales History"]), &env);
+    let tx_aliased = scratch.run_with(&plan_args("tx", "travis", &["sales_history", "Sales History", "county", "County"]), &env);
+    assert_eq!(tx_canonical.code, 0, "{}\n{}", tx_canonical.stdout, tx_canonical.stderr);
+    assert_eq!(tx_aliased.code, 0, "{}\n{}", tx_aliased.stdout, tx_aliased.stderr);
+    assert_eq!(tx_canonical.stdout, tx_aliased.stdout, "plan JSON with publication_identities must be deterministic");
+}
+
+#[test]
+fn plans_publication_identities_for_selected_groups_only_and_omits_when_none() {
+    let scratch = Scratch::new();
+    let root = support::fixtures().join("manifest-configurations");
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap())];
+
+    // Selecting aliased spaced group exposes only its canonical publication_identities in exact declared field order
+    let sales = scratch.run_with(&plan_args("tx", "travis", &["sales_history"]), &env);
+    assert_eq!(sales.code, 0, "{}\n{}", sales.stdout, sales.stderr);
+    assert_eq!(
+        sales.json(),
+        json!({
+            "command": "prepare",
+            "operation": "plan",
+            "input": {
+                "state": "TX",
+                "county": "Travis",
+                "data_groups": ["Sales History"]
+            },
+            "config_commit": null,
+            "version": 1,
+            "sources": {
+                "clerk": { "mode": "list", "host": "clerk.travis.example.org" }
+            },
+            "datasets": {
+                "deeds": { "sources": ["clerk"] }
+            },
+            "transforms": {
+                "sales": { "dataset": "deeds" }
+            },
+            "publications": {
+                "Sales History": ["sales"]
+            },
+            "publication_identities": {
+                "Sales History": ["sale_date", "parcel_identifier", "instrument_number"]
+            }
+        })
+    );
+
+    // Mixed selection: County has identity, Tax does not, Sales History is pruned
+    let mixed = scratch.run_with(&plan_args("TX", "Travis", &["County", "Tax"]), &env);
+    assert_eq!(mixed.code, 0, "{}\n{}", mixed.stdout, mixed.stderr);
+    assert_eq!(mixed.json()["publication_identities"], json!({ "County": ["parcel_identifier"] }));
+
+    // Selecting only a group without an identity entry omits publication_identities entirely
+    let tax_only = scratch.run_with(&plan_args("TX", "Travis", &["Tax"]), &env);
+    assert_eq!(tax_only.code, 0, "{}\n{}", tax_only.stdout, tax_only.stderr);
+    let tax_doc = tax_only.json();
+    assert!(tax_doc.get("publication_identities").is_none(), "expected publication_identities omitted: {tax_doc}");
+
+    // Human-readable report shows selected publication identities and omits pruned or absent ones
+    let text_sales =
+        scratch.run_with(&["prepare", "--plan", "--state", "TX", "--county", "Travis", "--data-group", "Sales History"], &env);
+    assert_eq!(text_sales.code, 0, "{}\n{}", text_sales.stdout, text_sales.stderr);
+    assert!(text_sales.stdout.contains("Publication identities (1):"), "{}", text_sales.stdout);
+    assert!(
+        text_sales.stdout.contains("Sales History: sale_date, parcel_identifier, instrument_number"),
+        "{}",
+        text_sales.stdout
+    );
+    assert!(!text_sales.stdout.contains("County"), "{}", text_sales.stdout);
+
+    let text_tax = scratch.run_with(&["prepare", "--plan", "--state", "TX", "--county", "Travis", "--data-group", "Tax"], &env);
+    assert_eq!(text_tax.code, 0, "{}\n{}", text_tax.stdout, text_tax.stderr);
+    assert!(!text_tax.stdout.contains("Publication identities"), "{}", text_tax.stdout);
+
+    // Invalid publication_identities in manifest fails prepare --plan cleanly with exit 2
+    let bad = scratch.path("bad");
+    write_file(
+        &bad,
+        "states/AZ/Pinal/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  County: [property]
+publication_identities: {}
+",
+    );
+    write_file(&bad, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&bad, "states/AZ/Pinal/transforms/property/handler.js", "export async function handler() {}\n");
+    let failed =
+        scratch.run_with(&plan_args("AZ", "Pinal", &["County"]), &[("ELEPHANT_CLI_CONFIGURATIONS", bad.to_str().unwrap())]);
+    assert_eq!(failed.code, 2, "{}\n{}", failed.stdout, failed.stderr);
+    assert!(failed.stderr.contains("states/AZ/Pinal/manifest.yaml"), "{}", failed.stderr);
+    assert!(failed.json()["error"].as_str().unwrap().contains("publication_identities"), "{}", failed.stdout);
 }

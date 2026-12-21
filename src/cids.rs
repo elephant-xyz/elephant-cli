@@ -18,9 +18,23 @@ pub fn parses(text: &str) -> bool {
     known && Cid::try_from(text).is_ok()
 }
 
+/// Parse a CID string in its canonical textual form.
+pub fn parse_exact(text: &str, flag: &str) -> Result<Cid, crate::Fail> {
+    Cid::try_from(text)
+        .ok()
+        .filter(|cid| cid.to_string() == text)
+        .ok_or_else(|| format!("{flag} must be a canonical CID, got {text}").into())
+}
+
 pub fn of(codec: u64, bytes: &[u8]) -> Cid {
     let hash = Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).expect("a sha2-256 digest fits");
     Cid::new_v1(codec, hash)
+}
+
+/// Whether `bytes` hash under SHA2-256 to `cid`.
+pub fn intact(cid: &Cid, bytes: &[u8]) -> bool {
+    let hash = cid.hash();
+    hash.code() == 0x12 && hash.digest() == Sha256::digest(bytes).as_slice()
 }
 
 /// Keys in the order RFC 8785 and DAG-JSON write them: by UTF-16 code units.

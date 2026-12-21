@@ -81,7 +81,7 @@ elephant-cli --version
 A version 2 release is a tag `v2.*` on the [releases page](https://github.com/elephant-xyz/elephant-cli/releases). `releases/latest` is the newest stable one; name a version or pre-release in the URL to pin it:
 
 ```bash
-version=v2.11.0
+version=v2.12.0
 curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz
 ```
 
@@ -105,7 +105,7 @@ There is no library to import: a function in any language ships the static binar
    - In a layer of your own, as `bin/elephant-cli`; Lambda puts `/opt/bin` on the `PATH`:
 
      ```bash
-     version=v2.11.0                      # or build-<commit>
+     version=v2.12.0                      # or build-<commit>
      target=aarch64-unknown-linux-musl   # for x86_64: x86_64-unknown-linux-musl
      mkdir bin
      curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/$version/elephant-cli-$target.tar.gz" | tar -xz -C bin
@@ -229,7 +229,7 @@ elephant-cli --json prepare --plan --state ca --county "san diego" --data-group 
 ```
 
 - **Required inputs:** `--plan`, `--state <STATE>`, `--county <COUNTY>` and at least one `--data-group <LABEL>` (repeatable on `--plan` only).
-- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), and the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape.
+- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape, and optional `publication_identities` (mapping each selected canonical publication label that declares identity fields in `manifest.yaml` to its ordered nonempty array of distinct case-sensitive `[A-Za-z0-9_]{1,128}` field names; omitted when no selected data group declares one).
 - **Matching and determinism:** `--state` and `--county` match folder names case-insensitively with spaces or `_`. Repeated or aliased `--data-group` selectors (case, spaces or `_`) are deduplicated into canonical sorted publication names; unknown, empty or malformed data groups exit `2`.
 - **Offline and pinning:** Pin one revision with `ELEPHANT_CLI_CONFIGURATIONS_REF`; add `--offline` (or `ELEPHANT_OFFLINE=1`) to read only the cached revision with no network call.
 
@@ -838,7 +838,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 **Outputs**
 
 - `--output-csv`: one row per finding, with the columns `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp`. For a CAR, `file_path` holds the block CID and `error_path` the check name, or the JSON path for a schema error.
-- stdout: the report. For a directory of properties it is `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a CAR it lists blocks, properties, data groups validated and errors per check.
+- stdout: the report. For a directory of properties it is `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a CAR it lists root, blocks, properties, data groups validated and errors per check. With `--json`, a CAR report also includes `root` (and `expected_root` when `--expected-root` is set).
 - Exit code `1` when anything was found.
 
 **Options**
@@ -848,6 +848,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 | `<INPUT>` | The property, the directory of properties, or the county CAR. | None |
 | `-o, --output-csv <PATH>` | CSV file for the findings; `-` writes them to stdout. | `submit_errors.csv` |
 | `--max-archive-uris <N>` | Maximum distinct `archive_ipfs_url` values allowed across a county CAR (`0` disables). Guards against accidentally using `scope: "archive"` for 1-object-per-property captures. | `1000` |
+| `--expected-root <CID>` | Expected root CID of a county CAR (`.car` inputs only). Fails with a `root` finding if the actual CAR root differs, and reports malformed or truncated CARs as `integrity` findings (exit `1`) while preserving exit `2` for local I/O or operational errors. | Not checked |
 
 **Examples**
 
@@ -855,6 +856,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 elephant-cli validate ./property-dir
 elephant-cli validate ./county-outputs --output-csv county-errors.csv
 elephant-cli validate county.car --output-csv car-errors.csv
+elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv car-errors.csv
 elephant-cli --json validate county.car | jq .errors
 ```
 
@@ -877,11 +879,11 @@ elephant-cli --json validate county.car | jq .errors
 
 **Outputs**
 
-- `--output-zip` writes one ZIP per input. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
+- `--output-zip` writes one ZIP per input unless `--no-output-zip` is set. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing.
-- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
-- The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input.
+- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. When `--identity-field` is set, stdout also includes `Records: <n> total (<n> added, <n> updated, <n> unchanged, <n> preserved)`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`. When `--identity-field` is set, `--json` also includes `identity_fields`, `base_cid` (or `null`), and `records` (`total`, `added`, `updated`, `unchanged`, `preserved`).
+- The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input. In identity mode (`--identity-field`), any input, identity, duplicate, schema or baseline error fails safe (exit `2`) without writing `--output-car`, overwriting `--output-csv` or touching `--base-car`.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 
 **Options**
@@ -889,18 +891,35 @@ elephant-cli --json validate county.car | jq .errors
 | Option | Description | Default |
 | --- | --- | --- |
 | `<INPUT>` | ZIP or directory of data groups, or a batch directory. | None |
-| `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. | `hashed-data.zip` |
+| `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. Conflicts with `--no-output-zip`. | `hashed-data.zip` |
+| `--no-output-zip` | Skip writing hashed ZIP output(s). Conflicts with `--output-zip`. | Off |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
+| `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
+| `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
+| `--base-cid <CID>` | Expected root CID of `--base-car`. Requires `--base-car`, `--identity-field` and `--output-car`. | None |
 
 **Examples**
 
 ```bash
 elephant-cli hash ./county-outputs \
   --output-zip ./county-hashed --output-csv county-hash.csv --output-car county.car
+
+# Bootstrap an identity-sorted county CAR without writing hashed ZIPs
+elephant-cli hash ./county-outputs \
+  --no-output-zip --output-csv county-hash.csv --output-car county.car \
+  --identity-field parcel_identifier
+
+# Incrementally merge a batch into a verified baseline CAR
+elephant-cli hash ./county-delta \
+  --no-output-zip --output-csv delta-hash.csv --output-car next.car \
+  --identity-field parcel_identifier \
+  --base-car county.car --base-cid <BASE_ROOT_CID>
 ```
 
 #### Packed data groups
+
+A matching identity replaces the entire packed record with the new one. The CLI does not merge entities or compare their history. The source and transform determine which entities to include.
 
 Each packed block holds the relationships and their entities together. For example, a County group can contain both an address and a tax record.
 
@@ -1173,7 +1192,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 
 ```text
 states/<STATE>/<County>/
-  manifest.yaml                    sources, datasets, transforms and publications
+  manifest.yaml                    sources, datasets, transforms, publications and optional publication_identities
   sources/<id>/prepare/handler.js  prepare list (mode: list only) and prepare fetch (direct, list, bulk)
   transforms/<id>/handler.js       transform under its single bound publication label
 ```
