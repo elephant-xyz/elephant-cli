@@ -51,6 +51,61 @@ fn skips_writing_zips_when_no_output_zip_is_set() {
     assert!(!scratch.path("nope.car").exists());
 }
 
+fn write_tax_history(scratch: &Scratch, dir: &str, years: &[u32]) {
+    let base = scratch.path(dir);
+    std::fs::create_dir_all(&base).unwrap();
+    let write = |name: &str, value: Value| std::fs::write(base.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
+    let source = json!({"method":"GET","url":"https://example.com/t"});
+    write(
+        "property.json",
+        json!({
+            "parcel_identifier": "P-900", "property_type": "SingleFamily",
+            "property_legal_description_text": "LOT 9",
+            "source_http_request": source, "request_identifier": "RT-9"
+        }),
+    );
+    let mut links = Vec::new();
+    for year in years {
+        write(
+            &format!("tax_{year}.json"),
+            json!({
+                "tax_year": year, "property_assessed_value_amount": 100000,
+                "source_http_request": source, "request_identifier": "RT-9"
+            }),
+        );
+        write(&format!("rel_{year}.json"), json!({"from":{"/":"./property.json"},"to":{"/":format!("./tax_{year}.json")}}));
+        links.push(json!({"/":format!("./rel_{year}.json")}));
+    }
+    write("tax_group.json", json!({"label":"Tax","relationships":{"property_has_tax":links}}));
+}
+
+#[test]
+fn matching_identity_replaces_the_whole_record_regardless_of_which_years_are_present() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    write_tax_history(&scratch, "old/parcel", &[2024, 2025]);
+    let by_year = id_hash(&scratch, "old", "wrong", &["--identity-field", "parcel_identifier", "--identity-field", "tax_year"]);
+    assert_eq!(by_year.code, 2);
+    assert!(by_year.stderr.contains("ambiguous identity field 'tax_year'"));
+    let base = id_hash(&scratch, "old", "base", &["--identity-field", "parcel_identifier"]);
+    assert_eq!(base.code, 0, "{}", base.stderr);
+    let root = base.json()["car"]["root"].as_str().unwrap().to_owned();
+    for (name, years) in [("longer", &[2024, 2025, 2026][..]), ("shorter", &[2025][..])] {
+        write_tax_history(&scratch, &format!("{name}/parcel"), years);
+        let result = id_hash(
+            &scratch,
+            name,
+            name,
+            &["--identity-field", "parcel_identifier", "--base-car", "base.car", "--base-cid", &root],
+        );
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        assert_eq!(result.json()["records"], json!({"total":1,"updated":1,"added":0,"unchanged":0,"preserved":0}));
+        let clean = id_hash(&scratch, name, &format!("{name}-clean"), &["--identity-field", "parcel_identifier"]);
+        assert_eq!(clean.code, 0, "{}", clean.stderr);
+        assert_eq!(result.json()["car"]["root"], clean.json()["car"]["root"]);
+    }
+}
+
 /// Write one standalone County data group (no Seed) into `dir` under `scratch`.
 fn write_county_record(
     scratch: &Scratch,
@@ -434,21 +489,7 @@ fn rejects_corrupt_incomplete_wrong_cid_wrong_schema_and_duplicate_base_cars() {
     assert!(!scratch.path("dup_out.car").exists());
 
     // 6. Schema mismatch: base CAR is County, batch is Tax.
-    let tax_dir = scratch.path("tax_batch/t1");
-    std::fs::create_dir_all(&tax_dir).unwrap();
-    std::fs::write(
-        tax_dir.join("property.json"),
-        r#"{"parcel_identifier":"P-900","property_type":"SingleFamily","property_legal_description_text":"LOT 9","source_http_request":{"method":"GET","url":"https://example.com/t"},"request_identifier":"RT-9"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tax_dir.join("tax.json"),
-        r#"{"tax_year":2024,"property_assessed_value_amount":100000,"source_http_request":{"method":"GET","url":"https://example.com/t"},"request_identifier":"RT-9"}"#,
-    )
-    .unwrap();
-    std::fs::write(tax_dir.join("rel.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./tax.json"}}"#).unwrap();
-    std::fs::write(tax_dir.join("tax_group.json"), r#"{"label":"Tax","relationships":{"property_has_tax":{"/":"./rel.json"}}}"#)
-        .unwrap();
+    write_tax_history(&scratch, "tax_batch/t1", &[2024]);
     let wrong_schema = id_hash(
         &scratch,
         "tax_batch",

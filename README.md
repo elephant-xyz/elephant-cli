@@ -919,6 +919,8 @@ elephant-cli hash ./county-delta \
 
 #### Packed data groups
 
+A matching identity replaces the entire packed record with the new one. The CLI does not merge entities or compare their history. The source and transform determine which entities to include.
+
 Each packed block holds the relationships and their entities together. For example, a County group can contain both an address and a tax record.
 
 ```json
