@@ -1,3 +1,15 @@
+# [2.11.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.10.0...v2.11.0) (2026-12-21)
+
+### Features
+
+* Plan and run Manifest v1 county sources, assemble bulk archives offline, and select independent transforms. The existing four flags still select legacy handlers in counties with both layouts.
+* Manifest transforms can report skipped, rejected, blocked, and retryable records with bounded reason codes. An explicit outcome exits 1 without creating a ZIP. A handler failure exits 2.
+* Route individual manifest acquisitions through a loopback SOCKS5 proxy and stream ZIP attachments from supported public ASP.NET forms.
+
+### Upgrade notes
+
+* Install the updated CLI before enabling shared sources in the mining node. Keep legacy county entries unchanged until their publications have been migrated.
+
 # [2.10.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.9.0...v2.10.0) (2026-12-18)
 
 ### BREAKING CHANGES
