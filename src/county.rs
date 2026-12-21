@@ -682,7 +682,27 @@ pub fn validate(
     max_archive_uris: u64,
     expected_root: Option<Cid>,
 ) -> Result<Summary, Fail> {
-    let car = Car::open(file)?;
+    // With an expected root the caller can recover a corrupt cached CAR.
+    // A malformed header or block is a finding. I/O and schema failures
+    // still propagate as operational errors, so they never trigger recovery.
+    let mut malformed = |error: Fail| -> Result<Summary, Fail> {
+        if expected_root.is_none() || error.is::<std::io::Error>() {
+            return Err(error);
+        }
+        report.write(&Row {
+            file: file.display().to_string(),
+            path: CHECKS[INTEGRITY].into(),
+            message: error.to_string(),
+            ..Row::default()
+        })?;
+        let mut summary = Summary::default();
+        summary.errors[INTEGRITY] = 1;
+        Ok(summary)
+    };
+    let car = match Car::open(file) {
+        Ok(car) => car,
+        Err(error) => return malformed(error),
+    };
     let roots = car.roots.clone();
     let mut bloom = Bloom::new(car.size());
     let mut twins = HashSet::new();
@@ -694,7 +714,10 @@ pub fn validate(
     let mut batch = Vec::with_capacity(1 << 16);
     let mut all = car.blocks();
     loop {
-        let next = all.next().transpose()?;
+        let next = match all.next().transpose() {
+            Ok(next) => next,
+            Err(error) => return malformed(error),
+        };
         if let Some((cid, place)) = next {
             blocks += 1;
             if bloom.add(&cid) {
