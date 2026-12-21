@@ -848,7 +848,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 | `<INPUT>` | The property, the directory of properties, or the county CAR. | None |
 | `-o, --output-csv <PATH>` | CSV file for the findings; `-` writes them to stdout. | `submit_errors.csv` |
 | `--max-archive-uris <N>` | Maximum distinct `archive_ipfs_url` values allowed across a county CAR (`0` disables). Guards against accidentally using `scope: "archive"` for 1-object-per-property captures. | `1000` |
-| `--expected-root <CID>` | Expected root CID of a county CAR (`.car` inputs only). Fails with a `root` finding if the actual CAR root differs. | Not checked |
+| `--expected-root <CID>` | Expected root CID of a county CAR (`.car` inputs only). Fails with a `root` finding if the actual CAR root differs, and reports malformed or truncated CARs as `integrity` findings (exit `1`) while preserving exit `2` for local I/O or operational errors. | Not checked |
 
 **Examples**
 

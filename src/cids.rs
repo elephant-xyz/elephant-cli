@@ -31,6 +31,12 @@ pub fn of(codec: u64, bytes: &[u8]) -> Cid {
     Cid::new_v1(codec, hash)
 }
 
+/// Whether `bytes` hash under SHA2-256 to `cid`.
+pub fn intact(cid: &Cid, bytes: &[u8]) -> bool {
+    let hash = cid.hash();
+    hash.code() == 0x12 && hash.digest() == Sha256::digest(bytes).as_slice()
+}
+
 /// Keys in the order RFC 8785 and DAG-JSON write them: by UTF-16 code units.
 pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())

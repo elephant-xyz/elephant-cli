@@ -22,7 +22,6 @@ use crate::schemas::Schemas;
 use crate::Fail;
 use cid::Cid;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -667,11 +666,10 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
 
 /// The CIDs among `blocks` whose bytes do not hash to them, checked on `threads` cores.
 pub(crate) fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
-    let intact = |(cid, place): &(Cid, Place)| {
-        let hash = cid.hash();
-        hash.code() == 0x12 && hash.digest() == Sha256::digest(car.bytes(*place)).as_slice()
-    };
-    crate::spread(blocks, threads, |block| (!intact(block)).then_some(block.0)).into_iter().flatten().collect()
+    crate::spread(blocks, threads, |(cid, place)| (!crate::cids::intact(cid, car.bytes(*place))).then_some(*cid))
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 pub fn validate(

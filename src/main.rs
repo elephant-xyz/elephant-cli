@@ -317,7 +317,7 @@ struct Hash {
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline;\nwith --expected-root, malformed or truncated CAR files report an integrity finding (exit 1) while local I/O errors still exit 2.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)
@@ -658,13 +658,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     if let Some(counts) = outcome.records {
         json["identity_fields"] = json!(args.identity_field);
         json["base_cid"] = json!(base_cid.map(|cid| cid.to_string()));
-        json["records"] = json!({
-            "total": counts.total,
-            "added": counts.added,
-            "updated": counts.updated,
-            "unchanged": counts.unchanged,
-            "preserved": counts.preserved,
-        });
+        json["records"] = json!(counts);
     }
     Ok(Done { json, text, passed: outcome.failed.is_empty() })
 }

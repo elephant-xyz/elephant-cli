@@ -350,7 +350,7 @@ pub fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
 }
 
 /// Every block (any codec) of a CARv1 file by CID string, and its root CID.
-pub fn read_car_blocks(file: &Path) -> (Cid, std::collections::BTreeMap<String, (Cid, Vec<u8>)>) {
+pub fn read_car_blocks(file: &Path) -> (Cid, std::collections::BTreeMap<String, Block>) {
     let bytes = std::fs::read(file).unwrap();
     let mut at = 0;
     let header = unvarint(&bytes, &mut at);
@@ -366,7 +366,7 @@ pub fn read_car_blocks(file: &Path) -> (Cid, std::collections::BTreeMap<String, 
         let mut cursor = std::io::Cursor::new(&bytes[at..at + len]);
         let cid = Cid::read_bytes(&mut cursor).unwrap();
         let body = bytes[at + cursor.position() as usize..at + len].to_vec();
-        blocks.insert(cid.to_string(), (cid, body));
+        blocks.insert(cid.to_string(), Block { cid, bytes: body });
         at += len;
     }
     (root, blocks)
@@ -377,8 +377,8 @@ pub fn read_car(file: &Path) -> (Value, std::collections::BTreeMap<String, Value
     let (root, raw) = read_car_blocks(file);
     let blocks: std::collections::BTreeMap<String, Value> = raw
         .into_iter()
-        .filter(|(_, (cid, _))| cid.codec() == DAG_JSON)
-        .map(|(key, (_, body))| (key, serde_json::from_slice(&body).unwrap()))
+        .filter(|(_, block)| block.cid.codec() == DAG_JSON)
+        .map(|(key, block)| (key, serde_json::from_slice(&block.bytes).unwrap()))
         .collect();
     let index = blocks[&root.to_string()].clone();
     (index, blocks)

@@ -16,8 +16,8 @@ use crate::unixfs::{self, DAG_PB};
 use crate::validate::Shared;
 use crate::Fail;
 use cid::Cid;
+use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// Summary counts for an identity-mode CAR build.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
     pub total: u64,
     pub added: u64,
@@ -113,12 +113,6 @@ pub fn identity(packed: &Value, fields: &[String]) -> Result<IdentityKey, String
     Ok(IdentityKey(atoms))
 }
 
-/// Check whether `bytes` SHA-256 hash matches `cid`.
-fn intact(cid: &Cid, bytes: &[u8]) -> bool {
-    let hash = cid.hash();
-    hash.code() == 0x12 && hash.digest() == Sha256::digest(bytes).as_slice()
-}
-
 /// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for zero-copy block reuse.
 struct BaseCar {
     car: Car,
@@ -152,30 +146,18 @@ impl Staging {
         Ok(())
     }
 
-    fn into_reader(self) -> Result<StagedReader, Fail> {
-        let file = self.writer.into_inner().map_err(|e| e.into_error())?;
-        Ok(StagedReader { file, blocks: self.blocks })
-    }
-}
-
-struct StagedReader {
-    file: File,
-    blocks: HashMap<Cid, (u64, usize)>,
-}
-
-impl StagedReader {
     fn read<'a>(&mut self, cid: &Cid, buf: &'a mut Vec<u8>) -> Result<&'a [u8], Fail> {
         let (offset, size) = *self.blocks.get(cid).ok_or_else(|| format!("missing staged block {cid}"))?;
         buf.resize(size, 0);
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(buf)?;
+        self.writer.seek(SeekFrom::Start(offset))?;
+        self.writer.get_mut().read_exact(buf)?;
         Ok(buf.as_slice())
     }
 }
 
 struct BlockSource<'a> {
     base: Option<&'a BaseCar>,
-    staged: StagedReader,
+    staged: Staging,
 }
 
 impl<'a> BlockSource<'a> {
@@ -242,7 +224,7 @@ fn load_base(
     // Verify root block integrity and DataGroupIndex v2 structure.
     let root_place = *raw_index.get(&expected_root).ok_or_else(|| format!("base CAR is missing root block {expected_root}"))?;
     let root_bytes = car.bytes(root_place);
-    if !intact(&expected_root, root_bytes) {
+    if !cids::intact(&expected_root, root_bytes) {
         return Err(format!("base CAR root block {expected_root} bytes do not hash to its CID").into());
     }
     let root_value: Value =
@@ -257,7 +239,7 @@ fn load_base(
     for shard_cid in &index.shards {
         let shard_place = *raw_index.get(shard_cid).ok_or_else(|| format!("base CAR is missing shard block {shard_cid}"))?;
         let shard_bytes = car.bytes(shard_place);
-        if !intact(shard_cid, shard_bytes) {
+        if !cids::intact(shard_cid, shard_bytes) {
             return Err(format!("base CAR shard block {shard_cid} bytes do not hash to its CID").into());
         }
         let shard_value: Value =
@@ -283,7 +265,7 @@ fn load_base(
             if bytes.len() > packed::LIMIT {
                 return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
             }
-            if !intact(cid, bytes) {
+            if !cids::intact(cid, bytes) {
                 return Err(format!("base CAR record {cid} bytes do not hash to its CID"));
             }
             let value: Value =
@@ -302,10 +284,7 @@ fn load_base(
             let key = identity(&value, fields).map_err(|reason| format!("base CAR record {cid}: {reason}"))?;
             let mut archives: BTreeMap<String, Cid> = BTreeMap::new();
             for entity in value["entities"].as_object().into_iter().flat_map(|e| e.values()) {
-                if archive::individual(entity) {
-                    let root = archive::require_link(entity)
-                        .map_err(|error| format!("base CAR record {cid}: {error}"))?
-                        .ok_or_else(|| format!("base CAR record {cid}: individual source missing content link"))?;
+                if let Some(root) = archive::require_link(entity).map_err(|error| format!("base CAR record {cid}: {error}"))? {
                     archive::member(entity).map_err(|error| format!("base CAR record {cid}: {error}"))?;
                     archives.insert(root.to_string(), root);
                 }
@@ -477,8 +456,7 @@ impl Builder {
         if self.batch_seen.is_empty() {
             return Err("a CAR requires at least one non-Seed data group".into());
         }
-        let staged = self.staging.into_reader()?;
-        let mut source = BlockSource { base: self.base.as_ref(), staged };
+        let mut source = BlockSource { base: self.base.as_ref(), staged: self.staging };
         let mut writer = Archive::with_shard_limit(output_car, shard_limit)?;
         let mut buf = Vec::new();
         for record in self.records.values() {

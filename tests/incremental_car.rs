@@ -391,11 +391,8 @@ fn rejects_corrupt_incomplete_wrong_cid_wrong_schema_and_duplicate_base_cars() {
         })
         .map(|(k, _)| k.clone())
         .unwrap();
-    let without_p1: Vec<support::Block> = raw_blocks
-        .iter()
-        .filter(|(k, _)| **k != p1_cid)
-        .map(|(_, (cid, bytes))| support::Block { cid: *cid, bytes: bytes.clone() })
-        .collect();
+    let without_p1: Vec<support::Block> =
+        raw_blocks.iter().filter(|(k, _)| **k != p1_cid).map(|(_, block)| block.clone()).collect();
     support::write_car(&scratch.path("missing_rec.car"), &root_cid, &without_p1);
     let missing_rec = id_hash(
         &scratch,
@@ -464,8 +461,7 @@ fn rejects_corrupt_incomplete_wrong_cid_wrong_schema_and_duplicate_base_cars() {
 
     // 7. Base CAR containing an unreferenced orphan block: accepted, and orphan is NOT retained in output CAR.
     let orphan = support::node(&json!({"unused": "orphan-data"}));
-    let mut with_orphan: Vec<support::Block> =
-        raw_blocks.values().map(|(cid, bytes)| support::Block { cid: *cid, bytes: bytes.clone() }).collect();
+    let mut with_orphan: Vec<support::Block> = raw_blocks.values().cloned().collect();
     with_orphan.push(orphan.clone());
     support::write_car(&scratch.path("orphan_base.car"), &root_cid, &with_orphan);
     let cleaned = id_hash(
@@ -577,8 +573,8 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
 
     // Confirm multi-chunk DAG-PB (0x70) and RAW (0x55) blocks exist in s1.car.
     let (s1_root_cid, s1_blocks) = read_car_blocks(&scratch.path("s1.car"));
-    assert!(s1_blocks.values().any(|(cid, _)| cid.codec() == 0x70), "expected a DAG-PB UnixFS node");
-    assert!(s1_blocks.values().filter(|(cid, _)| cid.codec() == 0x55).count() >= 3);
+    assert!(s1_blocks.values().any(|block| block.cid.codec() == 0x70), "expected a DAG-PB UnixFS node");
+    assert!(s1_blocks.values().filter(|block| block.cid.codec() == 0x55).count() >= 3);
 
     // Incremental update: P-1 preserved, P-2 updated with same small B, P-3 added with same large A, P-4 added with large C.
     write_record_with_source(&scratch, "s2/p2", "P-2", "LOT 2 UPDATED", &pdf_small_b);
@@ -613,7 +609,7 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
     let (_, s2_blocks) = read_car_blocks(&scratch.path("s2.car"));
     let c_only_cids: Vec<String> = s2_blocks
         .iter()
-        .filter(|(k, (cid, _))| matches!(cid.codec(), 0x55 | 0x70) && !s1_blocks.contains_key(*k))
+        .filter(|(k, block)| matches!(block.cid.codec(), 0x55 | 0x70) && !s1_blocks.contains_key(*k))
         .map(|(k, _)| k.clone())
         .collect();
     assert!(c_only_cids.len() >= 3, "expected C's DAG-PB + RAW chunks");
@@ -632,12 +628,9 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
     assert_eq!(s3_val.json()["errors"]["orphans"], json!(0));
 
     // Missing or corrupted referenced UnixFS chunk in --base-car must fail safe (exit 2).
-    let raw_leaf_cid = s1_blocks.iter().find(|(_, (cid, _))| cid.codec() == 0x55).map(|(k, _)| k.clone()).unwrap();
-    let missing_chunk: Vec<support::Block> = s1_blocks
-        .iter()
-        .filter(|(k, _)| **k != raw_leaf_cid)
-        .map(|(_, (cid, bytes))| support::Block { cid: *cid, bytes: bytes.clone() })
-        .collect();
+    let raw_leaf_cid = s1_blocks.iter().find(|(_, block)| block.cid.codec() == 0x55).map(|(k, _)| k.clone()).unwrap();
+    let missing_chunk: Vec<support::Block> =
+        s1_blocks.iter().filter(|(k, _)| **k != raw_leaf_cid).map(|(_, block)| block.clone()).collect();
     support::write_car(&scratch.path("missing_chunk.car"), &s1_root_cid, &missing_chunk);
     let bad_chunk = id_hash(
         &scratch,
@@ -651,12 +644,12 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
 
     let corrupt_chunk: Vec<support::Block> = s1_blocks
         .iter()
-        .map(|(k, (cid, bytes))| {
-            let mut body = bytes.clone();
+        .map(|(k, block)| {
+            let mut block = block.clone();
             if *k == raw_leaf_cid {
-                body[0] ^= 0xff;
+                block.bytes[0] ^= 0xff;
             }
-            support::Block { cid: *cid, bytes: body }
+            block
         })
         .collect();
     support::write_car(&scratch.path("corrupt_chunk.car"), &s1_root_cid, &corrupt_chunk);
@@ -689,11 +682,8 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
         "shards": [support::link(&shard_a.cid), support::link(&shard_b.cid)],
         "version": 2
     }));
-    let mut sparse_blocks: Vec<support::Block> = s1_blocks
-        .iter()
-        .filter(|(k, _)| **k != s1_root && **k != orig_shard_cid)
-        .map(|(_, (cid, bytes))| support::Block { cid: *cid, bytes: bytes.clone() })
-        .collect();
+    let mut sparse_blocks: Vec<support::Block> =
+        s1_blocks.iter().filter(|(k, _)| **k != s1_root && **k != orig_shard_cid).map(|(_, block)| block.clone()).collect();
     sparse_blocks.extend([shard_a, shard_b, sparse_root.clone()]);
     support::write_car(&scratch.path("sparse.car"), &sparse_root.cid, &sparse_blocks);
 
@@ -812,11 +802,8 @@ fn guards_baseline_from_all_outputs_hostile_count_and_bad_tmpdir() {
         "shards": index["shards"],
         "version": 2
     }));
-    let mut hostile_blocks: Vec<support::Block> = raw_blocks
-        .iter()
-        .filter(|(k, _)| **k != base_cid)
-        .map(|(_, (cid, bytes))| support::Block { cid: *cid, bytes: bytes.clone() })
-        .collect();
+    let mut hostile_blocks: Vec<support::Block> =
+        raw_blocks.iter().filter(|(k, _)| **k != base_cid).map(|(_, block)| block.clone()).collect();
     hostile_blocks.push(hostile_root.clone());
     support::write_car(&scratch.path("hostile.car"), &hostile_root.cid, &hostile_blocks);
     let hostile = id_hash(
