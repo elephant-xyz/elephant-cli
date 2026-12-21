@@ -22,6 +22,7 @@ mod county;
 mod flow;
 mod frames;
 mod hash;
+mod incremental;
 mod js;
 mod ledger;
 mod lexicon;
@@ -286,25 +287,37 @@ struct ExportTables {
 
 #[derive(Args)]
 #[command(
-    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR and rejects duplicate identities.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and unique identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n  Pass --no-output-zip to omit writing hashed ZIP files.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --no-output-zip --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --no-output-zip --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
     input: PathBuf,
-    /// Hashed ZIP to write, or a directory for one ZIP per batch input
-    #[arg(short = 'o', long, value_name = "PATH", default_value = "hashed-data.zip")]
-    output_zip: PathBuf,
+    /// Hashed ZIP to write, or a directory for one ZIP per batch input [default: hashed-data.zip]
+    #[arg(short = 'o', long, value_name = "PATH", conflicts_with = "no_output_zip")]
+    output_zip: Option<PathBuf>,
+    /// Skip writing hashed ZIP output(s)
+    #[arg(long, conflicts_with = "output_zip")]
+    no_output_zip: bool,
     /// CSV listing each data group's CID
     #[arg(short = 'c', long, value_name = "PATH", default_value = "hash-results.csv")]
     output_csv: PathBuf,
     /// County CAR for one data-group schema, with UnixFS source blocks and a DataGroupIndex v2 root
     #[arg(long, value_name = "PATH")]
     output_car: Option<PathBuf>,
+    /// Entity field forming the record identity (repeat for composite identity, e.g. parcel_identifier); requires --output-car
+    #[arg(long, value_name = "FIELD", requires = "output_car")]
+    identity_field: Vec<String>,
+    /// Existing DataGroupIndex v2 CAR to merge into (requires --base-cid, --identity-field and --output-car)
+    #[arg(long, value_name = "PATH", requires_all = ["base_cid", "identity_field", "output_car"])]
+    base_car: Option<PathBuf>,
+    /// Expected root CID of --base-car (requires --base-car, --identity-field and --output-car)
+    #[arg(long, value_name = "CID", requires_all = ["base_car", "identity_field", "output_car"])]
+    base_cid: Option<String>,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)
@@ -315,6 +328,9 @@ struct Validate {
     /// Maximum distinct archive_ipfs_url values allowed across a county CAR (0 disables)
     #[arg(long, value_name = "N", default_value_t = county::DEFAULT_MAX_ARCHIVE_URIS)]
     max_archive_uris: u64,
+    /// Expected root CID of a county CAR (verifies the CAR root matches this CID)
+    #[arg(long, value_name = "CID")]
+    expected_root: Option<String>,
 }
 
 #[derive(Args)]
@@ -420,6 +436,9 @@ fn validate(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     if args.input.to_string_lossy().to_lowercase().ends_with(".car") {
         return county(args, cli);
     }
+    if args.expected_root.is_some() {
+        return Err("--expected-root applies to county CAR (.car) inputs only".into());
+    }
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let children = property::children(&args.input);
     if children.is_empty() {
@@ -504,14 +523,18 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     if !args.input.is_file() {
         return Err(format!("{} is not a readable file", args.input.display()).into());
     }
+    let expected_root = args.expected_root.as_deref().map(|raw| cids::parse_exact(raw, "--expected-root")).transpose()?;
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let mut report = report::Report::create(&args.output_csv)?;
-    let summary = county::validate(&args.input, &mut schemas, &mut report, threads(), args.max_archive_uris)?;
+    let summary = county::validate(&args.input, &mut schemas, &mut report, threads(), args.max_archive_uris, expected_root)?;
     report.finish()?;
     let failed: u64 = summary.errors.iter().sum();
     let errors: serde_json::Map<String, Value> =
         county::CHECKS.iter().zip(summary.errors).map(|(check, count)| (check.to_string(), json!(count))).collect();
     let mut text = String::from("CAR validation report\n");
+    if let Some(root) = summary.root {
+        text += &format!("  Root:                   {root}\n");
+    }
     text += &format!("  Blocks:                 {}\n", summary.blocks);
     text += &format!("  Properties:             {}\n", summary.properties);
     text += &format!("  Data groups validated:  {}\n", summary.groups);
@@ -528,31 +551,58 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
         0 => "CAR passed every check\n".to_string(),
         _ => format!("{failed} errors found. Check {} for details.\n", args.output_csv.display()),
     };
-    Ok(Done {
-        json: json!({
-            "command": "validate",
-            "input": args.input,
-            "kind": "county-car",
-            "valid": failed == 0,
-            "blocks": summary.blocks,
-            "properties": summary.properties,
-            "data_groups": summary.groups,
-            "lookups": summary.lookups,
-            "errors": errors,
-            "error_count": failed,
-            "output_csv": args.output_csv,
-        }),
-        text,
-        passed: failed == 0,
-    })
+    let mut json = json!({
+        "command": "validate",
+        "input": args.input,
+        "kind": "county-car",
+        "valid": failed == 0,
+        "root": summary.root.map(|cid| cid.to_string()),
+        "blocks": summary.blocks,
+        "properties": summary.properties,
+        "data_groups": summary.groups,
+        "lookups": summary.lookups,
+        "errors": errors,
+        "error_count": failed,
+        "output_csv": args.output_csv,
+    });
+    if let Some(expected) = expected_root {
+        json["expected_root"] = json!(expected.to_string());
+    }
+    Ok(Done { json, text, passed: failed == 0 })
 }
 
 fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     if !args.input.exists() {
         return Err(format!("{} is not a readable file", args.input.display()).into());
     }
+    let base_cid = args.base_cid.as_deref().map(|raw| cids::parse_exact(raw, "--base-cid")).transpose()?;
+    let identity = if args.identity_field.is_empty() {
+        None
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        for field in &args.identity_field {
+            if field.trim().is_empty() {
+                return Err("--identity-field must not be empty".into());
+            }
+            if !seen.insert(field.as_str()) {
+                return Err(format!("duplicate --identity-field '{field}'").into());
+            }
+        }
+        let base = args.base_car.as_deref().zip(base_cid);
+        Some(hash::IdentityOptions { fields: &args.identity_field, base })
+    };
+    let output_zip =
+        if args.no_output_zip { None } else { Some(args.output_zip.clone().unwrap_or_else(|| PathBuf::from("hashed-data.zip"))) };
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-    let outcome = hash::run(&args.input, &args.output_zip, &args.output_csv, args.output_car.as_deref(), &shared, threads())?;
+    let outcome = hash::run(
+        &args.input,
+        output_zip.as_deref(),
+        &args.output_csv,
+        args.output_car.as_deref(),
+        identity.as_ref(),
+        &shared,
+        threads(),
+    )?;
     for error in &outcome.errors {
         eprintln!("error: {error}");
     }
@@ -568,11 +618,19 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         }
         text += &format!("  Data groups hashed:  {}\n", outcome.groups);
         text += &format!("  Data groups packed:  {}\n", outcome.packed);
-        text += &format!("  Output ZIP:          {}\n", args.output_zip.display());
+        if let Some(zip) = &output_zip {
+            text += &format!("  Output ZIP:          {}\n", zip.display());
+        }
         text += &format!("  Output CSV:          {}\n", args.output_csv.display());
     }
     if let (Some((blocks, root)), Some(path)) = (&outcome.car, &args.output_car) {
         text += &format!("CAR written: {} ({blocks} blocks, root {root})\n", path.display());
+    }
+    if let Some(counts) = outcome.records {
+        text += &format!(
+            "Records: {} total ({} added, {} updated, {} unchanged, {} preserved)\n",
+            counts.total, counts.added, counts.updated, counts.unchanged, counts.preserved
+        );
     }
     if batch {
         text += &format!(
@@ -585,7 +643,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     if !outcome.failed.is_empty() {
         eprintln!("{} of {} properties failed: {}", outcome.failed.len(), outcome.properties, listed(&outcome.failed));
     }
-    let json = json!({
+    let mut json = json!({
         "command": "hash",
         "input": args.input,
         "kind": if batch { "batch" } else { "property" },
@@ -601,10 +659,21 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         "property_cid": outcome.property_cid,
         "group_cids": outcome.group_cids,
         "group_cid": match outcome.group_cids.as_slice() { [cid] => Some(cid), _ => None },
-        "output_zip": args.output_zip,
+        "output_zip": output_zip,
         "output_csv": args.output_csv,
         "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),
     });
+    if let Some(counts) = outcome.records {
+        json["identity_fields"] = json!(args.identity_field);
+        json["base_cid"] = json!(base_cid.map(|cid| cid.to_string()));
+        json["records"] = json!({
+            "total": counts.total,
+            "added": counts.added,
+            "updated": counts.updated,
+            "unchanged": counts.unchanged,
+            "preserved": counts.preserved,
+        });
+    }
     Ok(Done { json, text, passed: outcome.failed.is_empty() })
 }
 

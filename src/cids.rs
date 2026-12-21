@@ -18,6 +18,18 @@ pub fn parses(text: &str) -> bool {
     known && Cid::try_from(text).is_ok()
 }
 
+/// Parse a CID string in its canonical textual form.
+pub fn parse_exact(text: &str, flag: &str) -> Result<Cid, crate::Fail> {
+    if !parses(text) {
+        return Err(format!("{flag} must be a valid CID, got {text}").into());
+    }
+    let cid = Cid::try_from(text).map_err(|error| format!("{flag} must be a valid CID: {error}"))?;
+    if cid.to_string() != text {
+        return Err(format!("{flag} must be a canonical CID string, got {text}").into());
+    }
+    Ok(cid)
+}
+
 pub fn of(codec: u64, bytes: &[u8]) -> Cid {
     let hash = Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).expect("a sha2-256 digest fits");
     Cid::new_v1(codec, hash)

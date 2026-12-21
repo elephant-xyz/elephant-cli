@@ -42,6 +42,7 @@ const ORPHANS: usize = 5;
 
 #[derive(Default)]
 pub struct Summary {
+    pub root: Option<Cid>,
     pub blocks: u64,
     pub properties: u64,
     pub groups: u64,
@@ -615,13 +616,17 @@ struct Head {
 }
 
 /// Check the county index block at the single CAR root.
-fn head(roots: &[Cid], bytes: Option<&[u8]>, check: &mut Check) -> Result<Option<Head>, Fail> {
+fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: &mut Check) -> Result<Option<Head>, Fail> {
     if roots.len() != 1 {
         let listed = roots.iter().map(Cid::to_string).collect::<Vec<_>>().join(" ");
         check.note(ROOT, &listed, format!("expected exactly one root, found {}", roots.len()))?;
         return Ok(None);
     }
     let root = roots[0];
+    if let Some(expected) = expected_root.filter(|expected| *expected != root) {
+        check.note(ROOT, &root.to_string(), format!("CAR root {root} does not match --expected-root {expected}"))?;
+        return Ok(None);
+    }
     if root.codec() != DAG_JSON {
         check.note(ROOT, &root.to_string(), "root must be a dag-json block".to_string())?;
         return Ok(None);
@@ -675,6 +680,7 @@ pub fn validate(
     report: &mut Report,
     threads: usize,
     max_archive_uris: u64,
+    expected_root: Option<Cid>,
 ) -> Result<Summary, Fail> {
     let car = Car::open(file)?;
     let roots = car.roots.clone();
@@ -726,8 +732,8 @@ pub fn validate(
     for cid in altered {
         check.note(INTEGRITY, &cid.to_string(), "block bytes do not hash to their cid".to_string())?;
     }
-    let mut summary = Summary { blocks, ..Summary::default() };
-    let Some(head) = head(&roots, top.map(|place| car.bytes(place)), &mut check)? else {
+    let mut summary = Summary { root: (roots.len() == 1).then(|| roots[0]), blocks, ..Summary::default() };
+    let Some(head) = head(&roots, top.map(|place| car.bytes(place)), expected_root, &mut check)? else {
         summary.errors = check.errors;
         return Ok(summary);
     };

@@ -848,6 +848,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 | `<INPUT>` | The property, the directory of properties, or the county CAR. | None |
 | `-o, --output-csv <PATH>` | CSV file for the findings; `-` writes them to stdout. | `submit_errors.csv` |
 | `--max-archive-uris <N>` | Maximum distinct `archive_ipfs_url` values allowed across a county CAR (`0` disables). Guards against accidentally using `scope: "archive"` for 1-object-per-property captures. | `1000` |
+| `--expected-root <CID>` | Expected root CID of a county CAR (`.car` inputs only). Fails with a `root` finding if the actual CAR root differs. | Not checked |
 
 **Examples**
 
@@ -855,6 +856,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 elephant-cli validate ./property-dir
 elephant-cli validate ./county-outputs --output-csv county-errors.csv
 elephant-cli validate county.car --output-csv car-errors.csv
+elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv car-errors.csv
 elephant-cli --json validate county.car | jq .errors
 ```
 
@@ -877,11 +879,11 @@ elephant-cli --json validate county.car | jq .errors
 
 **Outputs**
 
-- `--output-zip` writes one ZIP per input. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
+- `--output-zip` writes one ZIP per input unless `--no-output-zip` is set. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing.
-- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`.
-- The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input.
+- stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`. When `--identity-field` is set, `--json` also includes `identity_fields`, `base_cid` (or `null`), and `records` (`total`, `added`, `updated`, `unchanged`, `preserved`).
+- The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input. In identity mode (`--identity-field`), any input, identity, duplicate, schema or baseline error fails safe (exit `2`) without writing `--output-car`, overwriting `--output-csv` or touching `--base-car`.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 
 **Options**
@@ -889,15 +891,30 @@ elephant-cli --json validate county.car | jq .errors
 | Option | Description | Default |
 | --- | --- | --- |
 | `<INPUT>` | ZIP or directory of data groups, or a batch directory. | None |
-| `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. | `hashed-data.zip` |
+| `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. Conflicts with `--no-output-zip`. | `hashed-data.zip` |
+| `--no-output-zip` | Skip writing hashed ZIP output(s). Conflicts with `--output-zip`. | Off |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
+| `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
+| `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
+| `--base-cid <CID>` | Expected root CID of `--base-car`. Requires `--base-car`, `--identity-field` and `--output-car`. | None |
 
 **Examples**
 
 ```bash
 elephant-cli hash ./county-outputs \
   --output-zip ./county-hashed --output-csv county-hash.csv --output-car county.car
+
+# Bootstrap an identity-sorted county CAR without writing hashed ZIPs
+elephant-cli hash ./county-outputs \
+  --no-output-zip --output-csv county-hash.csv --output-car county.car \
+  --identity-field parcel_identifier
+
+# Incrementally merge a batch into a verified baseline CAR
+elephant-cli hash ./county-delta \
+  --no-output-zip --output-csv delta-hash.csv --output-car next.car \
+  --identity-field parcel_identifier \
+  --base-car county.car --base-cid <BASE_ROOT_CID>
 ```
 
 #### Packed data groups
