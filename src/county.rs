@@ -666,7 +666,7 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
 }
 
 /// The CIDs among `blocks` whose bytes do not hash to them, checked on `threads` cores.
-fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
+pub(crate) fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
     let intact = |(cid, place): &(Cid, Place)| {
         let hash = cid.hash();
         hash.code() == 0x12 && hash.digest() == Sha256::digest(car.bytes(*place)).as_slice()

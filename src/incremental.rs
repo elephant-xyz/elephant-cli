@@ -135,10 +135,9 @@ struct Staging {
 
 impl Staging {
     fn new(output_car: &Path) -> Result<Self, Fail> {
-        let dir = output_car.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-        let file =
-            tempfile::tempfile_in(dir).map_err(|error| format!("cannot create staging file in {}: {error}", dir.display()))?;
+        let file = crate::temporary(output_car)
+            .map_err(|error| format!("cannot create staging file for {}: {error}", output_car.display()))?
+            .into_file();
         Ok(Self { writer: BufWriter::new(file), len: 0, blocks: HashMap::new() })
     }
 
@@ -153,8 +152,7 @@ impl Staging {
         Ok(())
     }
 
-    fn into_reader(mut self) -> Result<StagedReader, Fail> {
-        self.writer.flush()?;
+    fn into_reader(self) -> Result<StagedReader, Fail> {
         let file = self.writer.into_inner().map_err(|e| e.into_error())?;
         Ok(StagedReader { file, blocks: self.blocks })
     }
@@ -367,18 +365,10 @@ fn load_base(
             }
         }
     }
-    for batch in unixfs.chunks(1 << 14) {
-        let bad: Vec<Cid> = crate::spread(batch, threads, |(cid, place)| (!intact(cid, car.bytes(*place))).then_some(*cid))
-            .into_iter()
-            .flatten()
-            .collect();
-        if let Some(cid) = bad.first() {
-            return Err(format!("base CAR source block {cid} bytes do not hash to its CID").into());
-        }
-        for (cid, place) in batch {
-            verified.insert(*cid, *place);
-        }
+    if let Some(cid) = crate::county::broken(&car, &unixfs, threads).first() {
+        return Err(format!("base CAR source block {cid} bytes do not hash to its CID").into());
     }
+    verified.extend(unixfs);
 
     Ok((BaseCar { car, verified }, index.schema, records))
 }

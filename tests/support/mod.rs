@@ -349,8 +349,8 @@ pub fn unvarint(bytes: &[u8], at: &mut usize) -> usize {
     }
 }
 
-/// The dag-json blocks of a CARv1 file by CID, and its root: the CountyIndex.
-pub fn read_car(file: &Path) -> (Value, std::collections::BTreeMap<String, Value>) {
+/// Every block (any codec) of a CARv1 file by CID string, and its root CID.
+pub fn read_car_blocks(file: &Path) -> (Cid, std::collections::BTreeMap<String, (Cid, Vec<u8>)>) {
     let bytes = std::fs::read(file).unwrap();
     let mut at = 0;
     let header = unvarint(&bytes, &mut at);
@@ -358,20 +358,29 @@ pub fn read_car(file: &Path) -> (Value, std::collections::BTreeMap<String, Value
     let head = &bytes[at..at + header];
     let tag = head.windows(2).position(|pair| pair == [0xd8, 0x2a]).unwrap();
     let len = usize::from(head[tag + 3]);
-    let root = Cid::try_from(&head[tag + 5..tag + 4 + len]).unwrap().to_string();
+    let root = Cid::try_from(&head[tag + 5..tag + 4 + len]).unwrap();
     at += header;
-    let mut blocks: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut blocks = std::collections::BTreeMap::new();
     while at < bytes.len() {
         let len = unvarint(&bytes, &mut at);
         let mut cursor = std::io::Cursor::new(&bytes[at..at + len]);
         let cid = Cid::read_bytes(&mut cursor).unwrap();
-        let body = &bytes[at + cursor.position() as usize..at + len];
-        if cid.codec() == DAG_JSON {
-            blocks.insert(cid.to_string(), serde_json::from_slice(body).unwrap());
-        }
+        let body = bytes[at + cursor.position() as usize..at + len].to_vec();
+        blocks.insert(cid.to_string(), (cid, body));
         at += len;
     }
-    let index = blocks[&root].clone();
+    (root, blocks)
+}
+
+/// The dag-json blocks of a CARv1 file by CID, and its root: the CountyIndex.
+pub fn read_car(file: &Path) -> (Value, std::collections::BTreeMap<String, Value>) {
+    let (root, raw) = read_car_blocks(file);
+    let blocks: std::collections::BTreeMap<String, Value> = raw
+        .into_iter()
+        .filter(|(_, (cid, _))| cid.codec() == DAG_JSON)
+        .map(|(key, (_, body))| (key, serde_json::from_slice(&body).unwrap()))
+        .collect();
+    let index = blocks[&root.to_string()].clone();
     (index, blocks)
 }
 

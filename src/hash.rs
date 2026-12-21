@@ -592,7 +592,6 @@ fn run_identity(
     let (single, names, items) = inputs(input, output_zip)?;
     let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
         .into_iter()
-        .chain(output_zip.map(|path| ("--output-zip", path)))
         .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
     let mut builder = incremental::Builder::new(identity.fields.to_vec(), identity.base, output_car, outputs, shared, threads)?;
     let mut csv =
@@ -631,7 +630,6 @@ fn run_identity(
             outcome.packed += hashed.packed;
         }
     }
-    csv.flush()?;
     let csv = csv.into_inner().map_err(|e| e.into_error())?;
     let (car, counts) = builder.finish(output_car)?;
     csv.persist(output_csv).map_err(|e| format!("cannot write {}: {e}", output_csv.display()))?;
