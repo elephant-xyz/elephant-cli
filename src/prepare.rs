@@ -83,8 +83,9 @@ pub fn write_zip(dir: &Path, file: impl Write + std::io::Seek) -> Result<Vec<Str
     let mut files = Vec::new();
     tree(dir, "", &mut files);
     for name in &files {
+        let mut input = std::fs::File::open(dir.join(name))?;
         writer.start_file(name.as_str(), options)?;
-        writer.write_all(&std::fs::read(dir.join(name))?)?;
+        std::io::copy(&mut input, &mut writer)?;
     }
     writer.finish()?;
     Ok(files)

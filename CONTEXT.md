@@ -88,8 +88,40 @@ _Avoid_: Static part, template element
 The JSON file `learn-selectors` writes for one county: its **Parts**, the sample count and the threshold.
 _Avoid_: Strip rules, static selectors
 
+**County Manifest**:
+A county's `states/<ST>/<County>/manifest.yaml` (version 1) in `elephant-xyz/cli-configurations` that declares its **Manifest Sources**, **Datasets**, **Manifest Transforms** and **Publications** so shared inputs are fetched once and transformed per data group.
+_Avoid_: County config, workflow manifest when referring to `manifest.yaml`
+
+**Manifest Source**:
+A logical source ID declared in a **County Manifest** (`sources/<id>/prepare/handler.js`) with a hostname and mode (`direct`, `list`, or `bulk`). Selected on `prepare list` (`list` mode only) and `prepare fetch` (`direct`, `list`, or `bulk`) via `--state --county --source <id>` without `--data-group`.
+_Avoid_: Source host when referring to the logical source ID
+
+**Dataset**:
+A named prepared-input grouping in a **County Manifest** backed by one or more **Manifest Sources** (with a **Dataset Assembler** when multiple sources or bulk splitting are required) and consumed by one or more **Manifest Transforms**.
+
+**Dataset Assembler**:
+An offline county JavaScript handler at `states/<ST>/<County>/assemblers/<id>/handler.js` declared by `datasets.<dataset_id>.assemble`. Run via `prepare assemble`, it reads declared source prepared archives in a network-free, filesystem-free sandbox and emits deterministic per-record prepared ZIPs plus an **Assembly Index**. Single-source passthrough datasets have no assembler and bypass `prepare assemble`.
+
+**Assembly Inputs Manifest**:
+The strict JSON file (`version: 1`) passed to `prepare assemble --inputs <path>` declaring prepared ZIP archives for every source of the target **Dataset**, with explicit `source_id`, string `key`, safe `archive` path, optional `ref`, optional `sha256`, and optional `config_commit` pin.
+
+**Assembly Index**:
+The newline-delimited JSON file (`<output>/index.jsonl`) written by `prepare assemble`, listing each assembled record's string `record_key`, safe relative `archive` path (`records/<aa>/<sha256>.zip`), `archive_sha256`, `captures` count, and contributing `sources` provenance.
+
+**Spill Store**:
+A host-managed, hash-partitioned temporary bucket store (`tools.createSpillStore`) provided to a **Dataset Assembler** for bounded-memory joins of unsorted bulk feeds without exposing host filesystem access.
+
+**Manifest Transform**:
+A logical transform ID declared in a **County Manifest** (`transforms/<id>/handler.js`) bound to one **Dataset** and exactly one **Publication**. Selected on `transform` via `--state --county --transform <id>` without `--data-group` or `--source`.
+
+**Publication**:
+A canonical data-group label (such as `County`, `Tax`, or `Property Improvement`) in a **County Manifest** fed by one or more **Manifest Transforms**.
+
 ## Relationships
 
+- A **County Manifest** maps **Manifest Sources** -> **Datasets** -> **Manifest Transforms** -> **Publications**.
+- Each **Dataset** with `assemble` uses one **Dataset Assembler** taking an **Assembly Inputs Manifest** and producing per-record prepared ZIPs indexed by an **Assembly Index**; single-source passthrough datasets reuse their source archive directly.
+- Each **Manifest Transform** reads one **Dataset** and produces records for exactly one **Publication**; several **Manifest Transforms** may feed the same **Publication**.
 - A request with or without a **Seed Record** can produce a **Capture Manifest**.
 - A **Capture Manifest** lists one or more **Captures**.
 - A **Transform v2 Handler Package** reads **Captures** and writes **Entity Outputs** and **Relationship Outputs**.

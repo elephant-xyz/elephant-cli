@@ -11,6 +11,7 @@
 
 mod acquire;
 mod archive;
+mod assemble;
 mod attached;
 mod browser;
 mod canonical;
@@ -31,7 +32,6 @@ mod prepare;
 mod property;
 mod report;
 mod schemas;
-mod scripts;
 mod split;
 mod tables;
 mod transform;
@@ -48,7 +48,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub type Fail = Box<dyn std::error::Error + Send + Sync>;
+pub use elephant_cli::{scripts, Fail};
 
 /// Every binary uses mimalloc, and QuickJS in it does too (`rust-alloc` in
 /// Cargo.toml), so all targets run and are tested with one allocator. The
@@ -71,7 +71,7 @@ struct Cli {
     /// On transient errors, warn and reuse a copy verified within 24 hours, retrying after one minute.
     #[arg(long, global = true, verbatim_doc_comment, value_name = "DIR", env = "ELEPHANT_SCHEMA_CACHE_DIR")]
     schema_cache: Option<PathBuf>,
-    /// Read only cached schemas and manifest regardless of age, and keep transform handlers off the network
+    /// Read only cached schemas and county configurations regardless of age, and keep transform handlers off the network
     #[arg(long, global = true, env = "ELEPHANT_OFFLINE", value_parser = clap::builder::BoolishValueParser::new())]
     offline: bool,
     #[command(subcommand)]
@@ -80,7 +80,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List records by date or fetch source content with optional parcel and address records
+    /// Plan a county manifest, list records by date, fetch source content, or assemble multi-source/bulk datasets offline
     Prepare(Prepare),
     /// Build lexicon data-group files from prepared captures and a handler ZIP, or from seed.csv
     Transform(Transform),
@@ -103,11 +103,40 @@ enum Command {
 #[derive(Args)]
 #[command(
     args_conflicts_with_subcommands = true,
-    after_help = "Use prepare list or prepare fetch with a workflow ZIP. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help or prepare fetch --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
     #[command(subcommand)]
     operation: Option<Box<acquire::Operation>>,
+    /// Resolve a county manifest v1 into the minimal dependency graph for the requested data groups
+    #[arg(
+        long,
+        requires_all = ["state", "county", "data_group"],
+        conflicts_with_all = [
+            "input_zip",
+            "output_zip",
+            "input_csv",
+            "multi_request_flow_file",
+            "browser_flow_file",
+            "browser_flow_zip",
+            "browser_flow_version",
+            "use_browser",
+            "no_continue",
+            "continue_button",
+            "ignore_captcha",
+            "proxy"
+        ]
+    )]
+    plan: bool,
+    /// State of the county manifest to plan (such as AZ), with --plan
+    #[arg(long, value_name = "STATE", requires = "plan")]
+    state: Option<String>,
+    /// County of the county manifest to plan (such as Pinal or "san diego"), with --plan
+    #[arg(long, value_name = "COUNTY", requires = "plan")]
+    county: Option<String>,
+    /// Publication data group to plan (repeatable, such as County or "Sales History"), with --plan
+    #[arg(long, value_name = "LABEL", requires = "plan")]
+    data_group: Vec<String>,
     /// ZIP with source_http_request.json or a request embedded in a parcel or address record
     input_zip: Option<PathBuf>,
     /// ZIP to write with the input files and fetched content
@@ -153,7 +182,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county, --data-group and --source, the handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform of elephant-xyz/cli-configurations runs, read from the\ncommit main points to when the command runs; a name that matches no folder lists the folders there."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -163,21 +192,24 @@ struct Transform {
     #[arg(long, value_name = "PATH", default_value = "transformed-data.zip")]
     output_zip: PathBuf,
     /// Transform v2 handler package
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["state", "county", "transform", "source"])]
     transform_zip: Option<PathBuf>,
-    /// Run the bundled handler for this state (such as TX), with --county, --data-group and --source
-    #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "source"], conflicts_with_all = ["transform_zip", "transform_version"])]
+    /// Run the cli-configurations handler for this state (such as AZ or FL), with --county and either --transform (manifest) or --data-group and --source (legacy)
+    #[arg(long, value_name = "STATE", requires = "county")]
     state: Option<String>,
-    /// County of the built-in handler (such as Osceola), with --state
+    /// County of the cli-configurations handler (such as Pinal or Osceola), with --state
     #[arg(long, value_name = "COUNTY", requires = "state")]
     county: Option<String>,
-    /// Source host of the built-in handler (such as search.property-appraiser.org), with --state
-    #[arg(long, value_name = "HOST", requires = "state")]
+    /// Manifest transform ID (such as property or permits_services1), with --state and --county; uses its single manifest publication label
+    #[arg(long, value_name = "ID", requires = "state", conflicts_with_all = ["source", "data_group"])]
+    transform: Option<String>,
+    /// Legacy source host (such as search.property-appraiser.org), with --state, --county and --data-group
+    #[arg(long, value_name = "HOST", requires_all = ["state", "data_group"])]
     source: Option<String>,
     /// Accepted for compatibility: `2` with --transform-zip
-    #[arg(long, value_name = "VERSION")]
+    #[arg(long, value_name = "VERSION", conflicts_with_all = ["state", "county", "transform", "source"])]
     transform_version: Option<String>,
-    /// Label of the data group a handler package builds
+    /// Label of the data group a handler package or legacy 4-flag script builds; refused with --transform
     #[arg(long, value_name = "LABEL")]
     data_group: Option<String>,
     /// Stage one tar.gz per capture (1 byte to 255 MiB) beside its individual source_document
@@ -718,18 +750,70 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
     Ok(Done { json: document("upload", &args.input, &summary), text, passed: true })
 }
 
+pub(crate) enum ConfigScript {
+    Legacy(scripts::Found),
+    Manifest(scripts::Handler),
+}
+
+impl ConfigScript {
+    pub(crate) fn describe(&self) -> Value {
+        match self {
+            Self::Legacy(found) => found.describe(),
+            Self::Manifest(handler) => handler.describe(),
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        match self {
+            Self::Legacy(found) => found.line(),
+            Self::Manifest(handler) => handler.line(),
+        }
+    }
+
+    pub(crate) fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
+        match self {
+            Self::Legacy(found) => found.zip(dir),
+            Self::Manifest(handler) => handler.zip(dir),
+        }
+    }
+}
+
+pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} must not be empty").into());
+    }
+    Ok(trimmed)
+}
+
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
-    // --state --county --data-group --source: the bundled handler, written where --transform-zip would name it
-    let found = match (&args.state, &args.county, &args.data_group, &args.source) {
-        (Some(state), Some(county), Some(group), Some(source)) => {
-            Some(scripts::find(&scripts::Name { state, county, group, source }, "transform")?)
+    let selected = match (&args.state, &args.county, &args.data_group, &args.source, &args.transform) {
+        (Some(state), Some(county), None, None, Some(id)) => {
+            let state = nonempty(state, "--state")?;
+            let county = nonempty(county, "--county")?;
+            if !elephant_cli::manifest::valid_id(id) {
+                return Err(format!("invalid transform id \"{id}\"").into());
+            }
+            Some(ConfigScript::Manifest(scripts::available()?.transform(state, county, id)?))
+        }
+        (Some(state), Some(county), Some(group), Some(source), None) => {
+            Some(ConfigScript::Legacy(scripts::find(&scripts::Name { state, county, group, source }, "transform")?))
+        }
+        (Some(_), Some(_), _, None, None) => {
+            return Err("--state and --county require either --transform or --data-group and --source".into())
         }
         _ => None,
     };
-    let label = found.as_ref().map(scripts::Found::group);
+    let label = match &selected {
+        Some(ConfigScript::Legacy(found)) => Some(found.group()),
+        Some(ConfigScript::Manifest(scripts::Handler { kind: scripts::HandlerKind::Transform { publication, .. }, .. })) => {
+            Some(publication.clone())
+        }
+        _ => None,
+    };
     let script = property::Work::new("county-script")?;
-    let package = match &found {
-        Some(found) => Some(found.zip(&script.0)?),
+    let package = match &selected {
+        Some(selected) => Some(selected.zip(&script.0)?),
         None => args.transform_zip.clone(),
     };
     match args.transform_version.as_deref() {
@@ -748,21 +832,92 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         input: &args.input_zip,
         output: &args.output_zip,
         package: package.as_deref(),
-        // a bundled script runs under its folder's data group (as the lexicon spells the label), not the flag's spelling
+        // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
         group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
+        allow_outcomes: matches!(selected, Some(ConfigScript::Manifest(_))),
     };
     let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;
-    let text = format!(
-        "Transform finished ({} mode)\n  Files written:  {}\n  Output ZIP:     {}\n{}",
-        done.mode,
-        done.files.len(),
-        args.output_zip.display(),
-        found.as_ref().map(scripts::Found::line).unwrap_or_default()
+    match done {
+        transform::Done::Produced { mode, files } => {
+            let text = format!(
+                "Transform finished ({mode} mode)\n  Files written:  {}\n  Output ZIP:     {}\n{}",
+                files.len(),
+                args.output_zip.display(),
+                selected.as_ref().map(ConfigScript::line).unwrap_or_default(),
+            );
+            let mut json = json!({ "command": "transform", "mode": mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": files });
+            if let Some(selected) = &selected {
+                json["script"] = selected.describe();
+            }
+            Ok(Done { json, text, passed: true })
+        }
+        transform::Done::Decided(transform::Decision { outcome, reason }) => {
+            let Some(selected @ ConfigScript::Manifest(_)) = &selected else {
+                return Err("Transform failed: outcomes are only valid for manifest transforms".into());
+            };
+            let text = format!(
+                "Transform {outcome} (handler mode)\n  Outcome:        {outcome}\n  Reason:         {reason}\n{}",
+                selected.line(),
+            );
+            let json = json!({
+                "command": "transform",
+                "mode": "handler",
+                "input_zip": args.input_zip,
+                "script": selected.describe(),
+                "outcome": outcome,
+                "reason": reason,
+            });
+            Ok(Done { json, text, passed: false })
+        }
+    }
+}
+
+fn plan(args: &Prepare) -> Result<Done, Fail> {
+    let state = nonempty(args.state.as_deref().unwrap_or(""), "--state")?;
+    let county = nonempty(args.county.as_deref().unwrap_or(""), "--county")?;
+    let loaded = scripts::available()?.manifest(state, county)?;
+    let selected = loaded.manifest.select(&loaded.path, &args.data_group)?;
+    let data_groups: Vec<&str> = selected.publications.keys().map(String::as_str).collect();
+    let json = json!({
+        "command": "prepare",
+        "operation": "plan",
+        "input": {
+            "state": loaded.state,
+            "county": loaded.county,
+            "data_groups": data_groups,
+        },
+        "config_commit": loaded.origin.commit(),
+        "version": selected.version,
+        "sources": selected.sources,
+        "datasets": selected.datasets,
+        "transforms": selected.transforms,
+        "publications": selected.publications,
+    });
+    let mut text = format!(
+        "Prepare plan ({}/{})\n  Config commit:  {}\n  Manifest:       {}\n  Data groups:    {}\n  Sources ({}):\n",
+        loaded.state,
+        loaded.county,
+        loaded.origin.commit().unwrap_or("local"),
+        loaded.path,
+        data_groups.join(", "),
+        selected.sources.len(),
     );
-    let mut json = json!({ "command": "transform", "mode": done.mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": done.files });
-    if let Some(found) = &found {
-        json["script"] = found.describe();
+    for (id, source) in &selected.sources {
+        text += &format!("    {id} ({}, {})\n", source.mode.as_str(), source.host);
+    }
+    text += &format!("  Datasets ({}):\n", selected.datasets.len());
+    for (id, dataset) in &selected.datasets {
+        let assemble = dataset.assemble.as_ref().map(|id| format!(" (assemble: {id})")).unwrap_or_default();
+        text += &format!("    {id} <- {}{assemble}\n", dataset.sources.join(", "));
+    }
+    text += &format!("  Transforms ({}):\n", selected.transforms.len());
+    for (id, transform) in &selected.transforms {
+        text += &format!("    {id} <- {}\n", transform.dataset);
+    }
+    text += &format!("  Publications ({}):\n", selected.publications.len());
+    for (group, transforms) in &selected.publications {
+        text += &format!("    {group} -> {}\n", transforms.join(", "));
     }
     Ok(Done { json, text, passed: true })
 }
@@ -770,6 +925,12 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
 fn prepare(args: &Prepare) -> Result<Done, Fail> {
     if let Some(operation) = &args.operation {
         return acquire::run(operation);
+    }
+    if args.plan {
+        return plan(args);
+    }
+    if args.state.is_some() || args.county.is_some() || !args.data_group.is_empty() {
+        return Err("--state, --county and --data-group require --plan".into());
     }
     let output = args.output_zip.as_deref().ok_or("--output-zip is required")?;
     match (args.browser_flow_version.as_deref(), &args.browser_flow_zip) {
@@ -890,6 +1051,28 @@ fn piped(cli: &Cli) -> bool {
 
 /// `--offline` or `--schema-cache` given on the command line to a command they cannot apply to.
 fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
+    let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+    let given = |id: &str| {
+        typed(matches, id)
+            || matches
+                .subcommand()
+                .is_some_and(|(_, inner)| typed(inner, id) || inner.subcommand().is_some_and(|(_, leaf)| typed(leaf, id)))
+    };
+    if let Command::Prepare(args) = &cli.command {
+        if args.plan {
+            if let Some((_, inner)) = matches.subcommand() {
+                if let Some(option) = ["browser", "cdp_url"].into_iter().find(|id| typed(inner, id)) {
+                    return Some(format!("--{} cannot be used with --plan", option.replace('_', "-")));
+                }
+            }
+            return given("schema_cache")
+                .then(|| "--schema-cache does not apply to prepare --plan: it reads no lexicon schemas".to_string());
+        }
+        if matches!(args.operation.as_deref(), Some(acquire::Operation::Assemble(_))) {
+            return given("schema_cache")
+                .then(|| "--schema-cache does not apply to prepare assemble: it reads no lexicon schemas".to_string());
+        }
+    }
     let name = match &cli.command {
         Command::Prepare(_) => "prepare",
         Command::Upload(_) => "upload",
@@ -901,8 +1084,6 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
         | Command::Units(_)
         | Command::LearnSelectors(_) => return None,
     };
-    let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
-    let given = |id: &str| typed(matches, id) || matches.subcommand().is_some_and(|(_, inner)| typed(inner, id));
     let option = ["offline", "schema_cache"].into_iter().find(|id| given(id))?;
     Some(format!(
         "--{} does not apply to {name}: it reads no lexicon schemas, and it needs the network",

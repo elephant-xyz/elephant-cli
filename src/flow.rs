@@ -454,8 +454,14 @@ pub fn package(browser: &mut Browser, package: &Path, work: &Path, input: &Value
             other => Err(format!("{other} is not part of the browser flow v2 API")),
         }
     };
-    let sandbox =
-        Sandbox { root: scratch.to_path_buf(), cwd: scratch.to_path_buf(), timeout: Duration::from_secs(300), network: true };
+    let sandbox = Sandbox {
+        root: scratch.to_path_buf(),
+        cwd: scratch.to_path_buf(),
+        timeout: Duration::from_secs(300),
+        network: true,
+        ambient: true,
+        watch: None,
+    };
     if let Err(failed) = js::run(&entry, PAGE, &sandbox, &mut bridge) {
         if failed.timed_out {
             return Err("Browser flow v2 timed out after 300000ms".into());

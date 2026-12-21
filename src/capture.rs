@@ -9,28 +9,32 @@ const MAX_STEM_LEN: usize = 128;
 /// The MIME type carried as raw bytes rather than text.
 pub const PDF: &str = "application/pdf";
 
+/// Map a capture type or file extension token to `(canonical_ext, lexicon_mime)`.
+pub fn kind(token: &str) -> Option<(&'static str, &'static str)> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "html" | "htm" | "text/html" => Some(("html", "text/html")),
+        "json" | "ndjson" | "application/json" => Some(("json", "application/json")),
+        "csv" | "text/csv" => Some(("csv", "text/csv")),
+        "tsv" | "text/tab-separated-values" => Some(("tsv", "text/tab-separated-values")),
+        "xml" | "text/xml" | "application/xml" => Some(("xml", "text/xml")),
+        "txt" | "text" | "text/plain" => Some(("txt", "text/plain")),
+        "pdf" | "application/pdf" => Some(("pdf", PDF)),
+        "png" | "image/png" => Some(("png", "text/plain")),
+        "jpg" | "jpeg" | "image/jpeg" => Some(("jpg", "text/plain")),
+        "bin" | "application/octet-stream" => Some(("bin", "text/plain")),
+        _ => None,
+    }
+}
+
+/// Resolve `(canonical_ext, lexicon_mime)` from a capture's declared `type` or file path extension.
+pub fn kind_for(declared: Option<&str>, path: &str) -> Option<(&'static str, &'static str)> {
+    declared.and_then(kind).or_else(|| path.rsplit_once('.').and_then(|(_, ext)| kind(ext)))
+}
+
 /// Infer a lexicon `source_document.content_type` enum value from the capture's
 /// declared `type` and/or file path extension.
 pub fn content_type(declared: Option<&str>, path: &str) -> &'static str {
-    let normalize = |token: &str| match token.trim().to_ascii_lowercase().as_str() {
-        "html" | "htm" | "text/html" => Some("text/html"),
-        "json" | "ndjson" | "application/json" => Some("application/json"),
-        "csv" | "text/csv" => Some("text/csv"),
-        "tsv" | "text/tab-separated-values" => Some("text/tab-separated-values"),
-        "xml" | "text/xml" | "application/xml" => Some("text/xml"),
-        "txt" | "text" | "text/plain" => Some("text/plain"),
-        "pdf" | "application/pdf" => Some(PDF),
-        _ => None,
-    };
-    if let Some(found) = declared.and_then(normalize) {
-        return found;
-    }
-    if let Some((_, ext)) = path.rsplit_once('.') {
-        if let Some(found) = normalize(ext) {
-            return found;
-        }
-    }
-    "text/plain"
+    kind_for(declared, path).map_or("text/plain", |(_, mime)| mime)
 }
 
 /// Deterministic snake_case entity stem for a capture name (`source_document_<slug>`),

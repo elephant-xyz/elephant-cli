@@ -486,11 +486,12 @@
       return hash;
     },
   };
-  const builtins = { fs, 'fs/promises': fs.promises, path, vm, http: web, https: web, crypto };
+  const builtins = host.ambient ? { fs, 'fs/promises': fs.promises, path, vm, http: web, https: web, crypto } : { path, crypto };
   const packages = {};
   const loaded = new Map();
   const missing = (name) => Object.assign(new Error(`Cannot find module '${name}'`), { code: 'MODULE_NOT_FOUND' });
   const locate = (name, from) => {
+    if (!host.ambient) throw missing(name);
     const base = path.resolve(from, name);
     for (const candidate of [base, base + '.js', base + '.cjs', base + '.json', base + '/index.js']) {
       if (host.isFile(candidate)) return candidate;
@@ -508,7 +509,7 @@
       }
       return packages.cheerio;
     }
-    if (plain === 'ocr') {
+    if (host.ambient && plain === 'ocr') {
       if (!packages.ocr) {
         // Every transform handler receives this function, even when the native reader is unavailable.
         packages.ocr = (bytes, options) => {
@@ -524,7 +525,7 @@
       }
       return packages.ocr;
     }
-    if (plain === 'units') {
+    if (host.ambient && plain === 'units') {
       if (!packages.units) packages.units = new Function(`return (${host.units()})`)()(builtin('cheerio'));
       return packages.units;
     }
@@ -546,7 +547,8 @@
   };
   const run = (file) => {
     if (loaded.has(file)) return loaded.get(file).exports;
-    return runSource(file, call(host.readText, file).replace(/^#!.*/, ''));
+    const reader = host.ambient ? host.readText : host.readEntry;
+    return runSource(file, call(reader, file).replace(/^#!.*/, ''));
   };
   const requirer = (from) => {
     const require = (name) => {

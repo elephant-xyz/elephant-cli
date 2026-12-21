@@ -32,6 +32,11 @@ pub struct Sandbox {
     pub timeout: Duration,
     /// Whether `http` and `https` may send requests.
     pub network: bool,
+    /// Whether ambient Node shims (`fs`, `http`, `https`, `vm`, `ocr`, `units`) are exposed.
+    /// Offline dataset assemblers set this to `false`.
+    pub ambient: bool,
+    /// Optional directory under `root` whose filesystem mutations are tracked in `Ran::mutated`.
+    pub watch: Option<PathBuf>,
 }
 
 /// One HTTP exchange for a script: status, reason, headers and body.
@@ -85,6 +90,25 @@ mod tests {
 pub struct Ran {
     pub stdout: String,
     pub stderr: String,
+    /// Whether any ambient filesystem mutation targeted `Sandbox::watch` (or removed an ancestor of it).
+    pub mutated: bool,
+}
+
+#[derive(Clone)]
+struct Watch {
+    dir: PathBuf,
+    out: Rc<RefCell<Ran>>,
+}
+
+impl Watch {
+    fn note(watched: &Option<Self>, target: &Path, removing: bool) {
+        let Some(watch) = watched else { return };
+        // the deepest part that exists says where the call really lands
+        let hit = target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
+            real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))
+        });
+        watch.out.borrow_mut().mutated |= hit;
+    }
 }
 
 #[derive(Debug)]
@@ -193,7 +217,8 @@ impl Loader for Files {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
         if name.starts_with('/') {
-            let source = std::fs::read_to_string(name).map_err(|error| refuse(ctx, &error, "open", name))?;
+            let path = reach(ctx, &self.root, "open", name)?;
+            let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
         // A built-in: its CommonJS exports, re-exported by name.
@@ -406,6 +431,7 @@ fn build<'js>(
     let host = Object::new(ctx.clone())?;
     host.set("cwd", sandbox.cwd.to_string_lossy().into_owned())?;
     host.set("entry", entry)?;
+    host.set("ambient", sandbox.ambient)?;
     let started = Instant::now();
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
@@ -432,7 +458,7 @@ fn build<'js>(
         Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| TypedArray::<u8>::new_copy(ctx, text.as_bytes()))?,
     )?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
+    if sandbox.ambient {
         // Read the requested pages within the handler's current time limit.
         let stop = limit.clone();
         host.set(
@@ -455,6 +481,10 @@ fn build<'js>(
                 .map_err(|error| Exception::throw_message(&ctx, &format!("Invalid base64: {error}")))?;
             TypedArray::<u8>::new(ctx, bytes)
         })?,
+    )?;
+    host.set(
+        "base64Encode",
+        Function::new(ctx.clone(), |bytes: TypedArray<'js, u8>| cid::multibase::Base::Base64Pad.encode(bytes_of(&bytes)))?,
     )?;
     host.set(
         "utf8Decode",
@@ -514,127 +544,161 @@ fn build<'js>(
             }
         })?,
     )?;
-    // `http.get` and `https.get`: one blocking exchange, within the script's deadline.
-    let (online, stop) = (sandbox.network, limit.clone());
-    host.set(
-        "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, target: String, headers: String| -> rquickjs::Result<Object<'js>> {
-            let headers: serde_json::Value = serde_json::from_str(&headers).unwrap_or_default();
-            let left = stop.get().saturating_duration_since(Instant::now());
-            let wait = Duration::from_secs(30).min(left).max(Duration::from_millis(1));
-            let answered = match online {
-                true => exchange(&target, &headers, wait),
-                false => Err("EOFFLINE: the network is off for scripts while --offline is set".to_string()),
-            };
-            let (status, reason, headers, body) = answered.map_err(|reason| Exception::throw_message(&ctx, &reason))?;
-            let headers: serde_json::Map<String, serde_json::Value> =
-                headers.into_iter().fold(Default::default(), |mut all, (name, value)| {
-                    // a header sent more than once reads as one, joined with a comma, as in Node
-                    match all.get_mut(&name) {
-                        Some(serde_json::Value::String(known)) => *known = format!("{known}, {value}"),
-                        _ => drop(all.insert(name, value.into())),
-                    }
-                    all
-                });
-            let answer = Object::new(ctx.clone())?;
-            answer.set("status", status)?;
-            answer.set("reason", reason)?;
-            answer.set("headers", serde_json::Value::Object(headers).to_string())?;
-            answer.set("body", TypedArray::<u8>::new(ctx, body)?)?;
-            Ok(answer)
-        })?,
-    )?;
+    if sandbox.ambient {
+        // `http.get` and `https.get`: one blocking exchange, within the script's deadline.
+        let (online, stop) = (sandbox.network, limit.clone());
+        host.set(
+            "request",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, target: String, headers: String| -> rquickjs::Result<Object<'js>> {
+                let headers: serde_json::Value = serde_json::from_str(&headers).unwrap_or_default();
+                let left = stop.get().saturating_duration_since(Instant::now());
+                let wait = Duration::from_secs(30).min(left).max(Duration::from_millis(1));
+                let answered = match online {
+                    true => exchange(&target, &headers, wait),
+                    false => Err("EOFFLINE: the network is off for scripts while --offline is set".to_string()),
+                };
+                let (status, reason, headers, body) = answered.map_err(|reason| Exception::throw_message(&ctx, &reason))?;
+                let headers: serde_json::Map<String, serde_json::Value> =
+                    headers.into_iter().fold(Default::default(), |mut all, (name, value)| {
+                        // a header sent more than once reads as one, joined with a comma, as in Node
+                        match all.get_mut(&name) {
+                            Some(serde_json::Value::String(known)) => *known = format!("{known}, {value}"),
+                            _ => drop(all.insert(name, value.into())),
+                        }
+                        all
+                    });
+                let answer = Object::new(ctx.clone())?;
+                answer.set("status", status)?;
+                answer.set("reason", reason)?;
+                answer.set("headers", serde_json::Value::Object(headers).to_string())?;
+                answer.set("body", TypedArray::<u8>::new(ctx, body)?)?;
+                Ok(answer)
+            })?,
+        )?;
 
-    // The file system, confined to the sandbox root.
-    let root = sandbox.root.clone();
-    host.set("exists", Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.exists()))?)?;
-    let root = sandbox.root.clone();
-    host.set("isFile", Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.is_file()))?)?;
-    let root = sandbox.root.clone();
-    host.set(
-        "stat",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Object<'js>> {
-            let found =
-                std::fs::metadata(reach(&ctx, &root, "stat", &path)?).map_err(|error| refuse(&ctx, &error, "stat", &path))?;
-            let info = Object::new(ctx.clone())?;
-            info.set("kind", if found.is_dir() { "dir" } else { "file" })?;
-            info.set("size", found.len() as f64)?;
-            let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-            info.set("mtime", changed.unwrap_or_default().as_secs_f64() * 1000.0)?;
-            Ok(info)
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "readText",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<String> {
-            let bytes = std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "readBytes",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<TypedArray<'js, u8>> {
-            let bytes = std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
-            TypedArray::<u8>::new(ctx, bytes)
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "writeText",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, text: String| -> rquickjs::Result<()> {
-            let file = reach(&ctx, &root, "open", &path)?;
-            std::fs::write(file, text).map_err(|error| refuse(&ctx, &error, "open", &path))
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "writeBytes",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
-            let file = reach(&ctx, &root, "open", &path)?;
-            std::fs::write(file, bytes_of(&bytes)).map_err(|error| refuse(&ctx, &error, "open", &path))
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "mkdir",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, recursive: bool| -> rquickjs::Result<()> {
-            let dir = reach(&ctx, &root, "mkdir", &path)?;
-            let made = if recursive { std::fs::create_dir_all(dir) } else { std::fs::create_dir(dir) };
-            made.map_err(|error| refuse(&ctx, &error, "mkdir", &path))
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "list",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Vec<String>> {
-            let entries = std::fs::read_dir(reach(&ctx, &root, "scandir", &path)?)
-                .map_err(|error| refuse(&ctx, &error, "scandir", &path))?;
-            let mut names: Vec<String> =
-                entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-            names.sort();
-            Ok(names)
-        })?,
-    )?;
-    let root = sandbox.root.clone();
-    host.set(
-        "remove",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, recursive: bool, force: bool| -> rquickjs::Result<()> {
-            let target = reach(&ctx, &root, "unlink", &path)?;
-            let removed = match (target.is_dir(), recursive) {
-                (true, true) => std::fs::remove_dir_all(&target),
-                (true, false) => std::fs::remove_dir(&target),
-                _ => std::fs::remove_file(&target),
-            };
-            match removed {
-                Err(error) if !(force && error.kind() == std::io::ErrorKind::NotFound) => {
-                    Err(refuse(&ctx, &error, "unlink", &path))
+        // The file system, confined to the sandbox root.
+        let root = sandbox.root.clone();
+        host.set(
+            "exists",
+            Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.exists()))?,
+        )?;
+        let root = sandbox.root.clone();
+        host.set(
+            "isFile",
+            Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.is_file()))?,
+        )?;
+        let root = sandbox.root.clone();
+        host.set(
+            "stat",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Object<'js>> {
+                let found =
+                    std::fs::metadata(reach(&ctx, &root, "stat", &path)?).map_err(|error| refuse(&ctx, &error, "stat", &path))?;
+                let info = Object::new(ctx.clone())?;
+                info.set("kind", if found.is_dir() { "dir" } else { "file" })?;
+                info.set("size", found.len() as f64)?;
+                let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                info.set("mtime", changed.unwrap_or_default().as_secs_f64() * 1000.0)?;
+                Ok(info)
+            })?,
+        )?;
+        let root = sandbox.root.clone();
+        host.set(
+            "readText",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<String> {
+                let bytes =
+                    std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })?,
+        )?;
+        let root = sandbox.root.clone();
+        host.set(
+            "readBytes",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<TypedArray<'js, u8>> {
+                let bytes =
+                    std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                TypedArray::<u8>::new(ctx, bytes)
+            })?,
+        )?;
+        let watch = sandbox
+            .watch
+            .as_deref()
+            .map(|dir| Watch { dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()), out: out.clone() });
+        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        host.set(
+            "writeText",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, text: String| -> rquickjs::Result<()> {
+                let file = reach(&ctx, &root, "open", &path)?;
+                Watch::note(&watched, &file, false);
+                std::fs::write(file, text).map_err(|error| refuse(&ctx, &error, "open", &path))
+            })?,
+        )?;
+        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        host.set(
+            "writeBytes",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
+                let file = reach(&ctx, &root, "open", &path)?;
+                Watch::note(&watched, &file, false);
+                std::fs::write(file, bytes_of(&bytes)).map_err(|error| refuse(&ctx, &error, "open", &path))
+            })?,
+        )?;
+        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        host.set(
+            "mkdir",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, recursive: bool| -> rquickjs::Result<()> {
+                let dir = reach(&ctx, &root, "mkdir", &path)?;
+                Watch::note(&watched, &dir, false);
+                let made = if recursive { std::fs::create_dir_all(dir) } else { std::fs::create_dir(dir) };
+                made.map_err(|error| refuse(&ctx, &error, "mkdir", &path))
+            })?,
+        )?;
+        let root = sandbox.root.clone();
+        host.set(
+            "list",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Vec<String>> {
+                let entries = std::fs::read_dir(reach(&ctx, &root, "scandir", &path)?)
+                    .map_err(|error| refuse(&ctx, &error, "scandir", &path))?;
+                let mut names: Vec<String> =
+                    entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                Ok(names)
+            })?,
+        )?;
+        let (root, watched) = (sandbox.root.clone(), watch);
+        host.set(
+            "remove",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, recursive: bool, force: bool| -> rquickjs::Result<()> {
+                    let target = reach(&ctx, &root, "unlink", &path)?;
+                    Watch::note(&watched, &target, true);
+                    let removed = match (target.is_dir(), recursive) {
+                        (true, true) => std::fs::remove_dir_all(&target),
+                        (true, false) => std::fs::remove_dir(&target),
+                        _ => std::fs::remove_file(&target),
+                    };
+                    match removed {
+                        Err(error) if !(force && error.kind() == std::io::ErrorKind::NotFound) => {
+                            Err(refuse(&ctx, &error, "unlink", &path))
+                        }
+                        _ => Ok(()),
+                    }
+                },
+            )?,
+        )?;
+    } else {
+        // Non-ambient mode (offline dataset assemblers): only the entry script itself may be read for CJS loading.
+        let allowed = PathBuf::from(entry);
+        host.set(
+            "readEntry",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<String> {
+                if Path::new(&path) != allowed {
+                    return Err(Exception::throw_message(&ctx, &format!("EACCES: permission denied, open '{path}'")));
                 }
-                _ => Ok(()),
-            }
-        })?,
-    )?;
+                let bytes = std::fs::read(&allowed).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })?,
+        )?;
+    }
     let offered = bridge.clone();
     host.set(
         "call",

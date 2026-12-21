@@ -171,6 +171,9 @@
       if (status < 200 || status >= 300) throw Error(`HTTP ${status}`);
       call('save', name, { encoded, type, request, post, url });
     },
+    async download(name, spec) {
+      call('download', name, spec);
+    },
   };
   const handler = module[action] ?? module.default?.[action];
   if (typeof handler !== 'function') throw Error(`handler.js must export ${action}`);

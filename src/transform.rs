@@ -14,11 +14,15 @@ use crate::ledger;
 use crate::property::{load, names, unzip, Property, Work};
 use crate::schemas::Schemas;
 use crate::Fail;
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static REASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,63}$").expect("static regex"));
 
 pub struct Options<'a> {
     pub input: &'a Path,
@@ -26,12 +30,21 @@ pub struct Options<'a> {
     pub package: Option<&'a Path>,
     pub group: Option<&'a str>,
     pub embed_captures: bool,
+    pub allow_outcomes: bool,
 }
 
-pub struct Done {
-    pub mode: &'static str,
-    /// The files written under `data/` in the output ZIP.
-    pub files: Vec<String>,
+pub struct Decision {
+    pub outcome: &'static str,
+    pub reason: String,
+}
+
+pub enum Done {
+    Produced {
+        mode: &'static str,
+        /// The files written under `data/` in the output ZIP.
+        files: Vec<String>,
+    },
+    Decided(Decision),
 }
 
 /// Write a value the way 1.x did: compact, as `JSON.stringify` prints it.
@@ -164,13 +177,18 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
   // the bytes of a capture as they are on disk, for a PDF or an image; `ocr(bytes)` reads its text, page by page
   const readCaptureBytes = (name) => Buffer.from(call('readCaptureBytes', name), 'base64');
   const ocr = builtin('ocr');
+  const allowOutcomes = call('allowOutcomes');
   const writeJson = async (name, value) => {
+    if (allowOutcomes) call('writing');
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       throw new TypeError('writeJson value must be a JSON object');
     }
     call('writeJson', name, value);
   };
-  const writeRelationship = async (relationship) => void call('writeRelationship', relationship);
+  const writeRelationship = async (relationship) => {
+    if (allowOutcomes) call('writing');
+    call('writeRelationship', relationship);
+  };
   // Count units even when a handler bypasses map or leaves a document unread.
   if (input.capture_documents) {
     const units = builtin('units');
@@ -261,7 +279,16 @@ const HANDLER: &str = r#"(async (module, call, clampLimit, builtin) => {
     return selection.text().trim();
   };
   const logger = Object.fromEntries(['info', 'success', 'error', 'warn', 'log', 'debug', 'technical', 'progress'].map((level) => [level, (...args) => console.log(...args)]));
-  await exported.handler({ input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger });
+  const context = { input: { ...input, readCapture, readCaptureBytes, ocr }, readCapture, readCaptureBytes, ocr, writeJson, writeRelationship, map, logger };
+  if (allowOutcomes) {
+    for (const kind of ['skip', 'reject', 'block', 'retry']) {
+      context[kind] = (...args) => void call('outcome', kind, args.length, typeof args[0] === 'string' ? args[0] : null);
+    }
+  }
+  const returned = await exported.handler(context);
+  if (allowOutcomes && returned !== null && typeof returned === 'object' && 'outcome' in returned) {
+    call('outcome', 'return');
+  }
 })"#;
 
 /// A snake_case stem: `property`, `tax_2024`.
@@ -364,7 +391,13 @@ fn write_ledgers(
 }
 
 /// Handler mode: run the package's handler and build the data-group root from the relationships it wrote.
-fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas) -> Result<(), Fail> {
+fn handled(
+    work: &Path,
+    label: &str,
+    embed_captures: bool,
+    allow_outcomes: bool,
+    schemas: &mut Schemas,
+) -> Result<Option<Decision>, Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
     let entry = work.join("handler").join("handler.js");
     if !entry.is_file() {
@@ -393,7 +426,14 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     let mut strips = BTreeMap::new();
     let mut timeout = 120_000u64;
+    let mut wrote = false;
+    let mut decision: Option<Decision> = None;
+    let mut misuse: Option<String> = None;
     let mut bridge = |name: &str, mut arguments: Value| -> Result<Value, String> {
+        let mut note = |message: String| -> String {
+            misuse.get_or_insert_with(|| message.clone());
+            message
+        };
         let text = |at: usize| arguments[at].as_str().unwrap_or_default().to_string();
         let mut claim = |name: String| -> Result<String, String> {
             if !stem(&name) {
@@ -408,7 +448,40 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
             written.insert(name.clone());
             Ok(name)
         };
+        wrote |= matches!(name, "writing" | "writeJson" | "writeRelationship");
         match name {
+            "allowOutcomes" => Ok(json!(allow_outcomes)),
+            "writing" => Ok(Value::Null),
+            "outcome" => {
+                if !allow_outcomes {
+                    return Err(note("transform outcomes are only available to manifest transforms".to_string()));
+                }
+                let kind = text(0);
+                let outcome = match kind.as_str() {
+                    "skip" => "skipped",
+                    "reject" => "rejected",
+                    "block" => "blocked",
+                    "retry" => "retryable",
+                    "return" => {
+                        return Err(note(
+                            "transform outcomes must be emitted with skip(), reject(), block(), or retry(), not by returning an object"
+                                .to_string(),
+                        ))
+                    }
+                    _ => return Err(note("unknown transform outcome".to_string())),
+                };
+                if let Some(previous) = &decision {
+                    return Err(note(format!(
+                        "conflicting transform outcomes: already emitted {} ({}), cannot also emit {outcome}",
+                        previous.outcome, previous.reason
+                    )));
+                }
+                let Some(reason) = arguments[2].as_str().filter(|reason| arguments[1] == 1 && REASON.is_match(reason)) else {
+                    return Err(note(format!("{kind}() takes exactly one reason matching {}", *REASON)));
+                };
+                decision = Some(Decision { outcome, reason: reason.to_string() });
+                Ok(Value::Null)
+            }
             "limit" => {
                 let asked = arguments[0].as_f64();
                 if asked.is_some_and(|asked| asked.fract() != 0.0 || !(1000.0..=600_000.0).contains(&asked))
@@ -540,12 +613,15 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         cwd: work.join("handler"),
         timeout: Duration::from_secs(600),
         network: !schemas.offline(),
+        ambient: true,
+        watch: allow_outcomes.then(|| data.clone()),
     };
     let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
     // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
     if let Ok(done) = &ran {
         eprint!("{}{}", done.stdout, done.stderr);
     }
+    let mutated = ran.as_ref().is_ok_and(|done| done.mutated);
     if let Err(failed) = ran {
         if failed.timed_out {
             return Err(format!("Transform v2 timed out after {timeout}ms").into());
@@ -557,8 +633,17 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         let tail = lines[lines.len().saturating_sub(60)..].join("\n");
         return Err(format!("{}\n--- stderr (tail) ---\n{tail}", reason.trim_start_matches("Error: ")).into());
     }
+    if let Some(message) = misuse {
+        return Err(message.into());
+    }
+    if let Some(decided) = decision {
+        if wrote || mutated {
+            return Err("cannot combine transform output writes with an explicit outcome".into());
+        }
+        return Ok(Some(decided));
+    }
     if relations.is_empty() && staged_captures.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let cid = schemas.group(label)?.ok_or(format!("Schema not found for data group type: {label}"))?;
     let schema = schemas.get(&cid)?;
@@ -580,7 +665,7 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         )?;
     }
     if relations.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut relationships = Map::new();
     for (kind, files) in relations {
@@ -597,7 +682,8 @@ fn handled(work: &Path, label: &str, embed_captures: bool, schemas: &mut Schemas
         relationships.insert(kind, if many { Value::Array(links) } else { links[0].clone() });
     }
     let root = json!({ "label": label, "relationships": relationships });
-    Ok(std::fs::write(data.join(format!("{cid}.json")), serde_json::to_string_pretty(&root)?)?)
+    std::fs::write(data.join(format!("{cid}.json")), serde_json::to_string_pretty(&root)?)?;
+    Ok(None)
 }
 
 pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
@@ -609,12 +695,16 @@ pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
     unzip(options.input, &input)?;
     let mode = if let Some(package) = options.package {
         unzip(package, &work.0.join("handler"))?;
-        handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, schemas)?;
+        if let Some(decided) =
+            handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, options.allow_outcomes, schemas)?
+        {
+            return Ok(Done::Decided(decided));
+        }
         "handler"
     } else {
         std::fs::create_dir_all(&data)?;
         seed(&input, &data, schemas)?;
         "seed"
     };
-    Ok(Done { mode, files: pack(&data, options.output)? })
+    Ok(Done::Produced { mode, files: pack(&data, options.output)? })
 }

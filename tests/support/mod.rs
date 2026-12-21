@@ -173,11 +173,17 @@ pub fn pack(fixture: &str, to: &Path) {
 
 /// Pack files given as (name, content) pairs as a ZIP.
 pub fn zip_of(files: &[(&str, &str)], to: &Path) {
+    let pairs: Vec<(&str, &[u8])> = files.iter().map(|&(name, content)| (name, content.as_bytes())).collect();
+    zip_bytes(&pairs, to);
+}
+
+/// Pack files given as (name, raw bytes) pairs as a ZIP.
+pub fn zip_bytes(files: &[(&str, &[u8])], to: &Path) {
     use std::io::Write;
     let mut writer = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
     for (name, content) in files {
         writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        writer.write_all(content.as_bytes()).unwrap();
+        writer.write_all(content).unwrap();
     }
     writer.finish().unwrap();
 }
@@ -367,4 +373,38 @@ pub fn read_car(file: &Path) -> (Value, std::collections::BTreeMap<String, Value
     }
     let index = blocks[&root].clone();
     (index, blocks)
+}
+
+pub const REPO: &str = "elephant-xyz/cli-configurations";
+pub const FIRST: &str = "1111111111111111111111111111111111111111";
+pub const SECOND: &str = "2222222222222222222222222222222222222222";
+
+pub fn write_file(base: &Path, rel: &str, contents: &str) {
+    let path = base.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+pub fn tar_gz_from_dir(commit: &str, dir: &Path) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    tar.append_dir_all(format!("cli-configurations-{commit}"), dir).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+pub fn mock_github(head: &'static str, dir: PathBuf) -> http::Server {
+    http::serve(move |request: &http::Request| -> http::Reply {
+        if request.path == format!("/repos/{REPO}/commits/main") {
+            return http::ok(head);
+        }
+        for commit in [FIRST, SECOND] {
+            if request.path == format!("/repos/{REPO}/commits/{commit}") {
+                return http::ok(commit);
+            }
+            if request.path == format!("/{REPO}/tar.gz/{commit}") {
+                return http::ok(tar_gz_from_dir(commit, &dir));
+            }
+        }
+        http::status(404)
+    })
 }
