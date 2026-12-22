@@ -1282,14 +1282,16 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
     assert_eq!(r_empty["exit_code"], 2, "{r_empty}");
     assert_eq!(r_empty["report"]["error_kind"], "invalid_request", "{r_empty}");
 
-    // 6. Invalid ELEPHANT_OFFLINE value in request env returns exit 2
-    let r_bad_offline = client.call(&json!({
-        "id": 6,
-        "args": ["validate", "valid_prop.zip", "--output-csv", "bad_offline.csv"],
-        "env": { "ELEPHANT_OFFLINE": "maybe" }
-    }));
-    assert_eq!(r_bad_offline["exit_code"], 2, "{r_bad_offline}");
-    assert!(r_bad_offline["report"]["error"].as_str().unwrap().contains("ELEPHANT_OFFLINE"), "{r_bad_offline}");
+    // 6. Invalid ELEPHANT_OFFLINE values (including empty string, matching clap BoolishValueParser) return exit 2
+    for (id, bad) in [(6u64, "maybe"), (7u64, "")] {
+        let r_bad_offline = client.call(&json!({
+            "id": id,
+            "args": ["validate", "valid_prop.zip", "--output-csv", "bad_offline.csv"],
+            "env": { "ELEPHANT_OFFLINE": bad }
+        }));
+        assert_eq!(r_bad_offline["exit_code"], 2, "{bad:?}: {r_bad_offline}");
+        assert!(r_bad_offline["report"]["error"].as_str().unwrap().contains("ELEPHANT_OFFLINE"), "{r_bad_offline}");
+    }
 
     let (code, _) = client.finish();
     assert_eq!(code, 0);

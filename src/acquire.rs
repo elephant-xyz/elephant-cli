@@ -688,16 +688,16 @@ fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline
     if !matches!(method, "GET" | "POST") {
         return Err("Expected a GET or POST request".into());
     }
+    let mut builder = ureq::http::Request::builder().method(method).uri(url.as_str());
     let mut source = capture::source_request_from_url(url.as_str())?;
     let mut mime = None;
-    let mut req_headers: Vec<(String, String)> = Vec::new();
     if let Some(headers) = spec["headers"].as_object() {
         for (name, value) in headers {
             let text = value.as_str().ok_or("Expected string HTTP headers")?;
             if name.eq_ignore_ascii_case("content-type") {
                 mime = Some(text);
             }
-            req_headers.push((name.clone(), text.to_string()));
+            builder = builder.header(name, text);
         }
     }
     let body = match (&spec["json"], &spec["body"]) {
@@ -709,19 +709,16 @@ fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline
     if method == "POST" {
         let kind = mime.unwrap_or(if spec["json"].is_null() { "application/x-www-form-urlencoded" } else { "application/json" });
         if mime.is_none() {
-            req_headers.push(("content-type".to_string(), kind.to_string()));
+            builder = builder.header("content-type", kind);
         }
         source = post(source, kind, &body)?;
     } else if !body.is_empty() {
         return Err("GET cannot have a body".into());
     }
+    let req = builder.body(body)?;
     let mut response = retrying(*may_have_idle && method == "GET", |fresh| {
         let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
-        let mut builder = ureq::http::Request::builder().method(method).uri(url.as_str());
-        for (name, value) in &req_headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let mut cfg = builder.body(body.clone())?.with_agent(agent).configure().timeout_global(Some(left));
+        let mut cfg = req.clone().with_agent(agent).configure().timeout_global(Some(left));
         if fresh {
             cfg = cfg.max_idle_age(Duration::ZERO);
         }

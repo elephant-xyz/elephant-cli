@@ -51,14 +51,8 @@ impl SchemaConfig {
     }
 
     pub fn from_lookup(dir: Option<PathBuf>, offline: bool, get: impl Fn(&str) -> Option<String>) -> Self {
-        let dir = dir.unwrap_or_else(|| {
-            get("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".elephant-cli")
-                .join("schema-cache")
-        });
+        let dir =
+            dir.unwrap_or_else(|| PathBuf::from(get("HOME").unwrap_or_default()).join(".elephant-cli").join("schema-cache"));
         let manifest_url = get("ELEPHANT_SCHEMA_MANIFEST_URL").filter(|v| !v.is_empty()).unwrap_or_else(|| MANIFEST.to_string());
         let gateways = parse_gateways(get("ELEPHANT_IPFS_GATEWAYS").as_deref());
         let refresh_minutes = get("ELEPHANT_SCHEMA_REFRESH_MINUTES");

@@ -13,6 +13,7 @@
 use crate::{
     acquire, given, property, schemas, scripts, stray, transform_with, validate, Cli, Command, Done, Fail, Prepare, Serve,
 };
+use clap::builder::{BoolishValueParser, TypedValueParser};
 use clap::{CommandFactory, FromArgMatches};
 use elephant_cli::diag;
 use serde::Deserialize;
@@ -80,14 +81,6 @@ impl Response {
             report["error_kind"] = json!(kind);
         }
         Self { id, exit_code: 2, report, stderr: format!("error: {reason}\n") }
-    }
-}
-
-fn parse_boolish(raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "f" | "no" | "n" | "off" => Ok(false),
-        "1" | "true" | "t" | "yes" | "y" | "on" => Ok(true),
-        _ => Err(format!("invalid boolean value '{raw}' for ELEPHANT_OFFLINE")),
     }
 }
 
@@ -168,9 +161,9 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
     let overrides = job.env.as_ref();
     if !given(&matches, "offline") {
         if let Some(raw) = env_get(overrides, "ELEPHANT_OFFLINE") {
-            match parse_boolish(&raw) {
+            match BoolishValueParser::new().parse_ref(&Cli::command(), None, raw.as_ref()) {
                 Ok(flag) => cli.offline = flag,
-                Err(reason) => return Response::fail(job.id, reason, None),
+                Err(_) => return Response::fail(job.id, format!("invalid boolean value '{raw}' for ELEPHANT_OFFLINE"), None),
             }
         }
     }

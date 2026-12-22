@@ -132,7 +132,7 @@ impl StoreCache {
             }
         }
         let store = Arc::new(Store::load_with(ctx, county)?);
-        if let Some(key) = key {
+        if let Some(key) = key.filter(|_| store.manifests_available) {
             let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
             if map.len() >= STORE_CACHE_LIMIT && !map.contains_key(&key) {
                 map.clear();
@@ -562,11 +562,6 @@ impl Store {
         Self::from_remote(&ctx.remote, Some(county))
     }
 
-    /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
-    pub fn load(county: County) -> Result<Self, Fail> {
-        Self::load_with(&ConfigContext::from_env(), county)
-    }
-
     pub fn origin(&self) -> &Origin {
         &self.origin
     }
@@ -747,7 +742,8 @@ impl Store {
 /// A command names one county, and only that one is read.
 pub fn available(state: &str, county: &str) -> Result<&'static Store, Fail> {
     static LOADED: OnceLock<Result<Store, String>> = OnceLock::new();
-    match LOADED.get_or_init(|| Store::load((state, county)).map_err(|error| error.to_string())) {
+    match LOADED.get_or_init(|| Store::load_with(&ConfigContext::from_env(), (state, county)).map_err(|error| error.to_string()))
+    {
         Ok(store) => Ok(store),
         Err(error) => Err(error.clone().into()),
     }
