@@ -334,6 +334,16 @@ pub fn checked(held: &Decoded, document: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+/// The CID of the source document an entity is the ledger of. `None` for anything else, also for a ledger with a
+/// member this version does not write: it could say more than how the document was mapped.
+pub fn document(entity: &Value) -> Option<&str> {
+    let fields = entity.as_object().filter(|fields| fields.len() == 6 && fields.get("version") == Some(&json!(VERSION)))?;
+    ["counts", "labels", "paths", "shapes"]
+        .iter()
+        .all(|key| fields.contains_key(*key))
+        .then(|| fields.get("source_document")?.as_str())?
+}
+
 /// The encoder held to the reference encoder (`columns.py`) on its reference cases from 10e78383.
 #[cfg(test)]
 mod tests {
