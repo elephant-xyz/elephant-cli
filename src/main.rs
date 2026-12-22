@@ -852,7 +852,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
             if !elephant_cli::manifest::valid_id(id) {
                 return Err(format!("invalid transform id \"{id}\"").into());
             }
-            Some(ConfigScript::Manifest(scripts::available()?.transform(state, county, id)?))
+            Some(ConfigScript::Manifest(scripts::available(state, county)?.transform(state, county, id)?))
         }
         (Some(state), Some(county), Some(group), Some(source), None) => {
             Some(ConfigScript::Legacy(scripts::find(&scripts::Name { state, county, group, source }, "transform")?))
@@ -934,7 +934,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
 fn plan(args: &Prepare) -> Result<Done, Fail> {
     let state = nonempty(args.state.as_deref().unwrap_or(""), "--state")?;
     let county = nonempty(args.county.as_deref().unwrap_or(""), "--county")?;
-    let loaded = scripts::available()?.manifest(state, county)?;
+    let loaded = scripts::available(state, county)?.manifest(state, county)?;
     let selected = loaded.manifest.select(&loaded.path, &args.data_group)?;
     let data_groups: Vec<&str> = selected.publications.keys().map(String::as_str).collect();
     let mut json = json!({

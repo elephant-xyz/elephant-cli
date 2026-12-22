@@ -22,7 +22,7 @@ publications:
 #[test]
 fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
     let root = support::fixtures().join("manifest-configurations");
-    let store = Store::from_local(&root).expect("local manifest configurations should load");
+    let store = Store::from_local(&root, None).expect("local manifest configurations should load");
     assert_eq!(store.origin(), &Origin::Local { root: root.clone() });
     assert_eq!(store.origin().commit(), None, "local checkout must not claim a false revision");
 
@@ -66,7 +66,7 @@ fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
 #[test]
 fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
     let root = support::fixtures().join("manifest-configurations");
-    let store = Store::from_local(&root).expect("local manifest configurations should load");
+    let store = Store::from_local(&root, None).expect("local manifest configurations should load");
 
     let loaded = store.manifest("ca", "San Diego").expect("CA/San Diego manifest should load");
     assert_eq!(loaded.state, "CA");
@@ -239,7 +239,7 @@ fn rejects_malformed_manifests_unknown_dependencies_and_ambiguous_bindings() {
     for (label, yaml, expected) in cases {
         let scratch = support::Scratch::new();
         let root = minimal_county(&scratch, yaml);
-        let store = Store::from_local(&root).expect("tree read should succeed");
+        let store = Store::from_local(&root, None).expect("tree read should succeed");
         let error = store.manifest("AZ", "Pinal").expect_err(&format!("case '{label}' must fail validation")).to_string();
         assert!(error.contains(expected), "case '{label}' error '{error}' did not contain '{expected}'");
     }
@@ -360,20 +360,20 @@ publications:
     // Missing assembler handler file
     let scratch = support::Scratch::new();
     let root = minimal_county(&scratch, valid_yaml);
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
     let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
     assert!(error.contains("assemblers/by_parcel/handler.js"), "{error}");
 
     // Whitespace-only placeholder handler file is rejected
     write_file(&root, "states/AZ/Pinal/assemblers/by_parcel/handler.js", "   \n\t\n");
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
     let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
     assert!(error.contains("assemblers/by_parcel/handler.js"), "{error}");
 
     // Valid assembler + stray unreferenced assembler on disk cannot be looked up
     write_file(&root, "states/AZ/Pinal/assemblers/by_parcel/handler.js", "export async function assemble() {}\n");
     write_file(&root, "states/AZ/Pinal/assemblers/orphan/handler.js", "export async function assemble() {}\n");
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
     assert!(store.manifest("AZ", "Pinal").is_ok());
     let orphan_err = store.dataset_assembler("AZ", "Pinal", "orphan").unwrap_err().to_string();
     assert!(orphan_err.contains("has no dataset \"orphan\""), "{orphan_err}");
@@ -395,10 +395,37 @@ publications:
         let link_dir = root.join("states/AZ/Pinal/assemblers/by_parcel");
         std::fs::create_dir_all(&link_dir).unwrap();
         std::os::unix::fs::symlink(&outside, link_dir.join("handler.js")).unwrap();
-        let store = Store::from_local(&root).expect("stray symlink must not abort reading unrelated counties");
+        let store = Store::from_local(&root, None).expect("stray symlink must not abort reading unrelated counties");
         let error = store.manifest("AZ", "Pinal").unwrap_err().to_string();
         assert!(error.contains("missing or empty handler states/AZ/Pinal/assemblers/by_parcel/handler.js"), "{error}");
     }
+}
+
+#[test]
+fn reads_only_the_named_county() {
+    let scratch = support::Scratch::new();
+    let root = minimal_county(&scratch, MINIMAL_MANIFEST);
+    write_file(&root, "states/AZ/Pima/manifest.yaml", MINIMAL_MANIFEST);
+    write_file(&root, "states/FL/Santa_Rosa/Tax/tax.example.org/transform/handler.js", "export function handler() {}\n");
+    let missing = |store: &Store| store.manifest("AZ", "Pima").unwrap_err().to_string();
+
+    let all = missing(&Store::from_local(&root, None).unwrap());
+    assert!(all.contains("missing or empty handler states/AZ/Pima/"), "{all}");
+    let one = Store::from_local(&root, Some(("az", "PINAL"))).unwrap();
+    assert!(one.manifest("AZ", "Pinal").is_ok());
+    assert!(missing(&one).contains("has no manifest.yaml for AZ/Pima"), "another county was read");
+
+    let name = Name { state: "FL", county: "santa rosa", group: "tax", source: "tax.example.org" };
+    let legacy = Store::from_local(&root, Some((name.state, name.county))).unwrap();
+    assert!(legacy.find(&name, "transform").is_ok());
+
+    // An error still names the counties that are there.
+    let unknown = Name { county: "Nowhere", ..name };
+    let error = Store::from_local(&root, Some(("FL", "Nowhere"))).unwrap().find(&unknown, "transform").err().unwrap().to_string();
+    assert!(error.contains("has no county \"Nowhere\" in FL; it has: Santa_Rosa"), "{error}");
+    let only_manifest = Name { state: "AZ", county: "Pinal", ..name };
+    let error = one.find(&only_manifest, "transform").err().unwrap().to_string();
+    assert!(error.contains("has no state \"AZ\"; it has: FL"), "{error}");
 }
 
 #[cfg(unix)]
@@ -411,20 +438,20 @@ fn rejects_symlinked_states_root_and_enforces_handler_path_boundaries() {
     let alt_root = scratch.path("alt-root");
     std::fs::create_dir_all(&alt_root).unwrap();
     std::os::unix::fs::symlink(root.join("states"), alt_root.join("states")).unwrap();
-    let error = Store::from_local(&alt_root).expect_err("symlinked states/ root must be rejected").to_string();
+    let error = Store::from_local(&alt_root, None).expect_err("symlinked states/ root must be rejected").to_string();
     assert!(error.contains("symlink"), "{error}");
 
     // Dangling symlinked states/ root must also be rejected as a symlink
     let dangling_root = scratch.path("dangling-root");
     std::fs::create_dir_all(&dangling_root).unwrap();
     std::os::unix::fs::symlink(scratch.path("does-not-exist"), dangling_root.join("states")).unwrap();
-    let error = Store::from_local(&dangling_root).expect_err("dangling states/ symlink must be rejected").to_string();
+    let error = Store::from_local(&dangling_root, None).expect_err("dangling states/ symlink must be rejected").to_string();
     assert!(error.contains("symlink"), "{error}");
 
     // Symlinked state and county directories are never followed, while real counties remain readable
     std::os::unix::fs::symlink(root.join("states/AZ"), root.join("states/NV")).unwrap();
     std::os::unix::fs::symlink(root.join("states/AZ/Pinal"), root.join("states/AZ/Linked_County")).unwrap();
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
     assert!(store.manifest("AZ", "Pinal").is_ok());
     assert!(store.manifest("NV", "Pinal").unwrap_err().to_string().contains("has no manifest.yaml"));
     assert!(store.manifest("AZ", "Linked_County").unwrap_err().to_string().contains("has no manifest.yaml"));
@@ -435,7 +462,7 @@ fn rejects_symlinked_states_root_and_enforces_handler_path_boundaries() {
     let manifest_link = root.join("states/AZ/Pinal/manifest.yaml");
     std::fs::remove_file(&manifest_link).unwrap();
     std::os::unix::fs::symlink(&sibling_manifest, &manifest_link).unwrap();
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
     assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("has no manifest.yaml"));
     std::fs::remove_file(&manifest_link).unwrap();
     std::fs::write(&manifest_link, MINIMAL_MANIFEST).unwrap();
@@ -446,7 +473,7 @@ fn rejects_symlinked_states_root_and_enforces_handler_path_boundaries() {
     let transforms_dir = root.join("states/AZ/Pinal/transforms");
     std::fs::remove_dir_all(&transforms_dir).unwrap();
     std::os::unix::fs::symlink(&outside_transforms, &transforms_dir).unwrap();
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
     assert!(store.manifest("AZ", "Pinal").unwrap_err().to_string().contains("transforms/property/handler.js"));
 }
 
@@ -466,7 +493,8 @@ fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
     let scratch = support::Scratch::new();
     let server = mock_github(FIRST, support::fixtures().join("manifest-configurations"));
     let cache = scratch.path("cache");
-    let store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("initial download should work");
+    let store =
+        Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false), None).expect("initial download should work");
     assert_eq!(store.origin().commit(), Some(FIRST));
     let pinal = store.manifest("AZ", "Pinal").expect("downloaded manifest should load");
     assert_eq!(pinal.origin.commit(), Some(FIRST));
@@ -477,7 +505,8 @@ fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
     assert_eq!(by_permit.origin.commit(), Some(FIRST));
 
     // Second load hits v2 cache without downloading again
-    let _again = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).expect("cached load should work");
+    let _again =
+        Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false), None).expect("cached load should work");
     let downloads = || server.requests().iter().filter(|req| req.path.contains("/tar.gz/")).count();
     assert_eq!(downloads(), 1, "v2 cache must not re-download");
 
@@ -491,7 +520,7 @@ fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
     write_file(&old_cache, &format!("{FIRST}/.complete"), FIRST);
 
     // Offline against old cache: legacy lookup works, manifest lookup refuses cleanly with upgrade hint
-    let offline_old = Store::from_remote(&remote_opts(old_cache.clone(), &server.url, Some(FIRST), true))
+    let offline_old = Store::from_remote(&remote_opts(old_cache.clone(), &server.url, Some(FIRST), true), None)
         .expect("offline old cache should load for legacy scripts");
     let legacy = offline_old
         .find(&Name { state: "FL", county: "Osceola", group: "County", source: "search.property-appraiser.org" }, "prepare")
@@ -502,13 +531,13 @@ fn downloads_manifests_once_and_handles_old_cache_online_and_offline() {
 
     // Online against old cache: detects old cache, re-downloads once, replaces atomically, loads manifest
     let before = downloads();
-    let upgraded = Store::from_remote(&remote_opts(old_cache.clone(), &server.url, Some(FIRST), false))
+    let upgraded = Store::from_remote(&remote_opts(old_cache.clone(), &server.url, Some(FIRST), false), None)
         .expect("online load should upgrade old cache");
     assert_eq!(downloads(), before + 1, "old cache must trigger one refresh download");
     assert!(upgraded.manifest("AZ", "Pinal").is_ok());
 
     // Subsequent online load uses upgraded cache without downloading again
-    let _after = Store::from_remote(&remote_opts(old_cache, &server.url, Some(FIRST), false)).unwrap();
+    let _after = Store::from_remote(&remote_opts(old_cache, &server.url, Some(FIRST), false), None).unwrap();
     assert_eq!(downloads(), before + 1, "upgraded cache must not re-download");
 }
 
@@ -564,7 +593,7 @@ publications:
     write_file(&root, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
     write_file(&root, "states/AZ/Pinal/transforms/property/handler.js", "export async function handler() {}\n");
 
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
 
     // Legacy lookup works on Osceola's legacy script
     let legacy = store
@@ -611,22 +640,23 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
     let cache = scratch.path("cache");
 
     // Populate cache with FIRST (v2) via main
-    let first_store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false)).unwrap();
+    let first_store = Store::from_remote(&remote_opts(cache.clone(), &server.url, None, false), None).unwrap();
     assert_eq!(first_store.origin().commit(), Some(FIRST));
 
     // Exact pin to uncached SECOND offline must fail and never load FIRST
-    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some(SECOND), true)).unwrap_err().to_string();
+    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some(SECOND), true), None).unwrap_err().to_string();
     assert!(err.contains(SECOND), "{err}");
     assert!(err.contains("refusing to fall back"), "{err}");
 
     // Exact pin to uncached SECOND online when GitHub is down must fail and never load FIRST
-    let err = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(SECOND), false)).unwrap_err().to_string();
+    let err = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(SECOND), false), None).unwrap_err().to_string();
     assert!(!err.contains(FIRST), "error must not fall back to FIRST: {err}");
 
     // Explicit non-SHA ref never fetched before must not fall back to cached FIRST (offline or GitHub down)
-    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("release-v1"), true)).unwrap_err().to_string();
+    let err =
+        Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("release-v1"), true), None).unwrap_err().to_string();
     assert!(err.contains("release-v1") && err.contains("refusing to fall back"), "{err}");
-    assert!(Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false)).is_err());
+    assert!(Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false), None).is_err());
 
     // Once that explicit branch ref is cached, offline and GitHub-down both use that exact ref's commit
     let branch_tree = support::fixtures().join("manifest-configurations");
@@ -639,15 +669,16 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
         }
         status(404)
     });
-    let resolved_branch = Store::from_remote(&remote_opts(cache.clone(), &branch_server.url, Some("release-v1"), false)).unwrap();
+    let resolved_branch =
+        Store::from_remote(&remote_opts(cache.clone(), &branch_server.url, Some("release-v1"), false), None).unwrap();
     assert_eq!(resolved_branch.origin().commit(), Some(SECOND));
-    let offline_branch = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), true)).unwrap();
+    let offline_branch = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), true), None).unwrap();
     assert_eq!(offline_branch.origin().commit(), Some(SECOND));
-    let down_branch = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false)).unwrap();
+    let down_branch = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some("release-v1"), false), None).unwrap();
     assert_eq!(down_branch.origin().commit(), Some(SECOND));
 
     // Invalid ref with path traversal is rejected before touching cache or network
-    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("../evil"), true)).unwrap_err().to_string();
+    let err = Store::from_remote(&remote_opts(cache.clone(), &server.url, Some("../evil"), true), None).unwrap_err().to_string();
     assert!(err.contains("invalid ELEPHANT_CLI_CONFIGURATIONS_REF"), "{err}");
 
     // Uppercase hex exact pin matches lowercase cached commit offline without hitting network
@@ -660,15 +691,15 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
         }
         status(404)
     });
-    let downloaded = Store::from_remote(&remote_opts(cache.clone(), &hex_server.url, Some(upper_hex), false)).unwrap();
+    let downloaded = Store::from_remote(&remote_opts(cache.clone(), &hex_server.url, Some(upper_hex), false), None).unwrap();
     assert_eq!(downloaded.origin().commit(), Some(lower_hex));
-    let offline_upper = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(upper_hex), true)).unwrap();
+    let offline_upper = Store::from_remote(&remote_opts(cache.clone(), &down.url, Some(upper_hex), true), None).unwrap();
     assert_eq!(offline_upper.origin().commit(), Some(lower_hex));
     assert!(offline_upper.manifest("AZ", "Pinal").is_ok());
 
     // Old cache for pinned FIRST + v2 cache for SECOND: pinned FIRST offline cannot fall back to SECOND
     let mixed_cache = scratch.path("mixed-cache");
-    let _second = Store::from_remote(&remote_opts(mixed_cache.clone(), &server.url, Some(SECOND), false)).unwrap();
+    let _second = Store::from_remote(&remote_opts(mixed_cache.clone(), &server.url, Some(SECOND), false), None).unwrap();
     write_file(&mixed_cache, "refs/main", SECOND);
     write_file(
         &mixed_cache,
@@ -677,13 +708,13 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
     );
     write_file(&mixed_cache, &format!("{FIRST}/.complete"), FIRST);
 
-    let pinned_old = Store::from_remote(&remote_opts(mixed_cache.clone(), &down.url, Some(FIRST), true)).unwrap();
+    let pinned_old = Store::from_remote(&remote_opts(mixed_cache.clone(), &down.url, Some(FIRST), true), None).unwrap();
     assert_eq!(pinned_old.origin().commit(), Some(FIRST));
     let err = pinned_old.manifest("AZ", "Pinal").unwrap_err().to_string();
     assert!(err.contains("predates"), "{err}");
 
     // Online pinned to old FIRST when GitHub is down keeps legacy working on exact FIRST without loading SECOND
-    let pinned_old_down = Store::from_remote(&remote_opts(mixed_cache, &down.url, Some(FIRST), false))
+    let pinned_old_down = Store::from_remote(&remote_opts(mixed_cache, &down.url, Some(FIRST), false), None)
         .expect("old cache of the exact pinned commit should keep legacy scripts working when GitHub is down");
     assert_eq!(pinned_old_down.origin().commit(), Some(FIRST));
     assert!(pinned_old_down
@@ -696,7 +727,7 @@ fn exact_pin_cannot_load_a_different_commit_even_with_old_or_newer_caches() {
 #[test]
 fn rejects_unknown_lookup_ids_missing_manifest_and_unsafe_tar_entries() {
     let root = support::fixtures().join("manifest-configurations");
-    let store = Store::from_local(&root).unwrap();
+    let store = Store::from_local(&root, None).unwrap();
 
     let src_err = store.source("AZ", "Pinal", "unknown_src").unwrap_err().to_string();
     assert!(src_err.contains("has no source \"unknown_src\"") && src_err.contains("assessor"), "{src_err}");
@@ -729,8 +760,9 @@ fn rejects_unknown_lookup_ids_missing_manifest_and_unsafe_tar_entries() {
         }
         status(404)
     });
-    let err =
-        Store::from_remote(&remote_opts(scratch.path("cache"), &dup_server.url, Some(FIRST), false)).unwrap_err().to_string();
+    let err = Store::from_remote(&remote_opts(scratch.path("cache"), &dup_server.url, Some(FIRST), false), None)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("cannot unpack") || err.contains("exists"), "{err}");
 }
 

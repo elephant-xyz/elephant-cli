@@ -1,3 +1,9 @@
+# [2.13.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.13.0...v2.13.1) (2026-12-22)
+
+### Performance
+
+* A command reads the configuration of the county it names, no longer the files of every county. On macOS that takes a `prepare fetch` from about 0.6 to 0.03 seconds of CPU.
+
 # [2.13.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.12.0...v2.13.0) (2026-12-22)
 
 ### Features

@@ -300,7 +300,7 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
 
 impl Workflow {
     /// Resolve either a legacy 4-flag workflow (`--data-group` present) or a manifest v1 source
-    /// (`--data-group` omitted) from the single pinned `scripts::available()` snapshot.
+    /// (`--data-group` omitted) from the single pinned `scripts::available` snapshot.
     fn resolve(&self) -> Result<Option<ConfigScript>, Fail> {
         self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
         let (Some(state), Some(county), Some(source)) = (&self.state, &self.county, &self.source) else {
@@ -315,7 +315,7 @@ impl Workflow {
         if !elephant_cli::manifest::valid_id(source) {
             return Err(format!("invalid source id \"{source}\" (a legacy source host needs --data-group)").into());
         }
-        Ok(Some(ConfigScript::Manifest(crate::scripts::available()?.source(state, county, source)?)))
+        Ok(Some(ConfigScript::Manifest(crate::scripts::available(state, county)?.source(state, county, source)?)))
     }
 
     #[allow(clippy::too_many_arguments)]
