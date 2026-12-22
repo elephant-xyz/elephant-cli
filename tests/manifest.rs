@@ -419,11 +419,13 @@ fn reads_only_the_named_county() {
     let legacy = Store::from_local(&root, Some((name.state, name.county))).unwrap();
     assert!(legacy.find(&name, "transform").is_ok());
 
-    // The error for a county that is not there still names the ones that are.
+    // An error still names the counties that are there.
     let unknown = Name { county: "Nowhere", ..name };
-    let store = Store::from_local(&root, Some((unknown.state, unknown.county))).unwrap();
-    let error = store.find(&unknown, "transform").err().unwrap().to_string();
-    assert!(error.contains("Santa_Rosa"), "{error}");
+    let error = Store::from_local(&root, Some(("FL", "Nowhere"))).unwrap().find(&unknown, "transform").err().unwrap().to_string();
+    assert!(error.contains("has no county \"Nowhere\" in FL; it has: Santa_Rosa"), "{error}");
+    let only_manifest = Name { state: "AZ", county: "Pinal", ..name };
+    let error = one.find(&only_manifest, "transform").err().unwrap().to_string();
+    assert!(error.contains("has no state \"AZ\"; it has: FL"), "{error}");
 }
 
 #[cfg(unix)]

@@ -188,6 +188,7 @@ type Files = BTreeMap<String, Vec<u8>>;
 /// One immutable snapshot of `cli-configurations` (either one local checkout or one exact commit).
 #[derive(Debug, Clone)]
 pub struct Store {
+    root: PathBuf,
     origin: Origin,
     files: Files,
     manifests_available: bool,
@@ -481,7 +482,7 @@ impl Store {
     pub fn from_local(root: impl AsRef<Path>, county: Option<County>) -> Result<Self, Fail> {
         let root = root.as_ref().to_path_buf();
         let files = read_files(&root, county)?;
-        Ok(Self { origin: Origin::Local { root }, files, manifests_available: true })
+        Ok(Self { root: root.clone(), origin: Origin::Local { root }, files, manifests_available: true })
     }
 
     /// Load configurations from GitHub / the local download cache according to `remote`.
@@ -492,7 +493,7 @@ impl Store {
         let manifests_available = ensure_cached(remote, &commit)?;
         let root = cache.join(&commit);
         let files = read_files(&root, county)?;
-        Ok(Self { origin: Origin::Remote { repository: REPOSITORY.to_string(), commit }, files, manifests_available })
+        Ok(Self { root, origin: Origin::Remote { repository: REPOSITORY.to_string(), commit }, files, manifests_available })
     }
 
     /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
@@ -627,6 +628,14 @@ impl Store {
 
     /// Look up a legacy 4-flag script (`states/<ST>/<County>/<Data_group>/<source>/<step>/handler.js`).
     pub fn find(&self, name: &Name, step: &str) -> Result<Found, Fail> {
+        // The error lists the scripts there are, in every county.
+        self.find_in(name, step).or_else(|_| {
+            let files = walk_tree(&self.root, &self.root.join("states"))?;
+            Self { files, ..self.clone() }.find_in(name, step)
+        })
+    }
+
+    fn find_in(&self, name: &Name, step: &str) -> Result<Found, Fail> {
         // every legacy script's folders, as [state, county, data group, source, step];
         // exclude v1 manifest directories (`sources`, `transforms`, `assemblers`) so they never appear as data groups
         let scripts: Vec<Vec<&str>> = self
