@@ -369,7 +369,7 @@ fn load_base(
                 .into());
             }
             verified.insert(record.cid, record.place);
-            let mut copy = RecordRef { cid: record.cid, archives: record.archives };
+            let copy = RecordRef { cid: record.cid, archives: record.archives };
             match records.entry(record.key) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
@@ -383,10 +383,7 @@ fn load_base(
                             copy.cid
                         )
                     })?;
-                    if copy.rank() < held.get().rank() {
-                        std::mem::swap(held.get_mut(), &mut copy);
-                    }
-                    copies.push(copy);
+                    copies.push(if copy.rank() < held.get().rank() { held.insert(copy) } else { copy });
                 }
             }
         }
