@@ -1,3 +1,9 @@
+# [2.14.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.13.1...v2.14.0) (2026-12-23)
+
+### Features
+
+* Add `elephant-cli serve [--threads <N>]`, a persistent NDJSON worker over stdio for `prepare fetch` (non-browser), `transform`, and per-property ZIP `validate`. Keeps warm `ureq` HTTP/TLS connection pools keyed by proxy with per-request cookie isolation, pinned-commit county script caches, compiled Lexicon validators, 16 MiB QuickJS worker stacks, and per-request `stderr` capture.
+
 # [2.13.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.13.0...v2.13.1) (2026-12-22)
 
 ### Performance
