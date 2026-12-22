@@ -1,3 +1,10 @@
+# [2.13.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.12.0...v2.13.0) (2026-12-22)
+
+### Features
+
+* `hash --identity-field` keeps one record when several with the same identity state the same facts, both in the base CAR and in the batch. Such records may differ only in their individual source documents and the work ledgers of those documents. It keeps the one with the most source archives, then the lowest CID. The JSON report counts the others in `records.duplicates`.
+* Records with one identity and different facts still fail. The error now names both record CIDs and the kinds of entities and relationships that differ.
+
 # [2.12.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.11.0...v2.12.0) (2026-12-21)
 
 ### Features

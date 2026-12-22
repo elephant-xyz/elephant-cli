@@ -1,16 +1,18 @@
 //! Incremental and identity-keyed county CAR building.
 //!
 //! Recovers a deterministic identity tuple from each packed record's `entities`,
-//! optionally loads and verifies a baseline `DataGroupIndex` v2 CAR, validates
-//! uniqueness across base and batch, spills only new blocks alongside the output
-//! CAR so large batches stay in bounded memory, reuses verified base blocks
-//! directly from mmap, and emits a compact, deterministic `DataGroupIndex` v2
-//! CAR sorted by identity.
+//! optionally loads and verifies a baseline `DataGroupIndex` v2 CAR, keeps one
+//! record per identity, spills only new blocks alongside the output CAR so large
+//! batches stay in bounded memory, reuses verified base blocks directly from
+//! mmap, and emits a compact, deterministic `DataGroupIndex` v2 CAR sorted by
+//! identity.
 
 use crate::archive;
+use crate::canonical::canonical;
 use crate::car::{Car, Index, Place};
 use crate::cids::{self, DAG_JSON, RAW};
 use crate::hash::{Archive, SHARD};
+use crate::ledger;
 use crate::packed;
 use crate::unixfs::{self, DAG_PB};
 use crate::validate::Shared;
@@ -18,7 +20,9 @@ use crate::Fail;
 use cid::Cid;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -33,6 +37,8 @@ pub struct Counts {
     pub updated: u64,
     pub unchanged: u64,
     pub preserved: u64,
+    /// Copies left out because another record with their identity states the same facts.
+    pub duplicates: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,6 +119,55 @@ pub fn identity(packed: &Value, fields: &[String]) -> Result<IdentityKey, String
     Ok(IdentityKey(atoms))
 }
 
+/// What a packed record states, by kind: the entities of each class and the relationships under each key. Individual
+/// source documents, the work ledgers of those documents and the relationships to either are left out. A link to one
+/// of them under any other key stays, so a record that uses one in an unknown way never equals another.
+fn facts(packed: &Value) -> BTreeMap<&str, BTreeSet<String>> {
+    let entity = |cid: &str| &packed["entities"][cid];
+    let source = |cid: &str| matches!(archive::require_link(entity(cid)), Ok(Some(_)));
+    let ledger = |cid: &str| ledger::document(entity(cid)).is_some_and(source);
+    let mut held: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (key, value) in
+        packed.as_object().into_iter().flatten().filter(|(key, _)| !matches!(key.as_str(), "entities" | "relationships"))
+    {
+        held.entry(key).or_default().insert(canonical(value));
+    }
+    for (key, value) in packed["relationships"].as_object().into_iter().flatten() {
+        let (from, to) = key.split_once("_has_").unwrap_or((key, key));
+        for relation in value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice).iter().filter(|item| !item.is_null())
+        {
+            let ends =
+                [(from, &relation["from"]), (to, &relation["to"])].map(|(class, cid)| (class, cid.as_str().unwrap_or_default()));
+            for (class, cid) in ends.into_iter().filter(|(_, cid)| !source(cid) && !ledger(cid)) {
+                held.entry(class).or_default().insert(cid.to_owned());
+            }
+            if !(to == "source_document" && source(ends[1].1) || to == "work" && ledger(ends[1].1)) {
+                held.entry(key).or_default().insert(canonical(relation));
+            }
+        }
+    }
+    held
+}
+
+/// Whether two packed records state the same facts. The error names the kinds that differ and no value.
+fn same_facts(one: &[u8], other: &[u8]) -> Result<(), String> {
+    let read = |bytes: &[u8]| -> Result<Value, String> {
+        let value = serde_json::from_slice(bytes).map_err(|error| format!("cannot be compared: {error}"))?;
+        // A block packed elsewhere can hold what no relationship names, or an entity under the CID of another.
+        match packed::verify(&value).and_then(|unpacked| unpacked.findings.into_iter().next()) {
+            Some((path, message)) => Err(format!("cannot be compared: {path}: {message}")),
+            None => Ok(value),
+        }
+    };
+    let (one, other) = (read(one)?, read(other)?);
+    let (one, other) = (facts(&one), facts(&other));
+    let kinds: BTreeSet<&str> = one.keys().chain(other.keys()).copied().filter(|kind| one.get(kind) != other.get(kind)).collect();
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    Err(format!("state different facts in {}", kinds.into_iter().collect::<Vec<_>>().join(", ")))
+}
+
 /// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for zero-copy block reuse.
 struct BaseCar {
     car: Car,
@@ -151,13 +206,15 @@ impl Staging {
         buf.resize(size, 0);
         self.writer.seek(SeekFrom::Start(offset))?;
         self.writer.get_mut().read_exact(buf)?;
+        // The next block is appended.
+        self.writer.seek(SeekFrom::Start(self.len))?;
         Ok(buf.as_slice())
     }
 }
 
 struct BlockSource<'a> {
     base: Option<&'a BaseCar>,
-    staged: Staging,
+    staged: &'a mut Staging,
 }
 
 impl<'a> BlockSource<'a> {
@@ -180,6 +237,14 @@ struct RecordRef {
     archives: Vec<Cid>,
 }
 
+impl RecordRef {
+    /// The lowest of the records with the same facts is the one kept, whatever order they come in: the one with the
+    /// most source archives, then the lowest CID.
+    fn rank(&self) -> impl Ord {
+        (Reverse(self.archives.len()), self.cid)
+    }
+}
+
 struct VerifiedRecord {
     key: IdentityKey,
     cid: Cid,
@@ -191,14 +256,15 @@ struct VerifiedRecord {
 /// Load and verify a baseline `DataGroupIndex` v2 CAR against `expected_root`:
 /// exact root CID, full referenced block integrity and completeness (root, shards,
 /// packed records, UnixFS source trees), valid packed structure, schema consistency,
-/// and unique non-ambiguous identities.
+/// and non-ambiguous identities. Of the records that state the same facts for one identity only one is returned; the
+/// last value counts the others.
 fn load_base(
     path: &Path,
     expected_root: Cid,
     fields: &[String],
     shared: &Mutex<Shared>,
     threads: usize,
-) -> Result<(BaseCar, String, BTreeMap<IdentityKey, RecordRef>), Fail> {
+) -> Result<(BaseCar, String, BTreeMap<IdentityKey, RecordRef>, u64), Fail> {
     if !path.is_file() {
         return Err(format!("base CAR {} is not a readable file", path.display()).into());
     }
@@ -258,6 +324,7 @@ fn load_base(
     // Verify packed record integrity, structure, identity, and source links in parallel batches.
     let mut verified: HashMap<Cid, Place> = HashMap::with_capacity(located.len());
     let mut records: BTreeMap<IdentityKey, RecordRef> = BTreeMap::new();
+    let mut copies: Vec<RecordRef> = Vec::new();
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
@@ -301,18 +368,31 @@ fn load_base(
                 )
                 .into());
             }
-            if records.contains_key(&record.key) {
-                return Err(format!("duplicate identity ({}) in base CAR", record.key).into());
-            }
             verified.insert(record.cid, record.place);
-            records.insert(record.key, RecordRef { cid: record.cid, archives: record.archives });
+            let copy = RecordRef { cid: record.cid, archives: record.archives };
+            match records.entry(record.key) {
+                Entry::Vacant(free) => {
+                    free.insert(copy);
+                }
+                Entry::Occupied(mut held) => {
+                    same_facts(car.bytes(verified[&held.get().cid]), car.bytes(record.place)).map_err(|reason| {
+                        format!(
+                            "duplicate identity ({}) in base CAR: records {} and {} {reason}",
+                            held.key(),
+                            held.get().cid,
+                            copy.cid
+                        )
+                    })?;
+                    copies.push(if copy.rank() < held.get().rank() { held.insert(copy) } else { copy });
+                }
+            }
         }
     }
 
     // Walk every referenced UnixFS source tree for structural completeness, then verify SHA-256 in parallel.
     let mut unixfs: Vec<(Cid, Place)> = Vec::new();
     let mut seen: HashSet<Cid> = HashSet::new();
-    for root in records.values().flat_map(|record| &record.archives) {
+    for root in records.values().chain(&copies).flat_map(|record| &record.archives) {
         if seen.contains(root) {
             continue;
         }
@@ -349,7 +429,7 @@ fn load_base(
     }
     verified.extend(unixfs);
 
-    Ok((BaseCar { car, verified }, index.schema, records))
+    Ok((BaseCar { car, verified }, index.schema, records, copies.len() as u64))
 }
 
 /// Accumulates identity-keyed packed records (optionally over a verified baseline CAR)
@@ -359,7 +439,8 @@ pub struct Builder {
     base: Option<BaseCar>,
     schema: Option<String>,
     records: BTreeMap<IdentityKey, RecordRef>,
-    batch_seen: HashSet<IdentityKey>,
+    /// Each identity in the batch, with the record the base holds for it.
+    batch: HashMap<IdentityKey, Option<Cid>>,
     staging: Staging,
     counts: Counts,
 }
@@ -373,7 +454,7 @@ impl Builder {
         shared: &Mutex<Shared>,
         threads: usize,
     ) -> Result<Self, Fail> {
-        let (base_car, schema, records) = match base {
+        let (base_car, schema, records, duplicates) = match base {
             Some((path, expected_root)) => {
                 if let Ok(base_canon) = path.canonicalize() {
                     for (flag, out) in outputs {
@@ -387,19 +468,19 @@ impl Builder {
                         }
                     }
                 }
-                let (loaded, schema, records) = load_base(path, expected_root, &fields, shared, threads)?;
-                (Some(loaded), Some(schema), records)
+                let (loaded, schema, records, duplicates) = load_base(path, expected_root, &fields, shared, threads)?;
+                (Some(loaded), Some(schema), records, duplicates)
             }
-            None => (None, None, BTreeMap::new()),
+            None => (None, None, BTreeMap::new(), 0),
         };
         Ok(Self {
             fields,
             base: base_car,
             schema,
             records,
-            batch_seen: HashSet::new(),
+            batch: HashMap::new(),
             staging: Staging::new(output_car)?,
-            counts: Counts::default(),
+            counts: Counts { duplicates, ..Counts::default() },
         })
     }
 
@@ -418,21 +499,28 @@ impl Builder {
         let value: Value = serde_json::from_slice(packed_bytes)
             .map_err(|error| format!("{origin}: cannot parse packed record {cid}: {error}"))?;
         let key = identity(&value, &self.fields).map_err(|reason| format!("{origin}: {reason}"))?;
-        if !self.batch_seen.insert(key.clone()) {
-            return Err(format!("duplicate identity ({key}) in input batch at {origin}").into());
-        }
-        match self.records.get(&key) {
-            Some(existing) if existing.cid == cid => {
-                self.counts.unchanged += 1;
+        let roots = archives.keys().map(|root| Cid::try_from(root.as_str())).collect::<Result<_, _>>()?;
+        let record = RecordRef { cid, archives: roots };
+        let held = self.records.get(&key);
+        if !self.batch.contains_key(&key) {
+            self.batch.insert(key.clone(), held.map(|held| held.cid));
+        } else if let Some(held) = held {
+            let mut buf = Vec::new();
+            let bytes = BlockSource { base: self.base.as_ref(), staged: &mut self.staging }.read(&held.cid, &mut buf)?;
+            same_facts(bytes, packed_bytes).map_err(|reason| {
+                format!("duplicate identity ({key}) in input batch at {origin}: records {} and {cid} {reason}", held.cid)
+            })?;
+            self.counts.duplicates += 1;
+            if held.rank() <= record.rank() {
                 return Ok(());
             }
-            Some(_) => self.counts.updated += 1,
-            None => self.counts.added += 1,
+        }
+        // The base already holds this record and its sources.
+        if held.is_some_and(|held| held.cid == cid) {
+            return Ok(());
         }
         self.staging.put(cid, packed_bytes)?;
-        let mut archive_roots = Vec::with_capacity(archives.len());
-        for (root_str, tar_bytes) in archives {
-            let root = Cid::try_from(root_str.as_str())?;
+        for tar_bytes in archives.values() {
             let base = self.base.as_ref();
             let staging = &mut self.staging;
             unixfs::blocks(tar_bytes.as_slice(), |block_cid, chunk| {
@@ -441,9 +529,8 @@ impl Builder {
                 }
                 staging.put(*block_cid, chunk)
             })?;
-            archive_roots.push(root);
         }
-        self.records.insert(key, RecordRef { cid, archives: archive_roots });
+        self.records.insert(key, record);
         Ok(())
     }
 
@@ -453,10 +540,10 @@ impl Builder {
 
     fn write(mut self, output_car: &Path, shard_limit: usize) -> Result<((u64, String), Counts), Fail> {
         let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
-        if self.batch_seen.is_empty() {
+        if self.batch.is_empty() {
             return Err("a CAR requires at least one non-Seed data group".into());
         }
-        let mut source = BlockSource { base: self.base.as_ref(), staged: self.staging };
+        let mut source = BlockSource { base: self.base.as_ref(), staged: &mut self.staging };
         let mut writer = Archive::with_shard_limit(output_car, shard_limit)?;
         let mut buf = Vec::new();
         for record in self.records.values() {
@@ -468,6 +555,13 @@ impl Builder {
             writer.record_group(&record.cid.to_string())?;
         }
         let written = writer.finish(&schema)?;
+        for (key, base) in &self.batch {
+            match base {
+                None => self.counts.added += 1,
+                Some(cid) if *cid == self.records[key].cid => self.counts.unchanged += 1,
+                Some(_) => self.counts.updated += 1,
+            }
+        }
         self.counts.total = self.records.len() as u64;
         self.counts.preserved = self.counts.total.saturating_sub(self.counts.added + self.counts.updated + self.counts.unchanged);
         Ok((written, self.counts))
@@ -507,7 +601,6 @@ fn emit_unixfs(root: &Cid, source: &mut BlockSource<'_>, writer: &mut Archive) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canonical::canonical;
     use serde_json::json;
 
     #[test]
@@ -552,7 +645,7 @@ mod tests {
             base: None,
             schema: None,
             records: BTreeMap::new(),
-            batch_seen: HashSet::new(),
+            batch: HashMap::new(),
             staging: Staging::new(&out).unwrap(),
             counts: Counts::default(),
         };

@@ -578,7 +578,7 @@ pub fn run(
     Ok(outcome)
 }
 
-/// Fail-safe identity-keyed CAR build: any invalid input, identity error, duplicate identity,
+/// Fail-safe identity-keyed CAR build: any invalid input, identity error, identity with different facts,
 /// or schema mismatch aborts before persisting the output CAR or CSV.
 fn run_identity(
     input: &Path,

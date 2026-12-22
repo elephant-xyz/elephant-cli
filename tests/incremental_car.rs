@@ -99,7 +99,7 @@ fn matching_identity_replaces_the_whole_record_regardless_of_which_years_are_pre
             &["--identity-field", "parcel_identifier", "--base-car", "base.car", "--base-cid", &root],
         );
         assert_eq!(result.code, 0, "{}", result.stderr);
-        assert_eq!(result.json()["records"], json!({"total":1,"updated":1,"added":0,"unchanged":0,"preserved":0}));
+        assert_eq!(result.json()["records"], json!({"total":1,"updated":1,"added":0,"unchanged":0,"preserved":0,"duplicates":0}));
         let clean = id_hash(&scratch, name, &format!("{name}-clean"), &["--identity-field", "parcel_identifier"]);
         assert_eq!(clean.code, 0, "{}", clean.stderr);
         assert_eq!(result.json()["car"]["root"], clean.json()["car"]["root"]);
@@ -175,7 +175,10 @@ fn bootstraps_identity_mode_deterministically_for_single_and_composite_fields() 
     let doc_a = run_a.json();
     assert_eq!(doc_a["identity_fields"], json!(["parcel_identifier"]));
     assert_eq!(doc_a["base_cid"], Value::Null);
-    assert_eq!(doc_a["records"], json!({ "total": 3, "added": 3, "updated": 0, "unchanged": 0, "preserved": 0 }));
+    assert_eq!(
+        doc_a["records"],
+        json!({ "total": 3, "added": 3, "updated": 0, "unchanged": 0, "preserved": 0, "duplicates": 0 })
+    );
 
     let run_b = id_hash(&scratch, "batch_b", "b", &["--identity-field", "parcel_identifier"]);
     assert_eq!(run_b.code, 0, "stderr={} stdout={}", run_b.stderr, run_b.stdout);
@@ -215,7 +218,7 @@ fn rejects_invalid_ambiguous_missing_and_duplicate_identities_without_writing_ca
     let scratch = Scratch::new();
     scratch.lexicon();
 
-    // 1. Duplicate identity in the same batch (different records and identical records).
+    // 1. Duplicate identity in the same batch: different records fail, an identical one is left out.
     write_county_record(&scratch, "dup/a", "P-DUP", json!("R-1"), json!("R-1"), 1990, "100 Main St");
     write_county_record(&scratch, "dup/b", "P-DUP", json!("R-2"), json!("R-2"), 1995, "200 Oak Ave");
     let dup = id_hash(&scratch, "dup", "dup", &["--identity-field", "parcel_identifier"]);
@@ -225,8 +228,8 @@ fn rejects_invalid_ambiguous_missing_and_duplicate_identities_without_writing_ca
 
     write_county_record(&scratch, "dup_same/a", "P-1", json!("R-1"), json!("R-1"), 1990, "100 Main St");
     write_county_record(&scratch, "dup_same/b", "P-1", json!("R-1"), json!("R-1"), 1990, "100 Main St");
-    assert_eq!(id_hash(&scratch, "dup_same", "dup_same", &["--identity-field", "parcel_identifier"]).code, 2);
-    assert!(!scratch.path("dup_same.car").exists());
+    let same = merge(&scratch, "dup_same", None, "dup_same");
+    assert_eq!((&same["records"]["total"], &same["records"]["duplicates"]), (&json!(1), &json!(1)));
 
     // 2. Missing, null-only, blank, and non-string/non-integer fields.
     write_county_record(&scratch, "one/p", "P-1", json!("R-1"), json!("R-1"), 1990, "100 Main St");
@@ -304,7 +307,10 @@ fn incrementally_merges_add_update_unchanged_and_preserved_records_deterministic
     assert_eq!(v2.code, 0, "stderr={} stdout={}", v2.stderr, v2.stdout);
     let v2_doc = v2.json();
     assert_eq!(v2_doc["base_cid"], json!(base_cid));
-    assert_eq!(v2_doc["records"], json!({ "total": 3, "added": 1, "updated": 0, "unchanged": 1, "preserved": 1 }));
+    assert_eq!(
+        v2_doc["records"],
+        json!({ "total": 3, "added": 1, "updated": 0, "unchanged": 1, "preserved": 1, "duplicates": 0 })
+    );
     let v2_root = v2_doc["car"]["root"].as_str().unwrap().to_string();
 
     let v2_val = validate_car(&scratch, "v2.car", &v2_root, "v2-val.csv");
@@ -329,7 +335,10 @@ fn incrementally_merges_add_update_unchanged_and_preserved_records_deterministic
         &["--identity-field", "parcel_identifier", "--base-car", "v2.car", "--base-cid", &v2_root],
     );
     assert_eq!(v3.code, 0, "stderr={} stdout={}", v3.stderr, v3.stdout);
-    assert_eq!(v3.json()["records"], json!({ "total": 3, "added": 0, "updated": 1, "unchanged": 0, "preserved": 2 }));
+    assert_eq!(
+        v3.json()["records"],
+        json!({ "total": 3, "added": 0, "updated": 1, "unchanged": 0, "preserved": 2, "duplicates": 0 })
+    );
     let v3_root = v3.json()["car"]["root"].as_str().unwrap().to_string();
     assert_ne!(v3_root, v2_root);
 
@@ -348,7 +357,10 @@ fn incrementally_merges_add_update_unchanged_and_preserved_records_deterministic
         &["--identity-field", "parcel_identifier", "--base-car", "v3.car", "--base-cid", &v3_root],
     );
     assert_eq!(noop.code, 0, "stderr={} stdout={}", noop.stderr, noop.stdout);
-    assert_eq!(noop.json()["records"], json!({ "total": 3, "added": 0, "updated": 0, "unchanged": 1, "preserved": 2 }));
+    assert_eq!(
+        noop.json()["records"],
+        json!({ "total": 3, "added": 0, "updated": 0, "unchanged": 1, "preserved": 2, "duplicates": 0 })
+    );
     assert_eq!(noop.json()["car"]["root"], json!(v3_root));
     assert_eq!(std::fs::read(scratch.path("base.car")).unwrap(), base_bytes_before);
 
@@ -624,7 +636,10 @@ fn reuses_individual_source_unixfs_blocks_drops_replaced_and_compacts_shards() {
     let s2 =
         id_hash(&scratch, "s2", "s2", &["--identity-field", "parcel_identifier", "--base-car", "s1.car", "--base-cid", &s1_root]);
     assert_eq!(s2.code, 0, "stderr={} stdout={}", s2.stderr, s2.stdout);
-    assert_eq!(s2.json()["records"], json!({ "total": 4, "added": 2, "updated": 1, "unchanged": 0, "preserved": 1 }));
+    assert_eq!(
+        s2.json()["records"],
+        json!({ "total": 4, "added": 2, "updated": 1, "unchanged": 0, "preserved": 1, "duplicates": 0 })
+    );
     let s2_root = s2.json()["car"]["root"].as_str().unwrap().to_string();
 
     // Must be byte-for-byte identical to a fresh bootstrap of {P-1, P-2 updated, P-3, P-4}.
@@ -856,4 +871,286 @@ fn guards_baseline_from_all_outputs_hostile_count_and_bad_tmpdir() {
     assert_eq!(hostile.code, 2, "stderr={} stdout={}", hostile.stderr, hostile.stdout);
     assert!(!hostile.stderr.contains("panicked"), "{}", hostile.stderr);
     assert!(!scratch.path("hostile_out.car").exists());
+}
+
+/// Transform one downloaded parcel into `<batch>/<name>.zip`: the page and the PDF are individual sources with work
+/// ledgers, `legal` is the fact read from the page, and `download` changes both files but none of the facts.
+fn download(scratch: &Scratch, batch: &str, name: &str, parcel: &str, legal: &str, download: u8) {
+    let input = scratch.path("prepared");
+    let _ = std::fs::remove_dir_all(&input);
+    scratch.copy("transform/v2/input", "prepared");
+    let write = |file: &str, bytes: &[u8]| std::fs::write(input.join(file), bytes).unwrap();
+    write("parcel.json", json!({ "parcel_identifier": parcel }).to_string().as_bytes());
+    let request = json!({"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":[parcel]}});
+    write("source_http_request.json", request.to_string().as_bytes());
+    let printed = "<p>printed again</p>".repeat(download.into());
+    write(
+        "captures/property-detail.html",
+        format!("<html><body><div id=\"legal\">{legal}</div>{printed}</body></html>").as_bytes(),
+    );
+    // The scan is the same in every download, so only the last chunk of its archive differs.
+    let mut pdf = incompressible_pdf(7, 320_000);
+    pdf.push(download);
+    write("captures/deed.pdf", &pdf);
+    let captures = json!({"version": 2, "sourceUrl": "https://county.example.com/detail", "captures": [
+        { "name": "property-detail", "path": "captures/property-detail.html", "type": "html" },
+        { "name": "deed", "path": "captures/deed.pdf" }
+    ]});
+    write("captures.json", captures.to_string().as_bytes());
+    let handler = r#"export async function handler({ input, map, writeJson, writeRelationship }) {
+        const legal = map('property-detail', '#legal', { entity: 'property', field: 'property_legal_description_text' });
+        await writeJson('property', { ...input.parcel, property_type: 'SingleFamily', property_legal_description_text: legal });
+        await writeJson('source_http_request', input.source_http_request);
+        await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_request',
+                                  from: 'property', to: 'source_http_request' });
+    }"#;
+    support::zip_dir(&input, &scratch.path("prepared.zip"));
+    support::zip_of(&[("handler.js", handler)], &scratch.path("handler.zip"));
+    std::fs::create_dir_all(scratch.path(batch)).unwrap();
+    let out = format!("{batch}/{name}.zip");
+    let args =
+        ["transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--embed-captures", "--output-zip", &out];
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+}
+
+/// Publish a batch the way full builds do, which keeps every copy, and return the root.
+fn publish(scratch: &Scratch, batch: &str) -> String {
+    let ran = id_hash(scratch, batch, batch, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    ran.json()["car"]["root"].as_str().unwrap().to_owned()
+}
+
+/// Hash `batch` by parcel over the published `base`, and check that the CAR passes `validate` with `total` groups.
+fn merge(scratch: &Scratch, batch: &str, base: Option<(&str, &str)>, out: &str) -> Value {
+    let base_car = base.map(|(name, _)| format!("{name}.car"));
+    let mut extra = vec!["--identity-field", "parcel_identifier"];
+    if let (Some(car), Some((_, root))) = (&base_car, base) {
+        extra.extend(["--base-car", car, "--base-cid", root]);
+    }
+    let ran = id_hash(scratch, batch, out, &extra);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let summary = ran.json();
+    let checked = validate_car(scratch, &format!("{out}.car"), summary["car"]["root"].as_str().unwrap(), "validated.csv");
+    assert_eq!(checked.code, 0, "{}", scratch.text("validated.csv"));
+    assert_eq!(checked.json()["data_groups"], summary["records"]["total"]);
+    assert_eq!(checked.json()["errors"]["orphans"], json!(0));
+    summary
+}
+
+/// Build `<out>.car` afresh from records that hold no copies.
+fn clean(scratch: &Scratch, records: &[&str], out: &str) -> Vec<u8> {
+    std::fs::create_dir_all(scratch.path(out)).unwrap();
+    for record in records {
+        std::fs::copy(scratch.path(record), scratch.path(out).join(record.replace('/', "-"))).unwrap();
+    }
+    assert_eq!(merge(scratch, out, None, out)["records"]["duplicates"], json!(0));
+    std::fs::read(scratch.path(&format!("{out}.car"))).unwrap()
+}
+
+#[test]
+fn keeps_one_of_the_same_facts_copies_in_the_base() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    download(&scratch, "base", "a", "P-1", "LOT 1", 1);
+    download(&scratch, "base", "b", "P-1", "LOT 1", 2);
+    download(&scratch, "base", "c", "P-2", "LOT 2", 1);
+    let root = publish(&scratch, "base");
+    download(&scratch, "new", "d", "P-3", "LOT 3", 1);
+
+    let merged = merge(&scratch, "new", Some(("base", &root)), "merged");
+    assert_eq!(merged["records"], json!({"total": 3, "added": 1, "updated": 0, "unchanged": 0, "preserved": 2, "duplicates": 1}));
+
+    // The text report names them only when there are any.
+    let text = |base: &str, root: &str| {
+        let args = ["hash", "new", "--no-output-zip", "--output-csv", "text.csv", "--output-car", "text.car"];
+        let base = ["--identity-field", "parcel_identifier", "--base-car", base, "--base-cid", root];
+        scratch.run(&[&args[..], &base[..]].concat()).stdout
+    };
+    assert!(text("base.car", &root).contains("(1 added, 0 updated, 0 unchanged, 2 preserved)\nDuplicate copies left out: 1\n"));
+    assert!(!text("merged.car", merged["car"]["root"].as_str().unwrap()).contains("Duplicate"));
+
+    // The blocks are those of a build that never saw the dropped copy: its own are gone, the shared ones are there.
+    let bytes = std::fs::read(scratch.path("merged.car")).unwrap();
+    let without_b = clean(&scratch, &["base/a.zip", "base/c.zip", "new/d.zip"], "without_b");
+    let without_a = clean(&scratch, &["base/b.zip", "base/c.zip", "new/d.zip"], "without_a");
+    assert!((bytes == without_a) != (bytes == without_b));
+
+    // The order of the base does not matter.
+    download(&scratch, "turned", "a", "P-1", "LOT 1", 2);
+    download(&scratch, "turned", "b", "P-1", "LOT 1", 1);
+    download(&scratch, "turned", "c", "P-2", "LOT 2", 1);
+    let turned = publish(&scratch, "turned");
+    assert_ne!(turned, root);
+    merge(&scratch, "new", Some(("turned", &turned)), "turned-out");
+    assert!(std::fs::read(scratch.path("turned-out.car")).unwrap() == bytes);
+
+    // The source of a dropped copy is still verified.
+    let (kept_blocks, (base_root, base_blocks)) =
+        (read_car_blocks(&scratch.path("merged.car")).1, read_car_blocks(&scratch.path("base.car")));
+    let dropped = base_blocks.iter().find(|(cid, block)| block.cid.codec() == 0x55 && !kept_blocks.contains_key(*cid)).unwrap().0;
+    let damaged: Vec<support::Block> = base_blocks.iter().filter(|(cid, _)| *cid != dropped).map(|(_, b)| b.clone()).collect();
+    support::write_car(&scratch.path("damaged.car"), &base_root, &damaged);
+    let args = ["--identity-field", "parcel_identifier", "--base-car", "damaged.car", "--base-cid", &root];
+    let ran = id_hash(&scratch, "new", "refused", &args);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("missing referenced source block"), "{}", ran.stderr);
+}
+
+#[test]
+fn keeps_the_same_copy_of_a_batch_in_any_order() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let mut built = Vec::new();
+    for (batch, order) in [("one", [1, 2, 3]), ("two", [3, 2, 1]), ("three", [2, 3, 1])] {
+        for (at, copy) in order.into_iter().enumerate() {
+            download(&scratch, batch, &format!("a{at}"), "P-1", "LOT 1", copy);
+        }
+        download(&scratch, batch, "b", "P-2", "LOT 2", 1);
+        let merged = merge(&scratch, batch, None, batch);
+        assert_eq!(
+            merged["records"],
+            json!({"total": 2, "added": 2, "updated": 0, "unchanged": 0, "preserved": 0, "duplicates": 2})
+        );
+        built.push(std::fs::read(scratch.path(&format!("{batch}.car"))).unwrap());
+    }
+    assert!(built[0] == built[1] && built[1] == built[2]);
+    let kept = ["one/a0.zip", "one/a1.zip", "one/a2.zip"].map(|copy| clean(&scratch, &[copy, "one/b.zip"], &copy[4..6]));
+    assert_eq!(kept.iter().filter(|only| **only == built[0]).count(), 1);
+}
+
+#[test]
+fn replaces_every_copy_in_the_base_with_the_one_the_batch_keeps() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    for (name, copy) in [("a", 1), ("b", 2), ("c", 3)] {
+        download(&scratch, "base", name, "P-1", "LOT 1", copy);
+    }
+    download(&scratch, "base", "d", "P-2", "LOT 2", 1);
+    let root = publish(&scratch, "base");
+    // Only the sources of this batch are new, and they still replace the published ones.
+    for (name, copy) in [("a", 4), ("b", 5)] {
+        download(&scratch, "new", name, "P-1", "LOT 1", copy);
+    }
+    let merged = merge(&scratch, "new", Some(("base", &root)), "merged");
+    assert_eq!(merged["records"], json!({"total": 2, "added": 0, "updated": 1, "unchanged": 0, "preserved": 1, "duplicates": 3}));
+    let bytes = std::fs::read(scratch.path("merged.car")).unwrap();
+    let kept = ["new/a.zip", "new/b.zip"].map(|copy| clean(&scratch, &[copy, "base/d.zip"], &copy[4..5]));
+    assert_eq!(kept.iter().filter(|only| **only == bytes).count(), 1);
+
+    // The published record is unchanged when it is the copy the batch keeps, and updated when it is not. Either way
+    // the order of the batch does not matter.
+    let root = merged["car"]["root"].as_str().unwrap();
+    for batch in ["again", "reversed"] {
+        for (name, copy) in [("a", 4), ("b", 5)] {
+            let name = if batch == "again" { name } else { ["b", "a"][usize::from(name == "b")] };
+            download(&scratch, batch, name, "P-1", "LOT 1", copy);
+        }
+        let again = merge(&scratch, batch, Some(("merged", root)), &format!("{batch}-out"));
+        assert_eq!(
+            again["records"],
+            json!({"total": 2, "added": 0, "updated": 0, "unchanged": 1, "preserved": 1, "duplicates": 1})
+        );
+        assert_eq!(again["car"]["root"], root);
+    }
+    let mut changes = [4, 5].map(|copy| {
+        let batch = format!("only{copy}");
+        download(&scratch, &batch, "a", "P-1", "LOT 1", copy);
+        let records = merge(&scratch, &batch, Some(("merged", root)), &format!("{batch}-out"))["records"].clone();
+        (records["updated"].as_u64().unwrap(), records["unchanged"].as_u64().unwrap())
+    });
+    changes.sort_unstable();
+    assert_eq!(changes, [(0, 1), (1, 0)]);
+}
+
+#[test]
+fn refuses_different_facts_under_one_identity_and_names_what_differs_without_values() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    download(&scratch, "copies", "a", "P-1", "LOT 1", 1);
+    download(&scratch, "copies", "b", "P-1", "LOT 1", 2);
+    download(&scratch, "copies", "c", "P-1", "SECRET LOT", 1);
+    let root = publish(&scratch, "copies");
+    download(&scratch, "new", "d", "P-1", "LOT 1", 3);
+    let base = ["--identity-field", "parcel_identifier", "--base-car", "copies.car", "--base-cid", &root];
+    let records: Vec<String> = scratch.rows("copies.csv").iter().map(|row| row[2].clone()).collect();
+    for (batch, extra, wher) in [("copies", &base[..2], "in input batch"), ("new", &base[..], "in base CAR")] {
+        let ran = id_hash(&scratch, batch, "refused", extra);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert!(ran.stderr.contains(r#"duplicate identity ("P-1")"#) && ran.stderr.contains(wher), "{}", ran.stderr);
+        assert!(ran.stderr.contains("different facts in property, property_has_source_http_request\n"), "{}", ran.stderr);
+        assert_eq!(records.iter().filter(|cid| ran.stderr.contains(*cid)).count(), 2, "{}", ran.stderr);
+        assert!(!ran.stderr.contains("LOT"), "{}", ran.stderr);
+        assert!(!scratch.path("refused.car").exists() && !scratch.path("refused.csv").exists());
+    }
+}
+
+#[test]
+fn keeps_the_copy_with_the_most_sources() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    // Several documents, so that the lowest CID alone would not always pick the copy that has one.
+    for at in 0..6u8 {
+        let (with, without) = (format!("batch{at}/with"), format!("batch{at}/without"));
+        for dir in [&with, &without] {
+            write_record_with_source(&scratch, dir, "P-1", &format!("LOT {at}"), &make_pdf_tar_gz(&[at + 1]));
+        }
+        let root = scratch.path(&without).join("county.json");
+        let mut county: Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+        county["relationships"]["source_http_request_has_source_document"].take();
+        std::fs::write(&root, county.to_string()).unwrap();
+        let batch = format!("batch{at}");
+        let args = ["--identity-field", "parcel_identifier"];
+        let ran = id_hash(&scratch, &batch, &batch, &args);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(ran.json()["records"]["duplicates"], json!(1));
+        let (_, blocks) = read_car_blocks(&scratch.path(&format!("{batch}.car")));
+        assert!(blocks.values().any(|block| block.cid.codec() == 0x55), "the only source was dropped");
+    }
+}
+
+#[test]
+fn treats_what_it_cannot_recognise_as_a_source_or_its_ledger_as_a_fact() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let refused = |batch: &str, kind: &str| {
+        let ran = id_hash(&scratch, batch, "refused", &["--identity-field", "parcel_identifier"]);
+        assert_eq!(ran.code, 2, "{batch}: {}", ran.stdout);
+        assert!(ran.stderr.contains("duplicate identity") && ran.stderr.contains(kind), "{batch}: {}", ran.stderr);
+    };
+
+    // A ledger that says more than the ledgers this CLI writes, has another version, or names no source of the record.
+    for (batch, member, value) in
+        [("note", "note", json!("x")), ("version", "version", json!(2)), ("other", "source_document", json!("elsewhere"))]
+    {
+        download(&scratch, batch, "a", "P-1", "LOT 1", 1);
+        let mut files = support::entries(&scratch.path(&format!("{batch}/a.zip")));
+        let ledger = files.get_mut("data/work_ledger_1.json").unwrap();
+        let mut work: Value = serde_json::from_slice(ledger).unwrap();
+        work[member] = value;
+        *ledger = work.to_string().into_bytes();
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+        support::zip_bytes(&files, &scratch.path(&format!("{batch}/b.zip")));
+        refused(batch, "different facts in work\n");
+    }
+
+    // A source document under a key that does not name it as one.
+    for (name, pdf) in [("a", 1), ("b", 2)] {
+        write_record_with_source(&scratch, &format!("key/{name}"), "P-1", "LOT 1", &make_pdf_tar_gz(&[pdf]));
+        let root = scratch.path(&format!("key/{name}/county.json"));
+        let county = std::fs::read_to_string(&root).unwrap().replace("request_has_source_document", "request_has_deed");
+        std::fs::write(&root, county).unwrap();
+    }
+    refused("key", "different facts in source_http_request_has_deed\n");
+
+    // A packed record that holds an entity no relationship names.
+    write_county_record(&scratch, "packed/a", "P-1", json!("R-1"), json!("R-1"), 1990, "100 Main St");
+    publish(&scratch, "packed");
+    let (index, blocks) = read_car(&scratch.path("packed.car"));
+    let shard = &blocks[index["shards"][0]["/"].as_str().unwrap()];
+    let mut packed = blocks[shard["groups"][0]["/"].as_str().unwrap()].clone();
+    let extra = support::node(&json!({"unused": true}));
+    packed["entities"][extra.cid.to_string()] = json!({"unused": true});
+    support::write_file(&scratch.path("packed/b"), "county.json", &packed.to_string());
+    refused("packed", &extra.cid.to_string());
 }
