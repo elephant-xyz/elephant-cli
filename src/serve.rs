@@ -10,13 +10,16 @@
 //!   `{"id":1,"exit_code":0,"report":{...},"stderr":""}`
 //! - Shutdown: EOF on stdin drains in-flight workers and exits `0`.
 
-use crate::{acquire, given, schemas, scripts, stray, transform_with, validate, Cli, Command, Done, Fail, Prepare, Serve};
+use crate::{
+    acquire, given, property, schemas, scripts, stray, transform_with, validate, Cli, Command, Done, Fail, Prepare, Serve,
+};
 use clap::{CommandFactory, FromArgMatches};
 use elephant_cli::diag;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc, Mutex};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -24,16 +27,13 @@ const CAPABILITIES: &[&str] = &["prepare.fetch", "transform", "validate"];
 const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 const SCHEMA_CACHE_LIMIT: usize = 64;
 
+#[derive(Default)]
 struct State {
     stores: scripts::StoreCache,
     schemas: Mutex<HashMap<schemas::SchemaConfig, Arc<Mutex<crate::validate::Shared>>>>,
 }
 
 impl State {
-    fn new() -> Self {
-        Self { stores: scripts::StoreCache::new(), schemas: Mutex::new(HashMap::new()) }
-    }
-
     fn shared_schemas(&self, config: &schemas::SchemaConfig) -> Arc<Mutex<crate::validate::Shared>> {
         let mut map = self.schemas.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= SCHEMA_CACHE_LIMIT && !map.contains_key(config) {
@@ -53,11 +53,14 @@ impl State {
     }
 }
 
+#[derive(Deserialize)]
 struct Job {
     id: u64,
     args: Vec<String>,
-    env: HashMap<String, String>,
-    timeout_ms: Option<u64>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    timeout_ms: Option<NonZeroU64>,
 }
 
 struct Response {
@@ -82,10 +85,6 @@ impl Response {
     }
 }
 
-fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(8, usize::from).clamp(8, 32)
-}
-
 fn parse_boolish(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "false" | "f" | "no" | "n" | "off" => Ok(false),
@@ -94,8 +93,8 @@ fn parse_boolish(raw: &str) -> Result<bool, String> {
     }
 }
 
-fn env_get(overrides: &HashMap<String, String>, key: &str) -> Option<String> {
-    overrides.get(key).cloned().or_else(|| std::env::var(key).ok())
+fn env_get(overrides: Option<&HashMap<String, String>>, key: &str) -> Option<String> {
+    overrides.and_then(|map| map.get(key).cloned()).or_else(|| std::env::var(key).ok())
 }
 
 /// Clone the root clap `Command` with all `env` bindings stripped so per-request
@@ -119,51 +118,19 @@ fn first_command(args: &[String]) -> Option<&str> {
     None
 }
 
-fn is_stdout_path(path: &Path) -> bool {
-    matches!(path.to_str(), Some("-" | "/dev/stdout" | "/proc/self/fd/1"))
-}
-
 fn parse_request_line(line: &[u8]) -> Result<Result<Job, Response>, String> {
     let value: Value = serde_json::from_slice(line).map_err(|error| format!("invalid JSON: {error}"))?;
-    let Some(obj) = value.as_object() else {
-        return Err("request line must be a JSON object".into());
-    };
-    let Some(id) = obj.get("id").and_then(Value::as_u64).filter(|&id| id > 0) else {
-        return Err("request missing positive integer `id`".into());
-    };
-    let Some(raw_args) = obj.get("args").and_then(Value::as_array) else {
-        return Ok(Err(Response::fail(id, "`args` must be an array of strings", Some("invalid_request"))));
-    };
-    let mut args = Vec::with_capacity(raw_args.len());
-    for item in raw_args {
-        let Some(text) = item.as_str() else {
-            return Ok(Err(Response::fail(id, "every element of `args` must be a string", Some("invalid_request"))));
-        };
-        args.push(text.to_string());
-    }
-    let mut env = HashMap::new();
-    if let Some(env_val) = obj.get("env").filter(|v| !v.is_null()) {
-        let Some(env_obj) = env_val.as_object() else {
-            return Ok(Err(Response::fail(id, "`env` must be an object of string values", Some("invalid_request"))));
-        };
-        for (k, v) in env_obj {
-            let Some(text) = v.as_str() else {
-                return Ok(Err(Response::fail(id, format!("`env.{k}` must be a string"), Some("invalid_request"))));
-            };
-            env.insert(k.clone(), text.to_string());
-        }
-    }
-    let timeout_ms = match obj.get("timeout_ms") {
-        None | Some(Value::Null) => None,
-        Some(v) => match v.as_u64().filter(|&ms| ms > 0) {
-            Some(ms) => Some(ms),
-            None => return Ok(Err(Response::fail(id, "`timeout_ms` must be a positive integer", Some("invalid_request")))),
-        },
-    };
-    Ok(Ok(Job { id, args, env, timeout_ms }))
+    let id = value
+        .as_object()
+        .and_then(|obj| obj.get("id"))
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "request missing positive integer `id`".to_string())?;
+    Ok(serde_json::from_value::<Job>(value).map_err(|error| Response::fail(id, error.to_string(), Some("invalid_request"))))
 }
 
 fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> Response {
+    let unsupported = |reason: String| Response::fail(job.id, reason, Some("unsupported_in_serve"));
     if job.args.is_empty() {
         return Response::fail(job.id, "missing command", Some("invalid_request"));
     }
@@ -174,19 +141,11 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
             Ok(parsed) => parsed,
             Err(error) => {
                 if error.exit_code() == 0 {
-                    return Response::fail(
-                        job.id,
-                        "help/version output is not supported in serve mode",
-                        Some("unsupported_in_serve"),
-                    );
+                    return unsupported("help/version output is not supported in serve mode".into());
                 }
                 if let Some(cmd) = first_command(&job.args) {
                     if matches!(cmd, "hash" | "export-tables" | "upload" | "units" | "learn-selectors" | "update" | "serve") {
-                        return Response::fail(
-                            job.id,
-                            format!("command `{cmd}` is not supported in serve mode"),
-                            Some("unsupported_in_serve"),
-                        );
+                        return unsupported(format!("command `{cmd}` is not supported in serve mode"));
                     }
                 }
                 let message = error.render().to_string();
@@ -196,53 +155,21 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
         };
 
     match &cli.command {
-        Command::Prepare(Prepare { operation: Some(operation), .. }) => match operation.as_ref() {
-            acquire::Operation::Fetch { workflow, .. } => {
-                if workflow.cdp_url.is_some() || workflow.bidi_url.is_some() {
-                    return Response::fail(
-                        job.id,
-                        "browser-attached `prepare fetch` (--cdp-url / --bidi-url) is not supported in serve mode",
-                        Some("unsupported_in_serve"),
-                    );
-                }
-            }
-            acquire::Operation::List { .. } => {
-                return Response::fail(
-                    job.id,
-                    "command `prepare list` is not supported in serve mode",
-                    Some("unsupported_in_serve"),
-                );
-            }
-            acquire::Operation::Assemble(_) => {
-                return Response::fail(
-                    job.id,
-                    "command `prepare assemble` is not supported in serve mode",
-                    Some("unsupported_in_serve"),
-                );
-            }
-        },
+        Command::Prepare(Prepare { operation: Some(operation), .. }) if matches!(operation.as_ref(), acquire::Operation::Fetch { workflow, .. } if workflow.cdp_url.is_none() && workflow.bidi_url.is_none()) =>
+            {}
         Command::Prepare(_) => {
-            return Response::fail(
-                job.id,
-                "only `prepare fetch` (without browser attachment) is supported in serve mode",
-                Some("unsupported_in_serve"),
-            );
+            return unsupported("only `prepare fetch` (without browser attachment) is supported in serve mode".into());
         }
         Command::Transform(_) => {}
         Command::Validate(args) => {
             if args.input.to_string_lossy().to_ascii_lowercase().ends_with(".car") {
-                return Response::fail(
-                    job.id,
-                    "county CAR (.car) validation is not supported in serve mode",
-                    Some("unsupported_in_serve"),
-                );
+                return unsupported("county CAR (.car) validation is not supported in serve mode".into());
             }
-            if is_stdout_path(&args.output_csv) {
-                return Response::fail(
-                    job.id,
-                    "`validate --output-csv` cannot write to stdout in serve mode",
-                    Some("unsupported_in_serve"),
-                );
+            if matches!(args.output_csv.to_str(), Some("-" | "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1")) {
+                return unsupported("`validate --output-csv` cannot write to stdout in serve mode".into());
+            }
+            if !property::children(&args.input).is_empty() {
+                return unsupported("batch directory validation is not supported in serve mode".into());
             }
         }
         Command::Hash(_)
@@ -252,7 +179,7 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
         | Command::LearnSelectors(_)
         | Command::Update(_)
         | Command::Serve(_) => {
-            return Response::fail(job.id, "command is not supported in serve mode", Some("unsupported_in_serve"));
+            return unsupported("command is not supported in serve mode".into());
         }
     }
 
@@ -260,8 +187,9 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
         return Response::fail(job.id, reason, None);
     }
 
+    let overrides = job.env.as_ref();
     if !given(&matches, "offline") {
-        if let Some(raw) = env_get(&job.env, "ELEPHANT_OFFLINE") {
+        if let Some(raw) = env_get(overrides, "ELEPHANT_OFFLINE") {
             match parse_boolish(&raw) {
                 Ok(flag) => cli.offline = flag,
                 Err(reason) => return Response::fail(job.id, reason, None),
@@ -269,14 +197,14 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
         }
     }
     if !given(&matches, "schema_cache") {
-        if let Some(dir) = env_get(&job.env, "ELEPHANT_SCHEMA_CACHE_DIR").filter(|v| !v.is_empty()) {
+        if let Some(dir) = env_get(overrides, "ELEPHANT_SCHEMA_CACHE_DIR").filter(|v| !v.is_empty()) {
             cli.schema_cache = Some(dir.into());
         }
     }
 
-    let config_ctx = scripts::ConfigContext::from_lookup(|key| env_get(&job.env, key).filter(|v| !v.is_empty()), cli.offline);
-    let schema_cfg = schemas::SchemaConfig::from_lookup(cli.schema_cache.clone(), cli.offline, |key| env_get(&job.env, key));
-    let uses_schemas = matches!(&cli.command, Command::Transform(_) | Command::Validate(_));
+    let config_ctx = scripts::ConfigContext::from_lookup(|key| env_get(overrides, key).filter(|v| !v.is_empty()), cli.offline);
+    let schema_cfg = schemas::SchemaConfig::from_lookup(cli.schema_cache.clone(), cli.offline, |key| env_get(overrides, key));
+    let timeout_ms = job.timeout_ms.map(NonZeroU64::get);
 
     let (result, mut stderr) = diag::capture_unwind(std::panic::AssertUnwindSafe(|| -> Result<Done, Fail> {
         match &cli.command {
@@ -284,17 +212,17 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
                 let mut rt = acquire::Runtime {
                     config: Some((&config_ctx, &state.stores)),
                     http_pool: Some(http_pool),
-                    timeout_override_ms: job.timeout_ms,
+                    timeout_override_ms: timeout_ms,
                 };
                 acquire::run_with(operation, &mut rt)
             }
             Command::Transform(args) => {
                 let shared = state.shared_schemas(&schema_cfg);
-                transform_with(args, &shared, Some((&config_ctx, &state.stores)), job.timeout_ms)
+                transform_with(args, &shared, Some((&config_ctx, &state.stores)), timeout_ms)
             }
             Command::Validate(args) => {
                 let shared = state.shared_schemas(&schema_cfg);
-                validate(args, &cli, Some((&shared, 1)))
+                validate(args, &cli, Some(&shared))
             }
             _ => unreachable!("unsupported commands filtered above"),
         }
@@ -311,9 +239,7 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
             Response { id: job.id, exit_code: 2, report, stderr }
         }
         Err(payload) => {
-            if uses_schemas {
-                state.evict_schemas(&schema_cfg);
-            }
+            state.evict_schemas(&schema_cfg);
             let msg = payload
                 .downcast_ref::<&str>()
                 .copied()
@@ -326,7 +252,8 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
 }
 
 pub fn run(args: &Serve) -> Result<(), Fail> {
-    let threads = args.threads.map(usize::from).unwrap_or_else(default_threads);
+    let threads =
+        args.threads.map(usize::from).unwrap_or_else(|| std::thread::available_parallelism().map_or(8, usize::from).clamp(8, 32));
     let handshake = json!({
         "protocol": PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
@@ -351,7 +278,7 @@ pub fn run(args: &Serve) -> Result<(), Fail> {
     // First line written on boot is always the protocol handshake.
     let _ = resp_tx.send(handshake);
 
-    let state = Arc::new(State::new());
+    let state = Arc::new(State::default());
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let job_rx = Arc::new(Mutex::new(job_rx));
 
@@ -364,7 +291,7 @@ pub fn run(args: &Serve) -> Result<(), Fail> {
             .name(format!("serve-worker-{idx}"))
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
-                let mut http_pool = acquire::HttpPool::new();
+                let mut http_pool = acquire::HttpPool::default();
                 loop {
                     let job = {
                         let guard = rx.lock().unwrap_or_else(|e| e.into_inner());

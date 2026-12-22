@@ -1196,6 +1196,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 **Required inputs**
 
 - Single-line UTF-8 NDJSON requests on `stdin`, each with a positive integer `id`, CLI `args` (without the binary name), optional per-request `env` map, and optional `timeout_ms` handler execution deadline (applies to `prepare fetch` and `transform` handlers; does not bound `validate` or configuration/schema resolution).
+- Per-request `env` honours `HOME`, `GITHUB_TOKEN`, `ELEPHANT_OFFLINE`, `ELEPHANT_SCHEMA_CACHE_DIR`, `ELEPHANT_SCHEMA_MANIFEST_URL`, `ELEPHANT_SCHEMA_REFRESH_MINUTES`, `ELEPHANT_IPFS_GATEWAYS`, `ELEPHANT_CLI_CONFIGURATIONS`, `ELEPHANT_CLI_CONFIGURATIONS_REF`, and `ELEPHANT_GITHUB_URL`; other keys are ignored.
 
 **Outputs**
 

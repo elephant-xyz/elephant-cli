@@ -139,13 +139,13 @@ pub fn pages(bytes: &[u8], limit: Option<usize>, deadline: Instant) -> Result<Ve
         pages.iter_mut().for_each(|page| drop(page.remove("livetext")));
     }
     let used: Vec<&str> = pages.first().map(|page| page.keys().map(String::as_str).collect()).unwrap_or_default();
-    eprintln!(
+    elephant_cli::diag::writeln(&format!(
         "ocr: {} {} in {:.2}s ({})",
         pages.len(),
         if pages.len() == 1 { "page" } else { "pages" },
         began.elapsed().as_secs_f64(),
         used.join(", ")
-    );
+    ));
     Ok(pages)
 }
 

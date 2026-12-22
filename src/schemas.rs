@@ -44,6 +44,9 @@ pub struct SchemaConfig {
 
 impl SchemaConfig {
     pub fn from_env(dir: Option<PathBuf>, offline: bool) -> Self {
+        let dir = dir.or_else(|| {
+            Some(PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".elephant-cli").join("schema-cache"))
+        });
         Self::from_lookup(dir, offline, |key| std::env::var(key).ok())
     }
 
@@ -157,13 +160,9 @@ impl Schemas {
     /// The schema CID of the data group a root file's `label` names, if the manifest has one.
     pub fn group(&mut self, label: &str) -> Result<Option<String>, String> {
         // Share a single outcome across the batch, even during a cold outage.
-        let dir = &self.config.dir;
-        let offline = self.config.offline;
-        let url = &self.config.manifest_url;
-        let refresh = self.config.refresh_minutes.as_deref();
         let manifest = self
             .manifest
-            .get_or_insert_with(|| manifest::load(dir, offline, url, refresh))
+            .get_or_insert_with(|| manifest::load(&self.config))
             .as_ref()
             .map_err(|reason| format!("Failed to load schema manifest from Elephant Network ({reason})"))?;
         let spellings = [label.to_string(), label.replace(' ', "_"), label.replace('_', " ")];

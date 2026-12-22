@@ -922,6 +922,7 @@ fn validate_parity_and_warm_schema_reuse_and_online_refresh() {
     let dir = Scratch::new();
     dir.lexicon();
     dir.copy("validate/clean", "valid_prop");
+    dir.copy("validate/batch", "batch_props");
     dir.copy("validate/bad-value", "invalid_prop");
 
     // One-shot baseline
@@ -1099,6 +1100,7 @@ fn rejects_unsupported_commands_with_unsupported_in_serve() {
     let dir = Scratch::new();
     dir.lexicon();
     dir.copy("validate/clean", "valid_prop");
+    dir.copy("validate/batch", "batch_props");
 
     let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
 
@@ -1168,6 +1170,7 @@ fn rejects_unsupported_commands_with_unsupported_in_serve() {
             ],
         ),
         ("validate .car", &["validate", "county.car"]),
+        ("validate batch dir", &["validate", "batch_props"]),
         ("validate --output-csv -", &["validate", "valid_prop", "--output-csv", "-"]),
         ("hash", &["hash", "valid_prop"]),
         ("export-tables", &["export-tables", "county.car", "--output", "tables"]),
@@ -1196,6 +1199,7 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
     let dir = Scratch::new();
     dir.lexicon();
     dir.copy("validate/clean", "valid_prop");
+    dir.copy("validate/batch", "batch_props");
     support::zip_dir(&dir.path("valid_prop"), &dir.path("valid_prop.zip"));
 
     zip_of(

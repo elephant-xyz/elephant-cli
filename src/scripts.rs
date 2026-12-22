@@ -80,9 +80,12 @@ pub struct ConfigContext {
 }
 
 impl ConfigContext {
-    /// Build context from the current process environment.
+    /// Build context from the current process environment (preserving non-UTF-8 `HOME`).
     pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok().filter(|v| !v.is_empty()), offline_now())
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let mut ctx = Self::from_lookup(|key| std::env::var(key).ok().filter(|v| !v.is_empty()), offline_now());
+        ctx.remote.cache = home.join(".elephant-cli").join("cli-configurations");
+        ctx
     }
 
     /// Build context from an explicit env lookup closure and resolved `offline` flag.
@@ -113,10 +116,6 @@ pub struct StoreCache {
 }
 
 impl StoreCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn get_or_load(&self, ctx: &ConfigContext, county: County) -> Result<Arc<Store>, Fail> {
         let key = if ctx.local_dir.is_none() {
             ctx.remote.reference.as_deref().filter(|r| commit_like(r)).map(|commit| {
@@ -124,8 +123,8 @@ impl StoreCache {
                     ctx.remote.cache.clone(),
                     commit.to_ascii_lowercase(),
                     ctx.remote.offline,
-                    normalize_key(county.0),
-                    normalize_key(county.1),
+                    county.0.to_string(),
+                    county.1.to_string(),
                 )
             })
         } else {
@@ -146,10 +145,6 @@ impl StoreCache {
         }
         Ok(store)
     }
-}
-
-fn normalize_key(flag: &str) -> String {
-    flag.trim().replace(' ', "_").to_ascii_lowercase()
 }
 
 /// Settings for loading a remote `cli-configurations` snapshot into a local cache directory.

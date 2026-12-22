@@ -178,13 +178,15 @@ fn lock(dir: &Path) -> Result<fs::File, String> {
     Ok(lock)
 }
 
-pub(super) fn load(dir: &Path, offline: bool, url: &str, refresh_minutes: Option<&str>) -> Result<Value, String> {
+pub(super) fn load(config: &super::SchemaConfig) -> Result<Value, String> {
+    let dir = &config.dir;
     let file = dir.join("manifest.json");
-    if offline {
+    if config.offline {
         let bytes = fs::read(&file).map_err(|error| format!("--offline is set; no copy in {}: {error}", file.display()))?;
         return parse(&bytes).map_err(|error| format!("{}: {error}", file.display()));
     }
 
+    let url = config.manifest_url.as_str();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         let bytes = fs::read(url).map_err(|error| format!("{url}: {error}"))?;
         let manifest = parse(&bytes).map_err(|error| format!("{url}: {error}"))?;
@@ -196,7 +198,7 @@ pub(super) fn load(dir: &Path, offline: bool, url: &str, refresh_minutes: Option
     }
 
     let source = digest(url.as_bytes());
-    let refresh = interval(refresh_minutes)?;
+    let refresh = interval(config.refresh_minutes.as_deref())?;
     let check = Check::read(dir);
     if let Some(manifest) = check.cached(dir, &source).filter(|_| check.reusable(refresh)) {
         return Ok(manifest);

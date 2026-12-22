@@ -13,15 +13,7 @@ pub fn write(text: &str) {
     if text.is_empty() {
         return;
     }
-    let captured = SINK.with(|cell| {
-        if let Some(buf) = cell.borrow_mut().as_mut() {
-            buf.push_str(text);
-            true
-        } else {
-            false
-        }
-    });
-    if !captured {
+    if !SINK.with_borrow_mut(|slot| slot.as_mut().map(|buf| buf.push_str(text)).is_some()) {
         eprint!("{text}");
     }
 }
@@ -34,18 +26,9 @@ pub fn writeln(line: &str) {
 /// Run `f` while capturing all `diag::write` / `diag::writeln` output on this thread,
 /// catching panics so the sink is always restored and partial logs are still returned.
 pub fn capture_unwind<R>(f: impl FnOnce() -> R + UnwindSafe) -> (thread::Result<R>, String) {
-    struct Guard(Option<String>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            SINK.with(|cell| {
-                *cell.borrow_mut() = self.0.take();
-            });
-        }
-    }
-    let previous = SINK.with(|cell| cell.borrow_mut().replace(String::new()));
-    let _guard = Guard(previous);
+    let previous = SINK.replace(Some(String::new()));
     let result = catch_unwind(f);
-    let captured = SINK.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+    let captured = SINK.replace(previous).unwrap_or_default();
     (result, captured)
 }
 
@@ -70,8 +53,6 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(out, "before panic\n");
 
-        // Sink must be cleared after unwind.
-        let active = SINK.with(|cell| cell.borrow().is_some());
-        assert!(!active);
+        assert!(SINK.with_borrow(Option::is_none));
     }
 }

@@ -29,10 +29,6 @@ pub struct HttpPool {
 }
 
 impl HttpPool {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     fn get(&mut self, proxy_port: Option<u16>) -> Result<(&ureq::Agent, &mut bool), Fail> {
         if !self.agents.contains_key(&proxy_port) {
             if self.agents.len() >= HTTP_POOL_LIMIT {
@@ -56,14 +52,6 @@ fn build_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, Fail> {
         config = config.proxy(Some(ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))?));
     }
     Ok(config.build().new_agent())
-}
-
-struct ClearCookies<'a>(&'a ureq::Agent);
-
-impl Drop for ClearCookies<'_> {
-    fn drop(&mut self) {
-        self.0.cookie_jar_lock().clear();
-    }
 }
 
 /// Optional execution context passed by `serve` to share warm pools/caches and avoid global state.
@@ -469,7 +457,6 @@ impl Workflow {
             }
         };
         agent.cookie_jar_lock().clear();
-        let _clear_cookies = ClearCookies(agent);
         let mut captures = Vec::new();
         let mut source_url = None;
         let prior = load(&prepared.join("captures.json")).unwrap_or_default();
@@ -699,6 +686,14 @@ fn is_stale_keepalive(error: &ureq::Error) -> bool {
     )
 }
 
+fn retrying<T>(stale: bool, send: impl Fn(bool) -> Result<T, Fail>) -> Result<T, Fail> {
+    match send(false) {
+        Ok(resp) => Ok(resp),
+        Err(err) if stale && err.downcast_ref::<ureq::Error>().is_some_and(is_stale_keepalive) => send(true),
+        Err(err) => Err(err),
+    }
+}
+
 fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
     let url = prepare::address(spec)?;
     let method = spec["method"].as_str().unwrap_or("GET");
@@ -732,7 +727,7 @@ fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline
     } else if !body.is_empty() {
         return Err("GET cannot have a body".into());
     }
-    let send = |fresh: bool| -> Result<ureq::http::Response<ureq::Body>, Fail> {
+    let mut response = retrying(*may_have_idle && method == "GET", |fresh| {
         let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
         let mut builder = ureq::http::Request::builder().method(method).uri(url.as_str());
         for (name, value) in &req_headers {
@@ -743,19 +738,7 @@ fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline
             cfg = cfg.max_idle_age(Duration::ZERO);
         }
         cfg.run().map_err(Into::into)
-    };
-    let mut response = match send(false) {
-        Ok(resp) => resp,
-        Err(err)
-            if *may_have_idle
-                && method == "GET"
-                && err.downcast_ref::<ureq::Error>().is_some_and(is_stale_keepalive)
-                && deadline.checked_duration_since(Instant::now()).is_some() =>
-        {
-            send(true)?
-        }
-        Err(err) => return Err(err),
-    };
+    })?;
     *may_have_idle = true;
     let status = response.status().as_u16();
     let headers: serde_json::Map<_, _> =
@@ -958,7 +941,7 @@ fn stream_download(
     let raw_url = spec.url.as_str();
     let (request, mut response) = match &spec.postback {
         None => {
-            let send_get = |fresh: bool| -> Result<ureq::http::Response<ureq::Body>, Fail> {
+            let resp = retrying(*may_have_idle, |fresh| {
                 let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
                 let req = ureq::http::Request::builder().method("GET").uri(raw_url).body(())?;
                 let mut cfg = req.with_agent(agent).configure().timeout_global(Some(left));
@@ -966,18 +949,8 @@ fn stream_download(
                     cfg = cfg.max_idle_age(Duration::ZERO);
                 }
                 cfg.run().map_err(Into::into)
-            };
-            let resp = match send_get(false) {
-                Ok(resp) => resp,
-                Err(err)
-                    if *may_have_idle
-                        && err.downcast_ref::<ureq::Error>().is_some_and(is_stale_keepalive)
-                        && deadline.checked_duration_since(Instant::now()).is_some() =>
-                {
-                    send_get(true).map_err(|e| format!("Download failed for {raw_url}: {e}"))?
-                }
-                Err(err) => return Err(format!("Download failed for {raw_url}: {err}").into()),
-            };
+            })
+            .map_err(|e| format!("Download failed for {raw_url}: {e}"))?;
             (capture::source_request_from_url(raw_url)?, resp)
         }
         Some(pb) => {

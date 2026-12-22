@@ -441,7 +441,7 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-fn validate(args: &Validate, cli: &Cli, warm: Option<(&Mutex<validate::Shared>, usize)>) -> Result<Done, Fail> {
+fn validate(args: &Validate, cli: &Cli, warm: Option<&Mutex<validate::Shared>>) -> Result<Done, Fail> {
     if cli.json && args.output_csv == Path::new("-") {
         return Err("--json and --output-csv - both write to stdout; name a file for the findings, or leave out --json".into());
     }
@@ -455,11 +455,11 @@ fn validate(args: &Validate, cli: &Cli, warm: Option<(&Mutex<validate::Shared>, 
         return Err("--expected-root applies to county CAR (.car) inputs only".into());
     }
     let owned;
-    let (shared, workers) = match warm {
-        Some(pair) => pair,
+    let shared = match warm {
+        Some(shared) => shared,
         None => {
             owned = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-            (&owned, threads())
+            &owned
         }
     };
     let children = property::children(&args.input);
@@ -494,7 +494,7 @@ fn validate(args: &Validate, cli: &Cli, warm: Option<(&Mutex<validate::Shared>, 
         });
     }
     let names = property::stems(&children, &args.input)?;
-    let results = validate::batch(&children, shared, workers);
+    let results = validate::batch(&children, shared, threads());
     let mut report = report::Report::create(&args.output_csv)?;
     let mut failed = Vec::new();
     let mut groups = 0;
