@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 const REPOSITORY: &str = "elephant-xyz/cli-configurations";
@@ -35,7 +35,6 @@ const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
 const STORE_CACHE_LIMIT: usize = 256;
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
-static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 /// `--offline` (or `ELEPHANT_OFFLINE`): read configurations from the download cache only.
 pub fn offline(on: bool) {
@@ -77,12 +76,7 @@ impl Origin {
 #[derive(Debug, Clone)]
 pub struct ConfigContext {
     pub local_dir: Option<PathBuf>,
-    pub reference: Option<String>,
-    pub offline: bool,
-    pub api_url: String,
-    pub archive_url: String,
-    pub token: Option<String>,
-    pub cache_dir: PathBuf,
+    pub remote: Remote,
 }
 
 impl ConfigContext {
@@ -97,24 +91,14 @@ impl ConfigContext {
         let url = get("ELEPHANT_GITHUB_URL");
         Self {
             local_dir: get("ELEPHANT_CLI_CONFIGURATIONS").map(PathBuf::from),
-            reference: get("ELEPHANT_CLI_CONFIGURATIONS_REF"),
-            offline,
-            api_url: url.clone().unwrap_or_else(|| "https://api.github.com".to_string()),
-            archive_url: url.unwrap_or_else(|| "https://codeload.github.com".to_string()),
-            token: get("GITHUB_TOKEN"),
-            cache_dir: home.join(".elephant-cli").join("cli-configurations"),
-        }
-    }
-
-    /// Convert to `Remote` settings for downloading or reading cached snapshots.
-    pub fn remote(&self) -> Remote {
-        Remote {
-            cache: self.cache_dir.clone(),
-            reference: self.reference.clone(),
-            offline: self.offline,
-            api_url: self.api_url.clone(),
-            archive_url: self.archive_url.clone(),
-            token: self.token.clone(),
+            remote: Remote {
+                cache: home.join(".elephant-cli").join("cli-configurations"),
+                reference: get("ELEPHANT_CLI_CONFIGURATIONS_REF"),
+                offline,
+                api_url: url.clone().unwrap_or_else(|| "https://api.github.com".to_string()),
+                archive_url: url.unwrap_or_else(|| "https://codeload.github.com".to_string()),
+                token: get("GITHUB_TOKEN"),
+            },
         }
     }
 }
@@ -135,11 +119,11 @@ impl StoreCache {
 
     pub fn get_or_load(&self, ctx: &ConfigContext, county: County) -> Result<Arc<Store>, Fail> {
         let key = if ctx.local_dir.is_none() {
-            ctx.reference.as_deref().filter(|r| commit_like(r)).map(|commit| {
+            ctx.remote.reference.as_deref().filter(|r| commit_like(r)).map(|commit| {
                 (
-                    ctx.cache_dir.clone(),
+                    ctx.remote.cache.clone(),
                     commit.to_ascii_lowercase(),
-                    ctx.offline,
+                    ctx.remote.offline,
                     normalize_key(county.0),
                     normalize_key(county.1),
                 )
@@ -169,6 +153,7 @@ fn normalize_key(flag: &str) -> String {
 }
 
 /// Settings for loading a remote `cli-configurations` snapshot into a local cache directory.
+#[derive(Debug, Clone)]
 pub struct Remote {
     pub cache: PathBuf,
     pub reference: Option<String>,
@@ -176,25 +161,6 @@ pub struct Remote {
     pub api_url: String,
     pub archive_url: String,
     pub token: Option<String>,
-}
-
-impl Remote {
-    /// Build remote settings from the process environment (`HOME`, `ELEPHANT_CLI_CONFIGURATIONS_REF`,
-    /// `ELEPHANT_OFFLINE`, `ELEPHANT_GITHUB_URL`, `GITHUB_TOKEN`).
-    pub fn from_env() -> Self {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let url = std::env::var("ELEPHANT_GITHUB_URL").ok().filter(|url| !url.is_empty());
-        let reference = std::env::var("ELEPHANT_CLI_CONFIGURATIONS_REF").ok().filter(|name| !name.is_empty());
-        let token = std::env::var("GITHUB_TOKEN").ok();
-        Self {
-            cache: home.join(".elephant-cli").join("cli-configurations"),
-            reference,
-            offline: offline_now(),
-            api_url: url.clone().unwrap_or_else(|| "https://api.github.com".to_string()),
-            archive_url: url.unwrap_or_else(|| "https://codeload.github.com".to_string()),
-            token,
-        }
-    }
 }
 
 /// The four flags that name a legacy bundled script, one per folder of its path.
@@ -261,11 +227,6 @@ impl Handler {
     pub fn line(&self) -> String {
         let local = if self.origin.commit().is_none() { " local" } else { "" };
         format!("  Script:         {} ({}{local})\n", self.path, self.origin.label())
-    }
-
-    /// Write the handler as a one-file ZIP (`handler.js` at its root) in `dir`.
-    pub fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
-        write_handler_zip(&self.bytes, dir)
     }
 }
 
@@ -504,7 +465,6 @@ fn download(remote: &Remote, commit: &str) -> Result<(), String> {
         .map_err(|error| format!("cannot make temp dir in {}: {error}", cache.display()))?;
     unpack_archive(&bytes, work.path(), commit)?;
 
-    let _process_guard = DOWNLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lock_path = cache.join(".lock");
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -602,13 +562,13 @@ impl Store {
 
     /// Load one configuration snapshot using an explicit per-request `ConfigContext`.
     pub fn load_with(ctx: &ConfigContext, county: County) -> Result<Self, Fail> {
-        if ctx.local_dir.is_some() && ctx.reference.is_some() {
+        if ctx.local_dir.is_some() && ctx.remote.reference.is_some() {
             return Err("cannot set both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF".into());
         }
         if let Some(dir) = &ctx.local_dir {
             return Self::from_local(dir, Some(county));
         }
-        Self::from_remote(&ctx.remote(), Some(county))
+        Self::from_remote(&ctx.remote, Some(county))
     }
 
     /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
@@ -839,22 +799,6 @@ impl Found {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-
-    /// Write the script as the one-file ZIP (`handler.js` at its root) that `--prepare-zip` or
-    /// `--transform-zip` would name, in `dir`, and return its path.
-    pub fn zip(&self, dir: &Path) -> Result<std::path::PathBuf, Fail> {
-        write_handler_zip(&self.bytes, dir)
-    }
-}
-
-fn write_handler_zip(bytes: &[u8], dir: &Path) -> Result<PathBuf, Fail> {
-    use std::io::Write;
-    let path = dir.join("script.zip");
-    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path)?);
-    writer.start_file("handler.js", zip::write::SimpleFileOptions::default())?;
-    writer.write_all(bytes)?;
-    writer.finish()?;
-    Ok(path)
 }
 
 #[cfg(test)]

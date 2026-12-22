@@ -61,11 +61,6 @@ impl SchemaConfig {
         let refresh_minutes = get("ELEPHANT_SCHEMA_REFRESH_MINUTES");
         Self { dir, offline, manifest_url, gateways, refresh_minutes }
     }
-
-    /// Cache key for sharing warm `Schemas` + compiled `Lexicon` validators in `serve`.
-    pub fn cache_key(&self) -> (PathBuf, bool, String, Vec<String>) {
-        (self.dir.clone(), self.offline, self.manifest_url.clone(), self.gateways.clone())
-    }
 }
 
 pub struct Schemas {
@@ -104,11 +99,9 @@ impl Schemas {
         Schemas { config, known: HashMap::new(), manifest: None }
     }
 
-    /// Prepare a warm `Schemas` instance for a new `serve` request:
-    /// updates `refresh_minutes` and clears any cached online manifest (or prior error) so
+    /// Clear a cached online manifest (or prior error) at the start of a `serve` request so
     /// `ELEPHANT_SCHEMA_REFRESH_MINUTES` is respected while keeping compiled schemas warm.
-    pub fn prepare_request(&mut self, refresh_minutes: Option<String>) {
-        self.config.refresh_minutes = refresh_minutes;
+    pub fn reset_manifest(&mut self) {
         if !self.config.offline || matches!(self.manifest, Some(Err(_))) {
             self.manifest = None;
         }

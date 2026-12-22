@@ -441,7 +441,7 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-fn validate(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
+fn validate(args: &Validate, cli: &Cli, warm: Option<(&Mutex<validate::Shared>, usize)>) -> Result<Done, Fail> {
     if cli.json && args.output_csv == Path::new("-") {
         return Err("--json and --output-csv - both write to stdout; name a file for the findings, or leave out --json".into());
     }
@@ -451,20 +451,17 @@ fn validate(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     if args.input.to_string_lossy().to_lowercase().ends_with(".car") {
         return county(args, cli);
     }
-    let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-    validate_with(args, cli, &shared, threads())
-}
-
-fn validate_with(args: &Validate, cli: &Cli, shared: &Mutex<validate::Shared>, workers: usize) -> Result<Done, Fail> {
-    if cli.json && args.output_csv == Path::new("-") {
-        return Err("--json and --output-csv - both write to stdout; name a file for the findings, or leave out --json".into());
-    }
-    if !args.input.exists() {
-        return Err(format!("{} is not a readable file", args.input.display()).into());
-    }
     if args.expected_root.is_some() {
         return Err("--expected-root applies to county CAR (.car) inputs only".into());
     }
+    let owned;
+    let (shared, workers) = match warm {
+        Some(pair) => pair,
+        None => {
+            owned = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
+            (&owned, threads())
+        }
+    };
     let children = property::children(&args.input);
     if children.is_empty() {
         let opened = property::Property::open(&args.input)?;
@@ -870,14 +867,13 @@ pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> 
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
-    let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
-    let mut access = transform::SchemaAccess::Direct(&mut schemas);
-    transform_with(args, &mut access, None, None)
+    let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
+    transform_with(args, &shared, None, None)
 }
 
 fn transform_with(
     args: &Transform,
-    schemas: &mut transform::SchemaAccess<'_>,
+    shared: &Mutex<validate::Shared>,
     config: Option<(&scripts::ConfigContext, &scripts::StoreCache)>,
     timeout_ms: Option<u64>,
 ) -> Result<Done, Fail> {
@@ -940,7 +936,7 @@ fn transform_with(
         allow_outcomes: matches!(selected, Some(ConfigScript::Manifest(_))),
         timeout_ms,
     };
-    let done = transform::run(&options, schemas).map_err(|error| format!("Transform failed: {error}"))?;
+    let done = transform::run(&options, shared).map_err(|error| format!("Transform failed: {error}"))?;
     match done {
         transform::Done::Produced { mode, files } => {
             let text = format!(
@@ -1084,7 +1080,7 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
 
 fn run(cli: &Cli) -> Result<Done, Fail> {
     match &cli.command {
-        Command::Validate(args) => validate(args, cli),
+        Command::Validate(args) => validate(args, cli, None),
         Command::Hash(args) => hash(args, cli),
         Command::ExportTables(args) => export_tables(args, cli),
         Command::Upload(args) => upload(args).map_err(|error| format!("Upload failed: {error}").into()),
@@ -1163,27 +1159,36 @@ fn piped(cli: &Cli) -> bool {
     }
 }
 
-/// `--offline` or `--schema-cache` given on the command line to a command they cannot apply to.
+/// Whether `id` was explicitly supplied on the command line (at root, subcommand, or leaf level).
+pub(crate) fn given(matches: &ArgMatches, id: &str) -> bool {
+    let typed = |m: &ArgMatches| m.value_source(id) == Some(ValueSource::CommandLine);
+    typed(matches)
+        || matches.subcommand().is_some_and(|(_, inner)| typed(inner) || inner.subcommand().is_some_and(|(_, leaf)| typed(leaf)))
+}
+
+/// `--offline`, `--schema-cache`, or `--json` given on the command line to a command they cannot apply to.
 fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
-    let typed = |matches: &ArgMatches, id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
-    let given = |id: &str| {
-        typed(matches, id)
-            || matches
-                .subcommand()
-                .is_some_and(|(_, inner)| typed(inner, id) || inner.subcommand().is_some_and(|(_, leaf)| typed(leaf, id)))
-    };
+    if let Command::Serve(_) = &cli.command {
+        let option = ["offline", "schema_cache", "json"].into_iter().find(|id| given(matches, id))?;
+        return Some(format!(
+            "--{} does not apply to serve: pass it in per-request args or env instead",
+            option.replace('_', "-")
+        ));
+    }
     if let Command::Prepare(args) = &cli.command {
         if args.plan {
             if let Some((_, inner)) = matches.subcommand() {
-                if let Some(option) = ["browser", "cdp_url"].into_iter().find(|id| typed(inner, id)) {
+                if let Some(option) =
+                    ["browser", "cdp_url"].into_iter().find(|id| inner.value_source(id) == Some(ValueSource::CommandLine))
+                {
                     return Some(format!("--{} cannot be used with --plan", option.replace('_', "-")));
                 }
             }
-            return given("schema_cache")
+            return given(matches, "schema_cache")
                 .then(|| "--schema-cache does not apply to prepare --plan: it reads no lexicon schemas".to_string());
         }
         if matches!(args.operation.as_deref(), Some(acquire::Operation::Assemble(_))) {
-            return given("schema_cache")
+            return given(matches, "schema_cache")
                 .then(|| "--schema-cache does not apply to prepare assemble: it reads no lexicon schemas".to_string());
         }
     }
@@ -1199,7 +1204,7 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
         | Command::LearnSelectors(_)
         | Command::Serve(_) => return None,
     };
-    let option = ["offline", "schema_cache"].into_iter().find(|id| given(id))?;
+    let option = ["offline", "schema_cache"].into_iter().find(|id| given(matches, id))?;
     Some(format!(
         "--{} does not apply to {name}: it reads no lexicon schemas, and it needs the network",
         option.replace('_', "-")
@@ -1228,6 +1233,10 @@ fn main() -> ExitCode {
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Command::Serve(args) = &cli.command {
+        if let Some(reason) = stray(&cli, &matches) {
+            eprintln!("error: {reason}");
+            return ExitCode::from(2);
+        }
         return match serve::run(args) {
             Ok(()) => ExitCode::from(0),
             Err(error) => {

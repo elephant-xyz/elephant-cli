@@ -1,4 +1,5 @@
 //! Run a prepare workflow once and publish its result only after the handler succeeds.
+use crate::transform::Package;
 use crate::{
     capture, flow, js, nonempty, prepare,
     property::{load, Work},
@@ -11,43 +12,20 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use ureq::RequestExt;
 
 const HTTP_POOL_LIMIT: usize = 64;
-const COOKIE_JAR_LIMIT: usize = 256;
 
-#[derive(Clone)]
-struct PooledAgent {
-    agent: ureq::Agent,
-    /// Set once at least one response has completed on this agent, meaning the pool
-    /// may hold an idle keep-alive connection that can go stale on a subsequent GET.
-    may_have_idle: Arc<AtomicBool>,
-}
-
-impl PooledAgent {
-    fn new(agent: ureq::Agent) -> Self {
-        Self { agent, may_have_idle: Arc::new(AtomicBool::new(false)) }
-    }
-
-    fn may_have_idle(&self) -> bool {
-        self.may_have_idle.load(Ordering::Relaxed)
-    }
-
-    fn mark_used(&self) {
-        self.may_have_idle.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Thread-safe pool of warm `ureq::Agent`s keyed by `Option<u16>` (`source_proxy` port).
-/// Because `ureq` is compiled without the `cookies` feature, pooled agents share only TCP/TLS
-/// connections and never share cookies across concurrent requests.
+/// Per-worker pool of warm `ureq::Agent`s keyed by `Option<u16>` (`source_proxy` port).
+/// Each `serve` worker thread owns its own `HttpPool`, so concurrent workers never share cookies,
+/// and `ClearCookies` resets the agent's jar at the start and end of every workflow run.
 #[derive(Default)]
 pub struct HttpPool {
-    agents: RwLock<HashMap<Option<u16>, PooledAgent>>,
+    /// `(agent, may_have_idle)`: `may_have_idle` flips true once at least one response completed
+    /// on this agent so stale keep-alive retries only fire when a pooled connection could exist.
+    agents: HashMap<Option<u16>, (ureq::Agent, bool)>,
 }
 
 impl HttpPool {
@@ -55,43 +33,62 @@ impl HttpPool {
         Self::default()
     }
 
-    fn agent(&self, proxy_port: Option<u16>) -> Result<PooledAgent, Fail> {
-        if let Some(agent) = self.agents.read().unwrap_or_else(|e| e.into_inner()).get(&proxy_port) {
-            return Ok(agent.clone());
+    fn get(&mut self, proxy_port: Option<u16>) -> Result<(&ureq::Agent, &mut bool), Fail> {
+        if !self.agents.contains_key(&proxy_port) {
+            if self.agents.len() >= HTTP_POOL_LIMIT {
+                self.agents.clear();
+            }
+            self.agents.insert(proxy_port, (build_agent(proxy_port)?, false));
         }
-        let agent = PooledAgent::new(build_agent(proxy_port, true)?);
-        let mut map = self.agents.write().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= HTTP_POOL_LIMIT && !map.contains_key(&proxy_port) {
-            map.clear();
-        }
-        Ok(map.entry(proxy_port).or_insert(agent).clone())
+        let (agent, may_have_idle) = self.agents.get_mut(&proxy_port).expect("just inserted");
+        Ok((agent, may_have_idle))
     }
 }
 
-fn build_agent(proxy_port: Option<u16>, pooled: bool) -> Result<ureq::Agent, Fail> {
-    let mut config = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false);
-    if pooled {
-        config = config.max_idle_connections(64).max_idle_connections_per_host(16).max_idle_age(Duration::from_secs(60));
-    }
+fn build_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, Fail> {
+    let mut config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(4)
+        .max_idle_age(Duration::from_secs(60));
     if let Some(port) = proxy_port {
         config = config.proxy(Some(ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))?));
     }
     Ok(config.build().new_agent())
 }
 
+struct ClearCookies<'a>(&'a ureq::Agent);
+
+impl Drop for ClearCookies<'_> {
+    fn drop(&mut self) {
+        self.0.cookie_jar_lock().clear();
+    }
+}
+
 /// Optional execution context passed by `serve` to share warm pools/caches and avoid global state.
 #[derive(Default)]
 pub struct Runtime<'a> {
-    pub config: Option<&'a crate::scripts::ConfigContext>,
-    pub store_cache: Option<&'a crate::scripts::StoreCache>,
-    pub http_pool: Option<&'a HttpPool>,
+    pub config: Option<(&'a crate::scripts::ConfigContext, &'a crate::scripts::StoreCache)>,
+    pub http_pool: Option<&'a mut HttpPool>,
     pub timeout_override_ms: Option<u64>,
 }
 
-enum Package<'a> {
-    Bytes(&'a [u8]),
-    Zip(&'a Path),
+/// Failure from `acquire::run_with` carrying the pre-built JSON report (with the exact `script`
+/// that ran, avoiding a second config lookup on failure).
+#[derive(Debug)]
+struct AcquireError {
+    message: String,
+    report: Value,
 }
+
+impl std::fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AcquireError {}
 
 /// Total decoded byte limit across all `tools.capture.download` calls in one `prepare fetch`
 /// invocation (2 GiB), keeping archives within standard ZIP32 and single-PUT object storage limits.
@@ -185,16 +182,17 @@ impl std::error::Error for RateLimit {}
 
 impl Operation {
     pub fn failure(&self, error: &Fail) -> Value {
-        self.failure_with(error, &Runtime::default())
+        if let Self::Assemble(args) = self {
+            return crate::assemble::failure(args, error);
+        }
+        if let Some(acquired) = error.downcast_ref::<AcquireError>() {
+            return acquired.report.clone();
+        }
+        self.failure_report(error, None)
     }
 
-    pub fn failure_with(&self, error: &Fail, runtime: &Runtime<'_>) -> Value {
-        let workflow = match self {
-            Self::Assemble(args) => return crate::assemble::failure(args, error),
-            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => workflow,
-        };
-        let resolved = workflow.resolve_with(runtime).ok().flatten();
-        let mut report = self.report(resolved.as_ref());
+    fn failure_report(&self, error: &Fail, script: Option<&ConfigScript>) -> Value {
+        let mut report = self.report(script);
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
         if error.is::<crate::browser::Timeout>() {
@@ -270,19 +268,29 @@ fn valid_row(row: &Value) -> bool {
 }
 
 pub fn run(operation: &Operation) -> Result<Done, Fail> {
-    run_with(operation, &Runtime::default())
+    run_with(operation, &mut Runtime::default())
 }
 
-pub fn run_with(operation: &Operation, runtime: &Runtime<'_>) -> Result<Done, Fail> {
+pub fn run_with(operation: &Operation, runtime: &mut Runtime<'_>) -> Result<Done, Fail> {
     let workflow = match operation {
         Operation::Assemble(args) => return crate::assemble::run(args),
         Operation::Fetch { workflow, .. } | Operation::List { workflow, .. } => workflow,
     };
+    let bundled = workflow.resolve_with(runtime.config)?;
+    run_resolved(operation, workflow, bundled.as_ref(), runtime).map_err(|error| {
+        let report = operation.failure_report(&error, bundled.as_ref());
+        Box::new(AcquireError { message: error.to_string(), report }) as Fail
+    })
+}
+
+fn run_resolved(
+    operation: &Operation,
+    workflow: &Workflow,
+    bundled: Option<&ConfigScript>,
+    runtime: &mut Runtime<'_>,
+) -> Result<Done, Fail> {
     let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
-    // --state --county --source (manifest) or --state --county --data-group --source (legacy):
-    // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
-    let bundled = workflow.resolve_with(runtime)?;
-    if let (Operation::List { .. }, Some(ConfigScript::Manifest(handler))) = (operation, &bundled) {
+    if let (Operation::List { .. }, Some(ConfigScript::Manifest(handler))) = (operation, bundled) {
         match &handler.kind {
             crate::scripts::HandlerKind::Source { id, mode, .. } if *mode != elephant_cli::manifest::SourceMode::List => {
                 return Err(format!(
@@ -303,15 +311,13 @@ pub fn run_with(operation: &Operation, runtime: &Runtime<'_>) -> Result<Done, Fa
                 match unpack(input, &prepared.0).and_then(|_| record(&prepared.0)) {
                     Ok(record) => record,
                     Err(error) if error.is::<std::io::Error>() => return Err(error),
-                    Err(error) => return Ok(operation.invalid(bundled.as_ref(), &error.to_string())),
+                    Err(error) => return Ok(operation.invalid(bundled, &error.to_string())),
                 }
             } else {
                 match serde_json::from_slice::<Value>(&read(input)?) {
                     Ok(item) if valid_row(&item) => item,
-                    Ok(item) if item.is_object() => {
-                        return Ok(operation.invalid(bundled.as_ref(), "request_identifier must be text"))
-                    }
-                    _ => return Ok(operation.invalid(bundled.as_ref(), "--input requires one JSON object or a request ZIP")),
+                    Ok(item) if item.is_object() => return Ok(operation.invalid(bundled, "request_identifier must be text")),
+                    _ => return Ok(operation.invalid(bundled, "--input requires one JSON object or a request ZIP")),
                 }
             };
             ("fetch", record, output_zip)
@@ -320,15 +326,13 @@ pub fn run_with(operation: &Operation, runtime: &Runtime<'_>) -> Result<Done, Fa
             let valid =
                 |date: &str| date.len() == 10 && date.parse::<chrono::NaiveDate>().is_ok_and(|day| day.to_string() == date);
             if !valid(from) || !valid(to) || from > to {
-                return Ok(
-                    operation.invalid(bundled.as_ref(), "Expected an inclusive YYYY-MM-DD range with --from no later than --to")
-                );
+                return Ok(operation.invalid(bundled, "Expected an inclusive YYYY-MM-DD range with --from no later than --to"));
             }
             ("list", json!({"from":from,"to":to}), output_jsonl)
         }
         Operation::Assemble(_) => unreachable!("handled above"),
     };
-    let package = match (&bundled, &workflow.prepare_zip) {
+    let package = match (bundled, &workflow.prepare_zip) {
         (Some(found), _) => Package::Bytes(found.bytes()),
         (None, Some(path)) => Package::Zip(path.as_path()),
         (None, None) => return Err("one of --prepare-zip or --state is required".into()),
@@ -336,22 +340,31 @@ pub fn run_with(operation: &Operation, runtime: &Runtime<'_>) -> Result<Done, Fa
     let params = match &workflow.params {
         Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
             Ok(value) if value.is_object() => value,
-            _ => return Ok(operation.invalid(bundled.as_ref(), "--params requires a JSON object")),
+            _ => return Ok(operation.invalid(bundled, "--params requires a JSON object")),
         },
         None => json!({}),
     };
     let timeout_ms = runtime.timeout_override_ms.map_or(workflow.timeout_ms, |cap| workflow.timeout_ms.min(cap));
     let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms)).ok_or("--timeout-ms is too large")?;
     let bulk_download = matches!(
-        &bundled,
+        bundled,
         Some(ConfigScript::Manifest(handler))
             if matches!(handler.kind, crate::scripts::HandlerKind::Source { mode: elephant_cli::manifest::SourceMode::Bulk, .. })
     );
 
-    let mut result =
-        workflow.execute(package, action, &record, &params, deadline, timeout_ms, &prepared.0, bulk_download, runtime)?;
+    let mut result = workflow.execute(
+        package,
+        action,
+        &record,
+        &params,
+        deadline,
+        timeout_ms,
+        &prepared.0,
+        bulk_download,
+        runtime.http_pool.as_deref_mut(),
+    )?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    let mut report = operation.report(bundled.as_ref());
+    let mut report = operation.report(bundled);
     let text = match operation {
         Operation::List { .. } => {
             let rows = result["rows"].take();
@@ -383,24 +396,26 @@ pub fn run_with(operation: &Operation, runtime: &Runtime<'_>) -> Result<Done, Fa
         return Err(crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms")).into());
     }
     out.persist(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    let text = text + &bundled.as_ref().map(ConfigScript::line).unwrap_or_default();
+    let text = text + &bundled.map(ConfigScript::line).unwrap_or_default();
     Ok(Done { json: report, text, passed: true })
 }
 
 impl Workflow {
     /// Resolve either a legacy 4-flag workflow (`--data-group` present) or a manifest v1 source
     /// (`--data-group` omitted), using per-request context/cache in `serve` or `scripts::available` in one-shot.
-    fn resolve_with(&self, runtime: &Runtime<'_>) -> Result<Option<ConfigScript>, Fail> {
+    fn resolve_with(
+        &self,
+        config: Option<(&crate::scripts::ConfigContext, &crate::scripts::StoreCache)>,
+    ) -> Result<Option<ConfigScript>, Fail> {
         self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
         let (Some(state), Some(county), Some(source)) = (&self.state, &self.county, &self.source) else {
             return Ok(None);
         };
         if let Some(group) = &self.data_group {
             let name = crate::scripts::Name { state, county, group, source };
-            let found = match (runtime.config, runtime.store_cache) {
-                (Some(ctx), Some(cache)) => cache.get_or_load(ctx, (state, county))?.find(&name, "prepare")?,
-                (Some(ctx), None) => crate::scripts::Store::load_with(ctx, (state, county))?.find(&name, "prepare")?,
-                (None, _) => crate::scripts::find(&name, "prepare")?,
+            let found = match config {
+                Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.find(&name, "prepare")?,
+                None => crate::scripts::find(&name, "prepare")?,
             };
             return Ok(Some(ConfigScript::Legacy(found)));
         }
@@ -409,10 +424,9 @@ impl Workflow {
         if !elephant_cli::manifest::valid_id(source) {
             return Err(format!("invalid source id \"{source}\" (a legacy source host needs --data-group)").into());
         }
-        let handler = match (runtime.config, runtime.store_cache) {
-            (Some(ctx), Some(cache)) => cache.get_or_load(ctx, (state, county))?.source(state, county, source)?,
-            (Some(ctx), None) => crate::scripts::Store::load_with(ctx, (state, county))?.source(state, county, source)?,
-            (None, _) => crate::scripts::available(state, county)?.source(state, county, source)?,
+        let handler = match config {
+            Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.source(state, county, source)?,
+            None => crate::scripts::available(state, county)?.source(state, county, source)?,
         };
         Ok(Some(ConfigScript::Manifest(handler)))
     }
@@ -428,7 +442,7 @@ impl Workflow {
         timeout_ms: u64,
         prepared: &Path,
         bulk_download: bool,
-        runtime: &Runtime<'_>,
+        http_pool: Option<&mut HttpPool>,
     ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms"));
@@ -446,11 +460,16 @@ impl Workflow {
             }
         }
         let proxy_port = self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
-        let agent = match runtime.http_pool {
-            Some(pool) => pool.agent(proxy_port)?,
-            None => PooledAgent::new(build_agent(proxy_port, false)?),
+        let mut owned_agent = None;
+        let (agent, may_have_idle) = match http_pool {
+            Some(pool) => pool.get(proxy_port)?,
+            None => {
+                let (agent, flag) = owned_agent.insert((build_agent(proxy_port)?, false));
+                (&*agent, flag)
+            }
         };
-        let mut cookies = CookieJar::default();
+        agent.cookie_jar_lock().clear();
+        let _clear_cookies = ClearCookies(agent);
         let mut captures = Vec::new();
         let mut source_url = None;
         let prior = load(&prepared.join("captures.json")).unwrap_or_default();
@@ -494,7 +513,7 @@ impl Workflow {
                     args[1].as_str().ok_or("Expected a string body")?,
                 )
                 .map_err(|e| e.to_string()),
-                "http" => request(&agent, &mut cookies, &args[0], deadline).map_err(|e| e.to_string()),
+                "http" => request(agent, may_have_idle, &args[0], deadline).map_err(|e| e.to_string()),
                 "rateLimit" => {
                     let error = RateLimit(args[0].as_str().map(str::to_owned));
                     let message = error.to_string();
@@ -548,7 +567,7 @@ impl Workflow {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let spec = parse_download_spec(&args[1])?;
-                    match stream_download(&agent, &mut cookies, name, &spec, prepared, deadline, remaining_bulk_bytes) {
+                    match stream_download(agent, may_have_idle, name, &spec, prepared, deadline, remaining_bulk_bytes) {
                         Ok((entry, written)) => {
                             remaining_bulk_bytes -= written;
                             source_url.get_or_insert(spec.url);
@@ -680,165 +699,7 @@ fn is_stale_keepalive(error: &ureq::Error) -> bool {
     )
 }
 
-#[derive(Clone)]
-struct StoredCookie {
-    name: String,
-    value: String,
-    domain: String,
-    host_only: bool,
-    path: String,
-    secure: bool,
-    expires: Option<SystemTime>,
-}
-
-/// Request-scoped RFC 6265 cookie jar: carries cookies across multiple HTTP calls within
-/// a single `prepare fetch` / `prepare list` invocation without sharing state across requests.
-#[derive(Default)]
-struct CookieJar {
-    cookies: Vec<StoredCookie>,
-}
-
-fn is_ip_host(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[')
-}
-
-fn domain_matches(req_host: &str, cookie_domain: &str, host_only: bool) -> bool {
-    if req_host.eq_ignore_ascii_case(cookie_domain) {
-        return true;
-    }
-    if host_only || is_ip_host(req_host) {
-        return false;
-    }
-    let req_lower = req_host.to_ascii_lowercase();
-    req_lower.ends_with(cookie_domain)
-        && req_lower.len() > cookie_domain.len()
-        && req_lower.as_bytes()[req_lower.len() - cookie_domain.len() - 1] == b'.'
-}
-
-fn default_cookie_path(req_path: &str) -> String {
-    if !req_path.starts_with('/') {
-        return "/".to_string();
-    }
-    match req_path.rfind('/') {
-        Some(0) | None => "/".to_string(),
-        Some(idx) => req_path[..idx].to_string(),
-    }
-}
-
-fn path_matches(req_path: &str, cookie_path: &str) -> bool {
-    if req_path == cookie_path {
-        return true;
-    }
-    req_path.starts_with(cookie_path) && (cookie_path.ends_with('/') || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/'))
-}
-
-impl CookieJar {
-    fn store_response(&mut self, url: &url::Url, headers: &ureq::http::HeaderMap) {
-        let Some(req_host) = url.host_str() else { return };
-        let req_host_lower = req_host.to_ascii_lowercase();
-        let now = SystemTime::now();
-        for header in headers.get_all("set-cookie") {
-            let Ok(raw) = header.to_str() else { continue };
-            let mut parts = raw.split(';');
-            let Some(pair) = parts.next() else { continue };
-            let Some((name, value)) = pair.split_once('=') else { continue };
-            let (name, value) = (name.trim(), value.trim());
-            if name.is_empty() {
-                continue;
-            }
-            let mut domain = req_host_lower.clone();
-            let mut host_only = true;
-            let mut path = default_cookie_path(url.path());
-            let mut secure = false;
-            let mut max_age: Option<i64> = None;
-            let mut expires_at: Option<SystemTime> = None;
-            let mut invalid_domain = false;
-            for attr in parts {
-                let attr = attr.trim();
-                if attr.is_empty() {
-                    continue;
-                }
-                let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
-                if k.eq_ignore_ascii_case("domain") {
-                    let dom = v.trim_start_matches('.').to_ascii_lowercase();
-                    if dom.is_empty() || !domain_matches(&req_host_lower, &dom, false) {
-                        invalid_domain = true;
-                        break;
-                    }
-                    domain = dom;
-                    host_only = false;
-                } else if k.eq_ignore_ascii_case("path") && v.starts_with('/') {
-                    path = v.to_string();
-                } else if k.eq_ignore_ascii_case("secure") {
-                    secure = true;
-                } else if k.eq_ignore_ascii_case("max-age") {
-                    if let Ok(secs) = v.parse::<i64>() {
-                        max_age = Some(secs);
-                    }
-                } else if k.eq_ignore_ascii_case("expires") && max_age.is_none() {
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(v) {
-                        let secs = dt.timestamp();
-                        expires_at = if secs <= 0 {
-                            Some(SystemTime::UNIX_EPOCH)
-                        } else {
-                            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64))
-                        };
-                    }
-                }
-            }
-            if invalid_domain {
-                continue;
-            }
-            let expires = match max_age {
-                Some(secs) if secs <= 0 => {
-                    self.cookies.retain(|c| !(c.name == name && c.domain == domain && c.path == path));
-                    continue;
-                }
-                Some(secs) => Some(now + Duration::from_secs(secs as u64)),
-                None => expires_at,
-            };
-            if expires.is_some_and(|exp| exp <= now) {
-                self.cookies.retain(|c| !(c.name == name && c.domain == domain && c.path == path));
-                continue;
-            }
-            let cookie =
-                StoredCookie { name: name.to_string(), value: value.to_string(), domain, host_only, path, secure, expires };
-            if let Some(existing) =
-                self.cookies.iter_mut().find(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
-            {
-                *existing = cookie;
-            } else {
-                if self.cookies.len() >= COOKIE_JAR_LIMIT {
-                    self.cookies.remove(0);
-                }
-                self.cookies.push(cookie);
-            }
-        }
-    }
-
-    fn header_value(&mut self, url: &url::Url) -> Option<String> {
-        let now = SystemTime::now();
-        self.cookies.retain(|c| c.expires.is_none_or(|exp| exp > now));
-        let req_host = url.host_str()?;
-        let req_path = if url.path().is_empty() { "/" } else { url.path() };
-        let is_https = url.scheme().eq_ignore_ascii_case("https");
-        let mut matched: Vec<(usize, &StoredCookie)> = self
-            .cookies
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                (!c.secure || is_https) && domain_matches(req_host, &c.domain, c.host_only) && path_matches(req_path, &c.path)
-            })
-            .collect();
-        if matched.is_empty() {
-            return None;
-        }
-        matched.sort_by(|(ia, a), (ib, b)| b.path.len().cmp(&a.path.len()).then_with(|| ia.cmp(ib)));
-        Some(matched.into_iter().map(|(_, c)| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; "))
-    }
-}
-
-fn request(agent: &PooledAgent, cookies: &mut CookieJar, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
+fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
     let url = prepare::address(spec)?;
     let method = spec["method"].as_str().unwrap_or("GET");
     if !matches!(method, "GET" | "POST") {
@@ -847,22 +708,11 @@ fn request(agent: &PooledAgent, cookies: &mut CookieJar, spec: &Value, deadline:
     let mut source = capture::source_request_from_url(url.as_str())?;
     let mut mime = None;
     let mut req_headers: Vec<(String, String)> = Vec::new();
-    let mut explicit_cookie: Option<String> = None;
     if let Some(headers) = spec["headers"].as_object() {
         for (name, value) in headers {
             let text = value.as_str().ok_or("Expected string HTTP headers")?;
             if name.eq_ignore_ascii_case("content-type") {
                 mime = Some(text);
-            }
-            if name.eq_ignore_ascii_case("cookie") {
-                match &mut explicit_cookie {
-                    Some(prev) => {
-                        prev.push_str("; ");
-                        prev.push_str(text);
-                    }
-                    None => explicit_cookie = Some(text.to_string()),
-                }
-                continue;
             }
             req_headers.push((name.clone(), text.to_string()));
         }
@@ -882,32 +732,22 @@ fn request(agent: &PooledAgent, cookies: &mut CookieJar, spec: &Value, deadline:
     } else if !body.is_empty() {
         return Err("GET cannot have a body".into());
     }
-    let cookie_header = match (explicit_cookie, cookies.header_value(&url)) {
-        (Some(exp), Some(jar)) => Some(format!("{exp}; {jar}")),
-        (Some(exp), None) => Some(exp),
-        (None, Some(jar)) => Some(jar),
-        (None, None) => None,
-    };
     let send = |fresh: bool| -> Result<ureq::http::Response<ureq::Body>, Fail> {
         let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
         let mut builder = ureq::http::Request::builder().method(method).uri(url.as_str());
         for (name, value) in &req_headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
-        if let Some(ref cookie) = cookie_header {
-            builder = builder.header("cookie", cookie.as_str());
-        }
-        let mut cfg = builder.body(body.clone())?.with_agent(&agent.agent).configure().timeout_global(Some(left));
+        let mut cfg = builder.body(body.clone())?.with_agent(agent).configure().timeout_global(Some(left));
         if fresh {
             cfg = cfg.max_idle_age(Duration::ZERO);
         }
         cfg.run().map_err(Into::into)
     };
-    let had_idle = agent.may_have_idle();
     let mut response = match send(false) {
         Ok(resp) => resp,
         Err(err)
-            if had_idle
+            if *may_have_idle
                 && method == "GET"
                 && err.downcast_ref::<ureq::Error>().is_some_and(is_stale_keepalive)
                 && deadline.checked_duration_since(Instant::now()).is_some() =>
@@ -916,8 +756,7 @@ fn request(agent: &PooledAgent, cookies: &mut CookieJar, spec: &Value, deadline:
         }
         Err(err) => return Err(err),
     };
-    agent.mark_used();
-    cookies.store_response(&url, response.headers());
+    *may_have_idle = true;
     let status = response.status().as_u16();
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
@@ -1108,8 +947,8 @@ fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
 }
 
 fn stream_download(
-    agent: &PooledAgent,
-    cookies: &mut CookieJar,
+    agent: &ureq::Agent,
+    may_have_idle: &mut bool,
     name: &str,
     spec: &DownloadSpec,
     prepared: &Path,
@@ -1117,30 +956,24 @@ fn stream_download(
     limit: u64,
 ) -> Result<(Value, u64), Fail> {
     let raw_url = spec.url.as_str();
-    let parsed_url = url::Url::parse(raw_url)?;
-    let cookie_header = cookies.header_value(&parsed_url);
     let (request, mut response) = match &spec.postback {
         None => {
-            let send_get = |fresh: bool| -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let mut builder = ureq::http::Request::builder().method("GET").uri(raw_url);
-                if let Some(ref cookie) = cookie_header {
-                    builder = builder.header("cookie", cookie.as_str());
-                }
-                let req = builder.body(()).expect("valid download GET request");
-                let mut cfg = req.with_agent(&agent.agent).configure().timeout_global(Some(left));
+            let send_get = |fresh: bool| -> Result<ureq::http::Response<ureq::Body>, Fail> {
+                let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
+                let req = ureq::http::Request::builder().method("GET").uri(raw_url).body(())?;
+                let mut cfg = req.with_agent(agent).configure().timeout_global(Some(left));
                 if fresh {
                     cfg = cfg.max_idle_age(Duration::ZERO);
                 }
-                cfg.run()
+                cfg.run().map_err(Into::into)
             };
-            if deadline.checked_duration_since(Instant::now()).is_none() {
-                return Err("Workflow timed out".into());
-            }
-            let had_idle = agent.may_have_idle();
             let resp = match send_get(false) {
                 Ok(resp) => resp,
-                Err(err) if had_idle && is_stale_keepalive(&err) && deadline.checked_duration_since(Instant::now()).is_some() => {
+                Err(err)
+                    if *may_have_idle
+                        && err.downcast_ref::<ureq::Error>().is_some_and(is_stale_keepalive)
+                        && deadline.checked_duration_since(Instant::now()).is_some() =>
+                {
                     send_get(true).map_err(|e| format!("Download failed for {raw_url}: {e}"))?
                 }
                 Err(err) => return Err(format!("Download failed for {raw_url}: {err}").into()),
@@ -1153,15 +986,14 @@ fn stream_download(
                 .append_pair("__EVENTTARGET", &pb.target)
                 .append_pair("__EVENTARGUMENT", "")
                 .finish();
-            let mut builder = ureq::http::Request::builder().method("POST").uri(raw_url).header("content-type", FORM_MIME);
-            if let Some(ref cookie) = cookie_header {
-                builder = builder.header("cookie", cookie.as_str());
-            }
             (
                 post(capture::source_request_from_url(raw_url)?, FORM_MIME, &body)?,
-                builder
+                ureq::http::Request::builder()
+                    .method("POST")
+                    .uri(raw_url)
+                    .header("content-type", FORM_MIME)
                     .body(body.as_bytes())?
-                    .with_agent(&agent.agent)
+                    .with_agent(agent)
                     .configure()
                     .timeout_global(Some(left))
                     .run()
@@ -1169,8 +1001,7 @@ fn stream_download(
             )
         }
     };
-    agent.mark_used();
-    cookies.store_response(&parsed_url, response.headers());
+    *may_have_idle = true;
     let status = response.status().as_u16();
     if status == 429 {
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -1244,60 +1075,21 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let agent =
-            PooledAgent::new(ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent());
+        let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
+        let mut may_have_idle = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         let blob = DownloadSpec { url: format!("http://{addr}/blob"), postback: None };
 
-        let mut cookies = CookieJar::default();
-        let over = stream_download(&agent, &mut cookies, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
+        let over =
+            stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
         assert!(over.contains("limit"), "expected limit error, got: {over}");
         let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
-        let (entry, written) = stream_download(&agent, &mut cookies, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
+        let (entry, written) = stream_download(&agent, &mut may_have_idle, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
         assert_eq!(written, 16_385);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");
         assert_eq!(std::fs::metadata(dir.path().join("captures/exact.bin")).unwrap().len(), 16_385);
-    }
-
-    #[test]
-    fn cookie_jar_enforces_domain_path_secure_expiry_and_deletion() {
-        let mut jar = CookieJar::default();
-        let origin = url::Url::parse("https://app.example.com/portal/search").unwrap();
-        let mut headers = ureq::http::HeaderMap::new();
-        headers.append("set-cookie", "host_only=1".parse().unwrap());
-        headers.append("set-cookie", "shared=2; Domain=.example.com; Path=/; Secure".parse().unwrap());
-        headers.append("set-cookie", "scoped=3; Path=/portal".parse().unwrap());
-        headers.append("set-cookie", "evil=4; Domain=other.com".parse().unwrap());
-        jar.store_response(&origin, &headers);
-
-        // Same host, HTTPS, matching path gets all 3 valid cookies (longer path first: /portal before /).
-        let same = url::Url::parse("https://app.example.com/portal/detail").unwrap();
-        assert_eq!(jar.header_value(&same).as_deref(), Some("host_only=1; scoped=3; shared=2"));
-
-        // Subdomain gets only Domain=.example.com cookie on HTTPS, NOT host_only or HTTP.
-        let sub_https = url::Url::parse("https://api.example.com/v1").unwrap();
-        assert_eq!(jar.header_value(&sub_https).as_deref(), Some("shared=2"));
-        let sub_http = url::Url::parse("http://api.example.com/v1").unwrap();
-        assert_eq!(jar.header_value(&sub_http), None);
-
-        // Unrelated path segment `/portal2` must NOT match Path=/portal.
-        let sibling = url::Url::parse("https://app.example.com/portal2").unwrap();
-        assert_eq!(jar.header_value(&sibling).as_deref(), Some("shared=2"));
-
-        // Max-Age=0 deletes cookie; updating value replaces in place.
-        let mut update = ureq::http::HeaderMap::new();
-        update.append("set-cookie", "scoped=gone; Path=/portal; Max-Age=0".parse().unwrap());
-        update.append("set-cookie", "host_only=updated".parse().unwrap());
-        jar.store_response(&origin, &update);
-        assert_eq!(jar.header_value(&same).as_deref(), Some("host_only=updated; shared=2"));
-
-        // Past Expires deletes cookie.
-        let mut expire = ureq::http::HeaderMap::new();
-        expire.append("set-cookie", "host_only=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT".parse().unwrap());
-        jar.store_response(&origin, &expire);
-        assert_eq!(jar.header_value(&same).as_deref(), Some("shared=2"));
     }
 }

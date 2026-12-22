@@ -1195,7 +1195,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 
 **Required inputs**
 
-- Single-line UTF-8 NDJSON requests on `stdin`, each with a positive integer `id`, CLI `args` (without the binary name), optional per-request `env` map, and optional `timeout_ms` deadline.
+- Single-line UTF-8 NDJSON requests on `stdin`, each with a positive integer `id`, CLI `args` (without the binary name), optional per-request `env` map, and optional `timeout_ms` handler execution deadline (applies to `prepare fetch` and `transform` handlers; does not bound `validate` or configuration/schema resolution).
 
 **Outputs**
 
@@ -1204,6 +1204,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 - One single-line NDJSON response per request on `stdout`:
   `{"id":<id>,"exit_code":<0|1|2>,"report":<json-report>,"stderr":"<captured-stderr>"}`
 - Nothing except protocol JSON lines is ever written to `stdout`. Per-request diagnostics and handler logs are captured in each response's `stderr` field without interleaving across concurrent workers.
+- Malformed input lines without a valid positive integer `id` (including non-UTF-8 or unparseable JSON) are logged to process `stderr` and skipped without emitting a `stdout` response; malformed requests with a valid `id` return `exit_code: 2` with `report.error_kind == "invalid_request"`.
 - When `stdin` reaches EOF, `serve` drains all in-flight worker threads and exits `0`.
 
 **Supported vs rejected commands**

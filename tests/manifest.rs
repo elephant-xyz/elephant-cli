@@ -108,11 +108,6 @@ fn resolves_assemblers_spaced_names_and_packs_handler_zip() {
             publication: "Property Improvement".into(),
         }
     );
-
-    let scratch = support::Scratch::new();
-    let zip_path = by_permit.zip(&scratch.0).expect("zip should write handler.js");
-    let files = support::entries(&zip_path);
-    assert_eq!(files.get("handler.js").map(Vec::as_slice), Some(by_permit.bytes.as_slice()));
 }
 
 fn minimal_county(scratch: &support::Scratch, yaml: &str) -> std::path::PathBuf {

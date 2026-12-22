@@ -1261,6 +1261,31 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
     assert_eq!(r_val["exit_code"], 0, "{r_val}");
     assert_eq!(r_val["report"]["valid"], true);
 
+    // 4. Non-UTF-8 stdin line must not terminate serve; subsequent valid request still gets a response
+    {
+        let stdin = client.stdin.as_mut().unwrap();
+        stdin.write_all(b"\xff\xfe\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    let r_after_bad_utf8 = client.call(&json!({
+        "id": 4,
+        "args": ["validate", "valid_prop.zip", "--output-csv", "after_bad_utf8.csv"]
+    }));
+    assert_eq!(r_after_bad_utf8["id"], 4);
+    assert_eq!(r_after_bad_utf8["exit_code"], 0, "{r_after_bad_utf8}");
+
+    // 5. Empty args returns clean invalid_request instead of full CLI help text
+    let r_empty = client.call(&json!({ "id": 5, "args": [] }));
+    assert_eq!(r_empty["exit_code"], 2, "{r_empty}");
+    assert_eq!(r_empty["report"]["error_kind"], "invalid_request", "{r_empty}");
+
     let (code, _) = client.finish();
     assert_eq!(code, 0);
+
+    // 6. Outer CLI --offline / --schema-cache / --json flags on `serve` are rejected cleanly
+    for bad in [vec!["serve", "--offline"], vec!["--json", "serve"], vec!["--schema-cache", "schemas", "serve"]] {
+        let ran = dir.run(&bad);
+        assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.stdout, ran.stderr);
+        assert!(ran.stderr.contains("does not apply to serve"), "{bad:?}: {}", ran.stderr);
+    }
 }

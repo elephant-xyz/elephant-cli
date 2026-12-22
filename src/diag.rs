@@ -28,18 +28,7 @@ pub fn write(text: &str) {
 
 /// Write `line` followed by a newline to the active request-scoped stderr sink, or to process stderr.
 pub fn writeln(line: &str) {
-    let captured = SINK.with(|cell| {
-        if let Some(buf) = cell.borrow_mut().as_mut() {
-            buf.push_str(line);
-            buf.push('\n');
-            true
-        } else {
-            false
-        }
-    });
-    if !captured {
-        eprintln!("{line}");
-    }
+    write(&format!("{line}\n"));
 }
 
 /// Run `f` while capturing all `diag::write` / `diag::writeln` output on this thread,

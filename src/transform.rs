@@ -12,7 +12,7 @@ use crate::capture;
 use crate::js::{self, Sandbox};
 use crate::ledger;
 use crate::property::{load, names, unzip, Property, Work};
-use crate::schemas::Schemas;
+use crate::validate::Shared;
 use crate::Fail;
 use elephant_cli::diag;
 use regex::Regex;
@@ -28,34 +28,6 @@ static REASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0
 pub enum Package<'a> {
     Bytes(&'a [u8]),
     Zip(&'a Path),
-}
-
-pub enum SchemaAccess<'a> {
-    Direct(&'a mut Schemas),
-    Shared(&'a Mutex<crate::validate::Shared>),
-}
-
-impl SchemaAccess<'_> {
-    fn offline(&self) -> bool {
-        match self {
-            Self::Direct(s) => s.offline(),
-            Self::Shared(shared) => shared.lock().expect("shared state").schemas.offline(),
-        }
-    }
-
-    fn group(&mut self, label: &str) -> Result<Option<String>, String> {
-        match self {
-            Self::Direct(s) => s.group(label),
-            Self::Shared(shared) => shared.lock().expect("shared state").schemas.group(label),
-        }
-    }
-
-    fn get(&mut self, cid: &str) -> Result<Value, String> {
-        match self {
-            Self::Direct(s) => s.get(cid),
-            Self::Shared(shared) => shared.lock().expect("shared state").schemas.get(cid),
-        }
-    }
 }
 
 pub struct Options<'a> {
@@ -114,7 +86,7 @@ fn pack(data: &Path, output: &Path) -> Result<Vec<String>, Fail> {
 }
 
 /// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
-fn seed(input: &Path, data: &Path, schemas: &mut SchemaAccess<'_>) -> Result<(), Fail> {
+fn seed(input: &Path, data: &Path, shared: &Mutex<Shared>) -> Result<(), Fail> {
     let text = std::fs::read(input.join("seed.csv"))
         .map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
     let mut reader = csv::Reader::from_reader(text.as_slice());
@@ -195,7 +167,12 @@ fn seed(input: &Path, data: &Path, schemas: &mut SchemaAccess<'_>) -> Result<(),
     save(&data.join("unnormalized_address.json"), &unnormalized)?;
     save(&data.join("property_seed.json"), &json!({ "parcel_id": field("parcel_id") }))?;
     save(&data.join("source_http_request.json"), &request)?;
-    let cid = schemas.group("Seed")?.ok_or("Schema not found for data group type: Seed")?;
+    let cid = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schemas
+        .group("Seed")?
+        .ok_or("Schema not found for data group type: Seed")?;
     let root = json!({ "label": "Seed", "relationships": { "address_has_parcel": link("address_has_parcel.json") } });
     save(&data.join(format!("{cid}.json")), &root)?;
     save(&data.join("address_has_parcel.json"), &json!({ "from": link("address.json"), "to": link("parcel.json") }))
@@ -432,7 +409,7 @@ fn handled(
     embed_captures: bool,
     allow_outcomes: bool,
     timeout_override_ms: Option<u64>,
-    schemas: &mut SchemaAccess<'_>,
+    shared: &Mutex<Shared>,
 ) -> Result<Option<Decision>, Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
     let entry = work.join("handler").join("handler.js");
@@ -644,13 +621,14 @@ fn handled(
             other => Err(format!("{other} is not part of the transform v2 API")),
         }
     };
+    let offline = shared.lock().unwrap_or_else(|e| e.into_inner()).schemas.offline();
     let sandbox_timeout =
         timeout_override_ms.map_or(Duration::from_secs(600), |ms| Duration::from_millis(ms).min(Duration::from_secs(600)));
     let sandbox = Sandbox {
         root: work.to_path_buf(),
         cwd: work.join("handler"),
         timeout: sandbox_timeout,
-        network: !schemas.offline(),
+        network: !offline,
         ambient: true,
         watch: allow_outcomes.then(|| data.clone()),
     };
@@ -685,8 +663,12 @@ fn handled(
     if relations.is_empty() && staged_captures.is_none() {
         return Ok(None);
     }
-    let cid = schemas.group(label)?.ok_or(format!("Schema not found for data group type: {label}"))?;
-    let schema = schemas.get(&cid)?;
+    let (cid, schema) = {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let cid = guard.schemas.group(label)?.ok_or(format!("Schema not found for data group type: {label}"))?;
+        let schema = guard.schemas.get(&cid)?;
+        (cid, schema)
+    };
     if let Some(staged) = &staged_captures {
         if let Some(name) = strips.keys().next() {
             return Err(format!("{name} links to no embedded source_document by work_has_source_document").into());
@@ -726,7 +708,7 @@ fn handled(
     Ok(None)
 }
 
-pub fn run(options: &Options, schemas: &mut SchemaAccess<'_>) -> Result<Done, Fail> {
+pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
     if !options.input.is_file() {
         return Err(format!("input-zip not found: {}", options.input.display()).into());
     }
@@ -748,14 +730,14 @@ pub fn run(options: &Options, schemas: &mut SchemaAccess<'_>) -> Result<Done, Fa
             options.embed_captures,
             options.allow_outcomes,
             options.timeout_ms,
-            schemas,
+            shared,
         )? {
             return Ok(Done::Decided(decided));
         }
         "handler"
     } else {
         std::fs::create_dir_all(&data)?;
-        seed(&input, &data, schemas)?;
+        seed(&input, &data, shared)?;
         "seed"
     };
     Ok(Done::Produced { mode, files: pack(&data, options.output)? })
