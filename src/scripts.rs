@@ -248,6 +248,36 @@ fn walk_tree(root: &Path, dir: &Path) -> Result<Files, Fail> {
     Ok(files)
 }
 
+/// The `--state` and `--county` of a command.
+pub type County<'a> = (&'a str, &'a str);
+
+/// The files of one county, or of all of them. Opening the thousands of files of every county takes macOS
+/// half a second of CPU. A county that is not there gets them all, so that the error can name the others.
+fn read_files(root: &Path, county: Option<County>) -> Result<Files, Fail> {
+    let states = root.join("states");
+    let mut files = Files::new();
+    if let Some((state, county)) = county.filter(|_| !states.is_symlink()) {
+        for state in folders(&states, state) {
+            for county in folders(&state, county) {
+                files.extend(walk_tree(root, &county)?);
+            }
+        }
+    }
+    if files.is_empty() {
+        files = walk_tree(root, &states)?;
+    }
+    Ok(files)
+}
+
+/// The real folders in `dir` that `flag` names.
+fn folders(dir: &Path, flag: &str) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()) && same(flag, &entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
 /// `--offline` or `ELEPHANT_OFFLINE` (as clap reads it: `1`, `true`, `yes`, `on`).
 fn offline_now() -> bool {
     let named = std::env::var("ELEPHANT_OFFLINE").unwrap_or_default().to_ascii_lowercase();
@@ -448,34 +478,34 @@ fn ensure_cached(remote: &Remote, commit: &str) -> Result<bool, Fail> {
 
 impl Store {
     /// Load configurations from a local checkout directory.
-    pub fn from_local(root: impl AsRef<Path>) -> Result<Self, Fail> {
+    pub fn from_local(root: impl AsRef<Path>, county: Option<County>) -> Result<Self, Fail> {
         let root = root.as_ref().to_path_buf();
-        let files = walk_tree(&root, &root.join("states"))?;
+        let files = read_files(&root, county)?;
         Ok(Self { origin: Origin::Local { root }, files, manifests_available: true })
     }
 
     /// Load configurations from GitHub / the local download cache according to `remote`.
-    pub fn from_remote(remote: &Remote) -> Result<Self, Fail> {
+    pub fn from_remote(remote: &Remote, county: Option<County>) -> Result<Self, Fail> {
         let cache = &remote.cache;
         std::fs::create_dir_all(cache).map_err(|error| format!("cannot make {}: {error}", cache.display()))?;
         let commit = resolve(remote)?;
         let manifests_available = ensure_cached(remote, &commit)?;
         let root = cache.join(&commit);
-        let files = walk_tree(&root, &root.join("states"))?;
+        let files = read_files(&root, county)?;
         Ok(Self { origin: Origin::Remote { repository: REPOSITORY.to_string(), commit }, files, manifests_available })
     }
 
     /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
-    pub fn load() -> Result<Self, Fail> {
+    pub fn load(county: County) -> Result<Self, Fail> {
         let local_dir = std::env::var("ELEPHANT_CLI_CONFIGURATIONS").ok().filter(|dir| !dir.is_empty());
         let remote = Remote::from_env();
         if local_dir.is_some() && remote.reference.is_some() {
             return Err("cannot set both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF".into());
         }
         if let Some(dir) = local_dir {
-            return Self::from_local(dir);
+            return Self::from_local(dir, Some(county));
         }
-        Self::from_remote(&remote)
+        Self::from_remote(&remote, Some(county))
     }
 
     pub fn origin(&self) -> &Origin {
@@ -647,9 +677,10 @@ impl Store {
 }
 
 /// Load once per CLI invocation so every lookup within one command reads the exact same configuration revision.
-pub fn available() -> Result<&'static Store, Fail> {
+/// A command names one county, and only that one is read.
+pub fn available(state: &str, county: &str) -> Result<&'static Store, Fail> {
     static LOADED: OnceLock<Result<Store, String>> = OnceLock::new();
-    match LOADED.get_or_init(|| Store::load().map_err(|error| error.to_string())) {
+    match LOADED.get_or_init(|| Store::load((state, county)).map_err(|error| error.to_string())) {
         Ok(store) => Ok(store),
         Err(error) => Err(error.clone().into()),
     }
@@ -657,7 +688,7 @@ pub fn available() -> Result<&'static Store, Fail> {
 
 /// The legacy `step` (prepare or transform) script that `name` names.
 pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
-    available()?.find(name, step)
+    available(name.state, name.county)?.find(name, step)
 }
 
 impl Found {

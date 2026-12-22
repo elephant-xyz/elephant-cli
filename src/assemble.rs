@@ -764,7 +764,7 @@ fn resolve(args: &Args) -> Result<Resolved, Fail> {
     if !elephant_cli::manifest::valid_id(&args.dataset) {
         return Err(format!("invalid dataset id \"{}\"", args.dataset).into());
     }
-    let store = scripts::available()?;
+    let store = scripts::available(state, county)?;
     let Some(handler) = store.dataset_assembler(state, county, &args.dataset)? else {
         return Err(format!(
             "dataset \"{}\" in {state}/{county} has no assemble handler (single-source passthrough datasets bypass prepare assemble)",
