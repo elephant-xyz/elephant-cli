@@ -301,10 +301,7 @@ fn prepare_fetch_reuses_keepalive_connections_and_retries_stale_get() {
         )
     });
 
-    // Part 2: stale keep-alive server: serves request 1 with `Connection: keep-alive`
-    // then immediately closes the socket on a background thread? Even cleaner:
-    // accept connection 1, serve req 1 claiming keep-alive, wait briefly and close the socket
-    // (or close right before reading req 2 after a tiny pause so ureq puts it in pool as idle!).
+    // Part 2: stale keep-alive server that serves request 1 with Keep-Alive, then drops the socket when request 2 arrives.
     let stale_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stale_url = format!("http://{}", stale_listener.local_addr().unwrap());
     let stale_conns = Arc::new(AtomicUsize::new(0));
@@ -1179,6 +1176,8 @@ fn rejects_unsupported_commands_with_unsupported_in_serve() {
         ("learn-selectors", &["learn-selectors", "page.html", "--output-json", "sel.json"]),
         ("update", &["update", "--check"]),
         ("serve", &["serve"]),
+        ("help", &["--help"]),
+        ("version", &["--version"]),
     ];
 
     for (idx, (label, args)) in cases.iter().enumerate() {
@@ -1282,6 +1281,15 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
     let r_empty = client.call(&json!({ "id": 5, "args": [] }));
     assert_eq!(r_empty["exit_code"], 2, "{r_empty}");
     assert_eq!(r_empty["report"]["error_kind"], "invalid_request", "{r_empty}");
+
+    // 6. Invalid ELEPHANT_OFFLINE value in request env returns exit 2
+    let r_bad_offline = client.call(&json!({
+        "id": 6,
+        "args": ["validate", "valid_prop.zip", "--output-csv", "bad_offline.csv"],
+        "env": { "ELEPHANT_OFFLINE": "maybe" }
+    }));
+    assert_eq!(r_bad_offline["exit_code"], 2, "{r_bad_offline}");
+    assert!(r_bad_offline["report"]["error"].as_str().unwrap().contains("ELEPHANT_OFFLINE"), "{r_bad_offline}");
 
     let (code, _) = client.finish();
     assert_eq!(code, 0);

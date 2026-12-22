@@ -10,9 +10,6 @@ thread_local! {
 
 /// Write `text` to the active request-scoped stderr sink, or to process stderr if none is active.
 pub fn write(text: &str) {
-    if text.is_empty() {
-        return;
-    }
     if !SINK.with_borrow_mut(|slot| slot.as_mut().map(|buf| buf.push_str(text)).is_some()) {
         eprint!("{text}");
     }

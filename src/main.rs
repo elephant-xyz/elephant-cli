@@ -441,7 +441,7 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-fn validate(args: &Validate, cli: &Cli, warm: Option<&Mutex<validate::Shared>>) -> Result<Done, Fail> {
+fn validate(args: &Validate, cli: &Cli, shared: &Mutex<validate::Shared>) -> Result<Done, Fail> {
     if cli.json && args.output_csv == Path::new("-") {
         return Err("--json and --output-csv - both write to stdout; name a file for the findings, or leave out --json".into());
     }
@@ -454,14 +454,6 @@ fn validate(args: &Validate, cli: &Cli, warm: Option<&Mutex<validate::Shared>>) 
     if args.expected_root.is_some() {
         return Err("--expected-root applies to county CAR (.car) inputs only".into());
     }
-    let owned;
-    let shared = match warm {
-        Some(shared) => shared,
-        None => {
-            owned = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-            &owned
-        }
-    };
     let children = property::children(&args.input);
     if children.is_empty() {
         let opened = property::Property::open(&args.input)?;
@@ -868,13 +860,15 @@ pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> 
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-    transform_with(args, &shared, None, None)
+    let ctx = scripts::ConfigContext::from_env();
+    let cache = scripts::StoreCache::default();
+    transform_with(args, &shared, (&ctx, &cache), None)
 }
 
 fn transform_with(
     args: &Transform,
     shared: &Mutex<validate::Shared>,
-    config: Option<(&scripts::ConfigContext, &scripts::StoreCache)>,
+    (ctx, cache): (&scripts::ConfigContext, &scripts::StoreCache),
     timeout_ms: Option<u64>,
 ) -> Result<Done, Fail> {
     let selected = match (&args.state, &args.county, &args.data_group, &args.source, &args.transform) {
@@ -884,19 +878,11 @@ fn transform_with(
             if !elephant_cli::manifest::valid_id(id) {
                 return Err(format!("invalid transform id \"{id}\"").into());
             }
-            let handler = match config {
-                Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.transform(state, county, id)?,
-                None => scripts::available(state, county)?.transform(state, county, id)?,
-            };
-            Some(ConfigScript::Manifest(handler))
+            Some(ConfigScript::Manifest(cache.get_or_load(ctx, (state, county))?.transform(state, county, id)?))
         }
         (Some(state), Some(county), Some(group), Some(source), None) => {
             let name = scripts::Name { state, county, group, source };
-            let found = match config {
-                Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.find(&name, "transform")?,
-                None => scripts::find(&name, "transform")?,
-            };
-            Some(ConfigScript::Legacy(found))
+            Some(ConfigScript::Legacy(cache.get_or_load(ctx, (state, county))?.find(&name, "transform")?))
         }
         (Some(_), Some(_), _, None, None) => {
             return Err("--state and --county require either --transform or --data-group and --source".into())
@@ -1080,7 +1066,9 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
 
 fn run(cli: &Cli) -> Result<Done, Fail> {
     match &cli.command {
-        Command::Validate(args) => validate(args, cli, None),
+        Command::Validate(args) => {
+            validate(args, cli, &validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline)))
+        }
         Command::Hash(args) => hash(args, cli),
         Command::ExportTables(args) => export_tables(args, cli),
         Command::Upload(args) => upload(args).map_err(|error| format!("Upload failed: {error}").into()),
@@ -1233,12 +1221,8 @@ fn main() -> ExitCode {
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Command::Serve(args) = &cli.command {
-        if let Some(reason) = stray(&cli, &matches) {
-            eprintln!("error: {reason}");
-            return ExitCode::from(2);
-        }
-        return match serve::run(args) {
-            Ok(()) => ExitCode::from(0),
+        return match stray(&cli, &matches).map_or_else(|| serve::run(args), |reason| Err(reason.into())) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: {error}");
                 ExitCode::from(2)

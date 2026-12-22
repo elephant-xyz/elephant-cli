@@ -57,9 +57,7 @@ impl State {
 struct Job {
     id: u64,
     args: Vec<String>,
-    #[serde(default)]
     env: Option<HashMap<String, String>>,
-    #[serde(default)]
     timeout_ms: Option<NonZeroU64>,
 }
 
@@ -103,21 +101,6 @@ fn strip_env(cmd: clap::Command) -> clap::Command {
     cmd.mut_args(|arg| arg.env(None)).mut_subcommands(strip_env)
 }
 
-/// First subcommand token after leading global flags, used only when clap fails so
-/// missing-arg calls to unsupported commands (e.g. `["upload"]`) still report `unsupported_in_serve`.
-fn first_command(args: &[String]) -> Option<&str> {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" | "--offline" => i += 1,
-            "--schema-cache" => i += 2,
-            arg if arg.starts_with("--schema-cache=") => i += 1,
-            arg => return Some(arg),
-        }
-    }
-    None
-}
-
 fn parse_request_line(line: &[u8]) -> Result<Result<Job, Response>, String> {
     let value: Value = serde_json::from_slice(line).map_err(|error| format!("invalid JSON: {error}"))?;
     let id = value
@@ -142,11 +125,6 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
             Err(error) => {
                 if error.exit_code() == 0 {
                     return unsupported("help/version output is not supported in serve mode".into());
-                }
-                if let Some(cmd) = first_command(&job.args) {
-                    if matches!(cmd, "hash" | "export-tables" | "upload" | "units" | "learn-selectors" | "update" | "serve") {
-                        return unsupported(format!("command `{cmd}` is not supported in serve mode"));
-                    }
                 }
                 let message = error.render().to_string();
                 let raw = message.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ");
@@ -209,20 +187,17 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
     let (result, mut stderr) = diag::capture_unwind(std::panic::AssertUnwindSafe(|| -> Result<Done, Fail> {
         match &cli.command {
             Command::Prepare(Prepare { operation: Some(operation), .. }) => {
-                let mut rt = acquire::Runtime {
-                    config: Some((&config_ctx, &state.stores)),
-                    http_pool: Some(http_pool),
-                    timeout_override_ms: timeout_ms,
-                };
+                let mut rt =
+                    acquire::Runtime { config: (&config_ctx, &state.stores), http_pool, timeout_override_ms: timeout_ms };
                 acquire::run_with(operation, &mut rt)
             }
             Command::Transform(args) => {
                 let shared = state.shared_schemas(&schema_cfg);
-                transform_with(args, &shared, Some((&config_ctx, &state.stores)), timeout_ms)
+                transform_with(args, &shared, (&config_ctx, &state.stores), timeout_ms)
             }
             Command::Validate(args) => {
                 let shared = state.shared_schemas(&schema_cfg);
-                validate(args, &cli, Some(&shared))
+                validate(args, &cli, &shared)
             }
             _ => unreachable!("unsupported commands filtered above"),
         }
@@ -307,6 +282,7 @@ pub fn run(args: &Serve) -> Result<(), Fail> {
             .map_err(|e| format!("failed to spawn serve worker thread {idx}: {e}"))?;
         workers.push(handle);
     }
+    drop(job_rx);
 
     // Read NDJSON requests byte-delimited so invalid UTF-8 never aborts subsequent lines.
     let stdin = std::io::stdin();

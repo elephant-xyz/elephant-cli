@@ -20,7 +20,7 @@ const HTTP_POOL_LIMIT: usize = 64;
 
 /// Per-worker pool of warm `ureq::Agent`s keyed by `Option<u16>` (`source_proxy` port).
 /// Each `serve` worker thread owns its own `HttpPool`, so concurrent workers never share cookies,
-/// and `ClearCookies` resets the agent's jar at the start and end of every workflow run.
+/// and `execute` clears the agent's cookie jar before every workflow run.
 #[derive(Default)]
 pub struct HttpPool {
     /// `(agent, may_have_idle)`: `may_have_idle` flips true once at least one response completed
@@ -54,11 +54,10 @@ fn build_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, Fail> {
     Ok(config.build().new_agent())
 }
 
-/// Optional execution context passed by `serve` to share warm pools/caches and avoid global state.
-#[derive(Default)]
+/// Execution context for `acquire::run_with`, sharing warm pools/caches in `serve` without global state.
 pub struct Runtime<'a> {
-    pub config: Option<(&'a crate::scripts::ConfigContext, &'a crate::scripts::StoreCache)>,
-    pub http_pool: Option<&'a mut HttpPool>,
+    pub config: (&'a crate::scripts::ConfigContext, &'a crate::scripts::StoreCache),
+    pub http_pool: &'a mut HttpPool,
     pub timeout_override_ms: Option<u64>,
 }
 
@@ -256,7 +255,11 @@ fn valid_row(row: &Value) -> bool {
 }
 
 pub fn run(operation: &Operation) -> Result<Done, Fail> {
-    run_with(operation, &mut Runtime::default())
+    let ctx = crate::scripts::ConfigContext::from_env();
+    let cache = crate::scripts::StoreCache::default();
+    let mut http_pool = HttpPool::default();
+    let mut rt = Runtime { config: (&ctx, &cache), http_pool: &mut http_pool, timeout_override_ms: None };
+    run_with(operation, &mut rt)
 }
 
 pub fn run_with(operation: &Operation, runtime: &mut Runtime<'_>) -> Result<Done, Fail> {
@@ -349,7 +352,7 @@ fn run_resolved(
         timeout_ms,
         &prepared.0,
         bulk_download,
-        runtime.http_pool.as_deref_mut(),
+        runtime.http_pool,
     )?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     let mut report = operation.report(bundled);
@@ -390,10 +393,10 @@ fn run_resolved(
 
 impl Workflow {
     /// Resolve either a legacy 4-flag workflow (`--data-group` present) or a manifest v1 source
-    /// (`--data-group` omitted), using per-request context/cache in `serve` or `scripts::available` in one-shot.
+    /// (`--data-group` omitted) using the supplied `ConfigContext` and `StoreCache`.
     fn resolve_with(
         &self,
-        config: Option<(&crate::scripts::ConfigContext, &crate::scripts::StoreCache)>,
+        (ctx, cache): (&crate::scripts::ConfigContext, &crate::scripts::StoreCache),
     ) -> Result<Option<ConfigScript>, Fail> {
         self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
         let (Some(state), Some(county), Some(source)) = (&self.state, &self.county, &self.source) else {
@@ -401,22 +404,14 @@ impl Workflow {
         };
         if let Some(group) = &self.data_group {
             let name = crate::scripts::Name { state, county, group, source };
-            let found = match config {
-                Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.find(&name, "prepare")?,
-                None => crate::scripts::find(&name, "prepare")?,
-            };
-            return Ok(Some(ConfigScript::Legacy(found)));
+            return Ok(Some(ConfigScript::Legacy(cache.get_or_load(ctx, (state, county))?.find(&name, "prepare")?)));
         }
         let state = nonempty(state, "--state")?;
         let county = nonempty(county, "--county")?;
         if !elephant_cli::manifest::valid_id(source) {
             return Err(format!("invalid source id \"{source}\" (a legacy source host needs --data-group)").into());
         }
-        let handler = match config {
-            Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.source(state, county, source)?,
-            None => crate::scripts::available(state, county)?.source(state, county, source)?,
-        };
-        Ok(Some(ConfigScript::Manifest(handler)))
+        Ok(Some(ConfigScript::Manifest(cache.get_or_load(ctx, (state, county))?.source(state, county, source)?)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -430,7 +425,7 @@ impl Workflow {
         timeout_ms: u64,
         prepared: &Path,
         bulk_download: bool,
-        http_pool: Option<&mut HttpPool>,
+        http_pool: &mut HttpPool,
     ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms"));
@@ -448,14 +443,7 @@ impl Workflow {
             }
         }
         let proxy_port = self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
-        let mut owned_agent = None;
-        let (agent, may_have_idle) = match http_pool {
-            Some(pool) => pool.get(proxy_port)?,
-            None => {
-                let (agent, flag) = owned_agent.insert((build_agent(proxy_port)?, false));
-                (&*agent, flag)
-            }
-        };
+        let (agent, may_have_idle) = http_pool.get(proxy_port)?;
         agent.cookie_jar_lock().clear();
         let mut captures = Vec::new();
         let mut source_url = None;

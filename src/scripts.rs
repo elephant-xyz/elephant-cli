@@ -117,19 +117,15 @@ pub struct StoreCache {
 
 impl StoreCache {
     pub fn get_or_load(&self, ctx: &ConfigContext, county: County) -> Result<Arc<Store>, Fail> {
-        let key = if ctx.local_dir.is_none() {
-            ctx.remote.reference.as_deref().filter(|r| commit_like(r)).map(|commit| {
-                (
-                    ctx.remote.cache.clone(),
-                    commit.to_ascii_lowercase(),
-                    ctx.remote.offline,
-                    county.0.to_string(),
-                    county.1.to_string(),
-                )
-            })
-        } else {
-            None
-        };
+        let key = ctx.remote.reference.as_deref().filter(|r| ctx.local_dir.is_none() && commit_like(r)).map(|commit| {
+            (
+                ctx.remote.cache.clone(),
+                commit.to_ascii_lowercase(),
+                ctx.remote.offline,
+                county.0.to_string(),
+                county.1.to_string(),
+            )
+        });
         if let Some(ref key) = key {
             if let Some(found) = self.entries.read().unwrap_or_else(|e| e.into_inner()).get(key) {
                 return Ok(Arc::clone(found));
@@ -755,11 +751,6 @@ pub fn available(state: &str, county: &str) -> Result<&'static Store, Fail> {
         Ok(store) => Ok(store),
         Err(error) => Err(error.clone().into()),
     }
-}
-
-/// The legacy `step` (prepare or transform) script that `name` names.
-pub fn find(name: &Name, step: &str) -> Result<Found, Fail> {
-    available(name.state, name.county)?.find(name, step)
 }
 
 impl Found {
