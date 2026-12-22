@@ -33,6 +33,7 @@ mod prepare;
 mod property;
 mod report;
 mod schemas;
+mod serve;
 mod split;
 mod tables;
 mod transform;
@@ -44,10 +45,12 @@ mod validate;
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use elephant_cli::diag;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 pub use elephant_cli::{scripts, Fail};
 
@@ -99,6 +102,8 @@ enum Command {
     LearnSelectors(LearnSelectors),
     /// Update this executable to the latest stable v2 release from GitHub
     Update(Update),
+    /// Run a long-lived NDJSON multiplexed worker for prepare fetch, transform, and validate
+    Serve(Serve),
 }
 
 #[derive(Args)]
@@ -376,6 +381,16 @@ struct Update {
     check: bool,
 }
 
+#[derive(Args)]
+#[command(
+    after_help = "Reads single-line NDJSON requests on stdin and writes single-line NDJSON responses on stdout.\nSupports `prepare fetch` (HTTP/manifest/legacy without browser attachment), `transform`, and single-property `validate`.\nReuses warm HTTP connection pools, pinned configuration snapshots, and compiled lexicon schemas across requests.\nExits 0 cleanly after stdin reaches EOF and all in-flight worker threads finish.\n\nExample:\n  elephant-cli serve --threads 16"
+)]
+struct Serve {
+    /// Worker thread pool size [default: clamp(available_parallelism, 8, 32)]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=256))]
+    threads: Option<u16>,
+}
+
 /// What a command produced: the JSON document, the text report, and whether the input passed.
 struct Done {
     json: Value,
@@ -436,14 +451,24 @@ fn validate(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     if args.input.to_string_lossy().to_lowercase().ends_with(".car") {
         return county(args, cli);
     }
+    let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
+    validate_with(args, cli, &shared, threads())
+}
+
+fn validate_with(args: &Validate, cli: &Cli, shared: &Mutex<validate::Shared>, workers: usize) -> Result<Done, Fail> {
+    if cli.json && args.output_csv == Path::new("-") {
+        return Err("--json and --output-csv - both write to stdout; name a file for the findings, or leave out --json".into());
+    }
+    if !args.input.exists() {
+        return Err(format!("{} is not a readable file", args.input.display()).into());
+    }
     if args.expected_root.is_some() {
         return Err("--expected-root applies to county CAR (.car) inputs only".into());
     }
-    let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let children = property::children(&args.input);
     if children.is_empty() {
         let opened = property::Property::open(&args.input)?;
-        let checked = validate::property(&opened, &shared)?;
+        let checked = validate::property(&opened, shared)?;
         let mut report = report::Report::create(&args.output_csv)?;
         for row in &checked.rows {
             report.write(row)?;
@@ -472,7 +497,7 @@ fn validate(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
         });
     }
     let names = property::stems(&children, &args.input)?;
-    let results = validate::batch(&children, &shared, threads());
+    let results = validate::batch(&children, shared, workers);
     let mut report = report::Report::create(&args.output_csv)?;
     let mut failed = Vec::new();
     let mut groups = 0;
@@ -498,7 +523,7 @@ fn validate(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     let mut text =
         format!("Properties processed: {}, succeeded: {}, failed: {}\n", names.len(), names.len() - failed.len(), failed.len());
     if !failed.is_empty() {
-        eprintln!("{} of {} properties failed: {}", failed.len(), names.len(), listed(&failed));
+        diag::writeln(&format!("{} of {} properties failed: {}", failed.len(), names.len(), listed(&failed)));
         text += &format!("{} errors found. Check {} for details.\n", report.rows, args.output_csv.display());
     }
     Ok(Done {
@@ -828,10 +853,10 @@ impl ConfigScript {
         }
     }
 
-    pub(crate) fn zip(&self, dir: &Path) -> Result<PathBuf, Fail> {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Legacy(found) => found.zip(dir),
-            Self::Manifest(handler) => handler.zip(dir),
+            Self::Legacy(found) => found.bytes(),
+            Self::Manifest(handler) => &handler.bytes,
         }
     }
 }
@@ -845,6 +870,17 @@ pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> 
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
+    let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
+    let mut access = transform::SchemaAccess::Direct(&mut schemas);
+    transform_with(args, &mut access, None, None)
+}
+
+fn transform_with(
+    args: &Transform,
+    schemas: &mut transform::SchemaAccess<'_>,
+    config: Option<(&scripts::ConfigContext, &scripts::StoreCache)>,
+    timeout_ms: Option<u64>,
+) -> Result<Done, Fail> {
     let selected = match (&args.state, &args.county, &args.data_group, &args.source, &args.transform) {
         (Some(state), Some(county), None, None, Some(id)) => {
             let state = nonempty(state, "--state")?;
@@ -852,10 +888,19 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
             if !elephant_cli::manifest::valid_id(id) {
                 return Err(format!("invalid transform id \"{id}\"").into());
             }
-            Some(ConfigScript::Manifest(scripts::available(state, county)?.transform(state, county, id)?))
+            let handler = match config {
+                Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.transform(state, county, id)?,
+                None => scripts::available(state, county)?.transform(state, county, id)?,
+            };
+            Some(ConfigScript::Manifest(handler))
         }
         (Some(state), Some(county), Some(group), Some(source), None) => {
-            Some(ConfigScript::Legacy(scripts::find(&scripts::Name { state, county, group, source }, "transform")?))
+            let name = scripts::Name { state, county, group, source };
+            let found = match config {
+                Some((ctx, cache)) => cache.get_or_load(ctx, (state, county))?.find(&name, "transform")?,
+                None => scripts::find(&name, "transform")?,
+            };
+            Some(ConfigScript::Legacy(found))
         }
         (Some(_), Some(_), _, None, None) => {
             return Err("--state and --county require either --transform or --data-group and --source".into())
@@ -869,10 +914,10 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
         }
         _ => None,
     };
-    let script = property::Work::new("county-script")?;
-    let package = match &selected {
-        Some(selected) => Some(selected.zip(&script.0)?),
-        None => args.transform_zip.clone(),
+    let package = match (&selected, &args.transform_zip) {
+        (Some(selected), _) => Some(transform::Package::Bytes(selected.bytes())),
+        (None, Some(path)) => Some(transform::Package::Zip(path.as_path())),
+        (None, None) => None,
     };
     match args.transform_version.as_deref() {
         Some("2") if args.transform_zip.is_none() => return Err("--transform-zip is required for transform v2".into()),
@@ -885,17 +930,17 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
     if args.embed_captures && package.is_none() {
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
-    let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
-        package: package.as_deref(),
+        package,
         // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
         group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
         allow_outcomes: matches!(selected, Some(ConfigScript::Manifest(_))),
+        timeout_ms,
     };
-    let done = transform::run(&options, &mut schemas).map_err(|error| format!("Transform failed: {error}"))?;
+    let done = transform::run(&options, schemas).map_err(|error| format!("Transform failed: {error}"))?;
     match done {
         transform::Done::Produced { mode, files } => {
             let text = format!(
@@ -1048,6 +1093,7 @@ fn run(cli: &Cli) -> Result<Done, Fail> {
         Command::Units(args) => units_cmd(args),
         Command::LearnSelectors(args) => learn_selectors(args),
         Command::Update(args) => update::run(args.check).map_err(|error| format!("Update failed: {error}").into()),
+        Command::Serve(_) => unreachable!("handled in main"),
     }
 }
 
@@ -1112,7 +1158,8 @@ fn piped(cli: &Cli) -> bool {
         | Command::Prepare(_)
         | Command::Units(_)
         | Command::LearnSelectors(_)
-        | Command::Update(_) => false,
+        | Command::Update(_)
+        | Command::Serve(_) => false,
     }
 }
 
@@ -1149,7 +1196,8 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
         | Command::ExportTables(_)
         | Command::Transform(_)
         | Command::Units(_)
-        | Command::LearnSelectors(_) => return None,
+        | Command::LearnSelectors(_)
+        | Command::Serve(_) => return None,
     };
     let option = ["offline", "schema_cache"].into_iter().find(|id| given(id))?;
     Some(format!(
@@ -1179,6 +1227,15 @@ fn main() -> ExitCode {
         }
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let Command::Serve(args) = &cli.command {
+        return match serve::run(args) {
+            Ok(()) => ExitCode::from(0),
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     scripts::offline(cli.offline);
     match stray(&cli, &matches).map_or_else(|| run(&cli), |reason| Err(reason.into())) {
         Ok(done) => {

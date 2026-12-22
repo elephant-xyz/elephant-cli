@@ -32,9 +32,44 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Explicit per-request schema configuration (avoids mutating process environment).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SchemaConfig {
+    pub dir: PathBuf,
+    pub offline: bool,
+    pub manifest_url: String,
+    pub gateways: Vec<String>,
+    pub refresh_minutes: Option<String>,
+}
+
+impl SchemaConfig {
+    pub fn from_env(dir: Option<PathBuf>, offline: bool) -> Self {
+        Self::from_lookup(dir, offline, |key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup(dir: Option<PathBuf>, offline: bool, get: impl Fn(&str) -> Option<String>) -> Self {
+        let dir = dir.unwrap_or_else(|| {
+            get("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".elephant-cli")
+                .join("schema-cache")
+        });
+        let manifest_url = get("ELEPHANT_SCHEMA_MANIFEST_URL").filter(|v| !v.is_empty()).unwrap_or_else(|| MANIFEST.to_string());
+        let gateways = parse_gateways(get("ELEPHANT_IPFS_GATEWAYS").as_deref());
+        let refresh_minutes = get("ELEPHANT_SCHEMA_REFRESH_MINUTES");
+        Self { dir, offline, manifest_url, gateways, refresh_minutes }
+    }
+
+    /// Cache key for sharing warm `Schemas` + compiled `Lexicon` validators in `serve`.
+    pub fn cache_key(&self) -> (PathBuf, bool, String, Vec<String>) {
+        (self.dir.clone(), self.offline, self.manifest_url.clone(), self.gateways.clone())
+    }
+}
+
 pub struct Schemas {
-    dir: PathBuf,
-    offline: bool,
+    config: SchemaConfig,
     known: HashMap<String, Value>,
     manifest: Option<Result<Value, String>>,
 }
@@ -45,10 +80,9 @@ fn http(url: &str, accept: &str, seconds: u64) -> Result<Vec<u8>, String> {
     response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|error| error.to_string())
 }
 
-/// The gateways to fetch blocks from, in order.
-pub fn gateways() -> Vec<String> {
-    let listed = std::env::var("ELEPHANT_IPFS_GATEWAYS").unwrap_or_default();
+fn parse_gateways(listed: Option<&str>) -> Vec<String> {
     let named: Vec<String> = listed
+        .unwrap_or_default()
         .split(',')
         .map(|origin| origin.trim().trim_end_matches('/').to_string())
         .filter(|origin| !origin.is_empty())
@@ -62,23 +96,36 @@ pub fn gateways() -> Vec<String> {
 impl Schemas {
     /// `dir` defaults to `~/.elephant-cli/schema-cache`, the cache elephant-cli 1.x fills.
     pub fn new(dir: Option<PathBuf>, offline: bool) -> Schemas {
-        let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".elephant-cli");
-        let dir = dir.unwrap_or_else(|| home().join("schema-cache"));
-        Schemas { dir, offline, known: HashMap::new(), manifest: None }
+        Self::with_config(SchemaConfig::from_env(dir, offline))
+    }
+
+    /// Build `Schemas` from an explicit per-request `SchemaConfig`.
+    pub fn with_config(config: SchemaConfig) -> Schemas {
+        Schemas { config, known: HashMap::new(), manifest: None }
+    }
+
+    /// Prepare a warm `Schemas` instance for a new `serve` request:
+    /// updates `refresh_minutes` and clears any cached online manifest (or prior error) so
+    /// `ELEPHANT_SCHEMA_REFRESH_MINUTES` is respected while keeping compiled schemas warm.
+    pub fn prepare_request(&mut self, refresh_minutes: Option<String>) {
+        self.config.refresh_minutes = refresh_minutes;
+        if !self.config.offline || matches!(self.manifest, Some(Err(_))) {
+            self.manifest = None;
+        }
     }
 
     /// Whether `--offline` was given: nothing may use the network.
     pub fn offline(&self) -> bool {
-        self.offline
+        self.config.offline
     }
 
     /// The bytes of a block, from the first gateway that serves bytes hashing to its CID.
     pub fn fetch(&self, cid: &str) -> Result<Vec<u8>, String> {
         let parsed = Cid::try_from(cid).map_err(|error| format!("{cid} is not a CID: {error}"))?;
-        if self.offline {
+        if self.config.offline {
             return Err(format!("{cid} is not available: --offline is set"));
         }
-        for gateway in gateways() {
+        for gateway in &self.config.gateways {
             let fetched = http(&format!("{gateway}/ipfs/{cid}?format=raw"), "application/vnd.ipld.raw", 15);
             let Ok(bytes) = fetched else {
                 continue;
@@ -96,11 +143,11 @@ impl Schemas {
             return Ok(known.clone());
         }
         Cid::try_from(cid).map_err(|error| format!("{cid} is not a CID: {error}"))?;
-        let file = self.dir.join(format!("{cid}.json"));
+        let file = self.config.dir.join(format!("{cid}.json"));
         let cached = std::fs::read(&file).ok();
-        let bytes = match (cached, self.offline) {
+        let bytes = match (cached, self.config.offline) {
             (Some(bytes), _) => bytes,
-            (None, true) => return Err(format!("schema {cid} is not in {} and --offline is set", self.dir.display())),
+            (None, true) => return Err(format!("schema {cid} is not in {} and --offline is set", self.config.dir.display())),
             (None, false) => self.fetch(cid)?,
         };
         let schema: Value = serde_json::from_slice(&bytes).map_err(|error| format!("schema {cid}: {error}"))?;
@@ -117,9 +164,13 @@ impl Schemas {
     /// The schema CID of the data group a root file's `label` names, if the manifest has one.
     pub fn group(&mut self, label: &str) -> Result<Option<String>, String> {
         // Share a single outcome across the batch, even during a cold outage.
+        let dir = &self.config.dir;
+        let offline = self.config.offline;
+        let url = &self.config.manifest_url;
+        let refresh = self.config.refresh_minutes.as_deref();
         let manifest = self
             .manifest
-            .get_or_insert_with(|| manifest::load(&self.dir, self.offline))
+            .get_or_insert_with(|| manifest::load(dir, offline, url, refresh))
             .as_ref()
             .map_err(|reason| format!("Failed to load schema manifest from Elephant Network ({reason})"))?;
         let spellings = [label.to_string(), label.replace(' ', "_"), label.replace('_', " ")];

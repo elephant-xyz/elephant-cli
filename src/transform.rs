@@ -14,23 +14,58 @@ use crate::ledger;
 use crate::property::{load, names, unzip, Property, Work};
 use crate::schemas::Schemas;
 use crate::Fail;
+use elephant_cli::diag;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 static REASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,63}$").expect("static regex"));
 
+pub enum Package<'a> {
+    Bytes(&'a [u8]),
+    Zip(&'a Path),
+}
+
+pub enum SchemaAccess<'a> {
+    Direct(&'a mut Schemas),
+    Shared(&'a Mutex<crate::validate::Shared>),
+}
+
+impl SchemaAccess<'_> {
+    fn offline(&self) -> bool {
+        match self {
+            Self::Direct(s) => s.offline(),
+            Self::Shared(shared) => shared.lock().expect("shared state").schemas.offline(),
+        }
+    }
+
+    fn group(&mut self, label: &str) -> Result<Option<String>, String> {
+        match self {
+            Self::Direct(s) => s.group(label),
+            Self::Shared(shared) => shared.lock().expect("shared state").schemas.group(label),
+        }
+    }
+
+    fn get(&mut self, cid: &str) -> Result<Value, String> {
+        match self {
+            Self::Direct(s) => s.get(cid),
+            Self::Shared(shared) => shared.lock().expect("shared state").schemas.get(cid),
+        }
+    }
+}
+
 pub struct Options<'a> {
     pub input: &'a Path,
     pub output: &'a Path,
-    pub package: Option<&'a Path>,
+    pub package: Option<Package<'a>>,
     pub group: Option<&'a str>,
     pub embed_captures: bool,
     pub allow_outcomes: bool,
+    pub timeout_ms: Option<u64>,
 }
 
 pub struct Decision {
@@ -79,7 +114,7 @@ fn pack(data: &Path, output: &Path) -> Result<Vec<String>, Fail> {
 }
 
 /// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
-fn seed(input: &Path, data: &Path, schemas: &mut Schemas) -> Result<(), Fail> {
+fn seed(input: &Path, data: &Path, schemas: &mut SchemaAccess<'_>) -> Result<(), Fail> {
     let text = std::fs::read(input.join("seed.csv"))
         .map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
     let mut reader = csv::Reader::from_reader(text.as_slice());
@@ -367,7 +402,7 @@ fn write_ledgers(
         let value = match error.map_or_else(|| ledger::checked(&held, &cid), Err) {
             Ok(value) => value,
             Err(error) if automatic => {
-                eprintln!("Writing an empty work ledger for {document}: {error}");
+                diag::writeln(&format!("Writing an empty work ledger for {document}: {error}"));
                 ledger::checked(&ledger::Decoded::default(), &cid).map_err(named)?
             }
             Err(error) => return Err(named(error).into()),
@@ -396,7 +431,8 @@ fn handled(
     label: &str,
     embed_captures: bool,
     allow_outcomes: bool,
-    schemas: &mut Schemas,
+    timeout_override_ms: Option<u64>,
+    schemas: &mut SchemaAccess<'_>,
 ) -> Result<Option<Decision>, Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
     let entry = work.join("handler").join("handler.js");
@@ -608,10 +644,12 @@ fn handled(
             other => Err(format!("{other} is not part of the transform v2 API")),
         }
     };
+    let sandbox_timeout =
+        timeout_override_ms.map_or(Duration::from_secs(600), |ms| Duration::from_millis(ms).min(Duration::from_secs(600)));
     let sandbox = Sandbox {
         root: work.to_path_buf(),
         cwd: work.join("handler"),
-        timeout: Duration::from_secs(600),
+        timeout: sandbox_timeout,
         network: !schemas.offline(),
         ambient: true,
         watch: allow_outcomes.then(|| data.clone()),
@@ -619,12 +657,14 @@ fn handled(
     let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
     // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
     if let Ok(done) = &ran {
-        eprint!("{}{}", done.stdout, done.stderr);
+        diag::write(&done.stdout);
+        diag::write(&done.stderr);
     }
     let mutated = ran.as_ref().is_ok_and(|done| done.mutated);
     if let Err(failed) = ran {
         if failed.timed_out {
-            return Err(format!("Transform v2 timed out after {timeout}ms").into());
+            let shown = timeout_override_ms.map_or(timeout, |cap| timeout.min(cap));
+            return Err(format!("Transform v2 timed out after {shown}ms").into());
         }
         // the error's own line first, then whatever the handler printed
         let stderr = failed.stderr.trim_end();
@@ -686,18 +726,30 @@ fn handled(
     Ok(None)
 }
 
-pub fn run(options: &Options, schemas: &mut Schemas) -> Result<Done, Fail> {
+pub fn run(options: &Options, schemas: &mut SchemaAccess<'_>) -> Result<Done, Fail> {
     if !options.input.is_file() {
         return Err(format!("input-zip not found: {}", options.input.display()).into());
     }
     let work = Work::new("transform")?;
     let (input, data) = (work.0.join("input"), work.0.join("data"));
     unzip(options.input, &input)?;
-    let mode = if let Some(package) = options.package {
-        unzip(package, &work.0.join("handler"))?;
-        if let Some(decided) =
-            handled(&work.0, options.group.unwrap_or("County"), options.embed_captures, options.allow_outcomes, schemas)?
-        {
+    let mode = if let Some(package) = &options.package {
+        let handler_dir = work.0.join("handler");
+        match package {
+            Package::Bytes(bytes) => {
+                std::fs::create_dir_all(&handler_dir)?;
+                std::fs::write(handler_dir.join("handler.js"), bytes)?;
+            }
+            Package::Zip(path) => unzip(path, &handler_dir)?,
+        }
+        if let Some(decided) = handled(
+            &work.0,
+            options.group.unwrap_or("County"),
+            options.embed_captures,
+            options.allow_outcomes,
+            options.timeout_ms,
+            schemas,
+        )? {
             return Ok(Done::Decided(decided));
         }
         "handler"

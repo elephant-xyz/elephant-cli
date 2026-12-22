@@ -33,6 +33,7 @@
   - [units](#units)
   - [learn-selectors](#learn-selectors)
   - [update](#update)
+  - [serve](#serve)
 - [County scripts](#county-scripts)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
@@ -1187,6 +1188,41 @@ No input files are required. Both modes need network access. **`--check`** repor
 Installing requires a writable installation directory and a [published binary for the same target](#installation). The CLI verifies the archive against the release's `SHA256SUMS` and runs the new executable with `--version` before replacing the old one atomically. If either check fails, the original stays in place and the command exits `2`.
 
 With `--json`, `input` is the executable path. The report includes `current_version` (before the command), `latest_version`, `update_available` (whether a newer version was found) and `updated` (whether it was installed).
+
+### serve
+
+**Purpose:** run a long-lived, NDJSON-multiplexed worker process for `prepare fetch`, `transform`, and single-property `validate`, keeping HTTP connection pools, pinned `cli-configurations` snapshots, and compiled lexicon schemas warm across requests.
+
+**Required inputs**
+
+- Single-line UTF-8 NDJSON requests on `stdin`, each with a positive integer `id`, CLI `args` (without the binary name), optional per-request `env` map, and optional `timeout_ms` deadline.
+
+**Outputs**
+
+- First line on `stdout` on startup (protocol handshake):
+  `{"protocol":1,"version":"<version>","capabilities":["prepare.fetch","transform","validate"]}`
+- One single-line NDJSON response per request on `stdout`:
+  `{"id":<id>,"exit_code":<0|1|2>,"report":<json-report>,"stderr":"<captured-stderr>"}`
+- Nothing except protocol JSON lines is ever written to `stdout`. Per-request diagnostics and handler logs are captured in each response's `stderr` field without interleaving across concurrent workers.
+- When `stdin` reaches EOF, `serve` drains all in-flight worker threads and exits `0`.
+
+**Supported vs rejected commands**
+
+- Supported: `prepare fetch` (without `--cdp-url` or `--bidi-url`), `transform`, and single-property/ZIP `validate` (not `.car` files and not `--output-csv -`).
+- Unsupported commands return `exit_code: 2` with `report.error_kind == "unsupported_in_serve"`.
+- Pooled HTTP agents isolate cookies per request (preserving cookies across multiple HTTP calls within a single `prepare fetch`) and isolate direct vs `--source-proxy` pools. Only exact 40-hex pinned `ELEPHANT_CLI_CONFIGURATIONS_REF` commits are cached in memory; unpinned refs and local checkouts always load fresh.
+
+**Options**
+
+| Option | Description | Default |
+| --- | --- | --- |
+| `--threads <N>` | Number of worker threads (`1..=256`, each with a 16 MiB stack for QuickJS). | `clamp(available_parallelism, 8, 32)` |
+
+**Example**
+
+```bash
+elephant-cli serve --threads 16
+```
 
 ## County scripts
 

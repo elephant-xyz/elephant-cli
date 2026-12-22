@@ -1,6 +1,7 @@
 //! The Lexicon manifest maps schema names to their type and CID.
-use super::{manifest_url, store};
+use super::store;
 use cid::Cid;
+use elephant_cli::diag;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -75,7 +76,9 @@ impl Check {
         let Some(age) = self.age() else { return false };
         let Some(retry) = self.retry_after else { return age < refresh };
         let Some(wait) = retry.checked_sub(now()).filter(|wait| (1..=BACKOFF).contains(wait)) else { return false };
-        eprintln!("warning: using cached schema manifest verified {age}s ago after a failed refresh. Next check in {wait}s");
+        diag::writeln(&format!(
+            "warning: using cached schema manifest verified {age}s ago after a failed refresh. Next check in {wait}s"
+        ));
         true
     }
 
@@ -88,7 +91,7 @@ impl Check {
                 let manifest = parse(&bytes)?;
                 let Some(file) = file else { return Ok(manifest) };
                 if let Err(error) = store(file, &bytes) {
-                    eprintln!("warning: {error}");
+                    diag::writeln(&format!("warning: {error}"));
                     return Ok(manifest);
                 }
                 self.source = digest(url.as_bytes());
@@ -104,7 +107,9 @@ impl Check {
                     .age()
                     .ok_or_else(|| format!("{error}. The cached schema manifest was not verified in the last 24 hours"))?;
                 self.retry_after = Some(self.last_attempt + BACKOFF);
-                eprintln!("warning: schema manifest refresh failed ({error}). Using cached manifest verified {age}s ago");
+                diag::writeln(&format!(
+                    "warning: schema manifest refresh failed ({error}). Using cached manifest verified {age}s ago"
+                ));
                 return Ok(manifest);
             }
             Err(error) => return Err(error.to_string()),
@@ -115,14 +120,12 @@ impl Check {
     }
 }
 
-fn interval() -> Result<u64, String> {
-    let Some(value) = std::env::var_os("ELEPHANT_SCHEMA_REFRESH_MINUTES") else {
+fn interval(raw: Option<&str>) -> Result<u64, String> {
+    let Some(value) = raw else {
         return Ok(15 * 60);
     };
-    let minutes = value
-        .to_string_lossy()
-        .parse::<u64>()
-        .map_err(|_| "ELEPHANT_SCHEMA_REFRESH_MINUTES must be a non-negative whole number of minutes")?;
+    let minutes =
+        value.parse::<u64>().map_err(|_| "ELEPHANT_SCHEMA_REFRESH_MINUTES must be a non-negative whole number of minutes")?;
     Ok(minutes.saturating_mul(60))
 }
 
@@ -175,41 +178,40 @@ fn lock(dir: &Path) -> Result<fs::File, String> {
     Ok(lock)
 }
 
-pub(super) fn load(dir: &Path, offline: bool) -> Result<Value, String> {
+pub(super) fn load(dir: &Path, offline: bool, url: &str, refresh_minutes: Option<&str>) -> Result<Value, String> {
     let file = dir.join("manifest.json");
     if offline {
         let bytes = fs::read(&file).map_err(|error| format!("--offline is set; no copy in {}: {error}", file.display()))?;
         return parse(&bytes).map_err(|error| format!("{}: {error}", file.display()));
     }
 
-    let url = manifest_url();
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        let bytes = fs::read(&url).map_err(|error| format!("{url}: {error}"))?;
+        let bytes = fs::read(url).map_err(|error| format!("{url}: {error}"))?;
         let manifest = parse(&bytes).map_err(|error| format!("{url}: {error}"))?;
         // Only identical bytes can still match a previous HTTP verification.
         if let Err(error) = store(&file, &bytes) {
-            eprintln!("warning: {error}");
+            diag::writeln(&format!("warning: {error}"));
         }
         return Ok(manifest);
     }
 
     let source = digest(url.as_bytes());
-    let refresh = interval()?;
+    let refresh = interval(refresh_minutes)?;
     let check = Check::read(dir);
     if let Some(manifest) = check.cached(dir, &source).filter(|_| check.reusable(refresh)) {
         return Ok(manifest);
     }
 
-    let lock = lock(dir).inspect_err(|error| eprintln!("warning: {error}")).ok();
+    let lock = lock(dir).inspect_err(|error| diag::writeln(&format!("warning: {error}"))).ok();
     let mut check = Check::read(dir);
     let cached = match check.cached(dir, &source) {
         Some(manifest) if check.reusable(refresh) => return Ok(manifest),
         cached => cached,
     };
-    let Some(_lock) = lock else { return check.refresh(&url, None, cached) };
-    let result = check.refresh(&url, Some(&file), cached);
+    let Some(_lock) = lock else { return check.refresh(url, None, cached) };
+    let result = check.refresh(url, Some(&file), cached);
     if let Err(error) = check.save(dir) {
-        eprintln!("warning: {error}");
+        diag::writeln(&format!("warning: {error}"));
     }
     result
 }

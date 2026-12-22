@@ -1,0 +1,1266 @@
+//! Integration tests for `elephant-cli serve`: NDJSON wire protocol, multiplexing,
+//! connection pooling, cookie/proxy/config isolation, warm schemas, and parity with one-shot CLI.
+
+mod support;
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use support::{http, tar_gz_from_dir, write_file, zip_of, Scratch, FIRST, REPO, SECOND};
+
+struct ServeClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    handshake: Value,
+}
+
+impl ServeClient {
+    fn spawn(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_elephant-cli"));
+        cmd.arg("serve")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("ELEPHANT_SCHEMA_REFRESH_MINUTES")
+            .env_remove("ELEPHANT_CLI_CONFIGURATIONS")
+            .env_remove("ELEPHANT_CLI_CONFIGURATIONS_REF")
+            .env_remove("ELEPHANT_GITHUB_URL")
+            .env("ELEPHANT_SCHEMA_CACHE_DIR", dir.join("schemas"))
+            .env("ELEPHANT_OFFLINE", "1")
+            .env("NO_COLOR", "1")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn elephant-cli serve");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).expect("read handshake");
+        assert!(n > 0, "serve closed stdout before sending handshake");
+        let handshake: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid handshake JSON ({e}): {line:?}"));
+        Self { child, stdin: Some(stdin), stdout, handshake }
+    }
+
+    fn send_raw(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin already closed");
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, req: &Value) {
+        self.send_raw(&serde_json::to_string(req).unwrap());
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).expect("read response line");
+        assert!(n > 0, "serve closed stdout before sending response");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid response JSON ({e}): {line:?}"))
+    }
+
+    fn call(&mut self, req: &Value) -> Value {
+        self.send(req);
+        self.recv()
+    }
+
+    fn finish(mut self) -> (i32, String) {
+        drop(self.stdin.take());
+        let mut extra = String::new();
+        let _ = self.stdout.read_to_string(&mut extra);
+        assert!(extra.is_empty(), "unexpected trailing bytes on stdout after EOF: {extra:?}");
+        let mut stderr = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        let status = self.child.wait().expect("wait serve");
+        (status.code().unwrap_or(-1), stderr)
+    }
+}
+
+impl Drop for ServeClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A minimal HTTP/1.1 Keep-Alive server for testing connection reuse, stale EOF retry, and concurrency.
+struct KeepAliveServer {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+}
+
+fn spawn_keepalive_server(
+    handler: impl Fn(usize, usize, &str, &[(String, String)]) -> (u16, Vec<(String, String)>, Vec<u8>, bool) + Send + Sync + 'static,
+) -> KeepAliveServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let conn_counter = connections.clone();
+    let req_counter = requests.clone();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let conn_id = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let req_counter = req_counter.clone();
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let mut write_stream = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    match reader.read_line(&mut req_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let mut headers = Vec::new();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.trim_end().split_once(':') {
+                            let k = k.trim().to_string();
+                            let v = v.trim().to_string();
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.parse().unwrap_or(0);
+                            }
+                            headers.push((k, v));
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        if reader.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                    }
+                    let req_id = req_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (status, resp_headers, body, close_after) = handler(conn_id, req_id, &path, &headers);
+                    let conn_hdr = if close_after { "close" } else { "keep-alive" };
+                    let mut head =
+                        format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n", body.len());
+                    for (k, v) in resp_headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    if write_stream.write_all(head.as_bytes()).is_err() || write_stream.write_all(&body).is_err() {
+                        break;
+                    }
+                    let _ = write_stream.flush();
+                    if close_after {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    KeepAliveServer { url, connections, requests }
+}
+
+#[test]
+fn handshake_and_clean_eof_exit() {
+    let dir = Scratch::new();
+    let client = ServeClient::spawn(&dir.0, &[], &[]);
+    assert_eq!(client.handshake["protocol"], 1);
+    assert_eq!(client.handshake["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(client.handshake["capabilities"], json!(["prepare.fetch", "transform", "validate"]));
+    let (code, stderr) = client.finish();
+    assert_eq!(code, 0, "stderr: {stderr}");
+}
+
+#[test]
+fn prepare_fetch_parity_success_429_invalid_and_handler_error() {
+    let site = http::serve(|req| match req.path.as_str() {
+        "/ok" => http::Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/html".into())],
+            body: b"<html><body>parcel-ok</body></html>".to_vec(),
+        },
+        "/rate-limit" => http::Reply { status: 429, headers: vec![("Retry-After".into(), "12".into())], body: Vec::new() },
+        _ => http::status(500),
+    });
+
+    let dir = Scratch::new();
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            export async function fetch({ input, tools: { http, capture } }) {
+                if (input.fail) throw Error('boom from handler');
+                const res = await http.get(input.url);
+                await capture.save('detail', res);
+            }
+            "#,
+        )],
+        &dir.path("flow.zip"),
+    );
+
+    std::fs::write(dir.path("ok.json"), json!({ "request_identifier": "p1", "url": format!("{}/ok", site.url) }).to_string())
+        .unwrap();
+    std::fs::write(
+        dir.path("rl.json"),
+        json!({ "request_identifier": "p2", "url": format!("{}/rate-limit", site.url) }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path("bad.json"), "not-json").unwrap();
+    std::fs::write(dir.path("err.json"), json!({ "request_identifier": "p3", "fail": true }).to_string()).unwrap();
+
+    // One-shot baseline for success
+    let oneshot = dir.run(&[
+        "--json",
+        "prepare",
+        "fetch",
+        "--prepare-zip",
+        "flow.zip",
+        "--input",
+        "ok.json",
+        "--output-zip",
+        "oneshot.zip",
+    ]);
+    assert_eq!(oneshot.code, 0, "{}", oneshot.stderr);
+    let oneshot_json = oneshot.json();
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    // 1. Success without --json in args
+    let r1 = client.call(&json!({
+        "id": 1,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "ok.json", "--output-zip", "serve1.zip"]
+    }));
+    assert_eq!(r1["id"], 1);
+    assert_eq!(r1["exit_code"], 0, "{r1}");
+    assert_eq!(r1["report"]["command"], oneshot_json["command"]);
+    assert_eq!(r1["report"]["operation"], oneshot_json["operation"]);
+    assert_eq!(r1["report"]["files"], oneshot_json["files"]);
+    assert_eq!(r1["report"]["output_zip"], "serve1.zip");
+    assert!(dir.path("serve1.zip").is_file());
+
+    // 2. Success WITH --json in args (accepted cleanly)
+    let r2 = client.call(&json!({
+        "id": 2,
+        "args": ["--json", "prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "ok.json", "--output-zip", "serve2.zip"]
+    }));
+    assert_eq!(r2["id"], 2);
+    assert_eq!(r2["exit_code"], 0, "{r2}");
+    assert_eq!(r2["report"]["files"], oneshot_json["files"]);
+
+    // 3. HTTP 429 rate limit
+    let r3 = client.call(&json!({
+        "id": 3,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "rl.json", "--output-zip", "serve3.zip"]
+    }));
+    assert_eq!(r3["id"], 3);
+    assert_eq!(r3["exit_code"], 2, "{r3}");
+    assert_eq!(r3["report"]["error_kind"], "rate_limited");
+    assert_eq!(r3["report"]["http_status"], 429);
+    assert_eq!(r3["report"]["retry_after_seconds"], 12);
+
+    // 4. Invalid input -> exit 1
+    let r4 = client.call(&json!({
+        "id": 4,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "bad.json", "--output-zip", "serve4.zip"]
+    }));
+    assert_eq!(r4["id"], 4);
+    assert_eq!(r4["exit_code"], 1, "{r4}");
+    assert_eq!(r4["report"]["error_kind"], "invalid_input");
+
+    // 5. Handler error -> exit 2
+    let r5 = client.call(&json!({
+        "id": 5,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "err.json", "--output-zip", "serve5.zip"]
+    }));
+    assert_eq!(r5["id"], 5);
+    assert_eq!(r5["exit_code"], 2, "{r5}");
+    assert_eq!(r5["report"]["error_kind"], "workflow_failed");
+    assert!(r5["report"]["error"].as_str().unwrap().contains("boom from handler"));
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn prepare_fetch_reuses_keepalive_connections_and_retries_stale_get() {
+    // Part 1: 5 consecutive requests reuse 1 TCP connection
+    let reuse_server = spawn_keepalive_server(|conn_id, req_id, _path, _headers| {
+        (
+            200,
+            vec![("Content-Type".into(), "text/html".into())],
+            format!("<html>conn={conn_id} req={req_id}</html>").into_bytes(),
+            false,
+        )
+    });
+
+    // Part 2: stale keep-alive server: serves request 1 with `Connection: keep-alive`
+    // then immediately closes the socket on a background thread? Even cleaner:
+    // accept connection 1, serve req 1 claiming keep-alive, wait briefly and close the socket
+    // (or close right before reading req 2 after a tiny pause so ureq puts it in pool as idle!).
+    let stale_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale_url = format!("http://{}", stale_listener.local_addr().unwrap());
+    let stale_conns = Arc::new(AtomicUsize::new(0));
+    let stale_conns_bg = stale_conns.clone();
+    std::thread::spawn(move || {
+        for mut stream in stale_listener.incoming().flatten() {
+            let n = stale_conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            if n == 1 {
+                // Reply with Keep-Alive, then read the start of request 2 and abruptly close without replying!
+                let body = b"<html>first</html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+                // Wait for client to send second request on this pooled socket, then immediately drop socket (EOF!)
+                let mut probe = [0u8; 1];
+                let _ = reader.read(&mut probe);
+                drop(reader);
+                drop(stream);
+            } else {
+                let body = b"<html>retried-fresh</html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let dir = Scratch::new();
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            export async function fetch({ input, tools: { http, capture } }) {
+                const res = await http.get(input.url);
+                await capture.save('page', res);
+            }
+            "#,
+        )],
+        &dir.path("flow.zip"),
+    );
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "1"], &[]);
+
+    for i in 1..=5 {
+        let input = format!("in_{i}.json");
+        let output = format!("out_{i}.zip");
+        std::fs::write(
+            dir.path(&input),
+            json!({ "request_identifier": format!("r{i}"), "url": format!("{}/p/{i}", reuse_server.url) }).to_string(),
+        )
+        .unwrap();
+        let resp = client.call(&json!({
+            "id": i,
+            "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", &input, "--output-zip", &output]
+        }));
+        assert_eq!(resp["exit_code"], 0, "request {i} failed: {resp}");
+    }
+    assert_eq!(reuse_server.requests.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        reuse_server.connections.load(Ordering::SeqCst),
+        1,
+        "expected all 5 sequential prepare fetch calls to reuse 1 pooled TCP connection"
+    );
+
+    // Now test stale keep-alive retry on GET
+    std::fs::write(
+        dir.path("stale1.json"),
+        json!({ "request_identifier": "s1", "url": format!("{}/s1", stale_url) }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path("stale2.json"),
+        json!({ "request_identifier": "s2", "url": format!("{}/s2", stale_url) }).to_string(),
+    )
+    .unwrap();
+    let s1 = client.call(&json!({
+        "id": 10,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "stale1.json", "--output-zip", "stale1.zip"]
+    }));
+    assert_eq!(s1["exit_code"], 0, "{s1}");
+    let s2 = client.call(&json!({
+        "id": 11,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "stale2.json", "--output-zip", "stale2.zip"]
+    }));
+    assert_eq!(s2["exit_code"], 0, "stale keep-alive GET should retry once on a fresh connection: {s2}");
+    assert_eq!(stale_conns.load(Ordering::SeqCst), 2, "expected 1 initial + 1 fresh retry connection");
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn prepare_fetch_cookie_isolation_persistence_and_proxy_isolation() {
+    // Synchronize two concurrent fetches at step 1 so both have set cookies before either runs step 2!
+    let barrier = Arc::new(Barrier::new(2));
+    let seen_cookies: Arc<Mutex<HashMap<String, Option<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let b = barrier.clone();
+    let seen = seen_cookies.clone();
+
+    let server = spawn_keepalive_server(move |_conn, _req, path, headers| {
+        let cookie = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone());
+        match path {
+            "/step1?who=A" => {
+                b.wait();
+                (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into()), ("Set-Cookie".into(), "sid=alpha; Path=/".into())],
+                    b"<html>a1</html>".to_vec(),
+                    false,
+                )
+            }
+            "/step1?who=B" => {
+                b.wait();
+                (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into()), ("Set-Cookie".into(), "sid=beta; Path=/".into())],
+                    b"<html>b1</html>".to_vec(),
+                    false,
+                )
+            }
+            "/step2?who=A" => {
+                seen.lock().unwrap().insert("A".into(), cookie);
+                (200, vec![("Content-Type".into(), "text/html".into())], b"<html>a2</html>".to_vec(), false)
+            }
+            "/step2?who=B" => {
+                seen.lock().unwrap().insert("B".into(), cookie);
+                (200, vec![("Content-Type".into(), "text/html".into())], b"<html>b2</html>".to_vec(), false)
+            }
+            "/check-clean" => {
+                seen.lock().unwrap().insert("C".into(), cookie);
+                (200, vec![("Content-Type".into(), "text/html".into())], b"<html>clean</html>".to_vec(), false)
+            }
+            _ => (404, vec![], b"not found".to_vec(), false),
+        }
+    });
+
+    // Bind an unused local port and immediately drop it so a SOCKS5 proxy connection there fails closed.
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    write_file(
+        &conf,
+        "states/AZ/Pinal/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor:
+    mode: direct
+    host: assessor.example.com
+datasets:
+  assessor:
+    sources: [assessor]
+transforms:
+  property:
+    dataset: assessor
+publications:
+  County: [property]
+",
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/sources/assessor/prepare/handler.js",
+        r#"
+        export async function fetch({ input, tools: { http, capture } }) {
+            const first = await http.get(input.step1);
+            await capture.save('step-one', first);
+            if (input.step2) {
+                const second = await http.get(input.step2);
+                await capture.save('step-two', second);
+            }
+        }
+        "#,
+    );
+    write_file(&conf, "states/AZ/Pinal/transforms/property/handler.js", "export async function handler() {}\n");
+
+    std::fs::write(
+        dir.path("a.json"),
+        json!({
+            "request_identifier": "A",
+            "step1": format!("{}/step1?who=A", server.url),
+            "step2": format!("{}/step2?who=A", server.url),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path("b.json"),
+        json!({
+            "request_identifier": "B",
+            "step1": format!("{}/step1?who=B", server.url),
+            "step2": format!("{}/step2?who=B", server.url),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path("c.json"),
+        json!({
+            "request_identifier": "C",
+            "step1": format!("{}/check-clean", server.url),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "4"], &[]);
+    let env_conf = json!({ "ELEPHANT_CLI_CONFIGURATIONS": conf.to_string_lossy() });
+
+    // Send A and B concurrently so they meet at the barrier
+    client.send(&json!({
+        "id": 1,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "a.json", "--output-zip", "a.zip"],
+        "env": env_conf
+    }));
+    client.send(&json!({
+        "id": 2,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "b.json", "--output-zip", "b.zip"],
+        "env": env_conf
+    }));
+    let r1 = client.recv();
+    let r2 = client.recv();
+    assert_eq!(r1["exit_code"], 0, "{r1}");
+    assert_eq!(r2["exit_code"], 0, "{r2}");
+
+    // Send C after A & B finish -> must see NO cookies from A or B!
+    let r3 = client.call(&json!({
+        "id": 3,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "c.json", "--output-zip", "c.zip"],
+        "env": env_conf
+    }));
+    assert_eq!(r3["exit_code"], 0, "{r3}");
+
+    {
+        let seen = seen_cookies.lock().unwrap();
+        assert_eq!(seen.get("A").cloned().flatten().as_deref(), Some("sid=alpha"));
+        assert_eq!(seen.get("B").cloned().flatten().as_deref(), Some("sid=beta"));
+        assert_eq!(seen.get("C").cloned().flatten(), None, "cookies leaked across sequential requests");
+    }
+
+    // Proxy isolation: proxied request to dead SOCKS5 port fails closed, while direct request still succeeds
+    let r4 = client.call(&json!({
+        "id": 4,
+        "args": [
+            "prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor",
+            "--source-proxy", format!("socks5://127.0.0.1:{dead_port}"),
+            "--input", "c.json", "--output-zip", "proxied.zip"
+        ],
+        "env": env_conf
+    }));
+    assert_eq!(r4["exit_code"], 2, "proxied request must fail closed: {r4}");
+
+    let r5 = client.call(&json!({
+        "id": 5,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "c.json", "--output-zip", "direct.zip"],
+        "env": env_conf
+    }));
+    assert_eq!(r5["exit_code"], 0, "direct request must remain unaffected by proxy pool: {r5}");
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn multi_county_and_multi_commit_configuration_isolation() {
+    let dir = Scratch::new();
+    let home = dir.path("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Build two different commit trees: FIRST and SECOND
+    let commit1 = dir.path("commit1");
+    let commit2 = dir.path("commit2");
+    for (root, marker) in [(&commit1, "v1"), (&commit2, "v2")] {
+        for (st, co) in [("AZ", "Pinal"), ("CA", "Sacramento")] {
+            write_file(
+                root,
+                &format!("states/{st}/{co}/manifest.yaml"),
+                "\
+version: 1
+sources:
+  assessor:
+    mode: direct
+    host: assessor.example.com
+datasets:
+  assessor:
+    sources: [assessor]
+transforms:
+  property:
+    dataset: assessor
+publications:
+  County: [property]
+",
+            );
+            write_file(
+                root,
+                &format!("states/{st}/{co}/sources/assessor/prepare/handler.js"),
+                &format!(
+                    r#"
+                    export async function fetch({{ input, tools: {{ http, capture }} }}) {{
+                        const res = await http.get(input.url + '?tag={st}-{co}-{marker}');
+                        await capture.save('detail', res);
+                    }}
+                    "#
+                ),
+            );
+            write_file(root, &format!("states/{st}/{co}/transforms/property/handler.js"), "export async function handler() {}\n");
+        }
+    }
+
+    let tar1 = tar_gz_from_dir(FIRST, &commit1);
+    let tar2 = tar_gz_from_dir(SECOND, &commit2);
+    let github = http::serve(move |req| {
+        if req.path == format!("/{REPO}/tar.gz/{FIRST}") {
+            return http::ok(tar1.clone());
+        }
+        if req.path == format!("/{REPO}/tar.gz/{SECOND}") {
+            return http::ok(tar2.clone());
+        }
+        http::status(404)
+    });
+
+    let site = http::serve(|req| http::Reply {
+        status: 200,
+        headers: vec![("Content-Type".into(), "text/html".into())],
+        body: format!("<html>{}</html>", req.path).into_bytes(),
+    });
+
+    std::fs::write(dir.path("row.json"), json!({ "request_identifier": "1", "url": format!("{}/item", site.url) }).to_string())
+        .unwrap();
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[("HOME", &home.to_string_lossy())]);
+
+    // 1. AZ/Pinal at FIRST
+    let r1 = client.call(&json!({
+        "id": 1,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "row.json", "--output-zip", "az1.zip"],
+        "env": {
+            "ELEPHANT_OFFLINE": "0",
+            "ELEPHANT_GITHUB_URL": github.url,
+            "ELEPHANT_CLI_CONFIGURATIONS_REF": FIRST
+        }
+    }));
+    assert_eq!(r1["exit_code"], 0, "{r1}");
+    assert_eq!(r1["report"]["script"]["commit"], FIRST);
+    assert_eq!(r1["report"]["script"]["county"], "Pinal");
+
+    // 2. CA/Sacramento at FIRST (proves OnceLock single-county bug is fixed!)
+    let r2 = client.call(&json!({
+        "id": 2,
+        "args": ["prepare", "fetch", "--state", "CA", "--county", "Sacramento", "--source", "assessor", "--input", "row.json", "--output-zip", "ca1.zip"],
+        "env": {
+            "ELEPHANT_OFFLINE": "0",
+            "ELEPHANT_GITHUB_URL": github.url,
+            "ELEPHANT_CLI_CONFIGURATIONS_REF": FIRST
+        }
+    }));
+    assert_eq!(r2["exit_code"], 0, "{r2}");
+    assert_eq!(r2["report"]["script"]["commit"], FIRST);
+    assert_eq!(r2["report"]["script"]["county"], "Sacramento");
+
+    // 3. AZ/Pinal at SECOND (proves different commit runs updated handler!)
+    let r3 = client.call(&json!({
+        "id": 3,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "row.json", "--output-zip", "az2.zip"],
+        "env": {
+            "ELEPHANT_OFFLINE": "0",
+            "ELEPHANT_GITHUB_URL": github.url,
+            "ELEPHANT_CLI_CONFIGURATIONS_REF": SECOND
+        }
+    }));
+    assert_eq!(r3["exit_code"], 0, "{r3}");
+    assert_eq!(r3["report"]["script"]["commit"], SECOND);
+
+    let paths: Vec<String> = site.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, vec!["/item?tag=AZ-Pinal-v1", "/item?tag=CA-Sacramento-v1", "/item?tag=AZ-Pinal-v2"]);
+
+    // 4. Local checkout is NEVER cached across requests (live edit is picked up immediately)
+    let local_conf = dir.path("local-conf");
+    write_file(
+        &local_conf,
+        "states/AZ/Pinal/manifest.yaml",
+        &std::fs::read_to_string(commit1.join("states/AZ/Pinal/manifest.yaml")).unwrap(),
+    );
+    write_file(&local_conf, "states/AZ/Pinal/transforms/property/handler.js", "export async function handler() {}\n");
+    write_file(
+        &local_conf,
+        "states/AZ/Pinal/sources/assessor/prepare/handler.js",
+        "export async function fetch({ input, tools: { http, capture } }) { await capture.save('detail', await http.get(input.url + '?local=1')); }\n",
+    );
+    let r4 = client.call(&json!({
+        "id": 4,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "row.json", "--output-zip", "loc1.zip"],
+        "env": { "ELEPHANT_CLI_CONFIGURATIONS": local_conf.to_string_lossy() }
+    }));
+    assert_eq!(r4["exit_code"], 0, "{r4}");
+
+    write_file(
+        &local_conf,
+        "states/AZ/Pinal/sources/assessor/prepare/handler.js",
+        "export async function fetch({ input, tools: { http, capture } }) { await capture.save('detail', await http.get(input.url + '?local=2')); }\n",
+    );
+    let r5 = client.call(&json!({
+        "id": 5,
+        "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "assessor", "--input", "row.json", "--output-zip", "loc2.zip"],
+        "env": { "ELEPHANT_CLI_CONFIGURATIONS": local_conf.to_string_lossy() }
+    }));
+    assert_eq!(r5["exit_code"], 0, "{r5}");
+    let all_paths: Vec<String> = site.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(all_paths[3], "/item?local=1");
+    assert_eq!(all_paths[4], "/item?local=2");
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn transform_parity_outcomes_errors_and_deep_recursion_stack() {
+    let dir = Scratch::new();
+    dir.lexicon();
+    zip_of(
+        &[
+            ("captures.json", r#"{"captures":[{"name":"detail","path":"captures/detail.html","type":"html"}]}"#),
+            ("captures/detail.html", "<html><body>hello</body></html>"),
+            ("parcel.json", r#"{"parcel_identifier":"P-1"}"#),
+            ("address.json", r#"{"unnormalized_address":"1 Main St"}"#),
+        ],
+        &dir.path("prepared.zip"),
+    );
+
+    let conf = dir.path("conf");
+    write_file(
+        &conf,
+        "states/AZ/Pinal/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor:
+    mode: direct
+    host: example.com
+datasets:
+  assessor:
+    sources: [assessor]
+transforms:
+  t_ok:
+    dataset: assessor
+  t_skip:
+    dataset: assessor
+  t_reject:
+    dataset: assessor
+  t_block:
+    dataset: assessor
+  t_retry:
+    dataset: assessor
+  t_err:
+    dataset: assessor
+  t_deep:
+    dataset: assessor
+publications:
+  County: [t_ok, t_skip, t_reject, t_block, t_retry, t_err, t_deep]
+",
+    );
+    write_file(&conf, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_ok/handler.js",
+        r#"
+        export async function handler({ input, writeJson, writeRelationship }) {
+            await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier });
+            await writeJson('address', { unnormalized_address: input.address.unnormalized_address });
+            await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+        }
+        "#,
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_skip/handler.js",
+        "export async function handler({ skip }) { skip('NO_RECORD'); }\n",
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_reject/handler.js",
+        "export async function handler({ reject }) { reject('BAD_DATA'); }\n",
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_block/handler.js",
+        "export async function handler({ block }) { block('CAPTCHA_WALL'); }\n",
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_retry/handler.js",
+        "export async function handler({ retry }) { retry('TRY_LATER'); }\n",
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_err/handler.js",
+        "export async function handler() { throw new Error('transform-boom'); }\n",
+    );
+    // Deep recursion (~2500 frames) that overflows a default 2 MiB Rust worker thread stack if 16 MiB stack isn't set!
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_deep/handler.js",
+        r#"
+        function recurse(n) {
+            const local = [n, n + 1, n + 2, n + 3];
+            if (n <= 0) return local[0];
+            return recurse(n - 1) + 1;
+        }
+        export async function handler({ writeJson, writeRelationship }) {
+            const depth = recurse(2500);
+            await writeJson('property', { parcel_identifier: 'DEPTH-' + depth });
+            await writeJson('address', { unnormalized_address: '1 Stack Way' });
+            await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+        }
+        "#,
+    );
+
+    let env_conf = json!({ "ELEPHANT_CLI_CONFIGURATIONS": conf.to_string_lossy() });
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    // 1. Success parity
+    let oneshot = dir.run_with(
+        &[
+            "--json",
+            "transform",
+            "--state",
+            "AZ",
+            "--county",
+            "Pinal",
+            "--transform",
+            "t_ok",
+            "--input-zip",
+            "prepared.zip",
+            "--output-zip",
+            "one.zip",
+        ],
+        &[("ELEPHANT_CLI_CONFIGURATIONS", &conf.to_string_lossy())],
+    );
+    assert_eq!(oneshot.code, 0, "{}", oneshot.stderr);
+
+    let r_ok = client.call(&json!({
+        "id": 1,
+        "args": ["transform", "--state", "AZ", "--county", "Pinal", "--transform", "t_ok", "--input-zip", "prepared.zip", "--output-zip", "srv.zip"],
+        "env": env_conf
+    }));
+    assert_eq!(r_ok["exit_code"], 0, "{r_ok}");
+    assert_eq!(r_ok["report"]["files"], oneshot.json()["files"]);
+    assert!(dir.path("srv.zip").is_file());
+
+    // 2. Explicit non-producing outcomes -> exit 1 and NO output zip written
+    for (id, tf, outcome, reason) in [
+        (2, "t_skip", "skipped", "NO_RECORD"),
+        (3, "t_reject", "rejected", "BAD_DATA"),
+        (4, "t_block", "blocked", "CAPTCHA_WALL"),
+        (5, "t_retry", "retryable", "TRY_LATER"),
+    ] {
+        let out = format!("{tf}.zip");
+        let resp = client.call(&json!({
+            "id": id,
+            "args": ["transform", "--state", "AZ", "--county", "Pinal", "--transform", tf, "--input-zip", "prepared.zip", "--output-zip", &out],
+            "env": env_conf
+        }));
+        assert_eq!(resp["exit_code"], 1, "{tf}: {resp}");
+        assert_eq!(resp["report"]["outcome"], outcome);
+        assert_eq!(resp["report"]["reason"], reason);
+        assert!(!dir.path(&out).exists(), "{tf} should not create output zip");
+    }
+
+    // 3. Handler error -> exit 2
+    let r_err = client.call(&json!({
+        "id": 6,
+        "args": ["transform", "--state", "AZ", "--county", "Pinal", "--transform", "t_err", "--input-zip", "prepared.zip", "--output-zip", "err.zip"],
+        "env": env_conf
+    }));
+    assert_eq!(r_err["exit_code"], 2, "{r_err}");
+    assert!(r_err["report"]["error"].as_str().unwrap().contains("transform-boom"));
+
+    // 4. Deep recursion on 16 MiB worker stack -> exit 0
+    let r_deep = client.call(&json!({
+        "id": 7,
+        "args": ["transform", "--state", "AZ", "--county", "Pinal", "--transform", "t_deep", "--input-zip", "prepared.zip", "--output-zip", "deep.zip"],
+        "env": env_conf
+    }));
+    assert_eq!(r_deep["exit_code"], 0, "deep recursion failed: {r_deep}");
+    assert!(dir.path("deep.zip").is_file());
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn validate_parity_and_warm_schema_reuse_and_online_refresh() {
+    let dir = Scratch::new();
+    dir.lexicon();
+    dir.copy("validate/clean", "valid_prop");
+    dir.copy("validate/bad-value", "invalid_prop");
+
+    // One-shot baseline
+    let one_valid = dir.run(&["--json", "validate", "valid_prop", "--output-csv", "one_valid.csv"]);
+    assert_eq!(one_valid.code, 0, "{}", one_valid.stderr);
+    let one_invalid = dir.run(&["--json", "validate", "invalid_prop", "--output-csv", "one_invalid.csv"]);
+    assert_eq!(one_invalid.code, 1, "{}", one_invalid.stderr);
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    // 1. Valid -> exit 0
+    let r1 = client.call(&json!({
+        "id": 1,
+        "args": ["validate", "valid_prop", "--output-csv", "srv_valid.csv"]
+    }));
+    assert_eq!(r1["exit_code"], 0, "{r1}");
+    assert_eq!(r1["report"]["valid"], true);
+    assert_eq!(r1["report"]["data_groups"], one_valid.json()["data_groups"]);
+    assert_eq!(r1["report"]["error_count"], 0);
+
+    // 2. Warm reuse on second valid call
+    let r2 = client.call(&json!({
+        "id": 2,
+        "args": ["validate", "valid_prop", "--output-csv", "srv_valid2.csv"]
+    }));
+    assert_eq!(r2["exit_code"], 0, "{r2}");
+    assert_eq!(r2["report"]["valid"], true);
+
+    // 3. Invalid -> exit 1
+    let r3 = client.call(&json!({
+        "id": 3,
+        "args": ["validate", "invalid_prop", "--output-csv", "srv_invalid.csv"]
+    }));
+    assert_eq!(r3["exit_code"], 1, "{r3}");
+    assert_eq!(r3["report"]["valid"], false);
+    assert_eq!(r3["report"]["error_count"], one_invalid.json()["error_count"]);
+
+    // 4. Missing schema cache in offline mode -> exit 2
+    let r4 = client.call(&json!({
+        "id": 4,
+        "args": ["validate", "valid_prop", "--output-csv", "srv_missing.csv"],
+        "env": { "ELEPHANT_SCHEMA_CACHE_DIR": dir.path("empty-schemas").to_string_lossy() }
+    }));
+    assert_eq!(r4["exit_code"], 2, "{r4}");
+
+    // 5. Online mode with ELEPHANT_SCHEMA_REFRESH_MINUTES=0 must re-check manifest server on each request!
+    let manifest_bytes = std::fs::read(dir.path("schemas/manifest.json")).unwrap();
+    let online_cache = dir.path("online-schemas");
+    dir.copy("lexicon", "online-schemas");
+    let _ = std::fs::remove_file(online_cache.join("manifest.json"));
+    let manifest_server = http::serve(move |_req| http::Reply {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: manifest_bytes.clone(),
+    });
+    for id in [5, 6] {
+        let resp = client.call(&json!({
+            "id": id,
+            "args": ["validate", "valid_prop", "--output-csv", format!("online_{id}.csv")],
+            "env": {
+                "ELEPHANT_OFFLINE": "0",
+                "ELEPHANT_SCHEMA_CACHE_DIR": online_cache.to_string_lossy(),
+                "ELEPHANT_SCHEMA_MANIFEST_URL": format!("{}/manifest", manifest_server.url),
+                "ELEPHANT_SCHEMA_REFRESH_MINUTES": "0"
+            }
+        }));
+        assert_eq!(resp["exit_code"], 0, "online validate {id} failed: {resp}");
+    }
+    assert_eq!(
+        manifest_server.requests().len(),
+        2,
+        "ELEPHANT_SCHEMA_REFRESH_MINUTES=0 must re-check online manifest on every request, not freeze it forever"
+    );
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn concurrent_out_of_order_ids_isolated_stderr_and_malformed_lines() {
+    // Request /slow blocks until the test explicitly releases `gate` AFTER receiving 102's response,
+    // deterministically proving true multiplexed concurrency and out-of-order completion!
+    let release_slow = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate = release_slow.clone();
+    let server = spawn_keepalive_server(move |_conn, _req, path, _headers| {
+        if path == "/slow" {
+            let (lock, cvar) = &*gate;
+            let done = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(done, std::time::Duration::from_secs(5), |d| !*d);
+            return (200, vec![("Content-Type".into(), "text/html".into())], b"<html>slow</html>".to_vec(), false);
+        }
+        if path == "/fast" {
+            return (200, vec![("Content-Type".into(), "text/html".into())], b"<html>fast</html>".to_vec(), false);
+        }
+        (404, vec![], Vec::new(), false)
+    });
+
+    let dir = Scratch::new();
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            export async function fetch({ input, tools: { http, capture, logger } }) {
+                logger.log('MARKER_START_' + input.tag);
+                const res = await http.get(input.url);
+                logger.error('MARKER_END_' + input.tag);
+                await capture.save('page', res);
+            }
+            "#,
+        )],
+        &dir.path("flow.zip"),
+    );
+
+    std::fs::write(
+        dir.path("slow.json"),
+        json!({ "request_identifier": "slow", "tag": "SLOW_101", "url": format!("{}/slow", server.url) }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path("fast.json"),
+        json!({ "request_identifier": "fast", "tag": "FAST_102", "url": format!("{}/fast", server.url) }).to_string(),
+    )
+    .unwrap();
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "4"], &[]);
+
+    // Send slow (id 101), malformed garbage (no id), malformed known-id (id 103), then fast (id 102)
+    client.send(&json!({
+        "id": 101,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "slow.json", "--output-zip", "slow.zip"]
+    }));
+    client.send_raw("{not valid json at all");
+    client.send(&json!({ "id": 103, "args": "not-an-array" }));
+    client.send(&json!({
+        "id": 102,
+        "args": ["prepare", "fetch", "--prepare-zip", "flow.zip", "--input", "fast.json", "--output-zip", "fast.zip"]
+    }));
+
+    // While 101 is still blocked on the server, 102 and 103 must both complete!
+    let mut responses = vec![client.recv(), client.recv()];
+    assert!(responses.iter().any(|r| r["id"] == 102), "expected 102 while 101 blocked: {responses:?}");
+    assert!(responses.iter().any(|r| r["id"] == 103), "expected 103 while 101 blocked: {responses:?}");
+    assert!(responses.iter().all(|r| r["id"] != 101), "101 should still be blocked: {responses:?}");
+
+    // Now unblock 101 and receive its response.
+    {
+        let (lock, cvar) = &*release_slow;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    responses.push(client.recv());
+    assert_eq!(responses[2]["id"], 101);
+
+    let by_id: HashMap<u64, Value> = responses.into_iter().map(|r| (r["id"].as_u64().unwrap(), r)).collect();
+
+    assert_eq!(by_id[&101]["exit_code"], 0);
+    assert_eq!(by_id[&102]["exit_code"], 0);
+    assert_eq!(by_id[&103]["exit_code"], 2);
+
+    // Per-request stderr isolation: zero cross-talk!
+    let err_101 = by_id[&101]["stderr"].as_str().unwrap();
+    let err_102 = by_id[&102]["stderr"].as_str().unwrap();
+    assert!(err_101.contains("MARKER_START_SLOW_101") && err_101.contains("MARKER_END_SLOW_101"), "err_101: {err_101:?}");
+    assert!(!err_101.contains("FAST_102"), "stderr leaked into 101: {err_101:?}");
+    assert!(err_102.contains("MARKER_START_FAST_102") && err_102.contains("MARKER_END_FAST_102"), "err_102: {err_102:?}");
+    assert!(!err_102.contains("SLOW_101"), "stderr leaked into 102: {err_102:?}");
+
+    let (code, process_stderr) = client.finish();
+    assert_eq!(code, 0);
+    assert!(!process_stderr.is_empty(), "expected malformed line diagnostic on process stderr");
+}
+
+#[test]
+fn rejects_unsupported_commands_with_unsupported_in_serve() {
+    let dir = Scratch::new();
+    dir.lexicon();
+    dir.copy("validate/clean", "valid_prop");
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    let cases: &[(&str, &[&str])] = &[
+        ("prepare --plan", &["prepare", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"]),
+        (
+            "prepare list",
+            &[
+                "prepare",
+                "list",
+                "--prepare-zip",
+                "flow.zip",
+                "--from",
+                "2026-01-01",
+                "--to",
+                "2026-01-02",
+                "--output-jsonl",
+                "out.jsonl",
+            ],
+        ),
+        (
+            "prepare assemble",
+            &[
+                "prepare",
+                "assemble",
+                "--state",
+                "AZ",
+                "--county",
+                "Pinal",
+                "--dataset",
+                "d",
+                "--inputs",
+                "i.json",
+                "--output",
+                "out",
+            ],
+        ),
+        ("prepare legacy", &["prepare", "req.zip", "--output-zip", "out.zip"]),
+        (
+            "prepare fetch --cdp-url",
+            &[
+                "prepare",
+                "fetch",
+                "--prepare-zip",
+                "flow.zip",
+                "--cdp-url",
+                "ws://127.0.0.1:9222",
+                "--input",
+                "in.json",
+                "--output-zip",
+                "out.zip",
+            ],
+        ),
+        (
+            "prepare fetch --bidi-url",
+            &[
+                "prepare",
+                "fetch",
+                "--prepare-zip",
+                "flow.zip",
+                "--bidi-url",
+                "ws://127.0.0.1:9222",
+                "--input",
+                "in.json",
+                "--output-zip",
+                "out.zip",
+            ],
+        ),
+        ("validate .car", &["validate", "county.car"]),
+        ("validate --output-csv -", &["validate", "valid_prop", "--output-csv", "-"]),
+        ("hash", &["hash", "valid_prop"]),
+        ("export-tables", &["export-tables", "county.car", "--output", "tables"]),
+        ("upload", &["upload", "county.car"]),
+        ("units", &["units", "page.html"]),
+        ("learn-selectors", &["learn-selectors", "page.html", "--output-json", "sel.json"]),
+        ("update", &["update", "--check"]),
+        ("serve", &["serve"]),
+    ];
+
+    for (idx, (label, args)) in cases.iter().enumerate() {
+        let id = (idx + 1) as u64;
+        let resp = client.call(&json!({ "id": id, "args": args }));
+        assert_eq!(resp["id"], id, "{label}: {resp}");
+        assert_eq!(resp["exit_code"], 2, "{label}: {resp}");
+        assert_eq!(resp["report"]["error_kind"], "unsupported_in_serve", "{label}: {resp}");
+        assert!(resp["report"]["error"].as_str().is_some_and(|s| !s.is_empty()), "{label}: {resp}");
+    }
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
+    let dir = Scratch::new();
+    dir.lexicon();
+    dir.copy("validate/clean", "valid_prop");
+    support::zip_dir(&dir.path("valid_prop"), &dir.path("valid_prop.zip"));
+
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            export async function fetch() {
+                await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            "#,
+        )],
+        &dir.path("slow_fetch.zip"),
+    );
+    std::fs::write(dir.path("row.json"), json!({ "request_identifier": "t1" }).to_string()).unwrap();
+
+    zip_of(
+        &[
+            ("captures.json", r#"{"captures":[{"name":"detail","path":"captures/detail.html","type":"html"}]}"#),
+            ("captures/detail.html", "<html><body>hello</body></html>"),
+            ("parcel.json", r#"{"parcel_identifier":"P-9"}"#),
+            ("address.json", r#"{"unnormalized_address":"9 Zip Rd"}"#),
+        ],
+        &dir.path("prepared.zip"),
+    );
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier });
+                await writeJson('address', { unnormalized_address: input.address.unnormalized_address });
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+            }
+            "#,
+        )],
+        &dir.path("tf.zip"),
+    );
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    // 1. Short request timeout_ms cuts off slow prepare fetch promptly
+    let r_timeout = client.call(&json!({
+        "id": 1,
+        "args": ["prepare", "fetch", "--prepare-zip", "slow_fetch.zip", "--input", "row.json", "--output-zip", "never.zip"],
+        "timeout_ms": 200
+    }));
+    assert_eq!(r_timeout["exit_code"], 2, "{r_timeout}");
+    assert_eq!(r_timeout["report"]["error_kind"], "timeout", "{r_timeout}");
+
+    // 2. Transform with --transform-zip works cleanly
+    let r_tf = client.call(&json!({
+        "id": 2,
+        "args": ["transform", "--transform-zip", "tf.zip", "--input-zip", "prepared.zip", "--output-zip", "tf_out.zip"]
+    }));
+    assert_eq!(r_tf["exit_code"], 0, "{r_tf}");
+    assert!(dir.path("tf_out.zip").is_file());
+
+    // 3. Validate with a ZIP input works cleanly
+    let r_val = client.call(&json!({
+        "id": 3,
+        "args": ["validate", "valid_prop.zip", "--output-csv", "zip_val.csv"]
+    }));
+    assert_eq!(r_val["exit_code"], 0, "{r_val}");
+    assert_eq!(r_val["report"]["valid"], true);
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}

@@ -22,18 +22,20 @@ use crate::manifest::{Manifest, SourceMode};
 use crate::Fail;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 const REPOSITORY: &str = "elephant-xyz/cli-configurations";
 const CACHE_VERSION: &str = "2";
 const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
+const STORE_CACHE_LIMIT: usize = 256;
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
+static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 /// `--offline` (or `ELEPHANT_OFFLINE`): read configurations from the download cache only.
 pub fn offline(on: bool) {
@@ -69,6 +71,101 @@ impl Origin {
             Self::Remote { repository, commit } => format!("{repository} {}", &commit[..commit.len().min(7)]),
         }
     }
+}
+
+/// Per-request configuration resolution context (never mutates process environment).
+#[derive(Debug, Clone)]
+pub struct ConfigContext {
+    pub local_dir: Option<PathBuf>,
+    pub reference: Option<String>,
+    pub offline: bool,
+    pub api_url: String,
+    pub archive_url: String,
+    pub token: Option<String>,
+    pub cache_dir: PathBuf,
+}
+
+impl ConfigContext {
+    /// Build context from the current process environment.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok().filter(|v| !v.is_empty()), offline_now())
+    }
+
+    /// Build context from an explicit env lookup closure and resolved `offline` flag.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>, offline: bool) -> Self {
+        let home = get("HOME").map(PathBuf::from).unwrap_or_default();
+        let url = get("ELEPHANT_GITHUB_URL");
+        Self {
+            local_dir: get("ELEPHANT_CLI_CONFIGURATIONS").map(PathBuf::from),
+            reference: get("ELEPHANT_CLI_CONFIGURATIONS_REF"),
+            offline,
+            api_url: url.clone().unwrap_or_else(|| "https://api.github.com".to_string()),
+            archive_url: url.unwrap_or_else(|| "https://codeload.github.com".to_string()),
+            token: get("GITHUB_TOKEN"),
+            cache_dir: home.join(".elephant-cli").join("cli-configurations"),
+        }
+    }
+
+    /// Convert to `Remote` settings for downloading or reading cached snapshots.
+    pub fn remote(&self) -> Remote {
+        Remote {
+            cache: self.cache_dir.clone(),
+            reference: self.reference.clone(),
+            offline: self.offline,
+            api_url: self.api_url.clone(),
+            archive_url: self.archive_url.clone(),
+            token: self.token.clone(),
+        }
+    }
+}
+
+type StoreKey = (PathBuf, String, bool, String, String);
+
+/// Thread-safe bounded cache of `Store` snapshots keyed by `(cache_dir, commit_sha, offline, state, county)`.
+/// Only exact 40-hex pinned commits are cached; local checkouts and unpinned refs always load fresh.
+#[derive(Default)]
+pub struct StoreCache {
+    entries: RwLock<HashMap<StoreKey, Arc<Store>>>,
+}
+
+impl StoreCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_load(&self, ctx: &ConfigContext, county: County) -> Result<Arc<Store>, Fail> {
+        let key = if ctx.local_dir.is_none() {
+            ctx.reference.as_deref().filter(|r| commit_like(r)).map(|commit| {
+                (
+                    ctx.cache_dir.clone(),
+                    commit.to_ascii_lowercase(),
+                    ctx.offline,
+                    normalize_key(county.0),
+                    normalize_key(county.1),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(ref key) = key {
+            if let Some(found) = self.entries.read().unwrap_or_else(|e| e.into_inner()).get(key) {
+                return Ok(Arc::clone(found));
+            }
+        }
+        let store = Arc::new(Store::load_with(ctx, county)?);
+        if let Some(key) = key {
+            let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= STORE_CACHE_LIMIT && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, Arc::clone(&store));
+        }
+        Ok(store)
+    }
+}
+
+fn normalize_key(flag: &str) -> String {
+    flag.trim().replace(' ', "_").to_ascii_lowercase()
 }
 
 /// Settings for loading a remote `cli-configurations` snapshot into a local cache directory.
@@ -375,7 +472,10 @@ fn resolve(remote: &Remote) -> Result<String, String> {
             let Some(commit) = earlier() else {
                 return Err(format!("cannot ask GitHub which commit {REPOSITORY} {named} is: {error}"));
             };
-            eprintln!("note: GitHub did not answer ({error}); using cli-configurations {} downloaded earlier", &commit[..7]);
+            crate::diag::writeln(&format!(
+                "note: GitHub did not answer ({error}); using cli-configurations {} downloaded earlier",
+                &commit[..7]
+            ));
             Ok(commit)
         }
     }
@@ -404,6 +504,7 @@ fn download(remote: &Remote, commit: &str) -> Result<(), String> {
         .map_err(|error| format!("cannot make temp dir in {}: {error}", cache.display()))?;
     unpack_archive(&bytes, work.path(), commit)?;
 
+    let _process_guard = DOWNLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lock_path = cache.join(".lock");
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -471,7 +572,10 @@ fn ensure_cached(remote: &Remote, commit: &str) -> Result<bool, Fail> {
         return Ok(true);
     };
     if has_legacy_cache(cache, commit) {
-        eprintln!("note: could not refresh cli-configurations {} ({error}); using legacy cache", &commit[..7]);
+        crate::diag::writeln(&format!(
+            "note: could not refresh cli-configurations {} ({error}); using legacy cache",
+            &commit[..7]
+        ));
         return Ok(false);
     }
     Err(error.into())
@@ -496,17 +600,20 @@ impl Store {
         Ok(Self { root, origin: Origin::Remote { repository: REPOSITORY.to_string(), commit }, files, manifests_available })
     }
 
-    /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
-    pub fn load(county: County) -> Result<Self, Fail> {
-        let local_dir = std::env::var("ELEPHANT_CLI_CONFIGURATIONS").ok().filter(|dir| !dir.is_empty());
-        let remote = Remote::from_env();
-        if local_dir.is_some() && remote.reference.is_some() {
+    /// Load one configuration snapshot using an explicit per-request `ConfigContext`.
+    pub fn load_with(ctx: &ConfigContext, county: County) -> Result<Self, Fail> {
+        if ctx.local_dir.is_some() && ctx.reference.is_some() {
             return Err("cannot set both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF".into());
         }
-        if let Some(dir) = local_dir {
+        if let Some(dir) = &ctx.local_dir {
             return Self::from_local(dir, Some(county));
         }
-        Self::from_remote(&remote, Some(county))
+        Self::from_remote(&ctx.remote(), Some(county))
+    }
+
+    /// Load one configuration snapshot from the environment (`ELEPHANT_CLI_CONFIGURATIONS` or remote cache).
+    pub fn load(county: County) -> Result<Self, Fail> {
+        Self::load_with(&ConfigContext::from_env(), county)
     }
 
     pub fn origin(&self) -> &Origin {
@@ -726,6 +833,11 @@ impl Found {
     /// The data group's label: its folder with spaces for `_` (`Property_Improvement` is `Property Improvement`).
     pub fn group(&self) -> String {
         self.folders[2].replace('_', " ")
+    }
+
+    /// Raw `handler.js` bytes of this legacy script.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// Write the script as the one-file ZIP (`handler.js` at its root) that `--prepare-zip` or
