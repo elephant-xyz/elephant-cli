@@ -125,18 +125,16 @@ fn refuses_a_batch_with_two_properties_of_the_same_name() {
 }
 
 #[test]
-fn fails_a_data_group_whose_schema_cannot_be_loaded_offline() {
+fn gives_no_verdict_when_a_schema_is_not_cached_offline() {
     let scratch = prepared("clean");
     // the Property Management data group schema
     std::fs::remove_file(scratch.path("schemas/bafkreigqszh64fy5ra7lrkjytsaefr5iauv36fta2vkscniom4echf2v4y.json")).unwrap();
-    let ran = scratch.run(&["validate", "clean", "--output-csv", "errors.csv"]);
-    assert_eq!(ran.code, 1);
-    let rows = scratch.rows("errors.csv");
-    assert_eq!(rows.len(), 1);
+    let ran = scratch.run(&["--json", "validate", "clean", "--output-csv", "errors.csv"]);
+    assert_eq!((ran.code, &ran.json()["error_kind"]), (2, &json!("dependency_unavailable")));
     assert!(
-        rows[0][4].starts_with("Processing error: schema bafkreigqszh64fy5ra7lrkjytsaefr5iauv36fta2vkscniom4echf2v4y is not in "),
+        ran.stderr.starts_with("error: schema bafkreigqszh64fy5ra7lrkjytsaefr5iauv36fta2vkscniom4echf2v4y is not in "),
         "{}",
-        rows[0][4]
+        ran.stderr
     );
 }
 

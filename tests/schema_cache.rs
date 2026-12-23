@@ -304,8 +304,8 @@ fn a_cold_outage_is_checked_once_per_batch() {
     scratch.copy("validate/batch", "batch");
     let server = serve(|_| status(502));
     let ran = scratch.run_with(&["--json", "validate", "batch"], &online(&server.url));
-    assert_eq!(ran.code, 1, "{}", ran.stderr);
-    assert_eq!(ran.json()["failed"], json!(["alpha", "beta"]));
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert_eq!(ran.json()["error_kind"], "dependency_unavailable");
     assert_eq!(server.requests().len(), 1);
 }
 

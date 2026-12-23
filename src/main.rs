@@ -487,7 +487,7 @@ fn validate(args: &Validate, cli: &Cli, shared: &Mutex<validate::Shared>) -> Res
         });
     }
     let names = property::stems(&children, &args.input)?;
-    let results = validate::batch(&children, shared, threads());
+    let results = validate::batch(&children, shared, threads())?;
     let mut report = report::Report::create(&args.output_csv)?;
     let mut failed = Vec::new();
     let mut groups = 0;
@@ -923,7 +923,10 @@ fn transform_with(
         allow_outcomes: matches!(selected, Some(ConfigScript::Manifest(_))),
         timeout_ms,
     };
-    let done = transform::run(&options, shared).map_err(|error| format!("Transform failed: {error}"))?;
+    let done = transform::run(&options, shared).map_err(|error| match error.downcast::<schemas::Trouble>() {
+        Ok(trouble) => Fail::from(trouble.within("Transform failed")),
+        Err(error) => format!("Transform failed: {error}").into(),
+    })?;
     match done {
         transform::Done::Produced { mode, files } => {
             let text = format!(
@@ -1200,6 +1203,18 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
     ))
 }
 
+/// The JSON report of a command that could not run.
+pub(crate) fn failure(cli: &Cli, error: &Fail) -> Value {
+    if let Command::Prepare(Prepare { operation: Some(operation), .. }) = &cli.command {
+        return operation.failure(error);
+    }
+    let mut report = json!({ "error": error.to_string() });
+    if error.downcast_ref::<schemas::Trouble>().is_some_and(|trouble| trouble.unavailable) {
+        report["error_kind"] = json!("dependency_unavailable");
+    }
+    report
+}
+
 /// Write to stdout. A reader that has gone away (`... | head`) is not a failure.
 fn say(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
@@ -1243,11 +1258,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("error: {error}");
             if cli.json {
-                let report = match &cli.command {
-                    Command::Prepare(Prepare { operation: Some(operation), .. }) => operation.failure(&error),
-                    _ => json!({ "error": error.to_string() }),
-                };
-                say(&format!("{report}\n"));
+                say(&format!("{}\n", failure(&cli, &error)));
             }
             ExitCode::from(2)
         }

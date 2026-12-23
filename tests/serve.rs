@@ -1303,3 +1303,37 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
         assert!(ran.stderr.contains("does not apply to serve"), "{bad:?}: {}", ran.stderr);
     }
 }
+
+#[test]
+fn validate_gives_no_verdict_in_a_schema_outage_and_recovers_in_the_same_process() {
+    const GROUP: &str = "bafkreigqszh64fy5ra7lrkjytsaefr5iauv36fta2vkscniom4echf2v4y";
+    let dir = Scratch::new();
+    dir.copy("validate/clean", "clean");
+    dir.copy("validate/bad-value", "bad");
+    let lexicon = support::fixtures().join("lexicon");
+    let schema: Value = serde_json::from_slice(&std::fs::read(lexicon.join(format!("{GROUP}.json"))).unwrap()).unwrap();
+    let relation = &schema["properties"]["relationships"]["properties"]["property_has_property_management"]["cid"];
+    let gateway = support::gateway::Gateway::new(std::fs::read(lexicon.join("manifest.json")).unwrap(), vec![]);
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "4"], &gateway.env());
+    // Concurrent good and bad inputs, answered in any order.
+    let mut round = || -> HashMap<u64, Value> {
+        for id in 1..=8 {
+            let input = ["clean", "bad"][id % 2];
+            client.send(&json!({ "id": id, "args": ["validate", input, "--output-csv", format!("{id}.csv")] }));
+        }
+        (0..8).map(|_| client.recv()).map(|reply| (reply["id"].as_u64().unwrap(), reply)).collect()
+    };
+    for cid in [GROUP, relation.as_str().unwrap()] {
+        gateway.fail(cid);
+        for reply in round().values() {
+            assert_eq!(reply["exit_code"], 2, "{reply}");
+            assert_eq!(reply["report"]["error_kind"], "dependency_unavailable", "{reply}");
+            assert!(reply["report"]["error"].as_str().unwrap().contains(cid), "{reply}");
+            assert!(reply["report"].get("valid").is_none(), "{reply}");
+        }
+    }
+    gateway.recover();
+    for (id, reply) in round() {
+        assert_eq!((&reply["exit_code"], &reply["report"]["valid"]), (&json!(id % 2), &json!(id % 2 == 0)), "{reply}");
+    }
+}

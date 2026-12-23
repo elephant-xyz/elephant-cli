@@ -5,6 +5,7 @@
 
 pub mod browser;
 pub mod county;
+pub mod gateway;
 pub mod http;
 
 use cid::multihash::Multihash;
