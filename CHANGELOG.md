@@ -1,3 +1,14 @@
+# [2.16.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.15.2...v2.16.0) (2026-12-23)
+
+### Breaking Changes
+
+* `hash --output-car` no longer writes `hashed-data.zip` by default when `--output-zip` is omitted (`json.output_zip` is `null`). Pass `--output-zip <PATH>` explicitly when hashed ZIPs are needed alongside a CAR; `--no-output-zip` remains accepted and non-CAR `hash` keeps the `hashed-data.zip` default.
+* `prepare` removes the legacy obscura browser modes (`--use-browser`, `--browser-flow-file`, `--browser-flow-zip`, `--multi-request-flow-file`).
+
+### Build
+
+* Speed up release builds.
+
 # [2.15.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.15.1...v2.15.2) (2026-12-23)
 
 ### Bug Fixes
