@@ -284,7 +284,6 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         }
         Failed { code, timed_out, log_bytes, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
-    let interrupted_fail = || failed(-1, false, format!("[runner] Interrupted by {}.", crate::signal::name()));
     let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
     let runtime = Runtime::new().map_err(broken)?;
     runtime.set_memory_limit(2 << 30);
@@ -319,9 +318,6 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
 
     let outcome = context.with(|ctx| -> Result<(), Failed> {
         let fail = |described: String| -> Failed {
-            if crate::signal::interrupted() {
-                return interrupted_fail();
-            }
             if Instant::now() > limit.get() {
                 return failed(
                     -1,
@@ -350,7 +346,7 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         loop {
             while ctx.execute_pending_job() {}
             if crate::signal::interrupted() {
-                return Err(interrupted_fail());
+                return Err(failed(-1, false, String::new()));
             }
             if let Some(code) = exit.get() {
                 return if code == 0 { Ok(()) } else { Err(failed(code, false, String::new())) };

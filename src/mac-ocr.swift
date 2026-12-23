@@ -227,27 +227,12 @@ func livetext(_ image: CGImage) -> [Box]? {
   return boxes
 }
 
-// MARK: - Watchdog
-
-func installStdinPipeWatchdog() {
-  var st = stat()
-  guard fstat(STDIN_FILENO, &st) == 0, (st.st_mode & S_IFMT) == S_IFIFO else { return }
-  let thread = Thread {
-    var buf = [UInt8](repeating: 0, count: 64)
-    while true {
-      let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
-      if n > 0 { continue }
-      if n == -1 && errno == EINTR { continue }
-      _exit(1)
-    }
-  }
-  thread.name = "mac-ocr-stdin-watchdog"
-  thread.start()
-}
-
 // MARK: - Main
 
-installStdinPipeWatchdog()
+var st = stat()
+if fstat(STDIN_FILENO, &st) == 0, (st.st_mode & S_IFMT) == S_IFIFO {
+  Thread.detachNewThread { _ = try? FileHandle.standardInput.readToEnd(); _exit(1) }
+}
 
 var count = false
 var pages: [Int] = []

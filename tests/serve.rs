@@ -1322,35 +1322,21 @@ fn serve_transform_honors_tighter_of_job_and_flag_timeout_ms() {
 
     let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
 
-    // Flag tighter than job timeout_ms -> honors flag (200ms)
-    let r1 = client.call(&json!({
-        "id": 1,
-        "args": [
-            "transform", "--transform-zip", "slow_tf.zip", "--input-zip", "prepared.zip",
-            "--timeout-ms", "200", "--output-zip", "out1.zip"
-        ],
-        "timeout_ms": 1500
-    }));
-    assert_eq!(r1["exit_code"], 2, "{r1}");
-    assert!(
-        r1["report"]["error"].as_str().unwrap_or("").contains("Transform v2 timed out after 200ms"),
-        "expected tighter flag cap 200ms: {r1}"
-    );
-
-    // Job timeout_ms tighter than flag -> honors job (200ms)
-    let r2 = client.call(&json!({
-        "id": 2,
-        "args": [
-            "transform", "--transform-zip", "slow_tf.zip", "--input-zip", "prepared.zip",
-            "--timeout-ms", "1500", "--output-zip", "out2.zip"
-        ],
-        "timeout_ms": 200
-    }));
-    assert_eq!(r2["exit_code"], 2, "{r2}");
-    assert!(
-        r2["report"]["error"].as_str().unwrap_or("").contains("Transform v2 timed out after 200ms"),
-        "expected tighter job cap 200ms: {r2}"
-    );
+    for (id, flag, job) in [(1, "200", 1500), (2, "1500", 200)] {
+        let reply = client.call(&json!({
+            "id": id,
+            "args": [
+                "transform", "--transform-zip", "slow_tf.zip", "--input-zip", "prepared.zip",
+                "--timeout-ms", flag, "--output-zip", format!("out{id}.zip")
+            ],
+            "timeout_ms": job
+        }));
+        assert_eq!(reply["exit_code"], 2, "{reply}");
+        assert!(
+            reply["report"]["error"].as_str().unwrap_or("").contains("Transform v2 timed out after 200ms"),
+            "expected tighter cap 200ms: {reply}"
+        );
+    }
 
     let (code, _) = client.finish();
     assert_eq!(code, 0);

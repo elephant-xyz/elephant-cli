@@ -235,19 +235,19 @@ fn reads_a_line_once_on_a_short_image_and_across_the_middle_of_a_page() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod reader {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    const ARGS: [&str; 7] =
+        ["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"];
 
     /// Populate a private cache with the embedded `mac-ocr` binary and return its path.
     fn cached_reader(scratch: &Scratch) -> PathBuf {
         scratch.lexicon_v2();
         input(scratch);
         let home = scratch.0.to_str().unwrap();
-        let env = [("HOME", home), ("TMPDIR", home)];
-        let args = ["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"];
-        let handler = scratch.path("handler.zip");
-        zip_of(&[("handler.js", "exports.handler = ({ ocr }) => ocr(Buffer.from('%PDF-'));")], &handler);
-        assert_eq!(scratch.run_with(&args, &env).code, 2);
+        zip_of(&[("handler.js", "exports.handler = ({ ocr }) => ocr(Buffer.from('%PDF-'));")], &scratch.path("handler.zip"));
+        assert_eq!(scratch.run_with(&ARGS, &[("HOME", home), ("TMPDIR", home)]).code, 2);
         let cache = scratch.path("Library/Caches/elephant-cli");
         std::fs::read_dir(cache).unwrap().next().unwrap().unwrap().path()
     }
@@ -269,31 +269,27 @@ mod reader {
         }
     }
 
-    fn wait_for_exit(pid: &str) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
-            if !pid_alive(pid) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        !pid_alive(pid)
+    fn spawn_blocked(scratch: &Scratch, body: &str) -> Child {
+        let reader = cached_reader(scratch);
+        std::fs::write(&reader, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let source = "export const config = { timeoutMs: 30000 };\n\
+                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
+        zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
+        let home = scratch.0.to_str().unwrap();
+        scratch.command(&ARGS, &[("HOME", home), ("TMPDIR", home)]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
 
     /// Populate a private cache with the embedded reader, then replace only that copy for the test.
     fn stand_in(scratch: &Scratch, body: &str) -> support::Ran {
         let reader = cached_reader(scratch);
         let home = scratch.0.to_str().unwrap();
-        let env = [("HOME", home), ("TMPDIR", home)];
-        let args = ["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"];
-        let handler = scratch.path("handler.zip");
         std::fs::write(reader, format!("#!/bin/sh\n{body}\n")).unwrap();
 
         let source = "export const config = { timeoutMs: 1000 };\n\
                       export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
-        zip_of(&[("handler.js", source)], &handler);
+        zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
         let began = Instant::now();
-        let ran = scratch.run_with(&args, &env);
+        let ran = scratch.run_with(&ARGS, &[("HOME", home), ("TMPDIR", home)]);
         assert_eq!(ran.code, 2, "{}", ran.stderr);
         assert!(began.elapsed().as_secs() < 10, "transform ran {:?}: {}", began.elapsed(), ran.stderr);
         assert!(!std::fs::read_dir(&scratch.0)
@@ -320,27 +316,10 @@ mod reader {
     #[test]
     fn stops_ocr_and_cleans_temp_dirs_on_sigterm() {
         let scratch = Scratch::new();
-        let reader = cached_reader(&scratch);
-        std::fs::write(
-            &reader,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/reader.args\"\nprintf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\nexec sleep 30\n",
-        )
-        .unwrap();
-        let handler = scratch.path("handler.zip");
-        let source = "export const config = { timeoutMs: 30000 };\n\
-                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
-        zip_of(&[("handler.js", source)], &handler);
-
-        let home = scratch.0.to_str().unwrap();
-        let child = scratch
-            .command(
-                &["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
-                &[("HOME", home), ("TMPDIR", home)],
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = spawn_blocked(
+            &scratch,
+            "printf '%s\\n' \"$@\" > \"$HOME/reader.args\"\nprintf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\nexec sleep 30",
+        );
         let cli_pid = child.id();
 
         let reader_pid = wait_for_file(&scratch.path("reader.pid"));
@@ -370,31 +349,21 @@ mod reader {
     #[test]
     fn closes_ocr_stdin_pipe_when_parent_is_sigkilled() {
         let scratch = Scratch::new();
-        let reader = cached_reader(&scratch);
         // Block reading stdin; when elephant-cli is SIGKILLed, the kernel closes the pipe and `cat` exits immediately.
-        std::fs::write(&reader, "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\ncat >/dev/null\nexit 0\n").unwrap();
-        let handler = scratch.path("handler.zip");
-        let source = "export const config = { timeoutMs: 30000 };\n\
-                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
-        zip_of(&[("handler.js", source)], &handler);
-
-        let home = scratch.0.to_str().unwrap();
-        let mut child = scratch
-            .command(
-                &["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
-                &[("HOME", home), ("TMPDIR", home)],
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_blocked(&scratch, "printf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\ncat >/dev/null\nexit 0");
 
         let reader_pid = wait_for_file(&scratch.path("reader.pid"));
         assert!(pid_alive(&reader_pid), "stand-in reader should block while stdin pipe is open");
 
         child.kill().unwrap();
         let _ = child.wait();
-        assert!(wait_for_exit(&reader_pid), "stand-in reader did not observe stdin EOF after parent SIGKILL");
+        assert!(
+            (0..150).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                !pid_alive(&reader_pid)
+            }),
+            "stand-in reader did not observe stdin EOF after parent SIGKILL"
+        );
     }
 
     #[test]

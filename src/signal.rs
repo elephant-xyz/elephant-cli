@@ -2,7 +2,7 @@
 //! temporary workspaces are dropped before exiting.
 
 use std::ffi::{c_int, c_uint};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
@@ -11,7 +11,6 @@ const SIG_IGN: usize = 1;
 /// Fallback bound if a caught signal lands during an unpolled blocking call.
 const GRACE_SECONDS: c_uint = 2;
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" {
@@ -21,13 +20,12 @@ extern "C" {
 }
 
 extern "C" fn handle(sig: c_int) {
-    SIGNAL.store(sig, Ordering::Relaxed);
     unsafe {
-        if INTERRUPTED.swap(true, Ordering::SeqCst) {
+        if SIGNAL.swap(sig, Ordering::SeqCst) == 0 {
+            alarm(GRACE_SECONDS);
+        } else {
             signal(sig, SIG_DFL);
             raise(sig);
-        } else {
-            alarm(GRACE_SECONDS);
         }
     }
 }
@@ -44,11 +42,14 @@ pub fn install() {
 }
 
 pub fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::Relaxed)
+    SIGNAL.load(Ordering::Relaxed) != 0
 }
 
 pub fn caught() -> Option<i32> {
-    interrupted().then(|| SIGNAL.load(Ordering::Relaxed))
+    match SIGNAL.load(Ordering::Relaxed) {
+        0 => None,
+        sig => Some(sig),
+    }
 }
 
 pub fn name() -> &'static str {
