@@ -858,7 +858,7 @@ elephant-cli --json validate county.car | jq .errors
 
 **Outputs**
 
-- `--output-zip` writes one ZIP per input unless `--no-output-zip` is set. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
+- `--output-zip` writes one ZIP per input. Without `--output-car`, it defaults to `hashed-data.zip` unless `--no-output-zip` is set. With `--output-car`, hashed ZIPs are skipped unless `--output-zip` is explicitly passed. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing.
 - stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. When `--identity-field` is set, stdout also includes `Records: <n> total (<n> added, <n> updated, <n> unchanged, <n> preserved)`, and `Duplicate copies left out: <n>` when there are any. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`. When `--identity-field` is set, `--json` also includes `identity_fields`, `base_cid` (or `null`), and `records` (`total`, `added`, `updated`, `unchanged`, `preserved`, `duplicates`). `total` is the number of data groups in the CAR and the sum of the four numbers after it. `duplicates` counts the copies left out of the baseline and the input. The CSV still lists every input group.
@@ -870,8 +870,8 @@ elephant-cli --json validate county.car | jq .errors
 | Option | Description | Default |
 | --- | --- | --- |
 | `<INPUT>` | ZIP or directory of data groups, or a batch directory. | None |
-| `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. Conflicts with `--no-output-zip`. | `hashed-data.zip` |
-| `--no-output-zip` | Skip writing hashed ZIP output(s). Conflicts with `--output-zip`. | Off |
+| `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. Conflicts with `--no-output-zip`. | `hashed-data.zip` without `--output-car`; omitted with `--output-car` |
+| `--no-output-zip` | Skip writing hashed ZIP output(s). Accepted with or without `--output-car`. Conflicts with `--output-zip`. | On with `--output-car`; off otherwise |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
 | `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
@@ -882,16 +882,20 @@ elephant-cli --json validate county.car | jq .errors
 
 ```bash
 elephant-cli hash ./county-outputs \
+  --output-csv county-hash.csv --output-car county.car
+
+# Also write one hashed ZIP per input alongside the CAR
+elephant-cli hash ./county-outputs \
   --output-zip ./county-hashed --output-csv county-hash.csv --output-car county.car
 
-# Bootstrap an identity-sorted county CAR without writing hashed ZIPs
+# Bootstrap an identity-sorted county CAR (hashed ZIPs are skipped by default with --output-car)
 elephant-cli hash ./county-outputs \
-  --no-output-zip --output-csv county-hash.csv --output-car county.car \
+  --output-csv county-hash.csv --output-car county.car \
   --identity-field parcel_identifier
 
 # Incrementally merge a batch into a verified baseline CAR
 elephant-cli hash ./county-delta \
-  --no-output-zip --output-csv delta-hash.csv --output-car next.car \
+  --output-csv delta-hash.csv --output-car next.car \
   --identity-field parcel_identifier \
   --base-car county.car --base-cid <BASE_ROOT_CID>
 ```
@@ -1000,7 +1004,7 @@ elephant-cli hash mortgage.zip --output-car mortgage.car
 elephant-cli validate mortgage.car --output-csv car-errors.csv
 ```
 
-`hash` reports the group CID and writes `hashed-data.zip`, `hash-results.csv` and `mortgage.car`.
+`hash` reports the group CID and writes `hash-results.csv` and `mortgage.car`.
 
 ### export-tables
 
