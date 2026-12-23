@@ -28,7 +28,8 @@ cd "$work/src"
 cargo build --release --locked --target "$2" < /dev/null
 cargo test --release --locked --target "$2" < /dev/null
 [[ "$("target/$2/release/elephant-cli" --version)" == "elephant-cli ${1#v}" ]]
-tar -czf - -C "target/$2/release" elephant-cli >&3
+# without macOS metadata, which would be a second entry
+COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "target/$2/release" elephant-cli >&3
 REMOTE
 
 cd "$dist"
