@@ -1,5 +1,5 @@
 //! `elephant-cli hash --state --county --data-group`: the `publication_priority` of a county manifest decides which
-//! source's record an identity keeps, by the hosts of the requests linked in the packed records.
+//! source's record an identity keeps, by the hosts of the requests linked or embedded in the packed records.
 
 mod support;
 
@@ -349,4 +349,43 @@ fn the_text_report_names_the_priority_and_what_it_left_out() {
         "{}",
         ran.stdout
     );
+}
+
+#[test]
+fn embedded_requests_count_as_evidence_for_older_records() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    support::priority_county(&scratch);
+    for (batch, address, property) in
+        [("web", SITE, ASSETS), ("file", ROLL, ROLL), ("mixed", SITE, ROLL), ("other", SITE, "https://other.example.org/data")]
+    {
+        let input = format!("{batch}/record");
+        scratch.copy("hash/single/property", &input);
+        for (file, url) in [("address", address), ("property", property)] {
+            let name = format!("{input}/{file}.json");
+            let mut entity: Value = serde_json::from_str(&scratch.text(&name)).unwrap();
+            if file == "property" {
+                entity["property_legal_description_text"] = Value::Null;
+            }
+            entity["source_http_request"] = json!({"method": "GET", "url": url});
+            std::fs::write(scratch.path(&name), entity.to_string()).unwrap();
+        }
+    }
+    for batch in ["web", "file", "mixed", "other"] {
+        let plain = hash(&scratch, batch, None, batch, &[]);
+        assert_eq!(plain.code, 0, "{}", plain.stderr);
+    }
+    let upgraded = merge(&scratch, "web", Some("file"), "upgraded");
+    assert_eq!(upgraded["records"]["updated"], 1);
+    assert_eq!(car(&scratch, "upgraded"), car(&scratch, "web"));
+    let kept = merge(&scratch, "file", Some("web"), "kept");
+    assert_eq!(kept["records"]["outranked"], 1);
+    assert_eq!(car(&scratch, "kept"), car(&scratch, "web"));
+    for batch in ["mixed", "other"] {
+        let ran = hash(&scratch, batch, None, "refused", &COUNTY);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        let protected = merge(&scratch, "web", Some(batch), "protected");
+        assert_eq!(protected["records"]["protected"], 1);
+        assert_eq!(car(&scratch, "protected"), car(&scratch, batch));
+    }
 }

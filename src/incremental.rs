@@ -62,7 +62,7 @@ pub struct Priority {
 type Tier = Option<usize>;
 
 impl Priority {
-    /// The place all hosts of the requests linked in a packed record agree on, or why there is none.
+    /// The place all linked and embedded request hosts in a packed record agree on, or why there is none.
     fn place(&self, packed: &Value) -> Result<usize, String> {
         let mut requests: BTreeSet<&str> = BTreeSet::new();
         for (key, relation) in relations(packed) {
@@ -73,12 +73,18 @@ impl Priority {
             );
         }
         let mut found: Option<(usize, String)> = None;
-        for cid in requests {
-            let url = packed["entities"][cid]["url"].as_str().unwrap_or_default();
+        let entities = &packed["entities"];
+        let linked = requests.into_iter().map(|cid| &entities[cid]);
+        // Earlier schemas store the request directly on the entity. Check both forms
+        // together so an unlisted or conflicting host cannot be masked by a link.
+        let embedded =
+            entities.as_object().into_iter().flat_map(|map| map.values()).filter_map(|entity| entity.get("source_http_request"));
+        for request in linked.chain(embedded) {
+            let url = request["url"].as_str().unwrap_or_default();
             let host = crate::assemble::validate_http_url(url, "")
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned))
-                .ok_or("a linked source_http_request has no valid http(s) url")?;
+                .ok_or("a source_http_request has no valid http(s) url")?;
             let place = self
                 .entries
                 .iter()
@@ -91,7 +97,7 @@ impl Priority {
                 _ => found = Some((place, host)),
             }
         }
-        found.map(|(place, _)| place).ok_or_else(|| "no source_http_request is linked to tell its source by".into())
+        found.map(|(place, _)| place).ok_or_else(|| "no source_http_request is linked or embedded to identify the source".into())
     }
 
     fn owns(&self, packed: &Value) -> Result<(), String> {
