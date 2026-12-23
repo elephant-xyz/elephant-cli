@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 
 const MAX_READ_BYTES: u64 = 64 << 20;
 const MAX_FORWARD_BYTES: u64 = 255 << 20;
+/// A record up to this size is built in memory and written at once; a larger one streams to its file.
+const MAX_BUFFERED_BYTES: u64 = 4 << 20;
+/// Creating a file waits for the disk syncs of other processes, so a few are created at a time. On an
+/// idle macOS disk more threads are slower.
+const ARCHIVE_WRITERS: usize = 8;
 const MAX_META_BYTES: u64 = 4 << 20;
 const DEFAULT_MAX_LINE_BYTES: usize = 16 << 20;
 const MAX_LINE_BATCH_BYTES: usize = 4 << 20;
@@ -253,6 +258,8 @@ struct Session<'a> {
     nested: HashMap<usize, PathBuf>,
     index: BufWriter<File>,
     emitted: HashSet<String>,
+    /// Archives not on disk yet: at most `BATCH_SIZE`, and few enough to stay near `MAX_BUFFERED_BYTES`.
+    pending: Vec<(PathBuf, Vec<u8>)>,
 }
 
 impl<'a> Session<'a> {
@@ -325,11 +332,6 @@ impl<'a> Session<'a> {
         let specs =
             record["captures"].as_array().filter(|list| !list.is_empty()).ok_or("emit() requires a non-empty captures array")?;
 
-        enum Payload {
-            Forward { archive: PathBuf, entry: String },
-            Bytes(Vec<u8>),
-        }
-
         let mut used_names: HashSet<String> = HashSet::new();
         let mut manifest_entries: Vec<Value> = Vec::with_capacity(specs.len());
         let mut zip_entries: BTreeMap<String, Payload> = BTreeMap::new();
@@ -363,7 +365,7 @@ impl<'a> Session<'a> {
                     (
                         out_name,
                         src_cap.kind.clone(),
-                        Payload::Forward { archive: src_input.archive_path.clone(), entry: src_cap.path.clone() },
+                        Payload::Forward { archive: &src_input.archive_path, entry: &src_cap.path, size: src_cap.size },
                         Map::new(),
                     )
                 }
@@ -492,49 +494,26 @@ impl<'a> Session<'a> {
         let key_hash = sha256_hex(record_key.as_bytes());
         let rel_archive = format!("records/{}/{key_hash}.zip", &key_hash[..2]);
         let full_archive = self.stage.join(&rel_archive);
-        if let Some(parent) = full_archive.parent() {
+        if let Some(parent) = full_archive.parent().filter(|parent| !parent.is_dir()) {
             std::fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
 
-        let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(fixed_epoch)
-            .unix_permissions(0o644);
-        let write_result = (|| -> Result<(), String> {
-            let file =
-                File::create_new(&full_archive).map_err(|error| format!("cannot write {}: {error}", full_archive.display()))?;
-            let mut writer = zip::ZipWriter::new(file);
-            for (name, payload) in zip_entries {
-                writer.start_file(name.as_str(), opts).map_err(|error| error.to_string())?;
-                match payload {
-                    Payload::Bytes(bytes) => writer.write_all(&bytes).map_err(|error| error.to_string())?,
-                    Payload::Forward { archive, entry } => {
-                        let mut src_zip = zip::ZipArchive::new(
-                            File::open(&archive).map_err(|error| format!("cannot open input archive: {error}"))?,
-                        )
-                        .map_err(|error| error.to_string())?;
-                        let src_entry = src_zip.by_name(&entry).map_err(|error| format!("missing capture {entry}: {error}"))?;
-                        let copied = std::io::copy(&mut src_entry.take(MAX_FORWARD_BYTES + 1), &mut writer)
-                            .map_err(|error| error.to_string())?;
-                        if copied == 0 {
-                            return Err(format!("capture \"{name}\" in record \"{record_key}\" is empty"));
-                        }
-                        if copied > MAX_FORWARD_BYTES {
-                            return Err(format!("forwarded capture \"{name}\" exceeds 255 MiB limit"));
-                        }
-                    }
-                }
-            }
-            writer.finish().map_err(|error| error.to_string())?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&full_archive);
-            return Err(error);
-        }
-
-        let archive_sha256 = sha256_file(&full_archive).map_err(|error| error.to_string())?;
+        let size: u64 = zip_entries
+            .values()
+            .map(|payload| match payload {
+                Payload::Bytes(bytes) => bytes.len() as u64,
+                Payload::Forward { size, .. } => *size,
+            })
+            .sum();
+        let archive_sha256 = if size <= MAX_BUFFERED_BYTES {
+            let bytes = write_zip(std::io::Cursor::new(Vec::new()), &zip_entries, record_key)?.into_inner();
+            let hash = sha256_hex(&bytes);
+            self.pending.push((full_archive, bytes));
+            hash
+        } else {
+            write_zip(create_archive(&full_archive)?, &zip_entries, record_key)?;
+            sha256_file(&full_archive).map_err(|error| error.to_string())?
+        };
         let row = json!({
             "record_key": record_key,
             "archive": rel_archive,
@@ -545,8 +524,60 @@ impl<'a> Session<'a> {
         serde_json::to_writer(&mut self.index, &row).map_err(|error| error.to_string())?;
         self.index.write_all(b"\n").map_err(|error| error.to_string())?;
         self.emitted.insert(record_key.to_string());
+        let waiting: usize = self.pending.iter().map(|(_, bytes)| bytes.len()).sum();
+        if self.pending.len() >= BATCH_SIZE || waiting as u64 >= MAX_BUFFERED_BYTES {
+            self.write_pending()?;
+        }
         Ok(())
     }
+
+    fn write_pending(&mut self) -> Result<(), String> {
+        crate::spread(&std::mem::take(&mut self.pending), ARCHIVE_WRITERS, |(path, bytes)| {
+            create_archive(path)?.write_all(bytes).map_err(|error| error.to_string())
+        })
+        .into_iter()
+        .collect()
+    }
+}
+
+fn create_archive(path: &Path) -> Result<File, String> {
+    File::create_new(path).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+enum Payload<'a> {
+    Forward { archive: &'a Path, entry: &'a str, size: u64 },
+    Bytes(Vec<u8>),
+}
+
+/// Write the deterministic ZIP of one record.
+fn write_zip<W: Write + Seek>(to: W, entries: &BTreeMap<String, Payload>, record_key: &str) -> Result<W, String> {
+    let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(fixed_epoch)
+        .unix_permissions(0o644);
+    let mut writer = zip::ZipWriter::new(to);
+    for (name, payload) in entries {
+        writer.start_file(name.as_str(), opts).map_err(|error| error.to_string())?;
+        match payload {
+            Payload::Bytes(bytes) => writer.write_all(bytes).map_err(|error| error.to_string())?,
+            Payload::Forward { archive, entry, .. } => {
+                let mut src_zip =
+                    zip::ZipArchive::new(File::open(archive).map_err(|error| format!("cannot open input archive: {error}"))?)
+                        .map_err(|error| error.to_string())?;
+                let src_entry = src_zip.by_name(entry).map_err(|error| format!("missing capture {entry}: {error}"))?;
+                let copied =
+                    std::io::copy(&mut src_entry.take(MAX_FORWARD_BYTES + 1), &mut writer).map_err(|error| error.to_string())?;
+                if copied == 0 {
+                    return Err(format!("capture \"{name}\" in record \"{record_key}\" is empty"));
+                }
+                if copied > MAX_FORWARD_BYTES {
+                    return Err(format!("forwarded capture \"{name}\" exceeds 255 MiB limit"));
+                }
+            }
+        }
+    }
+    writer.finish().map_err(|error| error.to_string())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1360,6 +1391,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         nested: HashMap::new(),
         index: BufWriter::new(index_file),
         emitted: HashSet::new(),
+        pending: Vec::new(),
     };
     let mut line_streams: HashMap<u64, LineStream> = HashMap::new();
     let mut chunk_streams: HashMap<u64, ChunkStream> = HashMap::new();
@@ -1534,6 +1566,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
                 Ok(Value::Null)
             }
             "finish" => {
+                session.write_pending()?;
                 finished = true;
                 Ok(Value::Null)
             }

@@ -5,6 +5,7 @@
 mod support;
 
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::io::Write;
 use std::path::Path;
 use support::{entries, write_file, zip_bytes, Scratch};
@@ -2549,4 +2550,77 @@ publications:
     );
     assert_eq!(bad_nested.code, 2, "unsafe nested zip must fail:\n{}\n{}", bad_nested.stdout, bad_nested.stderr);
     assert!(bad_nested.json()["error"].as_str().unwrap().contains("unsafe"), "{}", bad_nested.stdout);
+}
+
+/// Every archive byte and index row equals what elephant-cli 2.13.1 wrote for the same inputs, for
+/// more small records than one batch as well as one with a capture too large to build in memory.
+#[test]
+fn writes_the_same_archives_and_index_as_release_2_13_1() {
+    let scratch = Scratch::new();
+    let conf = scratch.path("conf");
+    write_file(
+        &conf,
+        "states/FL/Golden/manifest.yaml",
+        "\
+version: 1
+sources:
+  roll: {mode: bulk, host: roll.example.org}
+datasets:
+  ds: {sources: [roll], assemble: split}
+transforms:
+  tf: {dataset: ds}
+publications:
+  County: [tf]
+",
+    );
+    write_file(&conf, "states/FL/Golden/sources/roll/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(&conf, "states/FL/Golden/transforms/tf/handler.js", "export async function handler() {}\n");
+    write_file(
+        &conf,
+        "states/FL/Golden/assemblers/split/handler.js",
+        r#"export async function assemble({ sources, emit, tools }) {
+  const [roll, legend, scan] = sources.roll[0].captures;
+  for (const { text, line, offset } of tools.openLines(roll)) {
+    const captures = [{ name: 'row', json: { text }, provenance: { from: roll, line, byte_offset: offset } }];
+    if (line % 3 === 0) captures.push({ from: legend });
+    if (line === 100) captures.push({ from: scan });
+    await emit({ record_key: text, parcel: { parcel_identifier: text }, captures });
+  }
+}
+"#,
+    );
+    let roll: String = (0..300).map(|at| format!("{at:06}R\n")).collect();
+    let mut seed = 1u32;
+    let scan: Vec<u8> = std::iter::repeat_with(|| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    })
+    .take(5 << 20)
+    .collect();
+    let request = json!({ "method": "GET", "url": "https://roll.example.org/roll" });
+    prepared_zip(
+        &scratch.path("roll.zip"),
+        Some("roll"),
+        "https://roll.example.org/roll",
+        &[
+            ("roll", "captures/roll.txt", "txt", request.clone(), roll.as_bytes()),
+            ("legend", "captures/legend.txt", "txt", request.clone(), b"use codes"),
+            ("scan", "captures/scan.bin", "bin", request, &scan),
+        ],
+    );
+    let inputs = r#"{"version":1,"inputs":[{"source_id":"roll","key":"roll","archive":"roll.zip"}]}"#;
+    std::fs::write(scratch.path("inputs.json"), inputs).unwrap();
+    let ran = scratch.run_with(
+        &args("prepare assemble --state FL --county Golden --dataset ds --inputs inputs.json --output out --offline --json"),
+        &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())],
+    );
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+
+    // The index names the SHA-256 of every archive, so its own hash pins them all.
+    let sha256 = |name: &str| format!("{:x}", sha2::Sha256::digest(std::fs::read(scratch.path(name)).unwrap()));
+    for line in scratch.text("out/index.jsonl").lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["archive_sha256"], sha256(&format!("out/{}", row["archive"].as_str().unwrap())), "{line}");
+    }
+    assert_eq!(sha256("out/index.jsonl"), "db99532fe6afe61b5754c14f3eb09735853e71955c88f8adcc4a7963c28513c9");
 }
