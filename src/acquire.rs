@@ -104,7 +104,7 @@ pub enum Operation {
     },
     /// Fetch one JSON record or request ZIP and save its named captures
     #[command(
-        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large captures (up to 2 GiB total) via tools.capture.download(name, { url }) for HTTP(S) GET or tools.capture.download(name, { url, postback: { target, filename } }) for a single public ASP.NET __EVENTTARGET form POST that returns a matching attachment ZIP.\nA manifest source that requires camoucat starts it from the interpreter in ELEPHANT_CAMOUCAT_PYTHON.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large captures (up to 2 GiB total) via tools.capture.download(name, { url }) for HTTP(S) GET or tools.capture.download(name, { url, postback: { target, filename } }) for a single public ASP.NET __EVENTTARGET form POST that returns a matching attachment ZIP. For a public catalog use tools.capture.download(name, { url, form: { fields, filename } }) to stream a ZIP selected by URL-encoded form fields.\nA manifest source that requires camoucat starts it from the interpreter in ELEPHANT_CAMOUCAT_PYTHON.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
     )]
     Fetch {
         #[command(flatten)]
@@ -786,14 +786,15 @@ fn capture_kind(mime: Option<&str>) -> &'static str {
 
 const FORM_MIME: &str = "application/x-www-form-urlencoded";
 
-struct Postback {
-    target: String,
+struct ZipPost {
+    body: String,
+    catalog: bool,
     filename: String,
 }
 
 struct DownloadSpec {
     url: String,
-    postback: Option<Postback>,
+    zip_post: Option<ZipPost>,
 }
 
 fn valid_postback_target(target: &str) -> bool {
@@ -815,8 +816,9 @@ fn valid_zip_basename(filename: &str) -> bool {
 }
 
 fn parse_download_spec(spec: &Value) -> Result<DownloadSpec, String> {
-    let obj = spec.as_object().ok_or("tools.capture.download requires an options object with { url } or { url, postback }")?;
-    if let Some(extra) = obj.keys().find(|key| !matches!(key.as_str(), "url" | "postback")) {
+    let obj =
+        spec.as_object().ok_or("tools.capture.download requires an options object with a url and optionally form or postback")?;
+    if let Some(extra) = obj.keys().find(|key| !matches!(key.as_str(), "url" | "postback" | "form")) {
         return Err(format!("tools.capture.download does not support option \"{extra}\""));
     }
     let raw = obj.get("url").and_then(Value::as_str).ok_or("tools.capture.download requires a string url")?;
@@ -827,11 +829,45 @@ fn parse_download_spec(spec: &Value) -> Result<DownloadSpec, String> {
     if parsed.fragment().is_some() {
         return Err("Download url cannot include a fragment".into());
     }
-    let postback = obj.get("postback").map(parse_postback).transpose()?;
-    Ok(DownloadSpec { url: parsed.into(), postback })
+    let zip_post = match (obj.get("postback"), obj.get("form")) {
+        (None, None) => None,
+        (Some(v), None) => Some(parse_postback(v)?),
+        (None, Some(v)) => Some(parse_catalog_form(v)?),
+        _ => return Err("Specify either form or postback, not both".into()),
+    };
+    Ok(DownloadSpec { url: parsed.into(), zip_post })
 }
 
-fn parse_postback(value: &Value) -> Result<Postback, String> {
+fn parse_catalog_form(value: &Value) -> Result<ZipPost, String> {
+    let obj = value.as_object().filter(|v| v.len() == 2).ok_or("Expected form with fields and filename")?;
+    let filename = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|v| valid_zip_basename(v))
+        .ok_or("Expected a safe .zip basename for form filename")?;
+    let fields = obj
+        .get("fields")
+        .and_then(Value::as_object)
+        .filter(|v| !v.is_empty() && v.len() <= 16)
+        .ok_or("Expected 1 to 16 public form fields")?;
+    let mut body = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in fields {
+        if !key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || key.len() > 64
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err("Invalid catalog field name".into());
+        }
+        let text = value
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
+            .ok_or("Expected a short nonempty string for each catalog field")?;
+        body.append_pair(key, text);
+    }
+    Ok(ZipPost { body: body.finish(), filename: filename.into(), catalog: true })
+}
+
+fn parse_postback(value: &Value) -> Result<ZipPost, String> {
     let obj =
         value.as_object().ok_or("tools.capture.download postback requires an object with exact keys { target, filename }")?;
     if let Some(extra) = obj.keys().find(|key| !matches!(key.as_str(), "target" | "filename")) {
@@ -847,7 +883,11 @@ fn parse_postback(value: &Value) -> Result<Postback, String> {
         .and_then(Value::as_str)
         .filter(|filename| valid_zip_basename(filename))
         .ok_or("tools.capture.download postback requires a safe .zip basename filename")?;
-    Ok(Postback { target: target.to_owned(), filename: filename.to_owned() })
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("__EVENTTARGET", target)
+        .append_pair("__EVENTARGUMENT", "")
+        .finish();
+    Ok(ZipPost { body, filename: filename.to_owned(), catalog: false })
 }
 
 fn verify_attachment_filename(headers: &ureq::http::HeaderMap, expected: &str) -> Result<(), Fail> {
@@ -916,34 +956,34 @@ fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
     // ZipArchive::new indexes the central directory in memory (bounded by BULK_DOWNLOAD_LIMIT on
     // official public hosts); by_index_raw checks local headers and bounds without decompressing.
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Postback download is not a complete valid ZIP archive: {e}"))?;
+        zip::ZipArchive::new(file).map_err(|e| format!("ZIP form download is not a complete valid ZIP archive: {e}"))?;
     if archive.offset() != 0 {
-        return Err("Postback download contains unexpected data before ZIP header".into());
+        return Err("ZIP form download contains unexpected data before ZIP header".into());
     }
     if archive.is_empty() {
-        return Err("Postback download ZIP archive contains no entries".into());
+        return Err("ZIP form download ZIP archive contains no entries".into());
     }
     for index in 0..archive.len() {
         let entry = archive
             .by_index_raw(index)
-            .map_err(|e| format!("Postback download ZIP entry {index} is invalid or truncated: {e}"))?;
+            .map_err(|e| format!("ZIP form download ZIP entry {index} is invalid or truncated: {e}"))?;
         let end = entry
             .data_start()
             .and_then(|start| start.checked_add(entry.compressed_size()))
-            .ok_or("Postback download ZIP entry offset is invalid")?;
+            .ok_or("ZIP form download ZIP entry offset is invalid")?;
         if end > written {
-            return Err(format!("Postback download ZIP entry {index} extends past end of file").into());
+            return Err(format!("ZIP form download ZIP entry {index} extends past end of file").into());
         }
     }
     let eocd_at = written
         .checked_sub(22 + archive.comment().len() as u64)
-        .ok_or("Postback download ZIP end-of-central-directory is truncated")?;
+        .ok_or("ZIP form download ZIP end-of-central-directory is truncated")?;
     let mut file = archive.into_inner();
     file.seek(SeekFrom::Start(eocd_at))?;
     let mut sig = [0u8; 4];
     file.read_exact(&mut sig)?;
     if sig != *b"PK\x05\x06" {
-        return Err("Postback download contains unexpected trailing data after ZIP archive".into());
+        return Err("ZIP form download contains unexpected trailing data after ZIP archive".into());
     }
     Ok(())
 }
@@ -958,7 +998,7 @@ fn stream_download(
     limit: u64,
 ) -> Result<(Value, u64), Fail> {
     let raw_url = spec.url.as_str();
-    let (request, mut response) = match &spec.postback {
+    let (request, mut response) = match &spec.zip_post {
         None => {
             let resp = retrying(*may_have_idle, |fresh| {
                 let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
@@ -974,17 +1014,22 @@ fn stream_download(
         }
         Some(pb) => {
             let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
-            let body = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("__EVENTTARGET", &pb.target)
-                .append_pair("__EVENTARGUMENT", "")
-                .finish();
+            let mut builder = ureq::http::Request::builder().method("POST").uri(raw_url).header("content-type", FORM_MIME);
+            if pb.catalog {
+                // Some public catalogs require a compatibility token. Identify the CLI explicitly.
+                builder = builder.header(
+                    "user-agent",
+                    concat!(
+                        "Mozilla/5.0 (compatible; elephant-cli/",
+                        env!("CARGO_PKG_VERSION"),
+                        "; +https://github.com/elephant-xyz/elephant-cli)"
+                    ),
+                );
+            }
             (
-                post(capture::source_request_from_url(raw_url)?, FORM_MIME, &body)?,
-                ureq::http::Request::builder()
-                    .method("POST")
-                    .uri(raw_url)
-                    .header("content-type", FORM_MIME)
-                    .body(body.as_bytes())?
+                post(capture::source_request_from_url(raw_url)?, FORM_MIME, &pb.body)?,
+                builder
+                    .body(pb.body.as_bytes())?
                     .with_agent(agent)
                     .configure()
                     .timeout_global(Some(left))
@@ -1003,7 +1048,7 @@ fn stream_download(
     if status != 200 || response.headers().contains_key("content-range") {
         return Err(format!("Expected a complete download, got HTTP {status} for {raw_url}").into());
     }
-    if let Some(pb) = &spec.postback {
+    if let Some(pb) = &spec.zip_post {
         verify_attachment_filename(response.headers(), &pb.filename)?;
     }
     let mime = response
@@ -1015,13 +1060,13 @@ fn stream_download(
                 && !m.contains(char::is_whitespace)
         })
         .unwrap_or_else(|| "application/octet-stream".into());
-    if spec.postback.is_some()
+    if spec.zip_post.is_some()
         && !matches!(
             mime.as_str(),
             "application/octet-stream" | "application/zip" | "application/x-zip-compressed" | "application/x-zip"
         )
     {
-        return Err(format!("Postback download expected binary/ZIP response, got Content-Type \"{mime}\"").into());
+        return Err(format!("ZIP form download expected binary/ZIP response, got Content-Type \"{mime}\"").into());
     }
     let kind = capture_kind(Some(&mime));
     let path = format!("captures/{name}.{kind}");
@@ -1036,7 +1081,7 @@ fn stream_download(
     if written == 0 {
         return Err(format!("Capture \"{name}\" response body is empty").into());
     }
-    if spec.postback.is_some() {
+    if spec.zip_post.is_some() {
         verify_complete_zip(temp.reopen()?, written)?;
     }
     temp.persist_noclobber(prepared.join(&path)).map_err(|e| format!("{path}: {}", e.error))?;
@@ -1070,7 +1115,7 @@ mod tests {
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
         let mut may_have_idle = false;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let blob = DownloadSpec { url: format!("http://{addr}/blob"), postback: None };
+        let blob = DownloadSpec { url: format!("http://{addr}/blob"), zip_post: None };
 
         let over =
             stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
