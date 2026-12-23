@@ -1,3 +1,14 @@
+# [2.17.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.16.0...v2.17.0) (2026-12-23)
+
+### Features
+
+* `hash` can use a county manifest's `publication_priority` to choose one complete record per identity across inputs and a baseline CAR. Pass `--state`, `--county` and `--data-group` with the manifest's identity fields. Evidence can match a host and an optional exact request path. Unranked groups retain their current behavior.
+* Bulk handlers can stream ZIP downloads selected through public catalog form fields with `tools.capture.download`. The CLI records the encoded POST body and checks the returned filename.
+
+### Bug Fixes
+
+* Stop macOS OCR helpers on timeout or parent exit and clean up temporary files after cancellation.
+
 # [2.16.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.15.2...v2.16.0) (2026-12-23)
 
 ### Breaking Changes
