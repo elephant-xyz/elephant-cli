@@ -1,4 +1,5 @@
 //! Run a prepare workflow once and publish its result only after the handler succeeds.
+use crate::transform::Package;
 use crate::{
     capture, flow, js, nonempty, prepare,
     property::{load, Work},
@@ -6,12 +7,75 @@ use crate::{
 };
 use cid::multibase::Base;
 use clap::{Args, Subcommand};
+use elephant_cli::diag;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ureq::RequestExt;
+
+const HTTP_POOL_LIMIT: usize = 64;
+
+/// Per-worker pool of warm `ureq::Agent`s keyed by `Option<u16>` (`source_proxy` port).
+/// Each `serve` worker thread owns its own `HttpPool`, so concurrent workers never share cookies,
+/// and `execute` clears the agent's cookie jar before every workflow run.
+#[derive(Default)]
+pub struct HttpPool {
+    /// `(agent, may_have_idle)`: `may_have_idle` flips true once at least one response completed
+    /// on this agent so stale keep-alive retries only fire when a pooled connection could exist.
+    agents: HashMap<Option<u16>, (ureq::Agent, bool)>,
+}
+
+impl HttpPool {
+    fn get(&mut self, proxy_port: Option<u16>) -> Result<(&ureq::Agent, &mut bool), Fail> {
+        if !self.agents.contains_key(&proxy_port) {
+            if self.agents.len() >= HTTP_POOL_LIMIT {
+                self.agents.clear();
+            }
+            self.agents.insert(proxy_port, (build_agent(proxy_port)?, false));
+        }
+        let (agent, may_have_idle) = self.agents.get_mut(&proxy_port).expect("just inserted");
+        Ok((agent, may_have_idle))
+    }
+}
+
+fn build_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, Fail> {
+    let mut config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(4)
+        .max_idle_age(Duration::from_secs(60));
+    if let Some(port) = proxy_port {
+        config = config.proxy(Some(ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))?));
+    }
+    Ok(config.build().new_agent())
+}
+
+/// Execution context for `acquire::run_with`, sharing warm pools/caches in `serve` without global state.
+pub struct Runtime<'a> {
+    pub config: (&'a crate::scripts::ConfigContext, &'a crate::scripts::StoreCache),
+    pub http_pool: &'a mut HttpPool,
+    pub timeout_override_ms: Option<u64>,
+}
+
+/// Failure from `acquire::run_with` carrying the pre-built JSON report (with the exact `script`
+/// that ran, avoiding a second config lookup on failure).
+#[derive(Debug)]
+struct AcquireError {
+    message: String,
+    report: Value,
+}
+
+impl std::fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AcquireError {}
 
 /// Total decoded byte limit across all `tools.capture.download` calls in one `prepare fetch`
 /// invocation (2 GiB), keeping archives within standard ZIP32 and single-PUT object storage limits.
@@ -79,10 +143,10 @@ pub struct Workflow {
     params: Option<PathBuf>,
     /// Attach to Chrome DevTools (ws://) for navigation, forms, downloads, PNG screenshots and WebSocket frames
     #[arg(long, group = "endpoint")]
-    cdp_url: Option<String>,
+    pub cdp_url: Option<String>,
     /// Attach to WebDriver BiDi (ws://) for navigation, forms, downloads and PNG screenshots
     #[arg(long, group = "endpoint")]
-    bidi_url: Option<String>,
+    pub bidi_url: Option<String>,
     /// Use this existing tab or browsing context and leave it open
     #[arg(long, requires = "endpoint", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     target_id: Option<String>,
@@ -105,12 +169,17 @@ impl std::error::Error for RateLimit {}
 
 impl Operation {
     pub fn failure(&self, error: &Fail) -> Value {
-        let workflow = match self {
-            Self::Assemble(args) => return crate::assemble::failure(args, error),
-            Self::Fetch { workflow, .. } | Self::List { workflow, .. } => workflow,
-        };
-        let resolved = workflow.resolve().ok().flatten();
-        let mut report = self.report(resolved.as_ref());
+        if let Self::Assemble(args) = self {
+            return crate::assemble::failure(args, error);
+        }
+        if let Some(acquired) = error.downcast_ref::<AcquireError>() {
+            return acquired.report.clone();
+        }
+        self.failure_report(error, None)
+    }
+
+    fn failure_report(&self, error: &Fail, script: Option<&ConfigScript>) -> Value {
+        let mut report = self.report(script);
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
         if error.is::<crate::browser::Timeout>() {
@@ -186,15 +255,33 @@ fn valid_row(row: &Value) -> bool {
 }
 
 pub fn run(operation: &Operation) -> Result<Done, Fail> {
+    let ctx = crate::scripts::ConfigContext::from_env();
+    let cache = crate::scripts::StoreCache::default();
+    let mut http_pool = HttpPool::default();
+    let mut rt = Runtime { config: (&ctx, &cache), http_pool: &mut http_pool, timeout_override_ms: None };
+    run_with(operation, &mut rt)
+}
+
+pub fn run_with(operation: &Operation, runtime: &mut Runtime<'_>) -> Result<Done, Fail> {
     let workflow = match operation {
         Operation::Assemble(args) => return crate::assemble::run(args),
         Operation::Fetch { workflow, .. } | Operation::List { workflow, .. } => workflow,
     };
+    let bundled = workflow.resolve_with(runtime.config)?;
+    run_resolved(operation, workflow, bundled.as_ref(), runtime).map_err(|error| {
+        let report = operation.failure_report(&error, bundled.as_ref());
+        Box::new(AcquireError { message: error.to_string(), report }) as Fail
+    })
+}
+
+fn run_resolved(
+    operation: &Operation,
+    workflow: &Workflow,
+    bundled: Option<&ConfigScript>,
+    runtime: &mut Runtime<'_>,
+) -> Result<Done, Fail> {
     let read = |path: &Path| std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()));
-    // --state --county --source (manifest) or --state --county --data-group --source (legacy):
-    // resolve before executing or writing anything, and enforce list-mode on `prepare list`.
-    let bundled = workflow.resolve()?;
-    if let (Operation::List { .. }, Some(ConfigScript::Manifest(handler))) = (operation, &bundled) {
+    if let (Operation::List { .. }, Some(ConfigScript::Manifest(handler))) = (operation, bundled) {
         match &handler.kind {
             crate::scripts::HandlerKind::Source { id, mode, .. } if *mode != elephant_cli::manifest::SourceMode::List => {
                 return Err(format!(
@@ -215,15 +302,13 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
                 match unpack(input, &prepared.0).and_then(|_| record(&prepared.0)) {
                     Ok(record) => record,
                     Err(error) if error.is::<std::io::Error>() => return Err(error),
-                    Err(error) => return Ok(operation.invalid(bundled.as_ref(), &error.to_string())),
+                    Err(error) => return Ok(operation.invalid(bundled, &error.to_string())),
                 }
             } else {
                 match serde_json::from_slice::<Value>(&read(input)?) {
                     Ok(item) if valid_row(&item) => item,
-                    Ok(item) if item.is_object() => {
-                        return Ok(operation.invalid(bundled.as_ref(), "request_identifier must be text"))
-                    }
-                    _ => return Ok(operation.invalid(bundled.as_ref(), "--input requires one JSON object or a request ZIP")),
+                    Ok(item) if item.is_object() => return Ok(operation.invalid(bundled, "request_identifier must be text")),
+                    _ => return Ok(operation.invalid(bundled, "--input requires one JSON object or a request ZIP")),
                 }
             };
             ("fetch", record, output_zip)
@@ -232,37 +317,45 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
             let valid =
                 |date: &str| date.len() == 10 && date.parse::<chrono::NaiveDate>().is_ok_and(|day| day.to_string() == date);
             if !valid(from) || !valid(to) || from > to {
-                return Ok(
-                    operation.invalid(bundled.as_ref(), "Expected an inclusive YYYY-MM-DD range with --from no later than --to")
-                );
+                return Ok(operation.invalid(bundled, "Expected an inclusive YYYY-MM-DD range with --from no later than --to"));
             }
             ("list", json!({"from":from,"to":to}), output_jsonl)
         }
         Operation::Assemble(_) => unreachable!("handled above"),
     };
-    let script = Work::new("county-script")?;
-    let package = match (&bundled, &workflow.prepare_zip) {
-        (Some(found), _) => found.zip(&script.0)?,
-        (None, Some(path)) => path.clone(),
+    let package = match (bundled, &workflow.prepare_zip) {
+        (Some(found), _) => Package::Bytes(found.bytes()),
+        (None, Some(path)) => Package::Zip(path.as_path()),
         (None, None) => return Err("one of --prepare-zip or --state is required".into()),
     };
     let params = match &workflow.params {
         Some(path) => match serde_json::from_slice::<Value>(&read(path)?) {
             Ok(value) if value.is_object() => value,
-            _ => return Ok(operation.invalid(bundled.as_ref(), "--params requires a JSON object")),
+            _ => return Ok(operation.invalid(bundled, "--params requires a JSON object")),
         },
         None => json!({}),
     };
-    let deadline = Instant::now().checked_add(Duration::from_millis(workflow.timeout_ms)).ok_or("--timeout-ms is too large")?;
+    let timeout_ms = runtime.timeout_override_ms.map_or(workflow.timeout_ms, |cap| workflow.timeout_ms.min(cap));
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms)).ok_or("--timeout-ms is too large")?;
     let bulk_download = matches!(
-        &bundled,
+        bundled,
         Some(ConfigScript::Manifest(handler))
             if matches!(handler.kind, crate::scripts::HandlerKind::Source { mode: elephant_cli::manifest::SourceMode::Bulk, .. })
     );
 
-    let mut result = workflow.execute(&package, action, &record, &params, deadline, &prepared.0, bulk_download)?;
+    let mut result = workflow.execute(
+        package,
+        action,
+        &record,
+        &params,
+        deadline,
+        timeout_ms,
+        &prepared.0,
+        bulk_download,
+        runtime.http_pool,
+    )?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    let mut report = operation.report(bundled.as_ref());
+    let mut report = operation.report(bundled);
     let text = match operation {
         Operation::List { .. } => {
             let rows = result["rows"].take();
@@ -291,57 +384,67 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
         Operation::Assemble(_) => unreachable!("handled above"),
     };
     if Instant::now() >= deadline {
-        return Err(crate::browser::Timeout(format!("Workflow timed out after {}ms", workflow.timeout_ms)).into());
+        return Err(crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms")).into());
     }
     out.persist(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    let text = text + &bundled.as_ref().map(ConfigScript::line).unwrap_or_default();
+    let text = text + &bundled.map(ConfigScript::line).unwrap_or_default();
     Ok(Done { json: report, text, passed: true })
 }
 
 impl Workflow {
     /// Resolve either a legacy 4-flag workflow (`--data-group` present) or a manifest v1 source
-    /// (`--data-group` omitted) from the single pinned `scripts::available` snapshot.
-    fn resolve(&self) -> Result<Option<ConfigScript>, Fail> {
+    /// (`--data-group` omitted) using the supplied `ConfigContext` and `StoreCache`.
+    fn resolve_with(
+        &self,
+        (ctx, cache): (&crate::scripts::ConfigContext, &crate::scripts::StoreCache),
+    ) -> Result<Option<ConfigScript>, Fail> {
         self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
         let (Some(state), Some(county), Some(source)) = (&self.state, &self.county, &self.source) else {
             return Ok(None);
         };
         if let Some(group) = &self.data_group {
             let name = crate::scripts::Name { state, county, group, source };
-            return Ok(Some(ConfigScript::Legacy(crate::scripts::find(&name, "prepare")?)));
+            return Ok(Some(ConfigScript::Legacy(cache.get_or_load(ctx, (state, county))?.find(&name, "prepare")?)));
         }
         let state = nonempty(state, "--state")?;
         let county = nonempty(county, "--county")?;
         if !elephant_cli::manifest::valid_id(source) {
             return Err(format!("invalid source id \"{source}\" (a legacy source host needs --data-group)").into());
         }
-        Ok(Some(ConfigScript::Manifest(crate::scripts::available(state, county)?.source(state, county, source)?)))
+        Ok(Some(ConfigScript::Manifest(cache.get_or_load(ctx, (state, county))?.source(state, county, source)?)))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
-        package: &Path,
+        package: Package<'_>,
         action: &str,
         record: &Value,
         params: &Value,
         deadline: Instant,
+        timeout_ms: u64,
         prepared: &Path,
         bulk_download: bool,
+        http_pool: &mut HttpPool,
     ) -> Result<Value, Fail> {
         let mut result = None;
-        let timeout = || crate::browser::Timeout(format!("Workflow timed out after {}ms", self.timeout_ms));
+        let timeout = || crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms"));
         let work = Work::new("workflow")?;
         let entry = work.0.join("handler.js");
-        unpack(package, &work.0)?;
-        if !entry.is_file() {
-            return Err("--prepare-zip needs handler.js at its root".into());
+        match package {
+            Package::Bytes(bytes) => {
+                std::fs::write(&entry, bytes)?;
+            }
+            Package::Zip(path) => {
+                unpack(path, &work.0)?;
+                if !entry.is_file() {
+                    return Err("--prepare-zip needs handler.js at its root".into());
+                }
+            }
         }
-        let mut config = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false);
-        if let Some(port) = self.source_proxy.as_deref().map(parse_source_proxy).transpose()? {
-            config = config.proxy(Some(ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))?));
-        }
-        let agent = config.build().new_agent();
+        let proxy_port = self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
+        let (agent, may_have_idle) = http_pool.get(proxy_port)?;
+        agent.cookie_jar_lock().clear();
         let mut captures = Vec::new();
         let mut source_url = None;
         let prior = load(&prepared.join("captures.json")).unwrap_or_default();
@@ -385,7 +488,7 @@ impl Workflow {
                     args[1].as_str().ok_or("Expected a string body")?,
                 )
                 .map_err(|e| e.to_string()),
-                "http" => request(&agent, &args[0], deadline).map_err(|e| e.to_string()),
+                "http" => request(agent, may_have_idle, &args[0], deadline).map_err(|e| e.to_string()),
                 "rateLimit" => {
                     let error = RateLimit(args[0].as_str().map(str::to_owned));
                     let message = error.to_string();
@@ -439,7 +542,7 @@ impl Workflow {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let spec = parse_download_spec(&args[1])?;
-                    match stream_download(&agent, name, &spec, prepared, deadline, remaining_bulk_bytes) {
+                    match stream_download(agent, may_have_idle, name, &spec, prepared, deadline, remaining_bulk_bytes) {
                         Ok((entry, written)) => {
                             remaining_bulk_bytes -= written;
                             source_url.get_or_insert(spec.url);
@@ -469,12 +572,14 @@ impl Workflow {
         let ran = js::run(&entry, include_str!("prepare.js"), &sandbox, &mut bridge);
         let outcome = match ran {
             Ok(out) => {
-                eprint!("{}{}", out.stdout, out.stderr);
+                diag::write(&out.stdout);
+                diag::write(&out.stderr);
                 Ok(())
             }
             Err(failure) => {
                 let (logs, error) = failure.stderr.split_at(failure.log_bytes);
-                eprint!("{}{logs}", failure.stdout);
+                diag::write(&failure.stdout);
+                diag::write(logs);
                 if failure.timed_out && limited.is_none() {
                     return Err(timeout().into());
                 }
@@ -555,7 +660,29 @@ fn post(mut source: Value, kind: &str, body: &str) -> Result<Value, Fail> {
     Ok(source)
 }
 
-fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
+fn is_stale_keepalive(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+    )
+}
+
+fn retrying<T>(stale: bool, send: impl Fn(bool) -> Result<T, Fail>) -> Result<T, Fail> {
+    match send(false) {
+        Ok(resp) => Ok(resp),
+        Err(err) if stale && err.downcast_ref::<ureq::Error>().is_some_and(is_stale_keepalive) => send(true),
+        Err(err) => Err(err),
+    }
+}
+
+fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
     let url = prepare::address(spec)?;
     let method = spec["method"].as_str().unwrap_or("GET");
     if !matches!(method, "GET" | "POST") {
@@ -588,8 +715,16 @@ fn request(agent: &ureq::Agent, spec: &Value, deadline: Instant) -> Result<Value
     } else if !body.is_empty() {
         return Err("GET cannot have a body".into());
     }
-    let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
-    let mut response = builder.body(body)?.with_agent(agent).configure().timeout_global(Some(left)).run()?;
+    let req = builder.body(body)?;
+    let mut response = retrying(*may_have_idle && method == "GET", |fresh| {
+        let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
+        let mut cfg = req.clone().with_agent(agent).configure().timeout_global(Some(left));
+        if fresh {
+            cfg = cfg.max_idle_age(Duration::ZERO);
+        }
+        cfg.run().map_err(Into::into)
+    })?;
+    *may_have_idle = true;
     let status = response.status().as_u16();
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
@@ -781,6 +916,7 @@ fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
 
 fn stream_download(
     agent: &ureq::Agent,
+    may_have_idle: &mut bool,
     name: &str,
     spec: &DownloadSpec,
     prepared: &Path,
@@ -788,21 +924,22 @@ fn stream_download(
     limit: u64,
 ) -> Result<(Value, u64), Fail> {
     let raw_url = spec.url.as_str();
-    let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
     let (request, mut response) = match &spec.postback {
-        None => (
-            capture::source_request_from_url(raw_url)?,
-            ureq::http::Request::builder()
-                .method("GET")
-                .uri(raw_url)
-                .body(())?
-                .with_agent(agent)
-                .configure()
-                .timeout_global(Some(left))
-                .run()
-                .map_err(|e| format!("Download failed for {raw_url}: {e}"))?,
-        ),
+        None => {
+            let resp = retrying(*may_have_idle, |fresh| {
+                let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
+                let req = ureq::http::Request::builder().method("GET").uri(raw_url).body(())?;
+                let mut cfg = req.with_agent(agent).configure().timeout_global(Some(left));
+                if fresh {
+                    cfg = cfg.max_idle_age(Duration::ZERO);
+                }
+                cfg.run().map_err(Into::into)
+            })
+            .map_err(|e| format!("Download failed for {raw_url}: {e}"))?;
+            (capture::source_request_from_url(raw_url)?, resp)
+        }
         Some(pb) => {
+            let left = deadline.checked_duration_since(Instant::now()).ok_or("Workflow timed out")?;
             let body = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("__EVENTTARGET", &pb.target)
                 .append_pair("__EVENTARGUMENT", "")
@@ -822,6 +959,7 @@ fn stream_download(
             )
         }
     };
+    *may_have_idle = true;
     let status = response.status().as_u16();
     if status == 429 {
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -896,15 +1034,17 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).build().new_agent();
+        let mut may_have_idle = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         let blob = DownloadSpec { url: format!("http://{addr}/blob"), postback: None };
 
-        let over = stream_download(&agent, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
+        let over =
+            stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
         assert!(over.contains("limit"), "expected limit error, got: {over}");
         let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
-        let (entry, written) = stream_download(&agent, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
+        let (entry, written) = stream_download(&agent, &mut may_have_idle, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
         assert_eq!(written, 16_385);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");

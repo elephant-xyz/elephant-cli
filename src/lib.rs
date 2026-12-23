@@ -2,5 +2,6 @@
 
 pub type Fail = Box<dyn std::error::Error + Send + Sync>;
 
+pub mod diag;
 pub mod manifest;
 pub mod scripts;

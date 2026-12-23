@@ -73,7 +73,7 @@ pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, String>
         let Some(label) = root(value) else {
             continue;
         };
-        if let Some(cid) = shared.lock().expect("shared state").schemas.group(label)? {
+        if let Some(cid) = shared.lock().unwrap_or_else(|e| e.into_inner()).schemas.group(label)? {
             roots.push((name.clone(), cid));
         }
     }
@@ -171,7 +171,7 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
             return Ok(Cow::Borrowed(value));
         }
         let bytes = match cid {
-            Some(_) => shared.lock().expect("shared state").schemas.fetch(pointer)?,
+            Some(_) => shared.lock().unwrap_or_else(|e| e.into_inner()).schemas.fetch(pointer)?,
             None if pointer.starts_with("./") => property
                 .read(pointer)
                 .ok_or_else(|| format!("Failed to resolve pointer - not a valid CID or accessible file path: {pointer}"))?
@@ -201,7 +201,7 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         .collect();
     for (name, value, cid) in &roots {
         let group = {
-            let mut guard = shared.lock().expect("shared state");
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Shared { lexicon, schemas } = &mut *guard;
             lexicon.group(cid, schemas)
         };
