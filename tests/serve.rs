@@ -1305,6 +1305,44 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
 }
 
 #[test]
+fn serve_transform_honors_tighter_of_job_and_flag_timeout_ms() {
+    let dir = Scratch::new();
+    dir.lexicon_v2();
+    zip_of(
+        &[
+            ("captures.json", r#"{"captures":[{"name":"detail","path":"captures/detail.html","type":"html"}]}"#),
+            ("captures/detail.html", "<html><body>hello</body></html>"),
+        ],
+        &dir.path("prepared.zip"),
+    );
+    zip_of(
+        &[("handler.js", "export const config = { timeoutMs: 300000 };\nexport async function handler() { for (;;) {} }\n")],
+        &dir.path("slow_tf.zip"),
+    );
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    for (id, flag, job) in [(1, "200", 1500), (2, "1500", 200)] {
+        let reply = client.call(&json!({
+            "id": id,
+            "args": [
+                "transform", "--transform-zip", "slow_tf.zip", "--input-zip", "prepared.zip",
+                "--timeout-ms", flag, "--output-zip", format!("out{id}.zip")
+            ],
+            "timeout_ms": job
+        }));
+        assert_eq!(reply["exit_code"], 2, "{reply}");
+        assert!(
+            reply["report"]["error"].as_str().unwrap_or("").contains("Transform v2 timed out after 200ms"),
+            "expected tighter cap 200ms: {reply}"
+        );
+    }
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn validate_gives_no_verdict_in_a_schema_outage_and_recovers_in_the_same_process() {
     let dir = Scratch::new();
     dir.copy("validate/clean", "clean");
@@ -1333,4 +1371,16 @@ fn validate_gives_no_verdict_in_a_schema_outage_and_recovers_in_the_same_process
     for (id, reply) in round() {
         assert_eq!((&reply["exit_code"], &reply["report"]["valid"]), (&json!(id % 2), &json!(id % 2 == 0)), "{reply}");
     }
+}
+
+#[test]
+fn idle_serve_exits_on_a_single_sigterm() {
+    let dir = Scratch::new();
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+    let pid = client.child.id();
+    let signaled = std::time::Instant::now();
+    assert!(Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap().success());
+    let status = client.child.wait().unwrap();
+    assert!(signaled.elapsed() < std::time::Duration::from_secs(2), "idle serve lingered after SIGTERM");
+    assert!(!status.success());
 }

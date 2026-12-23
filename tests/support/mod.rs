@@ -45,19 +45,22 @@ impl Scratch {
         self.run_with(args, &[])
     }
 
-    /// As `run`, with extra environment variables (which may switch the network back on).
-    pub fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
-        let output = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
-            .args(args)
+    /// Build a Command for the CLI offline, with this directory as cwd and `schemas/` as the schema cache.
+    pub fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_elephant-cli"));
+        cmd.args(args)
             .current_dir(&self.0)
             .env("ELEPHANT_SCHEMA_CACHE_DIR", self.path("schemas"))
             .env_remove("ELEPHANT_SCHEMA_REFRESH_MINUTES")
             .env("ELEPHANT_OFFLINE", "1")
             .env("NO_COLOR", "1")
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
-        Ran::from(output)
+            .envs(env.iter().copied());
+        cmd
+    }
+
+    /// As `run`, with extra environment variables (which may switch the network back on).
+    pub fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        Ran::from(self.command(args, env).output().unwrap())
     }
 
     /// Embed the captures in prepared/ and build a CAR for the table export tests.

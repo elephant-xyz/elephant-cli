@@ -1139,3 +1139,86 @@ fn bulk_download_postback_verifies_content_disposition_zip_integrity_429_timeout
     assert_eq!(files["captures/good.bin"], valid_zip);
     assert!(!files.keys().any(|k| k.contains("bad")), "orphan file left behind: {:?}", files.keys());
 }
+
+#[test]
+fn bulk_form_streams_a_selected_zip_and_preserves_the_request_without_a_browser() {
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    bulk_county(
+        &conf,
+        "Catalog",
+        r#"export async function fetch({input, tools}) {
+        await tools.capture.download("roll", {url:input.url, form:{
+            fields:{hdn_tbl_name:"RP_PROPERTY_INFO", hdn_ftype:"csv"}, filename:"RP_PROPERTY_INFO_csv.zip"
+        }});
+    }"#,
+    );
+    support::zip_bytes(&[("RP_PROPERTY_INFO.csv", b"parcel_id\n00042\n")], &dir.path("archive.zip"));
+    let expected = std::fs::read(dir.path("archive.zip")).unwrap();
+    let archive = expected.clone();
+    let site = http::serve(move |req| http::Reply {
+        status: 200,
+        headers: vec![
+            ("Content-Type".into(), "application/zip".into()),
+            (
+                "Content-Disposition".into(),
+                format!("attachment; filename={}_csv.zip", if req.path == "/wrong" { "RP_PERMITS" } else { "RP_PROPERTY_INFO" }),
+            ),
+        ],
+        body: archive.clone(),
+    });
+    let url = format!("{}/export", site.url);
+    std::fs::write(dir.path("row.json"), json!({"url":url}).to_string()).unwrap();
+    let ran = fetch(&dir, &conf, "Catalog", "bulk", "row.json", "out.zip", &[]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stderr, ran.stdout);
+    let calls = site.requests();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].header("content-type"), Some("application/x-www-form-urlencoded"));
+    assert!(calls[0].header("user-agent").unwrap().contains("elephant-cli/"));
+    let body = "hdn_tbl_name=RP_PROPERTY_INFO&hdn_ftype=csv";
+    assert_eq!(calls[0].body, body.as_bytes());
+    let files = entries(&dir.path("out.zip"));
+    let manifest: Value = serde_json::from_slice(&files["captures.json"]).unwrap();
+    assert_eq!(
+        manifest["captures"][0]["request"],
+        json!({"method":"POST","url":url,
+        "headers":{"content-type":"application/x-www-form-urlencoded"},"body":body})
+    );
+    assert_eq!(files["captures/roll.bin"], expected);
+    std::fs::write(dir.path("row.json"), json!({"url":format!("{}/wrong",site.url)}).to_string()).unwrap();
+    let rejected = fetch(&dir, &conf, "Catalog", "bulk", "row.json", "wrong.zip", &[]);
+    assert_eq!(rejected.code, 2);
+    assert!(rejected.stdout.contains("filename mismatch"), "{}", rejected.stdout);
+    assert!(!dir.path("wrong.zip").exists());
+}
+
+#[test]
+fn invalid_catalog_forms_make_no_requests() {
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    bulk_county(
+        &conf,
+        "Catalog",
+        "export async function fetch({input,tools}) { await tools.capture.download('roll',input.spec) }",
+    );
+    let site = http::serve(|_| http::status(500));
+    let fields = json!({"table":"property"});
+    let form = json!({"fields":fields,"filename":"property.zip"});
+    for spec in [
+        json!({"url":site.url,"form":form,"postback":{"target":"download","filename":"file.zip"}}),
+        json!({"url":site.url,"form":form,"headers":{"Cookie":"secret"}}),
+        json!({"url":site.url,"form":{"fields":fields,"filename":"../property.zip"}}),
+        json!({"url":site.url,"form":{"fields":fields,"filename":"file.zip","body":"x"}}),
+        json!({"url":site.url,"form":{"fields":{},"filename":"file.zip"}}),
+        json!({"url":site.url,"form":{"fields":{"__VIEWSTATE":"x"},"filename":"file.zip"}}),
+        json!({"url":site.url,"form":{"fields":{"x":123},"filename":"file.zip"}}),
+        json!({"url":site.url,"form":{"fields":{"x":"a\nb"},"filename":"file.zip"}}),
+    ] {
+        std::fs::write(dir.path("row.json"), json!({"spec":spec}).to_string()).unwrap();
+        let ran = fetch(&dir, &conf, "Catalog", "bulk", "row.json", "out.zip", &[]);
+        assert_eq!(ran.code, 2, "{spec}");
+        assert!(!dir.path("out.zip").exists());
+    }
+    assert!(site.requests().is_empty());
+}
