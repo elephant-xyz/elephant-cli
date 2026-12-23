@@ -107,7 +107,6 @@ pub struct Failed {
     /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline or interrupted by a signal.
     pub code: i32,
     pub timed_out: bool,
-    pub interrupted: bool,
     /// Byte boundary between script diagnostics and the exception appended to stderr.
     pub log_bytes: usize,
     pub stdout: String,
@@ -276,27 +275,17 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
     let exit: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
     let unhandled: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let limit = Rc::new(Cell::new(Instant::now() + sandbox.timeout));
-    let failed = |code: i32, timed_out: bool, interrupted: bool, text: String| {
+    let failed = |code: i32, timed_out: bool, text: String| {
         let mut out = out.borrow_mut();
         let log_bytes = out.stderr.len();
         if !text.is_empty() {
             out.stderr.push_str(&text);
             out.stderr.push('\n');
         }
-        Failed {
-            code,
-            timed_out,
-            interrupted,
-            log_bytes,
-            stdout: std::mem::take(&mut out.stdout),
-            stderr: std::mem::take(&mut out.stderr),
-        }
+        Failed { code, timed_out, log_bytes, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
-    let interrupted_fail = || {
-        let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
-        failed(-1, false, true, format!("[runner] Interrupted by {label}."))
-    };
-    let broken = |error: rquickjs::Error| failed(1, false, false, format!("JavaScript engine error: {error}"));
+    let interrupted_fail = || failed(-1, false, format!("[runner] Interrupted by {}.", crate::signal::name()));
+    let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
     let runtime = Runtime::new().map_err(broken)?;
     runtime.set_memory_limit(2 << 30);
     runtime.set_max_stack_size(8 << 20);
@@ -337,18 +326,17 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
                 return failed(
                     -1,
                     true,
-                    false,
                     format!("[runner] Stopped after {}ms: the time limit was reached.", sandbox.timeout.as_millis()),
                 );
             }
             match exit.get() {
-                Some(code) => failed(code, false, false, String::new()),
-                None => failed(1, false, false, described),
+                Some(code) => failed(code, false, String::new()),
+                None => failed(1, false, described),
             }
         };
         let name = file.to_string_lossy();
         let host = build(&ctx, sandbox, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
-        let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, false, format!("{name}: {error}")))?;
+        let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
         let started = host
             .get::<_, Function>("invoke")
             .and_then(|invoke| invoke.call::<_, Promise>((name.as_ref(), entry, module(&source))));
@@ -365,20 +353,16 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
                 return Err(interrupted_fail());
             }
             if let Some(code) = exit.get() {
-                return if code == 0 { Ok(()) } else { Err(failed(code, false, false, String::new())) };
+                return if code == 0 { Ok(()) } else { Err(failed(code, false, String::new())) };
             }
             let wait: f64 = timers.call(()).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
             if ctx.execute_pending_job() {
                 continue;
             }
-            if crate::signal::interrupted() {
-                return Err(interrupted_fail());
-            }
             if Instant::now() > limit.get() {
                 return Err(failed(
                     -1,
                     true,
-                    false,
                     format!("[runner] Stopped after {}ms: the time limit was reached.", sandbox.timeout.as_millis()),
                 ));
             }
@@ -397,7 +381,6 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
                 return Err(failed(
                     1,
                     false,
-                    false,
                     "The script stopped without finishing: a promise it awaits never settles.".to_string(),
                 ))
             }
@@ -408,7 +391,7 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         }
         // As `node --unhandled-rejections=strict`: a rejection nobody handles fails the run.
         if let Some(reason) = unhandled.borrow().first() {
-            return Err(failed(1, false, false, format!("Unhandled promise rejection: {reason}")));
+            return Err(failed(1, false, format!("Unhandled promise rejection: {reason}")));
         }
         Ok(())
     });

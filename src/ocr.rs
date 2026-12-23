@@ -42,15 +42,7 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
 /// abrupt kill of this process delivers EOF to `mac-ocr`. On interruption or deadline expiry the
 /// program is killed and waited for.
 fn program(command: &mut Command, out: &Path, deadline: Instant) -> Result<String, String> {
-    if crate::signal::interrupted() {
-        let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
-        return Err(format!("ocr stopped `mac-ocr` on {label}"));
-    }
-    let now = Instant::now();
-    if now >= deadline {
-        return Err("ocr stopped `mac-ocr` at the time limit".to_string());
-    }
-    let remaining_ms = deadline.saturating_duration_since(now).as_millis().clamp(1, u64::MAX as u128) as u64;
+    let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis().max(1);
     let fail = |error: std::io::Error| format!("ocr: {}: {error}", out.display());
     let err = out.with_extension("err");
     let mut child = command
@@ -60,27 +52,24 @@ fn program(command: &mut Command, out: &Path, deadline: Instant) -> Result<Strin
         .stderr(std::fs::File::create(&err).map_err(fail)?)
         .spawn()
         .map_err(|error| format!("ocr could not run its macOS reader: {error}"))?;
-    let stdin = child.stdin.take();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| format!("ocr: `mac-ocr`: {error}"))? {
             break status;
         }
-        if crate::signal::interrupted() {
-            drop(stdin);
+        let why = if crate::signal::interrupted() {
+            Some(format!("on {}", crate::signal::name()))
+        } else if Instant::now() >= deadline {
+            Some("at the time limit".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = why {
             let _ = child.kill();
             let _ = child.wait();
-            let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
-            return Err(format!("ocr stopped `mac-ocr` on {label}"));
-        }
-        if Instant::now() >= deadline {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("ocr stopped `mac-ocr` at the time limit".to_string());
+            return Err(format!("ocr stopped `mac-ocr` {why}"));
         }
         std::thread::sleep(POLL);
     };
-    drop(stdin);
     if !status.success() {
         let said = std::fs::read_to_string(&err).unwrap_or_default();
         let said = said.trim();

@@ -194,13 +194,12 @@ fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
         let tmp = scratch.path("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let child = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
-            .args(["transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"])
-            .current_dir(&scratch.0)
-            .env("ELEPHANT_SCHEMA_CACHE_DIR", scratch.path("schemas"))
-            .env("ELEPHANT_OFFLINE", "1")
-            .env("NO_COLOR", "1")
-            .env("TMPDIR", &tmp)
+        let tmp_str = tmp.to_str().unwrap();
+        let child = scratch
+            .command(
+                &["transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
+                &[("TMPDIR", tmp_str)],
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

@@ -1386,3 +1386,15 @@ fn validate_gives_no_verdict_in_a_schema_outage_and_recovers_in_the_same_process
         assert_eq!((&reply["exit_code"], &reply["report"]["valid"]), (&json!(id % 2), &json!(id % 2 == 0)), "{reply}");
     }
 }
+
+#[test]
+fn idle_serve_exits_on_a_single_sigterm() {
+    let dir = Scratch::new();
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+    let pid = client.child.id();
+    let signaled = std::time::Instant::now();
+    assert!(Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap().success());
+    let status = client.child.wait().unwrap();
+    assert!(signaled.elapsed() < std::time::Duration::from_secs(2), "idle serve lingered after SIGTERM");
+    assert!(!status.success());
+}

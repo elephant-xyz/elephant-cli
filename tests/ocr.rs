@@ -332,14 +332,11 @@ mod reader {
         zip_of(&[("handler.js", source)], &handler);
 
         let home = scratch.0.to_str().unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
-            .args(["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"])
-            .current_dir(&scratch.0)
-            .env("ELEPHANT_SCHEMA_CACHE_DIR", scratch.path("schemas"))
-            .env("ELEPHANT_OFFLINE", "1")
-            .env("NO_COLOR", "1")
-            .env("HOME", home)
-            .env("TMPDIR", home)
+        let child = scratch
+            .command(
+                &["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
+                &[("HOME", home), ("TMPDIR", home)],
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -382,14 +379,11 @@ mod reader {
         zip_of(&[("handler.js", source)], &handler);
 
         let home = scratch.0.to_str().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
-            .args(["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"])
-            .current_dir(&scratch.0)
-            .env("ELEPHANT_SCHEMA_CACHE_DIR", scratch.path("schemas"))
-            .env("ELEPHANT_OFFLINE", "1")
-            .env("NO_COLOR", "1")
-            .env("HOME", home)
-            .env("TMPDIR", home)
+        let mut child = scratch
+            .command(
+                &["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
+                &[("HOME", home), ("TMPDIR", home)],
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -440,29 +434,6 @@ mod reader {
         let status = piped.wait().unwrap();
         assert_eq!(status.code(), Some(1));
         assert!(closed.elapsed() < Duration::from_secs(3), "mac-ocr did not exit promptly on stdin EOF");
-
-        // 4. Parent-death DispatchSource watchdog terminates mac-ocr when its parent is SIGKILLed (with /dev/null stdin).
-        let pid_file = scratch.path("real-mac-ocr.pid");
-        let mut parent = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "\"$1\" --timeout-ms 30000 --count \"$2\" </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\" > \"$3\"; exec sleep 30",
-                "_",
-                reader.to_str().unwrap(),
-                fifo.to_str().unwrap(),
-                pid_file.to_str().unwrap(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let ocr_pid = wait_for_file(&pid_file);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(pid_alive(&ocr_pid), "real mac-ocr exited prematurely while parent was alive");
-        parent.kill().unwrap();
-        let _ = parent.wait();
-        assert!(wait_for_exit(&ocr_pid), "real mac-ocr survived SIGKILL of its parent");
     }
 }
 

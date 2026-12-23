@@ -608,10 +608,6 @@ impl Workflow {
                 let (logs, error) = failure.stderr.split_at(failure.log_bytes);
                 diag::write(&failure.stdout);
                 diag::write(logs);
-                if failure.interrupted {
-                    let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
-                    return Err(format!("Workflow interrupted by {label}").into());
-                }
                 if failure.timed_out && limited.is_none() {
                     return Err(timeout().into());
                 }

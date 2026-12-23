@@ -17,8 +17,6 @@
 // a macOS update, so a LiveText failure is reported as "livetext": false and Vision carries on.
 // A page is rendered at 300 dpi, or smaller so that its long side is at most 3300 pixels.
 import AppKit
-import Darwin
-import Dispatch
 import Foundation
 import ImageIO
 import ObjectiveC
@@ -28,17 +26,8 @@ import VisionKit
 
 typealias Box = (text: String, left: Double, top: Double, height: Double)
 
-func writeStderr(_ message: String) {
-  let bytes = Array(message.utf8)
-  bytes.withUnsafeBytes { buf in
-    if let base = buf.baseAddress {
-      _ = Darwin.write(STDERR_FILENO, base, buf.count)
-    }
-  }
-}
-
 func fail(_ message: String) -> Never {
-  writeStderr(message + "\n")
+  FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
   exit(2)
 }
 
@@ -193,8 +182,7 @@ let liveTextLoaded: Bool = {
   return NSClassFromString("VKCImageAnalyzer") != nil
 }()
 
-func livetext(_ image: CGImage, deadline overallDeadline: Date) -> [Box]? {
-  if Date() >= overallDeadline { return nil }
+func livetext(_ image: CGImage) -> [Box]? {
   guard liveTextLoaded, let analyzerClass = NSClassFromString("VKCImageAnalyzer") as? NSObject.Type,
     let requestClass = NSClassFromString("VKCImageAnalyzerRequest") as? NSObject.Type
   else { return nil }
@@ -232,30 +220,14 @@ func livetext(_ image: CGImage, deadline overallDeadline: Date) -> [Box]? {
   guard analyzer.responds(to: processSelector) else { return nil }
   let processImp = analyzer.method(for: processSelector)
   unsafeBitCast(processImp, to: Process.self)(analyzer, processSelector, request, progress, completion)
-  let deadline = min(Date().addingTimeInterval(60), overallDeadline)
+  let deadline = Date().addingTimeInterval(60)
   while !done && Date() < deadline {
-    let step = min(1.0, max(0.01, deadline.timeIntervalSinceNow))
-    _ = CFRunLoopRunInMode(.defaultMode, step, false)
+    _ = CFRunLoopRunInMode(.defaultMode, 1.0, false)
   }
   return boxes
 }
 
-// MARK: - Watchdogs
-
-func installParentWatchdog() -> DispatchSourceProcess? {
-  let parentPid = getppid()
-  guard parentPid > 1 else { return nil }
-  let source = DispatchSource.makeProcessSource(
-    identifier: parentPid, eventMask: .exit, queue: DispatchQueue.global(qos: .utility))
-  source.setEventHandler {
-    _exit(1)
-  }
-  source.resume()
-  if getppid() != parentPid {
-    _exit(1)
-  }
-  return source
-}
+// MARK: - Watchdog
 
 func installStdinPipeWatchdog() {
   var st = stat()
@@ -275,7 +247,6 @@ func installStdinPipeWatchdog() {
 
 // MARK: - Main
 
-let parentWatchdog = installParentWatchdog()
 installStdinPipeWatchdog()
 
 var count = false
@@ -304,10 +275,10 @@ guard files.count == 1, let file = files.first else {
 }
 
 let effectiveTimeoutMs = timeoutMs
-let dispatchDeadline = DispatchTime.now() + .milliseconds(min(effectiveTimeoutMs, 86_400_000))
-let overallDeadline = Date().addingTimeInterval(Double(effectiveTimeoutMs) / 1000.0)
-DispatchQueue.global(qos: .utility).asyncAfter(deadline: dispatchDeadline) {
-  writeStderr("mac-ocr: timed out after \(effectiveTimeoutMs)ms\n")
+DispatchQueue.global(qos: .userInteractive).asyncAfter(
+  deadline: DispatchTime.now() + .milliseconds(min(effectiveTimeoutMs, 86_400_000))
+) {
+  FileHandle.standardError.write("mac-ocr: timed out after \(effectiveTimeoutMs)ms\n".data(using: .utf8)!)
   _exit(124)
 }
 
@@ -353,15 +324,11 @@ for (i, image) in read.enumerated() {
 }
 var livePages: [[Box]] = []
 for image in read {
-  guard let boxes = livetext(image, deadline: overallDeadline) else { break }
+  guard let boxes = livetext(image) else { break }
   livePages.append(boxes)
 }
 let liveOK = livePages.count == read.count
-if visionDone.wait(timeout: dispatchDeadline) == .timedOut {
-  writeStderr("mac-ocr: timed out after \(effectiveTimeoutMs)ms\n")
-  _exit(124)
-}
-withExtendedLifetime(parentWatchdog) {}
+visionDone.wait()
 var result: [[String: String]] = []
 for i in read.indices {
   var page = ["vision": order(visionPages[i] ?? [])]

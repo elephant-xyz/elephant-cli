@@ -826,10 +826,11 @@ pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> 
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
+    signal::install();
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let ctx = scripts::ConfigContext::from_env();
     let cache = scripts::StoreCache::default();
-    transform_with(args, &shared, (&ctx, &cache), args.timeout_ms.map(NonZeroU64::get))
+    transform_with(args, &shared, (&ctx, &cache), None)
 }
 
 fn transform_with(
@@ -879,10 +880,7 @@ fn transform_with(
     if args.embed_captures && package.is_none() {
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
-    let timeout_ms = match (timeout_ms, args.timeout_ms.map(NonZeroU64::get)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let timeout_ms = [timeout_ms, args.timeout_ms.map(NonZeroU64::get)].into_iter().flatten().min();
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
@@ -1182,7 +1180,6 @@ fn main() -> ExitCode {
         }
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    signal::install();
     if let Command::Serve(args) = &cli.command {
         return match stray(&cli, &matches).map_or_else(|| serve::run(args), |reason| Err(reason.into())) {
             Ok(()) => ExitCode::SUCCESS,
