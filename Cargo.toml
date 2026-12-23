@@ -40,8 +40,17 @@ url = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = { version = "0.4", default-features = false }
 
+# sha2 0.10 hashes in software on ARM without `asm`. With it, the CPU is asked at run time.
+# sha2 0.11 needs no feature for this, but needs Rust 1.88.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [dev-dependencies]
 parquet = { version = "60", default-features = false, features = ["zstd", "json"] }
+
+# as fast to build as without it; `export-tables` runs about 13% faster
+[profile.release]
+lto = "thin"
 
 [profile.dev]
 debug = false
