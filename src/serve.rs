@@ -180,8 +180,12 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
     let (result, mut stderr) = diag::capture_unwind(std::panic::AssertUnwindSafe(|| -> Result<Done, Fail> {
         match &cli.command {
             Command::Prepare(Prepare { operation: Some(operation), .. }) => {
-                let mut rt =
-                    acquire::Runtime { config: (&config_ctx, &state.stores), http_pool, timeout_override_ms: timeout_ms };
+                let mut rt = acquire::Runtime {
+                    config: (&config_ctx, &state.stores),
+                    http_pool,
+                    camoucat: env_get(overrides, crate::camoucat::PYTHON),
+                    timeout_override_ms: timeout_ms,
+                };
                 acquire::run_with(operation, &mut rt)
             }
             Command::Transform(args) => {

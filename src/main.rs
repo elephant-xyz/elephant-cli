@@ -14,6 +14,7 @@ mod archive;
 mod assemble;
 mod attached;
 mod browser;
+mod camoucat;
 mod canonical;
 mod capture;
 mod car;

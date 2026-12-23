@@ -1,7 +1,7 @@
 //! Run a prepare workflow once and publish its result only after the handler succeeds.
 use crate::transform::Package;
 use crate::{
-    capture, flow, js, nonempty, prepare,
+    camoucat, capture, flow, js, nonempty, prepare,
     property::{load, Work},
     ConfigScript, Done, Fail,
 };
@@ -58,6 +58,8 @@ fn build_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, Fail> {
 pub struct Runtime<'a> {
     pub config: (&'a crate::scripts::ConfigContext, &'a crate::scripts::StoreCache),
     pub http_pool: &'a mut HttpPool,
+    /// The interpreter for sources that require Camoucat (`ELEPHANT_CAMOUCAT_PYTHON`).
+    pub camoucat: Option<String>,
     pub timeout_override_ms: Option<u64>,
 }
 
@@ -182,6 +184,9 @@ impl Operation {
         let mut report = self.report(script);
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
+        if error.is::<camoucat::Unavailable>() {
+            report["error_kind"] = json!("browser_unavailable");
+        }
         if error.is::<crate::browser::Timeout>() {
             report["error_kind"] = json!("timeout");
         }
@@ -258,7 +263,8 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
     let ctx = crate::scripts::ConfigContext::from_env();
     let cache = crate::scripts::StoreCache::default();
     let mut http_pool = HttpPool::default();
-    let mut rt = Runtime { config: (&ctx, &cache), http_pool: &mut http_pool, timeout_override_ms: None };
+    let camoucat = std::env::var(camoucat::PYTHON).ok();
+    let mut rt = Runtime { config: (&ctx, &cache), http_pool: &mut http_pool, camoucat, timeout_override_ms: None };
     run_with(operation, &mut rt)
 }
 
@@ -337,6 +343,10 @@ fn run_resolved(
     };
     let timeout_ms = runtime.timeout_override_ms.map_or(workflow.timeout_ms, |cap| workflow.timeout_ms.min(cap));
     let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms)).ok_or("--timeout-ms is too large")?;
+    let browser = matches!(
+        bundled,
+        Some(ConfigScript::Manifest(handler)) if matches!(handler.kind, crate::scripts::HandlerKind::Source { browser: Some(_), .. })
+    );
     let bulk_download = matches!(
         bundled,
         Some(ConfigScript::Manifest(handler))
@@ -352,7 +362,8 @@ fn run_resolved(
         timeout_ms,
         &prepared.0,
         bulk_download,
-        runtime.http_pool,
+        browser,
+        runtime,
     )?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     let mut report = operation.report(bundled);
@@ -425,7 +436,8 @@ impl Workflow {
         timeout_ms: u64,
         prepared: &Path,
         bulk_download: bool,
-        http_pool: &mut HttpPool,
+        browser: bool,
+        runtime: &mut Runtime<'_>,
     ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms"));
@@ -443,7 +455,7 @@ impl Workflow {
             }
         }
         let proxy_port = self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
-        let (agent, may_have_idle) = http_pool.get(proxy_port)?;
+        let (agent, may_have_idle) = runtime.http_pool.get(proxy_port)?;
         agent.cookie_jar_lock().clear();
         let mut captures = Vec::new();
         let mut source_url = None;
@@ -458,13 +470,22 @@ impl Workflow {
             .map(|url| crate::attached::Page::connect(url, self.bidi_url.is_some(), self.target_id.as_deref(), deadline))
             .transpose()
             .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
+        let mut managed = browser
+            .then(|| camoucat::Camoucat::launch(runtime.camoucat.as_deref(), proxy_port, deadline))
+            .transpose()
+            .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
         let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
             if limited.is_some() {
                 return Err("HTTP 429 Too Many Requests".into());
             }
+            if let ("frames" | "screenshot" | "goto" | "evaluate", Some(browser)) = (method, managed.as_mut()) {
+                return browser.call(method, &args).map_err(|e| e.to_string());
+            }
             match method {
-                "context" => Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some()})),
+                "context" => {
+                    Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some() || managed.is_some()}))
+                }
                 "frames" => page
                     .as_mut()
                     .ok_or("Browser attachment required")?

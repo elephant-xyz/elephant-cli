@@ -3,7 +3,7 @@
 mod support;
 
 use serde_json::json;
-use support::{write_file, Ran, Scratch};
+use support::{entries, http, write_file, Ran, Scratch};
 
 fn county(dir: &Scratch, browser: &str) {
     let base = "conf/states/AZ/Pinal";
@@ -28,6 +28,7 @@ publications:
 "
         ),
     );
+    write_file(&dir.0, "row.json", "{}");
     for path in ["sources/assessor/prepare", "sources/reports/prepare", "transforms/permit", "transforms/property"] {
         write_file(&dir.0, &format!("{base}/{path}/handler.js"), "export async function fetch() {}\n");
     }
@@ -81,4 +82,110 @@ fn rejects_every_other_browser_declaration() {
         assert!(ran.stderr.contains("source \"reports\" browser"), "{browser}: {}", ran.stderr);
         assert!(ran.stderr.contains(reason), "{browser}: {}", ran.stderr);
     }
+}
+
+const REQUIRED: &str = ", browser: {required: true, engine: camoucat}";
+const WORKBOOK: [u8; 6] = [0x50, 0x4b, 0x03, 0x04, 0x00, 0xff];
+
+/// The index opens a session. Only that session gets the workbook.
+fn site() -> http::Server {
+    http::serve(|request| match request.path.as_str() {
+        "/index" => http::Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "text/html".into()), ("set-cookie".into(), "session=1; Path=/".into())],
+            body: b"<html><body><a href=\"/report.xlsx\">October</a></body></html>".to_vec(),
+        },
+        "/report.xlsx" if request.header("cookie") == Some("session=1") => http::Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/vnd.ms-excel".into())],
+            body: WORKBOOK.to_vec(),
+        },
+        _ => http::status(403),
+    })
+}
+
+/// Run one operation of the `reports` source with `handler`, in the fake Camoucat, or in the one
+/// ELEPHANT_CAMOUCAT_PYTHON names. The fake logs to browser.log.
+fn prepare(dir: &Scratch, operation: &str, handler: &str, flags: &[&str], env: &[(&str, &str)]) -> Ran {
+    county(dir, REQUIRED);
+    write_file(&dir.0, "conf/states/AZ/Pinal/sources/reports/prepare/handler.js", handler);
+    let mut args = vec!["--json", "prepare", operation, "--state", "AZ", "--county", "Pinal", "--source", "reports"];
+    args.extend(match operation {
+        "list" => ["--from", "2026-10-01", "--to", "2026-10-31", "--output-jsonl", "rows.jsonl"].as_slice(),
+        _ => ["--input", "row.json", "--output-zip", "out.zip"].as_slice(),
+    });
+    args.extend(flags);
+    let (conf, log) = (dir.path("conf"), dir.path("browser.log"));
+    let python = python();
+    let mut vars = vec![
+        ("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap()),
+        ("ELEPHANT_CAMOUCAT_PYTHON", python.as_str()),
+        ("CAMOUCAT_LOG", log.to_str().unwrap()),
+    ];
+    vars.extend(env);
+    dir.run_with(&args, &vars)
+}
+
+fn python() -> String {
+    std::env::var("ELEPHANT_CAMOUCAT_PYTHON")
+        .unwrap_or_else(|_| support::fixtures().join("camoucat/python").to_str().unwrap().to_owned())
+}
+
+/// What the fake Camoucat logged: `launch` with its options, then `close`. `None` with a real one.
+fn log(dir: &Scratch) -> Option<Vec<String>> {
+    if std::env::var_os("ELEPHANT_CAMOUCAT_PYTHON").is_some() {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.path("browser.log")).unwrap_or_default();
+    Some(text.lines().map(|line| line.split(' ').next().unwrap_or_default().to_owned()).collect())
+}
+
+#[test]
+fn list_and_fetch_run_in_one_managed_session_each() {
+    let site = site();
+    let dir = Scratch::new();
+    let index = format!("{}/index", site.url);
+    let ran = prepare(
+        &dir,
+        "list",
+        &format!(
+            "export async function list({{ tools: {{ page }} }}) {{
+                const reply = await page.goto('{index}');
+                if (reply.status !== 200 || await page.url() !== '{index}' || !reply.text().includes('October')
+                    || !(await page.content()).includes('October')) throw Error('wrong page');
+                return [{{ url: '{}/report.xlsx' }}];
+            }}",
+            site.url
+        ),
+        &[],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json()["script"]["browser"], json!({"required": true, "engine": "camoucat"}));
+    if let Some(log) = log(&dir) {
+        assert_eq!(log, ["launch", "close"]);
+    }
+
+    let row = dir.text("rows.jsonl");
+    let ran = prepare(
+        &dir,
+        "fetch",
+        &format!(
+            "export async function fetch({{ tools: {{ page, capture }} }}) {{
+                await page.goto('{index}');
+                await capture.save('october', await page.fetch({row}.url));
+            }}"
+        ),
+        &[],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(entries(&dir.path("out.zip"))["captures/october.bin"], WORKBOOK);
+    if let Some(log) = log(&dir) {
+        assert_eq!(log, ["launch", "close", "launch", "close"]);
+    }
+    let seen = site.requests();
+    let paths: Vec<_> = seen.iter().map(|request| request.path.as_str()).filter(|path| *path != "/favicon.ico").collect();
+    assert_eq!(paths, ["/index", "/index", "/report.xlsx"]);
+    assert!(seen.iter().all(|request| request.header("user-agent").unwrap().contains("Firefox")));
 }

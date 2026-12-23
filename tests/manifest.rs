@@ -46,7 +46,12 @@ fn loads_local_county_manifest_and_looks_up_sources_and_transforms() {
     assert_eq!(source.path, "states/AZ/Pinal/sources/assessor/prepare/handler.js");
     assert_eq!(
         source.kind,
-        HandlerKind::Source { id: "assessor".into(), mode: SourceMode::Direct, host: "assessor.example.org".into() }
+        HandlerKind::Source {
+            id: "assessor".into(),
+            mode: SourceMode::Direct,
+            host: "assessor.example.org".into(),
+            browser: None
+        }
     );
     assert!(std::str::from_utf8(&source.bytes).unwrap().contains("export async function fetch"));
 
