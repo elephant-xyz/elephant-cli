@@ -319,11 +319,8 @@ mod reader {
         let cli_pid = child.id();
 
         let reader_pid = wait_for_file(&scratch.path("reader.pid"));
-        let reader_args = scratch.text("reader.args");
-        let arg_lines: Vec<&str> = reader_args.lines().collect();
-        let timeout_idx = arg_lines.iter().position(|&a| a == "--timeout-ms").expect("mac-ocr did not receive --timeout-ms");
-        let passed_ms: u64 = arg_lines.get(timeout_idx + 1).expect("missing --timeout-ms value").parse().unwrap();
-        assert!(passed_ms > 0 && passed_ms <= 30_000, "unexpected --timeout-ms: {passed_ms}");
+        let passed_ms: u64 = scratch.text("reader.args").split("--timeout-ms\n").nth(1).unwrap().trim().parse().unwrap();
+        assert!((1..=30_000).contains(&passed_ms), "unexpected --timeout-ms: {passed_ms}");
 
         let signaled = Instant::now();
         assert!(Command::new("kill").args(["-TERM", &cli_pid.to_string()]).status().unwrap().success());
@@ -333,11 +330,10 @@ mod reader {
         assert!(!output.status.success());
         assert!(!stderr.contains("timed out"), "SIGTERM should not report a timeout: {stderr}");
         assert!(!pid_alive(&reader_pid), "stand-in reader survived SIGTERM");
-        assert!(!std::fs::read_dir(&scratch.0).unwrap().flatten().any(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("elephant-ocr-") || name.starts_with("elephant-transform-")
-        }));
+        assert!(!std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("elephant-")));
     }
 
     #[test]

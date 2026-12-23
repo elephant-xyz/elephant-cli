@@ -41,11 +41,3 @@ pub fn interrupted() -> bool {
 pub fn caught() -> Option<i32> {
     Some(SIGNAL.load(Ordering::Relaxed)).filter(|&sig| sig != 0)
 }
-
-pub fn name() -> &'static str {
-    match SIGNAL.load(Ordering::Relaxed) {
-        SIGINT => "SIGINT",
-        SIGTERM => "SIGTERM",
-        _ => "signal",
-    }
-}

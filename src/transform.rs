@@ -640,8 +640,8 @@ fn handled(
     }
     let mutated = ran.as_ref().is_ok_and(|done| done.mutated);
     if let Err(failed) = ran {
-        if crate::signal::interrupted() {
-            return Err(format!("Transform v2 interrupted by {}", crate::signal::name()).into());
+        if let Some(sig) = crate::signal::caught() {
+            return Err(format!("Transform v2 interrupted by signal {sig}").into());
         }
         if failed.timed_out {
             let shown = timeout_override_ms.map_or(timeout, |cap| timeout.min(cap));

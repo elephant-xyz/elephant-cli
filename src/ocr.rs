@@ -56,12 +56,10 @@ fn program(command: &mut Command, out: &Path, deadline: Instant) -> Result<Strin
         if let Some(status) = child.try_wait().map_err(|error| format!("ocr: `mac-ocr`: {error}"))? {
             break status;
         }
-        let interrupted = crate::signal::interrupted();
-        if interrupted || Instant::now() >= deadline {
+        if crate::signal::interrupted() || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let why = if interrupted { format!("on {}", crate::signal::name()) } else { "at the time limit".into() };
-            return Err(format!("ocr stopped `mac-ocr` {why}"));
+            return Err("ocr stopped `mac-ocr` at the time limit".to_string());
         }
         std::thread::sleep(POLL);
     };

@@ -1204,10 +1204,7 @@ fn main() -> ExitCode {
             if cli.json {
                 say(&format!("{}\n", failure(&cli, &error)));
             }
-            if let Some(sig) = signal::caught() {
-                return ExitCode::from(128u8.saturating_add(sig as u8));
-            }
-            ExitCode::from(2)
+            ExitCode::from(signal::caught().map_or(2, |sig| 128u8.saturating_add(sig as u8)))
         }
     }
 }
