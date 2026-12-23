@@ -10,7 +10,7 @@
 ## Commands
 
 - Build: `cargo build` (`--release` for measurements).
-- Test: `cargo test`. The legacy browser tests of `prepare` are skipped unless `OBSCURA_BIN` names an obscura binary. The CDP and BiDi tests use local WebSocket peers. The tests of required browsers use the fake `camoucat` package in `tests/fixtures/camoucat` (needs `python3`); set `ELEPHANT_CAMOUCAT_PYTHON` to run them with a real one.
+- Test: `cargo test`. The CDP and BiDi tests use local WebSocket peers. The tests of required browsers use the fake `camoucat` package in `tests/fixtures/camoucat` (needs `python3`); set `ELEPHANT_CAMOUCAT_PYTHON` to run them with a real one.
 - Lint: `cargo clippy --all-targets -- -D warnings`.
 - Format: `cargo fmt`; never hand-format. CI runs `cargo fmt --check`.
 - One test: `cargo test --test hash batch` (file `tests/hash.rs`, name filter `batch`).
@@ -18,7 +18,7 @@
 ## Layout
 
 - `src/main.rs`: the clap definitions, the exit codes and what each command prints. Every command module returns a `Done { json, text, passed }`.
-- `prepare` uses `acquire.rs` and `prepare.js` for list and fetch, `attached.rs` for CDP and BiDi, `camoucat.rs` and `camoucat.py` for the Camoucat session of a manifest source that requires it, `prepare.rs` and `flow.rs` for legacy flows, and `browser.rs` for shared browser transport.
+- `prepare` uses `acquire.rs` and `prepare.js` for list and fetch, `attached.rs` for CDP and BiDi, `camoucat.rs` and `camoucat.py` for the Camoucat session of a manifest source that requires it, `prepare.rs` for the legacy ZIP and CSV syntax, and `browser.rs` for the CDP and BiDi connection.
 - Other command modules include `transform.rs`, `validate.rs` (with `county.rs` for CARs), `hash.rs` (with `incremental.rs` for identity-keyed incremental CARs), `tables.rs`, `upload.rs`, `update.rs`, and `serve.rs` (NDJSON multiplexed worker pool). `units.rs` holds `units` and `learn-selectors`. `lib.rs` exposes `diag.rs` (thread-local stderr capture sink), `manifest.rs` (county manifest v1 parser/validator), and `scripts.rs` (cli-configurations loader, per-request `ConfigContext`, pinned-commit `StoreCache`, legacy 4-flag lookup, and manifest handler lookup).
 - Shared code: `lexicon.rs` and `schemas.rs` (manifest, schema cache, validation), `property.rs` (a property directory or ZIP), `archive.rs` (write and verify an individual source archive), `ledger.rs` (encode and check work ledgers), `packed.rs` (pack and unpack a packed data group), `split.rs` (split and join a data-group root over 2 MiB), `car.rs`, `cids.rs`, `canonical.rs`, `unixfs.rs`, `report.rs`, `js/` (the QuickJS runtime and its Node shim `js/node.js`), `ocr.rs` (`ocr(bytes)` for scripts: Apple Vision and LiveText only on macOS on Apple silicon, through `mac-ocr.swift`, which `build.rs` compiles and the binary embeds).
 - `assets/`: JavaScript embedded in the binary (`cheerio.js`; `units.js`, the source-unit paths of `docs/source-units.md`, also `require('units')` for scripts). `scripts/bundle-cheerio.sh` rebuilds the cheerio bundle. `county-scripts/`: the county scripts `--county` runs, which `build.rs` embeds.

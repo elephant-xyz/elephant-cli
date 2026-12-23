@@ -4,27 +4,19 @@
 //! One of these mechanisms answers it, the first that
 //! applies:
 //!
-//! 1. a Browser Flow v2 package (`--browser-flow-zip`), which saves named captures;
-//! 2. a multi-request flow (`--multi-request-flow-file`): several HTTP requests, one JSON file;
-//! 3. the Orange County fetcher, for a seed whose county is `Orange`;
-//! 4. a browser flow (`--browser-flow-file`);
-//! 5. a plain page load in the browser (`--use-browser`, GET only);
-//! 6. a plain HTTP request.
-//!
-//! Browser mechanisms drive the obscura headless browser over the Chrome
-//! DevTools Protocol; see `browser`.
+//! 1. a multi-request flow (`--multi-request-flow-file`): several HTTP requests, one JSON file;
+//! 2. the Orange County fetcher, for a seed whose county is `Orange`;
+//! 3. a plain HTTP request.
 
-use crate::browser::{Browser, Launch};
 use crate::canonical::pretty;
-use crate::flow;
 use crate::property::{load, unzip, Work};
 use crate::Fail;
 use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
-const SEEDS: [&str; 4] = ["parcel.json", "property_seed.json", "address.json", "unnormalized_address.json"];
 const ORANGE: &str = "https://ocpa-mainsite-afd-standard.azurefd.net/api";
 
 pub struct Options<'a> {
@@ -32,14 +24,6 @@ pub struct Options<'a> {
     pub csv: Option<&'a Path>,
     pub output: &'a Path,
     pub multi: Option<&'a Path>,
-    pub flow: Option<&'a Path>,
-    pub package: Option<&'a Path>,
-    pub browse: bool,
-    /// Click the "Continue" notice some county sites show before the page.
-    pub proceed: bool,
-    pub button: Option<&'a str>,
-    pub captcha: bool,
-    pub launch: Launch,
 }
 
 pub struct Done {
@@ -49,11 +33,9 @@ pub struct Done {
 }
 
 /// What a mechanism fetched: the content and whether it is HTML or JSON.
-pub struct Fetched {
-    pub content: String,
-    pub html: bool,
-    /// Where a browser flow ended, when one ran.
-    pub landed: Option<String>,
+struct Fetched {
+    content: String,
+    html: bool,
 }
 
 /// Every file under a directory, as paths relative to it with `/` separators, in byte order.
@@ -162,13 +144,32 @@ fn plain(request: &Value) -> Result<Fetched, Fail> {
     if !(200..300).contains(&answer.status) {
         return Err(refuse(&answer));
     }
-    Ok(Fetched { html: answer.kind.contains("html"), content: answer.text, landed: None })
+    Ok(Fetched { html: answer.kind.contains("html"), content: answer.text })
 }
 
-/// Fill the `{{=it.request_identifier}}` templates anywhere in a value's strings.
+/// Fill the `{{=it.request_identifier}}` templates of a text.
+/// Flow files use doT's syntax only to name a value; any other expression is refused.
+fn template(text: &str, identifier: Option<&str>) -> Result<String, Fail> {
+    static NAMED: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\{\{=\s*it\.(\w+)\s*\}\}").expect("a valid pattern"));
+    if NAMED.replace_all(text, "").contains("{{=") {
+        return Err(format!("only {{{{=it.<name>}}}} templates are filled; this one is not: {text}").into());
+    }
+    if identifier.is_none() && NAMED.captures_iter(text).any(|found| &found[1] == "request_identifier") {
+        return Err("flow template needs a request_identifier".into());
+    }
+    // as JavaScript prints a value that is absent
+    let filled = NAMED.replace_all(text, |found: &regex::Captures| match &found[1] {
+        "request_identifier" => identifier.unwrap_or_default().to_string(),
+        _ => "undefined".to_string(),
+    });
+    Ok(filled.into_owned())
+}
+
+/// Fill the templates anywhere in a value's strings.
 fn fill(value: &mut Value, identifier: Option<&str>) -> Result<(), Fail> {
     match value {
-        Value::String(text) if text.contains("=it.") => *text = flow::fill(text, &json!({ "request_identifier": identifier }))?,
+        Value::String(text) if text.contains("=it.") => *text = template(text, identifier)?,
         Value::Array(items) => items.iter_mut().try_for_each(|item| fill(item, identifier))?,
         Value::Object(fields) => fields.values_mut().try_for_each(|item| fill(item, identifier))?,
         _ => {}
@@ -296,7 +297,7 @@ fn multi(requests: &[(String, Value)], identifier: Option<&str>) -> Result<Fetch
         }
         output.insert(key.clone(), json!({ "source_http_request": asked, "response": response }));
     }
-    Ok(Fetched { content: pretty(&Value::Object(output)), html: false, landed: None })
+    Ok(Fetched { content: pretty(&Value::Object(output)), html: false })
 }
 
 /// Orange County, Florida: the property appraiser's API, walked by parcel id.
@@ -385,23 +386,7 @@ fn orange(identifier: &str) -> Result<Fetched, Fail> {
         }
         output.insert(key.to_string(), parsed(&answer));
     }
-    Ok(Fetched { content: pretty(&Value::Object(output)), html: false, landed: None })
-}
-
-/// Where a browser flow ended, as the request a later run would start from.
-fn landing(landed: &str) -> Result<Value, Fail> {
-    let parsed = url::Url::parse(landed)?;
-    let mut query: Map<String, Value> = Map::new();
-    for (key, value) in parsed.query_pairs() {
-        let values = query.entry(key.to_string()).or_insert_with(|| json!([]));
-        values.as_array_mut().expect("a list").push(json!(value));
-    }
-    let path = parsed.path().strip_suffix('/').unwrap_or(parsed.path());
-    Ok(json!({
-        "url": format!("{}{path}", parsed.origin().ascii_serialization()),
-        "method": "GET",
-        "multiValueQueryString": query,
-    }))
+    Ok(Fetched { content: pretty(&Value::Object(output)), html: false })
 }
 
 /// `--input-csv`: one output file per `request_identifier` row, each answered by the multi-request flow.
@@ -502,9 +487,6 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     if options.csv.is_some() && options.input.is_some() {
         return Err("Cannot use both input ZIP and --input-csv at the same time".into());
     }
-    if options.button.is_some() && !options.browse {
-        return Err("--continue-button requires --use-browser to be enabled".into());
-    }
     if options.csv.is_some() {
         rows(options, &work.0)?;
         return Ok(Done { mechanism: "multi-request", files: pack(&work.0, options.output)? });
@@ -512,37 +494,19 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
     let input = options.input.ok_or("Either provide an input ZIP or use --input-csv")?;
     unzip(input, &work.0)?;
     let exists = |name: &str| work.0.join(name).is_file();
-    let source_file = work.0.join("source_http_request.json");
-    let mut input = record(&work.0, false)?;
+    let input = record(&work.0, false)?;
     let request = &input["source_http_request"];
     let identifier = input["request_identifier"].as_str();
     let standalone = input["parcel"].is_null() || input["address"].is_null();
     let county = |key: &str| input["address"][key] == "Orange";
 
-    if let Some(package) = options.package {
-        input["url"] = json!(address(request)?.as_str());
-        let mut browser = Browser::start(&options.launch)?;
-        flow::package(&mut browser, package, &work.0, &input)?;
-        return Ok(Done { mechanism: "browser-flow-v2", files: pack(&work.0, options.output)? });
-    }
     if identifier.is_some_and(|id| id.contains(['/', '\\', '\0'])) {
         return Err("request_identifier must be a file name without path separators".into());
     }
-    let workflow = options.flow.map(flow::load).transpose()?;
-    let (mechanism, fetched) = match (options.multi, workflow, identifier) {
-        (Some(file), _, _) => ("multi-request", multi(&flow_file(file)?, identifier)?),
-        (_, _, Some(id)) if county("county_name") || county("county_jurisdiction") => ("orange", orange(id)?),
-        (None, Some(workflow), _) => {
-            let mut browser = Browser::start(&options.launch)?;
-            let start = self::address(request)?;
-            ("browser-flow", flow::run(&mut browser, &workflow, identifier, Some(start.as_str()))?)
-        }
-        (None, None, _) if options.browse && request["method"].as_str().unwrap_or("GET") == "GET" => {
-            let mut browser = Browser::start(&options.launch)?;
-            let target = self::address(request)?;
-            ("browser", flow::visit(&mut browser, target.as_str(), options.proceed, options.button, options.captcha)?)
-        }
-        (None, None, _) => ("fetch", plain(request)?),
+    let (mechanism, fetched) = match (options.multi, identifier) {
+        (Some(file), _) => ("multi-request", multi(&flow_file(file)?, identifier)?),
+        (None, Some(id)) if county("county_name") || county("county_jurisdiction") => ("orange", orange(id)?),
+        _ => ("fetch", plain(request)?),
     };
     let kind = if fetched.html { "html" } else { "json" };
     let file = format!("{}.{kind}", identifier.unwrap_or("capture"));
@@ -550,29 +514,21 @@ pub fn run(options: &Options) -> Result<Done, Fail> {
         if exists(&file) || file == "captures.json" {
             return Err(format!("capture would overwrite {file} in the input ZIP").into());
         }
-        let source = fetched.landed.as_deref().or_else(|| request["url"].as_str());
+        let source = request["url"].as_str();
         append(&work.0, identifier, source, vec![json!({ "name": "capture", "path": file, "type": kind })])?;
     }
     std::fs::write(work.0.join(file), &fetched.content)?;
-    // After a browser flow, record the page it landed on cleanly in source_http_request.json
-    // (or update legacy seed files when no standalone source_http_request.json was provided).
-    if let Some(landed) = fetched.landed.as_deref().filter(|_| mechanism == "browser-flow") {
-        let request = landing(landed)?;
-        if source_file.is_file() {
-            std::fs::write(&source_file, pretty(&request))?;
-        } else {
-            for name in SEEDS.into_iter().filter(|name| exists(name)) {
-                let mut record = load(&work.0.join(name))?;
-                let had = record.get("source_http_request").cloned();
-                if let Some(fields) =
-                    record.as_object_mut().filter(|_| had.is_some() || name == "property_seed.json" || name == "parcel.json")
-                {
-                    fields.insert("entry_http_request".to_string(), had.unwrap_or(Value::Null));
-                    fields.insert("source_http_request".to_string(), request.clone());
-                }
-                std::fs::write(work.0.join(name), pretty(&record))?;
-            }
-        }
-    }
     Ok(Done { mechanism, files: pack(&work.0, options.output)? })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fills_named_templates_and_refuses_expressions() {
+        let fill = |text: &str| super::template(text, Some("12-34")).map_err(|error| error.to_string());
+        assert_eq!(fill("id={{=it.request_identifier}}&p={{= it.request_identifier }}").unwrap(), "id=12-34&p=12-34");
+        // what doT prints for a value that was never set
+        assert_eq!(fill("{{=it.missing}}").unwrap(), "undefined");
+        assert!(fill("{{=it.request_identifier.replace(/-/g, '')}}").unwrap_err().contains("only {{=it.<name>}} templates"));
+    }
 }

@@ -95,7 +95,7 @@ cargo install --git https://github.com/elephant-xyz/elephant-cli --locked
 
 To check for a newer stable v2 release, run [`elephant-cli update --check`](#update). Run `elephant-cli update` to install it.
 
-`prepare list` and `prepare fetch` run with HTTP alone or [attach to a running browser](#attach-a-browser). A county source that [requires Camoucat](#sources-that-require-a-browser) starts it by itself. Only the legacy browser flows launch obscura. To use those flows locally, download [obscura](https://github.com/h4ckf0r0day/obscura/releases) and put it on your `PATH`.
+`prepare list` and `prepare fetch` run with HTTP alone or [attach to a running browser](#attach-a-browser). A county source that [requires Camoucat](#sources-that-require-a-browser) starts it by itself.
 
 ### AWS Lambda
 
@@ -142,8 +142,6 @@ There is no library to import: a function in any language ships the static binar
      return JSON.parse(stdout);
    };
    ```
-
-For legacy `prepare` flows that launch obscura, ship its `no-render` build (`obscura-<arch>-linux-no-render.tar.gz`). It runs on Lambda's glibc 2.34, and the full build needs 2.35. Put its two files, `obscura` and `obscura-worker` (about 115 MB), in a layer or in the image, and name the first in `OBSCURA_BIN`.
 
 ## Conventions
 
@@ -439,7 +437,7 @@ elephant-cli prepare list --state AZ --county Pinal --source monthly_reports \
 
 #### Legacy ZIP and CSV usage
 
-The original `prepare` syntax adds fetched content to a request ZIP or processes rows from a CSV. Its browser settings and flow packages apply only to this syntax. For a file named `list` or `fetch`, use `./list` or `./fetch` to distinguish it from the subcommand.
+The original `prepare` syntax adds fetched content to a request ZIP or processes rows from a CSV. It uses HTTP alone; to drive a browser, use [`list` or `fetch`](#attach-a-browser). For a file named `list` or `fetch`, use `./list` or `./fetch` to distinguish it from the subcommand.
 
 **Required inputs**
 
@@ -458,21 +456,14 @@ For ZIP inputs, an identifier is optional unless a flow template uses it. `prepa
 
 | Order | Applies when | What it does | File written |
 | --- | --- | --- | --- |
-| 1 | `--browser-flow-zip` | Runs a Browser Flow v2 package: its `handler.js` drives the page and saves named captures. | `captures/<name>.html`, `captures.json` |
-| 2 | `--multi-request-flow-file` | Sends every request of the flow and gathers the answers under their keys. | `<request_identifier>.json` |
-| 3 | The address names `Orange` as `county_name` or `county_jurisdiction` and an identifier is available | Walks the Orange County, FL property appraiser API. | `<request_identifier>.json` |
-| 4 | `--browser-flow-file` | Runs a browser flow, a small state machine written as JSON, and captures the page it ends on. | `<request_identifier>.html` |
-| 5 | `--use-browser` and the request is a GET | Loads the page in the browser. | `<request_identifier>.html` |
-| 6 | Otherwise | Sends the request as one HTTP request. | `<request_identifier>.html` or `.json` |
-
-Mechanisms 1, 4 and 5 start `obscura serve` and stop it when done unless you supply a running browser with `--cdp-url`.
+| 1 | `--multi-request-flow-file` | Sends every request of the flow and gathers the answers under their keys. | `<request_identifier>.json` |
+| 2 | The address names `Orange` as `county_name` or `county_jurisdiction` and an identifier is available | Walks the Orange County, FL property appraiser API. | `<request_identifier>.json` |
+| 3 | Otherwise | Sends the request as one HTTP request and keeps the content as received. | `<request_identifier>.html` or `.json` |
 
 **Outputs**
 
 - The output ZIP contains the input files and the fetched content. The output filename uses the request identifier, falling back to `capture` when none is supplied.
-- When either the parcel or address record is absent, `prepare` saves the full request in `source_http_request.json` and lists the fetched file in `captures.json` under the name `capture`. Existing capture names must be distinct from `capture`. A Transform v2 handler reads it with `await readCapture('capture')`. An optional `request_identifier` in the standalone request moves to the manifest. Browser Flow v2 keeps the capture names its handler supplies.
-- After a browser flow (mechanism 4), `source_http_request.json` points to the landing page. If the request exists only in a complete pair of seed files, the CLI updates their embedded requests and saves the original as `entry_http_request`.
-- Captured HTML from mechanisms 1 and 4 is cleaned: scripts, styles and inline styles are removed. Mechanisms 5 and 6 keep the content as received.
+- When either the parcel or address record is absent, `prepare` saves the full request in `source_http_request.json` and lists the fetched file in `captures.json` under the name `capture`. Existing capture names must be distinct from `capture`. A Transform v2 handler reads it with `await readCapture('capture')`. An optional `request_identifier` in the standalone request moves to the manifest.
 
 **Options**
 
@@ -482,18 +473,8 @@ Mechanisms 1, 4 and 5 start `obscura serve` and stop it when done unless you sup
 | `--output-zip <PATH>` | ZIP to write. Required. | None |
 | `--input-csv <PATH>` | A CSV with a `request_identifier` column; one output file per row, answered by the multi-request flow. | None |
 | `--multi-request-flow-file <PATH>` | A multi-request flow (JSON). | None |
-| `--browser-flow-file <PATH>` | A browser flow (JSON). | None |
-| `--browser-flow-zip <PATH>` | A Browser Flow v2 package. | None |
-| `--browser-flow-version <VERSION>` | Accepted for compatibility: `2`, with `--browser-flow-zip`. | None |
-| `--use-browser` | Load the page in the browser. | Off |
-| `--no-continue` | With `--use-browser`: do not click the "Continue" notice some county sites show first. | Clicks it |
-| `--continue-button <SELECTOR>` | With `--use-browser`: click this element once the page has loaded. | None |
-| `--ignore-captcha` | With `--use-browser`: do not wait for a reCAPTCHA redirect or treat the word as an error page. | Off |
-| `--proxy <URL>` | Proxy for the browser, `http://user:password@host:port`. | None |
-| `--browser <PATH>` | The obscura binary to start. Also `OBSCURA_BIN`. | `obscura` on `PATH` |
-| `--cdp-url <WS_URL>` | Attach to a running browser's DevTools WebSocket instead of starting obscura. Also `ELEPHANT_CDP_URL`. | None |
 
-**Multi-request flow.** A JSON file listing requests. `{{=it.request_identifier}}` in any string is replaced by the request identifier (in a browser flow, `{{=it.<name>}}` names any stored value). Nothing else of the doT template language is filled; another `{{=...}}` expression is an error:
+**Multi-request flow.** A JSON file listing requests. `{{=it.request_identifier}}` in any string is replaced by the request identifier. Nothing else of the doT template language is filled; another `{{=...}}` expression is an error:
 
 ```json
 {
@@ -510,47 +491,15 @@ Mechanisms 1, 4 and 5 start `obscura serve` and stop it when done unless you sup
 }
 ```
 
-**Browser flow.** A JSON state machine. Step types: `open_page`, `wait_for_selector`, `wait_for_selector_race`, `click`, `type`, `keyboard_press`. Strings directly under `input` may use `{{=it.request_identifier}}`, `{{=it.url}}` and the `result` of earlier wait steps:
-
-```json
-{
-  "starts_at": "open",
-  "states": {
-    "open": { "type": "open_page", "input": { "url": "{{=it.url}}" }, "next": "fill" },
-    "fill": { "type": "type", "input": { "selector": "#parcel", "value": "{{=it.request_identifier}}" }, "next": "submit" },
-    "submit": { "type": "keyboard_press", "input": { "key": "Enter" }, "next": "result" },
-    "result": { "type": "wait_for_selector", "input": { "selector": "#details", "timeout": 30000 }, "end": true }
-  }
-}
-```
-
-**Browser Flow v2 package.** A ZIP with `handler.js` at its root. The handler receives `page`, `input`, `saveHtml({ name, html? })`, `saveSourceUrl(url)` and `logger`. `page` offers the part of Puppeteer's `Page` that flows use: `goto`, `url`, `content`, `evaluate`, `waitForSelector`, `waitForFunction`, `waitForNavigation`, `click`, `type`, `select`, `$`, `$$`, `$eval`, `$$eval`, `keyboard.press` and `keyboard.type`.
-
-```js
-export async function handler({ page, input, saveHtml, saveSourceUrl }) {
-  await page.goto(input.url, { waitUntil: 'domcontentloaded' });
-  await page.type('#parcel', input.request_identifier);
-  await Promise.all([page.waitForNavigation(), page.keyboard.press('Enter')]);
-  await page.waitForSelector('#details');
-  await saveSourceUrl(page.url());
-  await saveHtml({ name: 'property-detail' });
-}
-```
-
 **Examples**
 
 ```bash
 # One HTTP request
 elephant-cli prepare request.zip --output-zip prepared.zip
 
-# A Browser Flow v2 package
-elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip
-
 # Many parcels through a multi-request flow
 elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip
 ```
-
-obscura refuses loopback and private addresses unless `OBSCURA_ALLOW_PRIVATE_NETWORK=1` is set; set it to prepare against a local test server.
 
 ### transform
 
@@ -1354,8 +1303,6 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
 | `ELEPHANT_CAMOUCAT_PYTHON` | `prepare list`, `prepare fetch` | Absolute path of the Python interpreter for sources that [require Camoucat](#sources-that-require-a-browser). |
-| `OBSCURA_BIN`, `ELEPHANT_CDP_URL` | Legacy `prepare` | The obscura binary to start, or a running browser to attach to. |
-| `OBSCURA_ALLOW_PRIVATE_NETWORK` | `prepare` | `1` lets obscura reach loopback and private addresses. |
 | `ELEPHANT_ORANGE_API` | `prepare` | Base URL of the Orange County API, for testing. |
 
 ## Migrating from 1.x
@@ -1382,17 +1329,15 @@ What changed:
 | `upload` | Also uploads a hashed ZIP to Pinata | County CARs and tables directories only |
 | `transform` | County scripts run as Node child processes | Replace the five-script bundle with a [handler package](#transform). Read named captures, write entities with `writeJson` and link them with `writeRelationship`. Handlers run on embedded QuickJS. |
 | `transform` handlers | `--transform-version 2` required; no npm packages | `--transform-zip` alone is enough; `cheerio` can be imported |
-| `prepare` flows | doT templates; the built-in `SEARCH_BY_PARCEL_ID` flow | Only `{{=it.<name>}}` is filled; write the flow as a `--browser-flow-file` (`--browser-flow-template` and `--browser-flow-parameters` are gone) |
-| `prepare` browser | Bundled Chromium through Puppeteer | `list` and `fetch` can attach through CDP or WebDriver BiDi, or start Camoucat for a source that requires it. Legacy flows can launch obscura. |
+| `prepare` flows | doT templates; the built-in `SEARCH_BY_PARCEL_ID` flow | Only `{{=it.request_identifier}}` is filled, in a `--multi-request-flow-file`. Browser flows, `--use-browser` and Browser Flow v2 packages are gone; write a [workflow](#list-and-fetch-records) for `list` and `fetch` instead |
+| `prepare` browser | Bundled Chromium through Puppeteer | `list` and `fetch` can attach through CDP or WebDriver BiDi, or start Camoucat for a source that requires it. |
 | `prepare --input-csv` | With a multi-request flow or a browser flow | With a multi-request flow only |
-| `prepare` captures | Cleaned and formatted with Prettier | Cleaned, not reformatted |
-| Browser Flow v2 `page` | The whole Puppeteer `Page` | The methods listed under [prepare](#prepare) |
+| `prepare` captures | Cleaned and formatted with Prettier | Kept as received |
 
 ## Development
 
 ```bash
 cargo test                                   # unit and CLI tests
-OBSCURA_BIN=/path/to/obscura cargo test      # also the legacy browser tests
 ELEPHANT_CHROME_BIN=/path/to/chrome cargo test  # also the local Chrome workflow tests
 ELEPHANT_CAMOUCAT_PYTHON=/path/to/venv/bin/python cargo test  # with a real Camoucat instead of the fake one
 cargo fmt && cargo clippy --all-targets -- -D warnings
