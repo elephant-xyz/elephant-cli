@@ -57,6 +57,10 @@ _Avoid_: Bundle, archive file when the county archive is meant
 The `DataGroupIndex` version 2 root of a **County CAR**. It carries the schema CID, record count and links to the **Shards**. Legacy archives use `CountyIndex` version 1.
 _Avoid_: Manifest, root file
 
+**Publication Priority**:
+The order in which a county manifest prefers the transforms of one data group. `hash` recognises a record's transform by the hosts of the requests linked in its **Packed Data Group** and keeps the preferred record of each identity.
+_Avoid_: Source policy, rank list
+
 **Shard**:
 A block of a **County CAR** listing links to up to 5000 packed data groups.
 _Avoid_: Chunk, page

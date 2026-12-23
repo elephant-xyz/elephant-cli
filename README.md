@@ -26,6 +26,7 @@
     - [Embedding source captures](#embedding-source-captures)
   - [validate](#validate)
   - [hash](#hash)
+    - [Publication priority](#publication-priority)
     - [Packed data groups](#packed-data-groups)
     - [Split data-group roots](#split-data-group-roots)
     - [Standalone data groups](#standalone-data-groups)
@@ -229,7 +230,7 @@ elephant-cli --json prepare --plan --state ca --county "san diego" --data-group 
 ```
 
 - **Required inputs:** `--plan`, `--state <STATE>`, `--county <COUNTY>` and at least one `--data-group <LABEL>` (repeatable on `--plan` only).
-- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape, and optional `publication_identities` (mapping each selected canonical publication label that declares identity fields in `manifest.yaml` to its ordered nonempty array of distinct case-sensitive `[A-Za-z0-9_]{1,128}` field names; omitted when no selected data group declares one).
+- **Outputs:** A text summary, or with `--json` (before `prepare` or after `--plan`) one JSON document containing `command` (`"prepare"`), `operation` (`"plan"`), canonical `input` (`{ state, county, data_groups }`), `config_commit` (the full 40-hex commit SHA, or `null` for a local `ELEPHANT_CLI_CONFIGURATIONS` checkout), `version` (`1`), the pruned `sources`, `datasets`, `transforms` and `publications` maps in manifest shape, and optional `publication_identities` (mapping each selected canonical publication label that declares identity fields in `manifest.yaml` to its ordered nonempty array of distinct case-sensitive `[A-Za-z0-9_]{1,128}` field names; omitted when no selected data group declares one). `publication_priority` maps each selected label that declares a [publication priority](#publication-priority) to its ordered `{ transform, hosts }` entries, preferred first, and is omitted in the same way.
 - **Matching and determinism:** `--state` and `--county` match folder names case-insensitively with spaces or `_`. Repeated or aliased `--data-group` selectors (case, spaces or `_`) are deduplicated into canonical sorted publication names; unknown, empty or malformed data groups exit `2`.
 - **Offline and pinning:** Pin one revision with `ELEPHANT_CLI_CONFIGURATIONS_REF`; add `--offline` (or `ELEPHANT_OFFLINE=1`) to read only the cached revision with no network call.
 
@@ -862,6 +863,7 @@ elephant-cli --json validate county.car | jq .errors
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
 - `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing.
 - stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. When `--identity-field` is set, stdout also includes `Records: <n> total (<n> added, <n> updated, <n> unchanged, <n> preserved)`, and `Duplicate copies left out: <n>` when there are any. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`. When `--identity-field` is set, `--json` also includes `identity_fields`, `base_cid` (or `null`), and `records` (`total`, `added`, `updated`, `unchanged`, `preserved`, `duplicates`). `total` is the number of data groups in the CAR and the sum of the four numbers after it. `duplicates` counts the copies left out of the baseline and the input. The CSV still lists every input group.
+- With `--state`, `--county` and `--data-group`, `--json` also includes `state`, `county`, `data_group`, `config_commit` (`null` for a local checkout) and `publication_priority` (the ranked entries, or `null` when the group declares none). When a [publication priority](#publication-priority) applies, `records` also has `outranked` and `protected`, and stdout includes a `Publication priority:` line. Neither count is part of `total`.
 - The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input. In identity mode (`--identity-field`), any input, identity, schema or baseline error, or different facts under one identity, fails safe (exit `2`) without writing `--output-car`, overwriting `--output-csv` or touching `--base-car`.
 - Exit code `1` when a data group or a property could not be hashed; each one is named on stderr and under `errors` in the `--json` document.
 
@@ -877,6 +879,9 @@ elephant-cli --json validate county.car | jq .errors
 | `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
 | `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
 | `--base-cid <CID>` | Expected root CID of `--base-car`. Requires `--base-car`, `--identity-field` and `--output-car`. | None |
+| `--state <STATE>` | State of the county manifest whose [publication priority](#publication-priority) applies (such as `FL`). Requires `--county`, `--data-group` and `--identity-field`. | None |
+| `--county <COUNTY>` | County of that manifest (such as `Lee`). | None |
+| `--data-group <LABEL>` | Publication data group of that manifest the records belong to (such as `County`). | None |
 
 **Examples**
 
@@ -898,7 +903,35 @@ elephant-cli hash ./county-delta \
   --output-csv delta-hash.csv --output-car next.car \
   --identity-field parcel_identifier \
   --base-car county.car --base-cid <BASE_ROOT_CID>
+
+# The same, keeping the record of the source the county manifest prefers
+ELEPHANT_CLI_CONFIGURATIONS_REF=<COMMIT> elephant-cli hash ./county-delta \
+  --output-csv delta-hash.csv --output-car next.car \
+  --identity-field parcel_identifier \
+  --base-car county.car --base-cid <BASE_ROOT_CID> \
+  --state FL --county Lee --data-group County
 ```
+
+#### Publication priority
+
+Two transforms can publish the same record from different sources, for example a county's bulk roll and its slower website. By default, the newest input wins. A [county manifest](#county-scripts) can rank them instead, preferred first:
+
+```yaml
+publications:
+  County: [county, roll_county]
+publication_identities:
+  County: [parcel_identifier]
+publication_priority:
+  County:
+    - {transform: county, hosts: [search.property-appraiser.org]}
+    - {transform: roll_county, hosts: [files.property-appraiser.org]}
+```
+
+- **In the manifest.** Each key is an exact label from `publications` with an entry in `publication_identities`. The list ranks every transform of that publication once, and there are at least two. `hosts` are lowercase DNS names without wildcards, and a host appears only once per group. They can differ from the `host` of the source, for example when a page links to a file on another server.
+- **Running it.** Pass `--state`, `--county` and `--data-group` to `hash`. The manifest comes from the same [configuration revision](#county-scripts) as for `prepare` and `transform`. When the group has a priority, `--identity-field` has to list the fields of its `publication_identities` in the same order, and every record in the input and the baseline has to carry the group's label. A group without a priority hashes as before. Without the three options `hash` does not read the manifest, so the newest input wins even if the county declares a priority.
+- **What tells the source.** `hash` takes the host in the `url` of every `source_http_request` that the relationships of the packed record link, to an entity or to a source document. All of them have to appear in one entry. Only the whole host counts: neither a subdomain nor a parent domain matches. The names of files and transforms are not used. Neither is a `source_http_request` embedded in an entity, which older schemas allowed.
+- **Which record stays.** The whole record of the preferred source, in any order, within the input, within the baseline and between the two. Its bytes and CID do not change. Between records of one source, nothing changes: the input replaces the baseline, and different facts within the input or within the baseline fail, even when a preferred record exists. `outranked` counts the records of less preferred sources left out. A baseline record that a preferred one replaces counts as `updated`.
+- **Unknown sources.** An input record with no request, an unlisted host or hosts from two entries stops the run with exit `2`, and nothing is written. Such a record in the baseline stays, and input with its identity is left out and counted in `protected`. Every record published under an older schema, with the request embedded, is one of these. To let such a record be replaced, list its host in the manifest if it links its requests, or build without the baseline. A baseline with such a record and another one under the same identity fails.
 
 #### Packed data groups
 
@@ -1216,7 +1249,8 @@ elephant-cli serve --threads 16
 
 ```text
 states/<STATE>/<County>/
-  manifest.yaml                    sources, datasets, transforms, publications and optional publication_identities
+  manifest.yaml                    sources, datasets, transforms, publications, optional publication_identities
+                                   and publication_priority
   sources/<id>/prepare/handler.js  prepare list (mode: list only) and prepare fetch (direct, list, bulk)
   transforms/<id>/handler.js       transform under its single bound publication label
 ```

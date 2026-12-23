@@ -885,3 +885,121 @@ publications:
         vec!["a", "_", "0", "123", "true", "null", field_128.as_str(), "Parcel_ID", "parcel_id"]
     );
 }
+
+const PRIORITY_BASE: &str = "\
+version: 1
+sources:
+  site: {mode: direct, host: www.leepa.org}
+  roll: {mode: bulk, host: www.leepa.org}
+datasets:
+  parcels: {sources: [site]}
+  rolls: {sources: [roll]}
+transforms:
+  county: {dataset: parcels}
+  roll_county: {dataset: rolls}
+  tax: {dataset: parcels}
+publications:
+  County: [roll_county, county]
+  Tax: [tax]
+publication_identities:
+  County: [parcel_identifier]
+  Tax: [parcel_identifier]
+";
+
+#[test]
+fn parses_optional_publication_priority_preferred_first_and_prunes_it_with_the_selected_groups() {
+    assert!(Manifest::parse(PRIORITY_BASE).expect("priority is optional").publication_priority.is_empty());
+
+    let yaml = format!(
+        "{PRIORITY_BASE}publication_priority:\n  County:\n    - {{transform: county, hosts: [search.property-appraiser.org, epc-assets.example.com]}}\n    - {{transform: roll_county, hosts: [files.property-appraiser.org]}}\n"
+    );
+    let parsed = Manifest::parse(&yaml).expect("evidence hosts may differ from the source hosts");
+    let listed: Vec<(&str, Vec<&str>)> = parsed.publication_priority["County"]
+        .iter()
+        .map(|entry| (entry.transform.as_str(), entry.hosts.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("county", vec!["search.property-appraiser.org", "epc-assets.example.com"]),
+            ("roll_county", vec!["files.property-appraiser.org"]),
+        ]
+    );
+    assert_eq!(parsed.select("manifest.yaml", &["county".into()]).unwrap().publication_priority, parsed.publication_priority);
+    assert!(parsed.select("manifest.yaml", &["Tax".into()]).unwrap().publication_priority.is_empty());
+}
+
+#[test]
+fn validates_publication_priority_keys_entries_transforms_and_hosts() {
+    let both = |first: &str, second: &str| {
+        format!("  County: [{{transform: county, hosts: {first}}}, {{transform: roll_county, hosts: {second}}}]\n")
+    };
+    let long_label = format!("[{}.example.org]", "a".repeat(64));
+    let long_host = format!("[{}example.org]", "abcdefghi.".repeat(25));
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("empty map", " {}\n".into(), "must not be empty"),
+        ("null map", " null\n".into(), "must be a mapping"),
+        ("list instead of map", " [County]\n".into(), "must be a mapping"),
+        ("unknown group", "\n  Mortgage: []\n".into(), "unknown publication \"Mortgage\""),
+        ("alias group", "\n  county: []\n".into(), "must exactly match declared publication \"County\""),
+        ("scalar entries", "\n  County: county\n".into(), "must be a list"),
+        ("empty entries", "\n  County: []\n".into(), "at least two transforms"),
+        ("one entry", "\n  Tax: [{transform: tax, hosts: [a.org]}]\n".into(), "at least two transforms"),
+        ("scalar entry", "\n  County: [county, roll_county]\n".into(), "must be a mapping"),
+        (
+            "unknown entry field",
+            "\n  County: [{transform: county, hosts: [a.org], rank: 1}, {transform: roll_county, hosts: [b.org]}]\n".into(),
+            "unknown field \"rank\"",
+        ),
+        (
+            "missing hosts",
+            "\n  County: [{transform: county}, {transform: roll_county, hosts: [b.org]}]\n".into(),
+            "missing \"hosts\"",
+        ),
+        (
+            "missing transform",
+            "\n  County: [{hosts: [a.org]}, {transform: roll_county, hosts: [b.org]}]\n".into(),
+            "missing \"transform\"",
+        ),
+        (
+            "transform of another group",
+            "\n  County: [{transform: county, hosts: [a.org]}, {transform: tax, hosts: [b.org]}]\n".into(),
+            "transform \"tax\" is not in publication \"County\"",
+        ),
+        (
+            "duplicate transform",
+            "\n  County: [{transform: county, hosts: [a.org]}, {transform: county, hosts: [b.org]}]\n".into(),
+            "duplicate transform \"county\"",
+        ),
+        ("scalar hosts", format!("\n{}", both("a.org", "[b.org]")), "must be a list"),
+        ("empty hosts", format!("\n{}", both("[]", "[b.org]")), "at least one host"),
+        ("numeric host", format!("\n{}", both("[1.5]", "[b.org]")), "must be a string"),
+        ("same host twice in an entry", format!("\n{}", both("[a.org, a.org]", "[b.org]")), "host \"a.org\" twice"),
+        ("same host in two entries", format!("\n{}", both("[a.org]", "[b.org, a.org]")), "host \"a.org\" twice"),
+        ("wildcard host", format!("\n{}", both("[\"*.a.org\"]", "[b.org]")), "invalid hostname"),
+        ("uppercase host", format!("\n{}", both("[A.org]", "[b.org]")), "invalid hostname"),
+        ("single label", format!("\n{}", both("[localhost]", "[b.org]")), "invalid hostname"),
+        ("host with port", format!("\n{}", both("[\"a.org:443\"]", "[b.org]")), "invalid hostname"),
+        ("trailing dot", format!("\n{}", both("[a.org.]", "[b.org]")), "invalid hostname"),
+        ("leading hyphen", format!("\n{}", both("[-a.example.org]", "[b.org]")), "invalid hostname"),
+        ("non-ascii host", format!("\n{}", both("[façade.org]", "[b.org]")), "invalid hostname"),
+        ("64-char label", format!("\n{}", both(&long_label, "[b.org]")), "invalid hostname"),
+        ("overlong host", format!("\n{}", both(&long_host, "[b.org]")), "invalid hostname"),
+    ];
+    for (label, priority, expected) in &cases {
+        let yaml = format!("{PRIORITY_BASE}publication_priority:{priority}");
+        let err = Manifest::parse(&yaml).expect_err(&format!("case '{label}' must fail")).to_string();
+        assert!(err.contains(expected), "case '{label}' error '{err}' did not contain '{expected}'");
+    }
+
+    // Every published transform must be ranked, and a priority needs an identity to compare records by.
+    let three = PRIORITY_BASE
+        .replace("  tax: {dataset: parcels}\n", "  tax: {dataset: parcels}\n  extra: {dataset: parcels}\n")
+        .replace("[roll_county, county]", "[roll_county, county, extra]");
+    let ranked = format!("publication_priority:\n{}", both("[a.org]", "[b.org]"));
+    let err = Manifest::parse(&format!("{three}{ranked}")).expect_err("unranked transform").to_string();
+    assert!(err.contains("does not rank transform \"extra\""), "{err}");
+    let bare = PRIORITY_BASE.replace("  County: [parcel_identifier]\n", "");
+    let err = Manifest::parse(&format!("{bare}{ranked}")).expect_err("no identity").to_string();
+    assert!(err.contains("requires publication_identities for \"County\""), "{err}");
+}
