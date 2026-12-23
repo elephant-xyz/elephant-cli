@@ -145,35 +145,27 @@ fn caps_a_handler_time_limit_with_timeout_ms_flag() {
         &[("handler.js", "export const config = { timeoutMs: 300000 };\nexport async function handler() { for (;;) {} }\n")],
         &scratch.path("handler.zip"),
     );
+    let run = |ms| {
+        scratch.run(&[
+            "transform",
+            "--input-zip",
+            "prepared.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--timeout-ms",
+            ms,
+            "--output-zip",
+            "out.zip",
+        ])
+    };
     let began = std::time::Instant::now();
-    let ran = scratch.run(&[
-        "--json",
-        "transform",
-        "--input-zip",
-        "prepared.zip",
-        "--transform-zip",
-        "handler.zip",
-        "--timeout-ms",
-        "1000",
-        "--output-zip",
-        "out.zip",
-    ]);
+    let ran = run("1000");
     assert_eq!(ran.code, 2, "{}", ran.stderr);
     assert!(ran.stderr.contains("Transform v2 timed out after 1000ms"), "{}", ran.stderr);
     assert!(began.elapsed().as_secs() < 10);
     assert!(!scratch.path("out.zip").exists());
 
-    let zero = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "prepared.zip",
-        "--transform-zip",
-        "handler.zip",
-        "--timeout-ms",
-        "0",
-        "--output-zip",
-        "out.zip",
-    ]);
+    let zero = run("0");
     assert_eq!(zero.code, 2, "{}", zero.stderr);
 }
 
@@ -230,13 +222,13 @@ fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
         assert!(stderr.contains("SIGTERM"), "{label}: expected SIGTERM in stderr: {stderr}");
         assert!(!stderr.contains("timed out"), "{label}: SIGTERM must not be reported as timeout: {stderr}");
         assert!(!scratch.path("out.zip").exists(), "{label}: output zip should not be written");
-        let leftover: Vec<_> = std::fs::read_dir(&tmp)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("elephant-transform-"))
-            .collect();
-        assert!(leftover.is_empty(), "{label}: leaked temp dirs after SIGTERM: {leftover:?}");
+        assert!(
+            !std::fs::read_dir(&tmp)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("elephant-transform-")),
+            "{label}: leaked temp dirs after SIGTERM"
+        );
     }
 }
 

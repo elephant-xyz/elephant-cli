@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
-const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 /// Fallback bound if a caught signal lands during an unpolled blocking call.
 const GRACE_SECONDS: c_uint = 2;
@@ -16,17 +15,11 @@ static SIGNAL: AtomicI32 = AtomicI32::new(0);
 extern "C" {
     fn alarm(seconds: c_uint) -> c_uint;
     fn signal(sig: c_int, handler: usize) -> usize;
-    fn raise(sig: c_int) -> c_int;
 }
 
 extern "C" fn handle(sig: c_int) {
-    unsafe {
-        if SIGNAL.swap(sig, Ordering::SeqCst) == 0 {
-            alarm(GRACE_SECONDS);
-        } else {
-            signal(sig, SIG_DFL);
-            raise(sig);
-        }
+    if SIGNAL.swap(sig, Ordering::SeqCst) == 0 {
+        unsafe { alarm(GRACE_SECONDS) };
     }
 }
 
@@ -46,10 +39,7 @@ pub fn interrupted() -> bool {
 }
 
 pub fn caught() -> Option<i32> {
-    match SIGNAL.load(Ordering::Relaxed) {
-        0 => None,
-        sig => Some(sig),
-    }
+    Some(SIGNAL.load(Ordering::Relaxed)).filter(|&sig| sig != 0)
 }
 
 pub fn name() -> &'static str {

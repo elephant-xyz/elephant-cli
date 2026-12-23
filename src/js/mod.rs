@@ -239,7 +239,7 @@ fn compute(prelude: &str, function: &str, input: &serde_json::Value) -> Result<s
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(1 << 30);
     let deadline = Instant::now() + Duration::from_secs(60);
-    runtime.set_interrupt_handler(Some(Box::new(move || crate::signal::interrupted() || Instant::now() > deadline)));
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     context.with(|ctx| {
         let explain = |error: rquickjs::Error| {

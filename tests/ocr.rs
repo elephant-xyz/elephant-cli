@@ -269,27 +269,22 @@ mod reader {
         }
     }
 
-    fn spawn_blocked(scratch: &Scratch, body: &str) -> Child {
+    fn spawn_blocked(scratch: &Scratch, body: &str, timeout_ms: u64) -> Child {
         let reader = cached_reader(scratch);
         std::fs::write(&reader, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let source = "export const config = { timeoutMs: 30000 };\n\
-                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
-        zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
+        let source = format!(
+            "export const config = {{ timeoutMs: {timeout_ms} }};\n\
+             export async function handler({{ readCaptureBytes, ocr }}) {{ ocr(readCaptureBytes('document')); }}"
+        );
+        zip_of(&[("handler.js", &source)], &scratch.path("handler.zip"));
         let home = scratch.0.to_str().unwrap();
         scratch.command(&ARGS, &[("HOME", home), ("TMPDIR", home)]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
 
     /// Populate a private cache with the embedded reader, then replace only that copy for the test.
     fn stand_in(scratch: &Scratch, body: &str) -> support::Ran {
-        let reader = cached_reader(scratch);
-        let home = scratch.0.to_str().unwrap();
-        std::fs::write(reader, format!("#!/bin/sh\n{body}\n")).unwrap();
-
-        let source = "export const config = { timeoutMs: 1000 };\n\
-                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
-        zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
         let began = Instant::now();
-        let ran = scratch.run_with(&ARGS, &[("HOME", home), ("TMPDIR", home)]);
+        let ran = support::Ran::from(spawn_blocked(scratch, body, 1000).wait_with_output().unwrap());
         assert_eq!(ran.code, 2, "{}", ran.stderr);
         assert!(began.elapsed().as_secs() < 10, "transform ran {:?}: {}", began.elapsed(), ran.stderr);
         assert!(!std::fs::read_dir(&scratch.0)
@@ -319,6 +314,7 @@ mod reader {
         let child = spawn_blocked(
             &scratch,
             "printf '%s\\n' \"$@\" > \"$HOME/reader.args\"\nprintf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\nexec sleep 30",
+            30_000,
         );
         let cli_pid = child.id();
 
@@ -337,20 +333,18 @@ mod reader {
         assert!(!output.status.success());
         assert!(!stderr.contains("timed out"), "SIGTERM should not report a timeout: {stderr}");
         assert!(!pid_alive(&reader_pid), "stand-in reader survived SIGTERM");
-        let leftover: Vec<_> = std::fs::read_dir(&scratch.0)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("elephant-ocr-") || name.starts_with("elephant-transform-"))
-            .collect();
-        assert!(leftover.is_empty(), "leaked scratch directories after SIGTERM: {leftover:?}");
+        assert!(!std::fs::read_dir(&scratch.0).unwrap().flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("elephant-ocr-") || name.starts_with("elephant-transform-")
+        }));
     }
 
     #[test]
     fn closes_ocr_stdin_pipe_when_parent_is_sigkilled() {
         let scratch = Scratch::new();
         // Block reading stdin; when elephant-cli is SIGKILLed, the kernel closes the pipe and `cat` exits immediately.
-        let mut child = spawn_blocked(&scratch, "printf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\ncat >/dev/null\nexit 0");
+        let mut child = spawn_blocked(&scratch, "printf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\ncat >/dev/null\nexit 0", 30_000);
 
         let reader_pid = wait_for_file(&scratch.path("reader.pid"));
         assert!(pid_alive(&reader_pid), "stand-in reader should block while stdin pipe is open");
