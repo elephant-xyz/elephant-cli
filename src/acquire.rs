@@ -1,7 +1,7 @@
 //! Run a prepare workflow once and publish its result only after the handler succeeds.
 use crate::transform::Package;
 use crate::{
-    camoucat, capture, flow, js, nonempty, prepare,
+    camoucat, capture, js, nonempty, prepare,
     property::{load, Work},
     ConfigScript, Done, Fail,
 };
@@ -461,8 +461,7 @@ impl Workflow {
         let mut source_url = None;
         let prior = load(&prepared.join("captures.json")).unwrap_or_default();
         let taken = |name: &str, saved: &[Value]| {
-            !flow::kebab(name)
-                || prior["captures"].as_array().into_iter().flatten().chain(saved).any(|entry| entry["name"] == name)
+            !kebab(name) || prior["captures"].as_array().into_iter().flatten().chain(saved).any(|entry| entry["name"] == name)
         };
         let mut remaining_bulk_bytes = BULK_DOWNLOAD_LIMIT;
         let endpoint = self.cdp_url.as_ref().or(self.bidi_url.as_ref());
@@ -638,6 +637,12 @@ impl Workflow {
         }
         Ok(result)
     }
+}
+
+/// A capture name: `property-detail`, `tax-2024`.
+fn kebab(name: &str) -> bool {
+    let part = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    name.split('-').all(part)
 }
 
 fn parse_source_proxy(raw: &str) -> Result<u16, Fail> {

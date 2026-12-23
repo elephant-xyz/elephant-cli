@@ -20,7 +20,7 @@ cargo build
 ./target/debug/elephant-cli --help
 ```
 
-The legacy browser tests of `prepare` need the obscura headless browser. Download a `no-render` build from <https://github.com/h4ckf0r0day/obscura/releases> and point `OBSCURA_BIN` at the `obscura` binary. Without it those tests are skipped. The attached browser tests use local protocol peers. Set `ELEPHANT_CHROME_BIN` to the Chrome executable to also test forms, downloads and WebSocket messages in fresh headless profiles against local fixtures.
+The attached browser tests use local protocol peers. Set `ELEPHANT_CHROME_BIN` to the Chrome executable to also test forms, downloads and WebSocket messages in fresh headless profiles against local fixtures.
 
 ## Make a Change
 
@@ -34,8 +34,8 @@ Try to fit new behaviour into one of the six commands before proposing a seventh
 ## Tests
 
 ```bash
-cargo test                                              # everything except the browser tests
-OBSCURA_BIN=/path/to/obscura cargo test                 # with the browser tests
+cargo test                                              # everything except the Chrome tests
+ELEPHANT_CHROME_BIN=/path/to/chrome cargo test          # with the Chrome tests
 cargo test --test hash                                  # one file
 ```
 

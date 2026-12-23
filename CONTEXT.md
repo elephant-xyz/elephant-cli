@@ -15,7 +15,7 @@ A data group identified by its own root CID. Every record in a new CAR stands al
 A ZIP with a root `handler.js` that lists records by date or fetches named captures for one record. It uses HTTP and can optionally drive an attached browser.
 
 **Capture Manifest**:
-The `captures.json` file produced by a Prepare Workflow or Browser Flow v2. It lists capture names, relative paths, types and, when available, each capture's source request.
+The `captures.json` file produced by a Prepare Workflow. It lists capture names, relative paths, types and, when available, each capture's source request.
 _Avoid_: Input manifest, HTML list
 
 **Capture**:
@@ -135,7 +135,7 @@ A canonical data-group label (such as `County`, `Tax`, or `Property Improvement`
 ## Example dialogue
 
 > **Dev:** "Can the v2 transform package read both the details page and the tax page?"
-> **Domain expert:** "Yes. Browser Flow v2 records both as **Captures** in the **Capture Manifest**, and the **Transform v2 Handler Package** calls `readCapture(name)` for each one it needs."
+> **Domain expert:** "Yes. A **Prepare Workflow** records both as **Captures** in the **Capture Manifest**, and the **Transform v2 Handler Package** calls `readCapture(name)` for each one it needs."
 
 ## Flagged ambiguities
 

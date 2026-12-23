@@ -27,7 +27,7 @@ fn filling_form_controls_notifies_the_page() {
     check(
         r#"
         await page.evaluate(() => {
-            // Obscura shares element constructors and exposes options through selectedIndex.
+            // Some CDP browsers share element constructors and expose options through selectedIndex.
             delete HTMLSelectElement.prototype.selectedOptions
             window.HTMLSelectElement = HTMLElement
             document.body.innerHTML = '<input><textarea></textarea><select><option>A<option>B</select>'

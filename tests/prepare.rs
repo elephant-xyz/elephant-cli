@@ -1,4 +1,4 @@
-//! `elephant-cli prepare` without a browser: one HTTP request, a
+//! `elephant-cli prepare` with a request ZIP or a CSV: one HTTP request, a
 //! multi-request flow, the Orange County fetcher and CSV batches.
 //!
 //! The seed, the flow file and the expected outputs under
@@ -180,20 +180,12 @@ fn says_why_it_could_not_prepare() {
         (vec!["bare.zip", "--output-zip", "out.zip"], "parcel.json missing source_http_request"),
         (vec!["no-parcel.zip", "--output-zip", "out.zip"], "source_http_request.json"),
         (
-            vec!["seed.zip", "--output-zip", "out.zip", "--continue-button", "#go"],
-            "--continue-button requires --use-browser to be enabled",
-        ),
-        (
             vec!["seed.zip", "--output-zip", "out.zip", "--multi-request-flow-file", "bad-flow.json"],
             "requests.0: GET requests cannot have body or json fields",
         ),
-        (
-            vec!["seed.zip", "--output-zip", "out.zip", "--browser-flow-version", "2"],
-            "--browser-flow-zip is required for browser flow v2",
-        ),
         // a CSV of parcels is answered by a multi-request flow only
         (
-            vec!["--input-csv", "parcels.csv", "--output-zip", "out.zip", "--browser-flow-file", "flow.json"],
+            vec!["--input-csv", "parcels.csv", "--output-zip", "out.zip"],
             "--multi-request-flow-file is required when using --input-csv",
         ),
         (vec!["seed.zip", "--output-zip", "out.zip", "--no-headless"], "unexpected argument '--no-headless'"),
@@ -207,31 +199,41 @@ fn says_why_it_could_not_prepare() {
     }
 }
 
+/// The browser modes are gone: running without the browser that was asked for would save the wrong page.
 #[test]
-fn says_how_to_get_the_browser_when_it_is_missing() {
+fn refuses_the_options_of_the_removed_browser_modes() {
     let scratch = Scratch::new();
     let site = site();
     seed(&scratch, &site);
-    let ran = scratch.run_with(
-        &["prepare", "seed.zip", "--output-zip", "out.zip", "--use-browser"],
-        &[("OBSCURA_BIN", "/nonexistent/obscura")],
-    );
-    assert_eq!(ran.code, 2);
-    assert!(ran.stderr.contains("the obscura browser was not found") && ran.stderr.contains("--cdp-url"), "{}", ran.stderr);
+    for option in [
+        "--use-browser",
+        "--no-continue",
+        "--ignore-captcha",
+        "--continue-button=#go",
+        "--browser-flow-file=flow.json",
+        "--browser-flow-zip=flow.zip",
+        "--browser-flow-version=2",
+        "--browser=obscura",
+        "--proxy=http://user:password@127.0.0.1:1",
+        "--cdp-url=ws://127.0.0.1:9222",
+    ] {
+        let ran = scratch.run(&["prepare", "seed.zip", "--output-zip", "out.zip", option]);
+        let name = option.split('=').next().unwrap();
+        assert_eq!(ran.code, 2, "{option}: {}", ran.stdout);
+        assert!(ran.stderr.contains(&format!("unexpected argument '{name}'")), "{option}: {}", ran.stderr);
+    }
+    assert!(site.requests().is_empty());
 }
 
 #[test]
-fn only_checks_path_separators_when_the_identifier_names_a_file() {
+fn refuses_path_separators_in_an_identifier_that_names_a_file() {
     let scratch = Scratch::new();
     let site = site();
     let parcel = json!({"request_identifier":"12/34","source_http_request":{"url":site.url}});
     zip_of(&[("parcel.json", &parcel.to_string()), ("address.json", "{}")], &scratch.path("seed.zip"));
-    let args = ["prepare", "seed.zip", "--output-zip", "out.zip"];
-    let ran = scratch.run(&args);
+    let ran = scratch.run(&["prepare", "seed.zip", "--output-zip", "out.zip"]);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert!(ran.stderr.contains("path separators"), "{}", ran.stderr);
-    let ran =
-        scratch.run_with(&[&args[..], &["--browser-flow-zip", "flow.zip"]].concat(), &[("OBSCURA_BIN", "/nonexistent/obscura")]);
-    assert!(ran.stderr.contains("the obscura browser was not found"), "{}", ran.stderr);
 }
 
 #[test]

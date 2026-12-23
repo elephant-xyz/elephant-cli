@@ -77,15 +77,6 @@ fn exchange(target: &str, headers: &serde_json::Value, wait: Duration) -> Result
     Ok((status.as_u16(), status.canonical_reason().unwrap_or_default().to_string(), headers, body))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn cleans_html_of_scripts_and_styles() {
-        let html = "<!DOCTYPE html><html><head><style>b{}</style><link rel=\"stylesheet\" href=\"a.css\"></head><body><p style=\"color:red\">Hi</p><script>1</script></body></html>";
-        assert_eq!(super::clean(html).unwrap(), "<!DOCTYPE html>\n<html><head></head><body><p>Hi</p></body></html>");
-    }
-}
-
 #[derive(Default, Debug)]
 pub struct Ran {
     pub stdout: String,
@@ -273,22 +264,6 @@ fn with_cheerio() -> String {
 pub fn units(name: &str, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
     let prelude = format!("{} const units = ({UNITS})(cheerio);", with_cheerio());
     compute(&prelude, &format!("(args) => units.{name}(...args)"), arguments)
-}
-
-/// Clean captured HTML as 1.x did before formatting it: scripts, styles and
-/// inline styles removed, top-level elements kept, the doctype put back.
-pub fn clean(html: &str) -> Result<String, String> {
-    let prelude = with_cheerio();
-    let function = r#"(html) => {
-        const doctype = (/<!DOCTYPE[^>]*>/i.exec(html) || ['<!DOCTYPE html>'])[0];
-        const $ = cheerio.load(html, { xmlMode: false });
-        $('script, style, noscript').remove();
-        $('link[rel~="stylesheet"]').remove();
-        $('[style]').removeAttr('style');
-        return doctype + '\n' + $.root().children().toArray().map((element) => $.html(element)).join('');
-    }"#;
-    let cleaned = compute(&prelude, function, &serde_json::Value::String(html.to_string()))?;
-    cleaned.as_str().map(str::to_string).ok_or_else(|| "cleaning returned no text".to_string())
 }
 
 /// Functions a caller offers to JavaScript: called with a name and JSON arguments, answering with JSON.

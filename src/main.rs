@@ -20,7 +20,6 @@ mod capture;
 mod car;
 mod cids;
 mod county;
-mod flow;
 mod frames;
 mod hash;
 mod incremental;
@@ -110,7 +109,7 @@ enum Command {
 #[derive(Args)]
 #[command(
     args_conflicts_with_subcommands = true,
-    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups (including selected\npublication_identities when declared) without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json. Browser Flow v2 uses the handler's capture names.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --browser-flow-zip            a Browser Flow v2 package saves named captures\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  --browser-flow-file           a browser flow written as JSON\n  --use-browser                 a plain page load in the browser (GET only)\n  otherwise                     one HTTP request\n\nLegacy browser flows start obscura from PATH or --browser/OBSCURA_BIN.\nUse --cdp-url/ELEPHANT_CDP_URL to attach to a running browser.\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare seed.zip --output-zip prepared.zip --browser-flow-zip flow.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups (including selected\npublication_identities when declared) without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  otherwise                     one HTTP request\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
     #[command(subcommand)]
@@ -123,15 +122,7 @@ struct Prepare {
             "input_zip",
             "output_zip",
             "input_csv",
-            "multi_request_flow_file",
-            "browser_flow_file",
-            "browser_flow_zip",
-            "browser_flow_version",
-            "use_browser",
-            "no_continue",
-            "continue_button",
-            "ignore_captcha",
-            "proxy"
+            "multi_request_flow_file"
         ]
     )]
     plan: bool,
@@ -155,36 +146,6 @@ struct Prepare {
     /// A multi-request flow: several HTTP requests answered into one JSON file
     #[arg(long, value_name = "PATH")]
     multi_request_flow_file: Option<PathBuf>,
-    /// A browser flow written as JSON
-    #[arg(long, value_name = "PATH")]
-    browser_flow_file: Option<PathBuf>,
-    /// A Browser Flow v2 package (handler.js)
-    #[arg(long, value_name = "PATH")]
-    browser_flow_zip: Option<PathBuf>,
-    /// Accepted for compatibility: `2` with --browser-flow-zip
-    #[arg(long, value_name = "VERSION")]
-    browser_flow_version: Option<String>,
-    /// Load the page in the browser instead of fetching it (GET requests)
-    #[arg(long)]
-    use_browser: bool,
-    /// With --use-browser: do not click the "Continue" notice some county sites show first
-    #[arg(long)]
-    no_continue: bool,
-    /// With --use-browser: click this element once the page has loaded
-    #[arg(long, value_name = "SELECTOR")]
-    continue_button: Option<String>,
-    /// With --use-browser: do not wait for a reCAPTCHA redirect or treat the word as an error page
-    #[arg(long)]
-    ignore_captcha: bool,
-    /// Proxy for the browser: http://user:password@host:port
-    #[arg(long, value_name = "URL")]
-    proxy: Option<String>,
-    /// The obscura binary to start
-    #[arg(long, value_name = "PATH", env = "OBSCURA_BIN")]
-    browser: Option<PathBuf>,
-    /// Attach to a running browser's DevTools WebSocket instead of starting obscura
-    #[arg(long, value_name = "WS_URL", env = "ELEPHANT_CDP_URL")]
-    cdp_url: Option<String>,
 }
 
 #[derive(Args)]
@@ -1031,28 +992,11 @@ fn prepare(args: &Prepare) -> Result<Done, Fail> {
         return Err("--state, --county and --data-group require --plan".into());
     }
     let output = args.output_zip.as_deref().ok_or("--output-zip is required")?;
-    match (args.browser_flow_version.as_deref(), &args.browser_flow_zip) {
-        (Some("2"), None) => return Err("--browser-flow-zip is required for browser flow v2".into()),
-        (Some(other), _) if other != "2" => {
-            return Err(format!("--browser-flow-version {other} is not supported; only 2 is").into())
-        }
-        _ => {}
-    }
-    if let Some(proxy) = args.proxy.as_deref().filter(|proxy| !proxy.contains('@') && !proxy.contains("://")) {
-        return Err(format!("Invalid proxy format: {proxy}. Expected http://user:password@host:port").into());
-    }
     let options = prepare::Options {
         input: args.input_zip.as_deref(),
         csv: args.input_csv.as_deref(),
         output,
         multi: args.multi_request_flow_file.as_deref(),
-        flow: args.browser_flow_file.as_deref(),
-        package: args.browser_flow_zip.as_deref(),
-        browse: args.use_browser,
-        proceed: !args.no_continue,
-        button: args.continue_button.as_deref(),
-        captcha: args.ignore_captcha,
-        launch: browser::Launch { binary: args.browser.clone(), endpoint: args.cdp_url.clone(), proxy: args.proxy.clone() },
     };
     let done = prepare::run(&options).map_err(|error| format!("Prepare failed: {error}"))?;
     let text = format!(
@@ -1169,13 +1113,6 @@ fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
     }
     if let Command::Prepare(args) = &cli.command {
         if args.plan {
-            if let Some((_, inner)) = matches.subcommand() {
-                if let Some(option) =
-                    ["browser", "cdp_url"].into_iter().find(|id| inner.value_source(id) == Some(ValueSource::CommandLine))
-                {
-                    return Some(format!("--{} cannot be used with --plan", option.replace('_', "-")));
-                }
-            }
             return given(matches, "schema_cache")
                 .then(|| "--schema-cache does not apply to prepare --plan: it reads no lexicon schemas".to_string());
         }

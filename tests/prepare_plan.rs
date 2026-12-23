@@ -120,9 +120,7 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
         vec!["--json", "prepare", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
         [&ok[..], &["--output-zip", "out.zip"]].concat(),
         [&ok[..], &["request.zip"]].concat(),
-        [&ok[..], &["--use-browser"]].concat(),
-        [&ok[..], &["--cdp-url", "ws://127.0.0.1:9222"]].concat(),
-        [&ok[..], &["--browser", "/usr/bin/obscura"]].concat(),
+        [&ok[..], &["--multi-request-flow-file", "flow.json"]].concat(),
         [&ok[..], &["--schema-cache", "schemas"]].concat(),
         vec!["--json", "prepare", "--plan", "list", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
         vec!["--json", "prepare", "list", "--plan", "--state", "AZ", "--county", "Pinal", "--data-group", "County"],
@@ -137,17 +135,6 @@ fn rejects_unknown_malformed_and_empty_groups_and_invalid_mixed_flags() {
     let mixed_no_plan = scratch.run_with(&[&ok[..2], &["missing.zip", "--output-zip", "out.zip"], &ok[3..]].concat(), &env);
     assert_eq!(mixed_no_plan.code, 2, "{}\n{}", mixed_no_plan.stdout, mixed_no_plan.stderr);
     assert!(mixed_no_plan.stderr.contains("--plan"), "must reject missing --plan, got: {}", mixed_no_plan.stderr);
-
-    // Ambient OBSCURA_BIN and ELEPHANT_CDP_URL env vars do NOT break prepare --plan
-    let ambient = scratch.run_with(
-        &plan_args("AZ", "Pinal", &["County"]),
-        &[
-            ("ELEPHANT_CLI_CONFIGURATIONS", root.to_str().unwrap()),
-            ("OBSCURA_BIN", "/usr/bin/obscura"),
-            ("ELEPHANT_CDP_URL", "ws://127.0.0.1:9222"),
-        ],
-    );
-    assert_eq!(ambient.code, 0, "{}\n{}", ambient.stdout, ambient.stderr);
 }
 
 #[test]
