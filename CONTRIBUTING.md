@@ -67,10 +67,11 @@ Both must be clean; CI checks them. The rest of the style rules are in `AGENTS.m
 A release of version 2 is a tag `v2.*` on `main`. 1.x lives on the `v1` branch and is not affected.
 
 1. Set the version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, add the entry to `CHANGELOG.md`, and merge into `main`.
-2. On `main`: `git tag v<version> && git push origin v<version>`.
+2. On `main`: `git tag v<version> && git push origin v<version>`. `Release` leaves a draft with the Linux archives.
+3. Where `gh` is signed in: `scripts/release-macos.sh v<version> <ssh destination of the Mac mini>`. It builds and tests the macOS (Apple silicon) binary on the mini, adds it to the draft and publishes the release. macOS binaries are never compiled on a GitHub runner.
 
-Every commit on `main` is also built by the `Build` workflow and published as the pre-release `build-<commit>`, so `main` can be installed without a Rust toolchain. The newest 50 are kept.
+Every commit on `main` is also built by the `Build` workflow and published as the pre-release `build-<commit>`, so `main` can be installed on Linux without a Rust toolchain. The newest 50 are kept.
 
-`Release` waits for the successful `Build` run on `main` at the tagged commit. It downloads the tested Linux (x86_64 and arm64, GNU and musl) and macOS (Apple silicon) archives from that run and publishes them with their SHA-256 sums. A version with a hyphen is marked as a pre-release. A stable version becomes "Latest".
+`Release` waits for the successful `Build` run on `main` at the tagged commit. It downloads the tested Linux (x86_64 and arm64, GNU and musl) archives from that run into the draft, with their SHA-256 sums. A version with a hyphen is marked as a pre-release. A stable version becomes "Latest".
 
 If a platform fails, rerun the failed `Build` jobs before rerunning `Release`. For expired artifacts, rerun the entire `Build` for that commit first. A manual `Release` run checks the selected commit’s artifacts without publishing.

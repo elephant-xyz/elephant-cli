@@ -14,7 +14,7 @@ export GH_REPO=elephant-xyz/elephant-cli
 dist=$(mktemp -d)
 trap 'rm -rf "$dist"' EXIT
 gh release download "$tag" --dir "$dist" --pattern '*linux*' --pattern SHA256SUMS
-(cd "$dist" && sha256sum -c SHA256SUMS)
+(cd "$dist" && sha256sum -c --ignore-missing SHA256SUMS)
 
 ssh "$mac" bash -s "$tag" "$target" "https://github.com/$GH_REPO" > "$dist/elephant-cli-$target.tar.gz" <<'REMOTE'
 set -euo pipefail

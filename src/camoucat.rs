@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,9 @@ impl std::fmt::Display for Unavailable {
 impl std::error::Error for Unavailable {}
 
 pub struct Camoucat {
+    /// Its stdin ends the session when it closes, also because this process died: `camoucat.py` closes the browser,
+    /// and after a grace period kills its own process group. The browser exits when its pipe to that group breaks.
     child: Child,
-    /// Closing it ends the session: `camoucat.py` then stops its whole process group, also when this process dies.
-    stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     stderr: std::fs::File,
     frames: Frames,
@@ -37,11 +37,10 @@ pub struct Camoucat {
 
 impl Camoucat {
     pub fn launch(python: Option<&str>, proxy: Option<u16>, deadline: Instant) -> Result<Self, Fail> {
-        let unavailable = |reason: String| Unavailable(reason);
         let python = python.unwrap_or_default();
         if !Path::new(python).is_absolute() {
             let reason = format!("set {PYTHON} to the absolute path of a Python interpreter that has camoucat installed");
-            return Err(unavailable(reason).into());
+            return Err(Unavailable(reason).into());
         }
         let stderr = tempfile::tempfile()?;
         let mut child = Command::new(python)
@@ -53,14 +52,13 @@ impl Camoucat {
             .stderr(stderr.try_clone()?)
             .process_group(0)
             .spawn()
-            .map_err(|error| unavailable(format!("cannot start {python} ({PYTHON}): {error}")))?;
-        let stdin = child.stdin.take();
+            .map_err(|error| Unavailable(format!("cannot start {python} ({PYTHON}): {error}")))?;
         let stdout = child.stdout.take().ok_or("missing camoucat stdout")?;
         let (send, lines) = channel();
         std::thread::spawn(move || BufReader::new(stdout).lines().map_while(Result::ok).try_for_each(|line| send.send(line)));
-        let mut session = Self { child, stdin, lines, stderr, frames: Frames::default(), deadline };
+        let mut session = Self { child, lines, stderr, frames: Frames::default(), deadline };
         // The script reports once the browser is up.
-        session.reply("launch").map_err(|error| unavailable(format!("{python}: {error}")))?;
+        session.reply("launch").map_err(|error| Unavailable(format!("{python}: {error}")))?;
         Ok(session)
     }
 
@@ -72,7 +70,7 @@ impl Camoucat {
             self.frames.clear_history();
         }
         let request = json!([method, args[0], timeout]);
-        writeln!(self.stdin.as_ref().ok_or("camoucat is closed")?, "{request}")?;
+        writeln!(self.child.stdin.as_ref().ok_or("camoucat is closed")?, "{request}")?;
         let result = self.reply(method)?;
         if method == "frames" {
             return Ok(self.frames.snapshot(args[0].as_u64().ok_or("Invalid since")?));
@@ -117,7 +115,7 @@ impl Camoucat {
 
 impl Drop for Camoucat {
     fn drop(&mut self) {
-        drop(self.stdin.take());
+        drop(self.child.stdin.take());
         // camoucat.py gives the browser five seconds to close before it kills what is left.
         let until = Instant::now() + Duration::from_secs(8);
         while Instant::now() < until {

@@ -1,4 +1,4 @@
-# [2.15.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.14.0...v2.15.0) (2026-12-23)
+# [2.15.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.14.1...v2.15.0) (2026-12-23)
 
 ### Features
 
@@ -8,6 +8,12 @@
 ### Build
 
 * The macOS binary is compiled on a Mac mini and only for version releases. `build-<commit>` pre-releases hold the Linux binaries.
+
+# [2.14.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.14.0...v2.14.1) (2026-12-23)
+
+### Bug Fixes
+
+* Repack the `aarch64-apple-darwin` release archive with `COPYFILE_DISABLE=1` so macOS tarballs contain only `elephant-cli` without AppleDouble (`._elephant-cli`) entries rejected by `mining-node`'s strict tar unpacker.
 
 # [2.14.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.13.1...v2.14.0) (2026-12-23)
 

@@ -17,7 +17,7 @@ requests = queue.Queue()
 
 
 def read():
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:
         requests.put(json.loads(line))
     # End of input: the CLI is done with the session, or died. Whatever is still busy after the grace period goes.
     requests.put(None)
