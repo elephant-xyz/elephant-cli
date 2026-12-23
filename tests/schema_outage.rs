@@ -4,27 +4,8 @@
 mod support;
 
 use serde_json::{json, Value};
-use support::gateway::Gateway;
-use support::{fixtures, link, node, Ran, Scratch};
-
-/// The Property Management data group schema.
-const GROUP: &str = "bafkreigqszh64fy5ra7lrkjytsaefr5iauv36fta2vkscniom4echf2v4y";
-
-fn manifest() -> Vec<u8> {
-    std::fs::read(fixtures().join("lexicon/manifest.json")).unwrap()
-}
-
-fn schema(cid: &str) -> Value {
-    serde_json::from_slice(&std::fs::read(fixtures().join(format!("lexicon/{cid}.json"))).unwrap()).unwrap()
-}
-
-/// The group schema, the relationship schema it names, and the class schema that one names.
-fn nested() -> [String; 3] {
-    let relation = &schema(GROUP)["properties"]["relationships"]["properties"]["property_has_property_management"]["cid"];
-    let relation = relation.as_str().unwrap().to_string();
-    let class = schema(&relation)["properties"]["to"]["cid"].as_str().unwrap().to_string();
-    [GROUP.to_string(), relation, class]
-}
+use support::gateway::{manifest, nested, Gateway};
+use support::{link, node, Ran, Scratch};
 
 fn cold(gateway: &Gateway, scratch: &Scratch, input: &str) -> Ran {
     scratch.run_with(&["--json", "validate", input, "--output-csv", "errors.csv"], &gateway.env())

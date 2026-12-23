@@ -2,8 +2,9 @@
 mod support;
 
 use serde_json::{json, Value};
+use support::gateway::manifest;
 use support::http::{ok, serve, status, Reply};
-use support::{fixtures, pack, Scratch};
+use support::{pack, Scratch};
 
 const VALIDATE: &[&str] = &["--json", "validate", "clean", "--output-csv", "errors.csv"];
 
@@ -13,10 +14,6 @@ fn prepared() -> Scratch {
     std::fs::remove_file(scratch.path("schemas/manifest.json")).unwrap();
     scratch.copy("validate/clean", "clean");
     scratch
-}
-
-fn manifest() -> Vec<u8> {
-    std::fs::read(fixtures().join("lexicon/manifest.json")).unwrap()
 }
 
 fn online(url: &str) -> [(&str, &str); 3] {

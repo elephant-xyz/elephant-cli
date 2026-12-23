@@ -241,6 +241,8 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
 
 /// Validate every property of a batch on `threads` cores, in the order given. The first unavailable
 /// schema or block ends the batch: without it there is no verdict.
+// ponytail: a gateway that hangs costs each running thread its own timeouts, one after another, because a
+// fetch holds the lock on `shared`. Share the failure with the threads that wait if outages get slow.
 pub fn batch(children: &[PathBuf], shared: &Mutex<Shared>, threads: usize) -> Result<Vec<Result<Checked, String>>, Trouble> {
     let outage = OnceLock::new();
     let results = crate::spread(children, threads, |child| {
