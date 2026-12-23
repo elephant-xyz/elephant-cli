@@ -1,6 +1,8 @@
 name: Release
 
 # Tag a version on main. Build owns compilation and testing for that commit.
+# The release stays a draft until scripts/release-macos.sh builds the macOS
+# archive on the Mac mini and publishes it.
 on:
   push:
     tags: ['v2.*']
@@ -66,15 +68,14 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Require every target and generate checksums
+      - name: Require every Linux target and generate checksums
         working-directory: dist
         run: |
-          sha256sum elephant-cli-aarch64-apple-darwin.tar.gz \
-            elephant-cli-{aarch64,x86_64}-unknown-linux-{gnu,musl}.tar.gz > SHA256SUMS
+          sha256sum elephant-cli-{aarch64,x86_64}-unknown-linux-{gnu,musl}.tar.gz > SHA256SUMS
           archives=(*.tar.gz)
-          test "${#archives[@]}" -eq 5
+          test "${#archives[@]}" -eq 4
 
-      - name: Create the GitHub release
+      - name: Create the draft GitHub release
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,4 +83,4 @@ jobs:
           prerelease=""
           case "$VERSION" in *-*) prerelease=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" \
-            --verify-tag --generate-notes $prerelease
+            --verify-tag --generate-notes --draft $prerelease
