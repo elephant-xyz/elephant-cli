@@ -5,9 +5,9 @@
 // build.rs compiles it with swiftc and the binary embeds it (src/ocr.rs writes it out on first use).
 //
 // Usage:
-//   mac-ocr --count <file>
+//   mac-ocr [--timeout-ms <ms>] --count <file>
 //     Prints the number of pages: a PDF's pages, an image's frames (a TIFF may hold several).
-//   mac-ocr --pages 1,2,3 <file>
+//   mac-ocr [--timeout-ms <ms>] --pages 1,2,3 <file>
 //     Prints {"pages":[{"vision":"...","livetext":"..."}],"livetext":true|false}, one entry per
 //     page asked for, each engine's text in reading order: words grouped into rows by their
 //     vertical centre, rows read top to bottom and each left to right (the package's orderPage).
@@ -229,9 +229,15 @@ func livetext(_ image: CGImage) -> [Box]? {
 
 // MARK: - Main
 
+var st = stat()
+if fstat(STDIN_FILENO, &st) == 0, (st.st_mode & S_IFMT) == S_IFIFO {
+  Thread.detachNewThread { _ = try? FileHandle.standardInput.readToEnd(); _exit(1) }
+}
+
 var count = false
 var pages: [Int] = []
 var files: [URL] = []
+var timeoutMs = 300_000
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let arg = args.next() {
   switch arg {
@@ -240,13 +246,27 @@ while let arg = args.next() {
   case "--pages":
     guard let value = args.next() else { fail("--pages needs a value") }
     pages = value.split(separator: ",").compactMap { Int($0) }
+  case "--timeout-ms":
+    guard let value = args.next(), let parsed = Int(value), parsed > 0 else {
+      fail("mac-ocr: --timeout-ms needs a positive integer")
+    }
+    timeoutMs = parsed
   default:
     files.append(URL(fileURLWithPath: arg))
   }
 }
 guard files.count == 1, let file = files.first else {
-  fail("usage: mac-ocr --count <file> | mac-ocr --pages 1,2 <file>")
+  fail("usage: mac-ocr [--timeout-ms <ms>] --count <file> | mac-ocr [--timeout-ms <ms>] --pages 1,2 <file>")
 }
+
+let effectiveTimeoutMs = timeoutMs
+DispatchQueue.global(qos: .userInteractive).asyncAfter(
+  deadline: DispatchTime.now() + .milliseconds(min(effectiveTimeoutMs, 86_400_000))
+) {
+  FileHandle.standardError.write("mac-ocr: timed out after \(effectiveTimeoutMs)ms\n".data(using: .utf8)!)
+  _exit(124)
+}
+
 let isPDF = (try? FileHandle(forReadingFrom: file).read(upToCount: 5)) == "%PDF-".data(using: .ascii)
 
 if count {

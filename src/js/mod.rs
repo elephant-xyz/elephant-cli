@@ -104,7 +104,7 @@ impl Watch {
 
 #[derive(Debug)]
 pub struct Failed {
-    /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline.
+    /// The exit code: 1 for an uncaught error, -1 when stopped at the deadline or interrupted by a signal.
     pub code: i32,
     pub timed_out: bool,
     /// Byte boundary between script diagnostics and the exception appended to stderr.
@@ -289,7 +289,7 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
     runtime.set_memory_limit(2 << 30);
     runtime.set_max_stack_size(8 << 20);
     let stop = limit.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > stop.get())));
+    runtime.set_interrupt_handler(Some(Box::new(move || crate::signal::interrupted() || Instant::now() > stop.get())));
     runtime.set_loader(Files { root: sandbox.root.clone() }, Files { root: sandbox.root.clone() });
     let rejections = unhandled.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
@@ -345,6 +345,9 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         let timers: Function = host.get("timers").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
         loop {
             while ctx.execute_pending_job() {}
+            if crate::signal::interrupted() {
+                return Err(failed(-1, false, String::new()));
+            }
             if let Some(code) = exit.get() {
                 return if code == 0 { Ok(()) } else { Err(failed(code, false, String::new())) };
             }
@@ -363,7 +366,9 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
                 break;
             }
             let remaining = limit.get().saturating_duration_since(Instant::now());
-            let nap = Duration::try_from_secs_f64(wait / 1000.0).map_or(remaining, |delay| delay.min(remaining));
+            let nap = Duration::try_from_secs_f64(wait / 1000.0)
+                .map_or(remaining, |delay| delay.min(remaining))
+                .min(Duration::from_millis(20));
             std::thread::sleep(nap);
         }
         match promise.state() {

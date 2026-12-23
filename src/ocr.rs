@@ -34,15 +34,20 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
     image.then_some("image")
 }
 
-/// Run a program until it ends or the deadline passes, answering with what it printed.
+/// Run a program until it ends, the process is interrupted, or the deadline passes,
+/// answering with what it printed.
 ///
 /// Its output goes to `<out>` and `<out>.err` rather than to pipes, so a program that prints a lot
-/// cannot stall while this waits. At the deadline the program is killed and waited for.
+/// cannot stall while this waits. Stdin is kept open as a pipe until the child finishes so even an
+/// abrupt kill of this process delivers EOF to `mac-ocr`. On interruption or deadline expiry the
+/// program is killed and waited for.
 fn program(command: &mut Command, out: &Path, deadline: Instant) -> Result<String, String> {
+    let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis().max(1);
     let fail = |error: std::io::Error| format!("ocr: {}: {error}", out.display());
     let err = out.with_extension("err");
     let mut child = command
-        .stdin(Stdio::null())
+        .args(["--timeout-ms", &remaining_ms.to_string()])
+        .stdin(Stdio::piped())
         .stdout(std::fs::File::create(out).map_err(fail)?)
         .stderr(std::fs::File::create(&err).map_err(fail)?)
         .spawn()
@@ -51,7 +56,7 @@ fn program(command: &mut Command, out: &Path, deadline: Instant) -> Result<Strin
         if let Some(status) = child.try_wait().map_err(|error| format!("ocr: `mac-ocr`: {error}"))? {
             break status;
         }
-        if Instant::now() >= deadline {
+        if crate::signal::interrupted() || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Err("ocr stopped `mac-ocr` at the time limit".to_string());

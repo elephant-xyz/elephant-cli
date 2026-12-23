@@ -137,6 +137,94 @@ fn stops_a_handler_at_its_time_limit() {
 }
 
 #[test]
+fn caps_a_handler_time_limit_with_timeout_ms_flag() {
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+    zip_of(
+        &[("handler.js", "export const config = { timeoutMs: 300000 };\nexport async function handler() { for (;;) {} }\n")],
+        &scratch.path("handler.zip"),
+    );
+    let run = |ms| {
+        scratch.run(&[
+            "transform",
+            "--input-zip",
+            "prepared.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--timeout-ms",
+            ms,
+            "--output-zip",
+            "out.zip",
+        ])
+    };
+    let began = std::time::Instant::now();
+    let ran = run("1000");
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("Transform v2 timed out after 1000ms"), "{}", ran.stderr);
+    assert!(began.elapsed().as_secs() < 10);
+    assert!(!scratch.path("out.zip").exists());
+
+    let zero = run("0");
+    assert_eq!(zero.code, 2, "{}", zero.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    for (label, source) in [
+        ("busy loop", "export async function handler() { for (;;) {} }\n"),
+        ("timer sleep", "export async function handler() { await new Promise((r) => setTimeout(r, 60000)); }\n"),
+    ] {
+        let scratch = Scratch::new();
+        scratch.lexicon_v2();
+        pack("transform/v2/input", &scratch.path("prepared.zip"));
+        zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
+        let tmp = scratch.path("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tmp_str = tmp.to_str().unwrap();
+        let child = scratch
+            .command(
+                &["transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
+                &[("TMPDIR", tmp_str)],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        // Wait until the transform workspace appears so we signal while the handler is running.
+        let workspace = || {
+            std::fs::read_dir(&tmp).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("elephant-transform-"))
+        };
+        let wait_start = Instant::now();
+        while !workspace() {
+            assert!(wait_start.elapsed() < Duration::from_secs(5), "{label}: transform workspace never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+
+        let signaled = Instant::now();
+        let sent = Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap();
+        assert!(sent.success(), "{label}: failed to send SIGTERM");
+
+        let output = child.wait_with_output().unwrap();
+        let elapsed = signaled.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(elapsed < Duration::from_secs(5), "{label}: exited slowly ({elapsed:?}): {stderr}");
+        assert_eq!(output.status.code(), Some(143), "{label}: expected 128 + SIGTERM (143): {stderr}");
+        assert!(!stderr.contains("timed out"), "{label}: SIGTERM must not be reported as timeout: {stderr}");
+        assert!(!scratch.path("out.zip").exists(), "{label}: output zip should not be written");
+        assert!(!workspace(), "{label}: leaked temp dirs after SIGTERM");
+    }
+}
+
+#[test]
 fn rejects_what_a_handler_may_not_write() {
     let entity = "await writeJson('property', {}); await writeJson('address', {});";
     for (body, reason) in [

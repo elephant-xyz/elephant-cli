@@ -34,6 +34,7 @@ mod property;
 mod report;
 mod schemas;
 mod serve;
+mod signal;
 mod split;
 mod tables;
 mod transform;
@@ -48,6 +49,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand}
 use elephant_cli::diag;
 use serde_json::{json, Value};
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -185,6 +187,9 @@ struct Transform {
     /// map() reads to output fields. Direct reads record no mappings. Requires --transform-zip or --state
     #[arg(long)]
     embed_captures: bool,
+    /// Maximum time a transform handler may run, in milliseconds (capped at 600000)
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<NonZeroU64>,
 }
 
 #[derive(Args)]
@@ -824,6 +829,7 @@ pub(crate) fn nonempty<'a>(value: &'a str, flag: &str) -> Result<&'a str, Fail> 
 }
 
 fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
+    signal::install();
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let ctx = scripts::ConfigContext::from_env();
     let cache = scripts::StoreCache::default();
@@ -877,6 +883,7 @@ fn transform_with(
     if args.embed_captures && package.is_none() {
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
+    let timeout_ms = [timeout_ms, args.timeout_ms.map(NonZeroU64::get)].into_iter().flatten().min();
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
@@ -1200,7 +1207,7 @@ fn main() -> ExitCode {
             if cli.json {
                 say(&format!("{}\n", failure(&cli, &error)));
             }
-            ExitCode::from(2)
+            ExitCode::from(signal::caught().map_or(2, |sig| 128u8.saturating_add(sig as u8)))
         }
     }
 }
