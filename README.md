@@ -19,6 +19,7 @@
     - [Assemble datasets offline](#assemble-datasets-offline)
     - [Write a prepare workflow](#write-a-prepare-workflow)
     - [Attach a browser](#attach-a-browser)
+    - [Sources that require a browser](#sources-that-require-a-browser)
     - [Legacy ZIP and CSV usage](#legacy-zip-and-csv-usage)
   - [transform](#transform)
     - [Manifest transform outcomes](#manifest-transform-outcomes)
@@ -57,7 +58,7 @@ A county dataset moves through six steps. Each step is one command; the output o
 
 Choose one. Node is not needed.
 
-**Download a binary.** Each build has one archive per platform, `elephant-cli-<target>.tar.gz`, and their sums in `SHA256SUMS`:
+**Download a binary.** Each release has one archive per platform, `elephant-cli-<target>.tar.gz`, and their sums in `SHA256SUMS`:
 
 | Platform | `<target>` |
 | --- | --- |
@@ -69,10 +70,10 @@ Choose one. Node is not needed.
 
 The `gnu` binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). The static ones need nothing from the system: use them on AWS Lambda, Amazon Linux, Alpine and older distributions.
 
-Every commit on `main` is published as the pre-release `build-<commit>`, a few minutes after it lands. The newest one:
+Every commit on `main` is published for Linux as the pre-release `build-<commit>`, a few minutes after it lands. On a Mac, use a version 2 release. The newest commit:
 
 ```bash
-target=aarch64-apple-darwin
+target=x86_64-unknown-linux-gnu
 commit=$(git ls-remote https://github.com/elephant-xyz/elephant-cli main | cut -f1)
 curl -fsSL "https://github.com/elephant-xyz/elephant-cli/releases/download/build-$commit/elephant-cli-$target.tar.gz" | tar -xz
 sudo mv elephant-cli /usr/local/bin/
@@ -94,7 +95,7 @@ cargo install --git https://github.com/elephant-xyz/elephant-cli --locked
 
 To check for a newer stable v2 release, run [`elephant-cli update --check`](#update). Run `elephant-cli update` to install it.
 
-`prepare list` and `prepare fetch` run with HTTP alone or [attach to a running browser](#attach-a-browser). Only the legacy browser flows launch obscura. To use those flows locally, download [obscura](https://github.com/h4ckf0r0day/obscura/releases) and put it on your `PATH`.
+`prepare list` and `prepare fetch` run with HTTP alone or [attach to a running browser](#attach-a-browser). A county source that [requires Camoucat](#sources-that-require-a-browser) starts it by itself. Only the legacy browser flows launch obscura. To use those flows locally, download [obscura](https://github.com/h4ckf0r0day/obscura/releases) and put it on your `PATH`.
 
 ### AWS Lambda
 
@@ -218,7 +219,7 @@ input.zip ─prepare──▶ prepared.zip ──transform──▶ transformed.
 
 ### prepare
 
-Plan a county manifest into the minimal dependency graph for selected data groups, or run one workflow for an inclusive date range or a single record. Each command exits after writing its result. The caller chooses which records to fetch and when to retry. Neither `list` nor `fetch` starts a browser or a worker.
+Plan a county manifest into the minimal dependency graph for selected data groups, or run one workflow for an inclusive date range or a single record. Each command exits after writing its result. The caller chooses which records to fetch and when to retry. Neither starts a worker, and they start a browser only for a source that [requires one](#sources-that-require-a-browser).
 
 #### Plan a county manifest
 
@@ -286,7 +287,7 @@ Both commands accept these options.
 | `--bidi-url <WS_URL>` | Attach to an existing WebDriver BiDi session WebSocket. |
 | `--target-id <ID>` | Reuse an existing CDP target or BiDi browsing context and leave it open. Requires one endpoint. |
 | `--timeout-ms <N>` | Workflow deadline in milliseconds. Defaults to `300000`. |
-| `--source-proxy <URL>` | Manifest sources only (without `--prepare-zip`, `--data-group`, `--cdp-url`, `--bidi-url`, or `--target-id`): route this invocation's acquisition HTTP(S) traffic (`tools.http.*` and `tools.capture.download`) through a local SOCKS5 tunnel at exact `socks5://127.0.0.1:<port>` (decimal port `1..65535`, no leading zero, userinfo, path, or extra components) with proxy-side DNS. Does not mutate ambient proxy environment variables or proxy `cli-configurations` retrieval. Fails closed with no direct fallback or `NO_PROXY` bypass. |
+| `--source-proxy <URL>` | Manifest sources only (without `--prepare-zip`, `--data-group`, `--cdp-url`, `--bidi-url`, or `--target-id`): route this invocation's acquisition HTTP(S) traffic (`tools.http.*` and `tools.capture.download`, or the [required browser](#sources-that-require-a-browser)) through a local SOCKS5 tunnel at exact `socks5://127.0.0.1:<port>` (decimal port `1..65535`, no leading zero, userinfo, path, or extra components) with proxy-side DNS. Does not mutate ambient proxy environment variables or proxy `cli-configurations` retrieval. Fails closed with no direct fallback or `NO_PROXY` bypass. |
 | `--json` | Print a JSON report with `command`, `operation`, `input` and the result or error. Place this flag before `prepare` or after `list` or `fetch`. |
 
 Each input ZIP can have up to 256 entries and at most 64 MiB of data both compressed and expanded. Use regular files with unique relative paths.
@@ -408,6 +409,33 @@ const reply = await page.waitForWebSocketFrame(
 - `websocketFrames({ since } = {})` returns `{ urls, frames, lastSeq }`. Each text frame has `seq`, `url`, `direction` (`sent` or `received`), `payload` and `timestamp` (observation time in Unix milliseconds). Binary frames are ignored.
 - `waitForWebSocketFrame(predicate, { since, timeoutMs } = {})` checks buffered and incoming frames until the synchronous predicate matches. The default timeout is 60 seconds. Both methods read frames with sequence numbers greater than `since` (default 0).
 - Observation starts at attachment. Each `goto` clears the message history and keeps sequence numbers increasing. A new document drops the previous sockets. A fragment change keeps them. The CLI tracks the last 128 socket creations and retains the newest 2,000 text frames within 8 MiB of URLs and payloads. Oversized frames are skipped.
+
+#### Sources that require a browser
+
+A county manifest v1 source can require Camoucat. `list` and `fetch` then start it themselves and supply `tools.page`:
+
+```yaml
+sources:
+  monthly_reports:
+    mode: list
+    host: www.example.org
+    browser: {required: true, engine: camoucat}
+```
+
+`browser` is optional. When present, both fields are required and these are their only values. `prepare --plan --json` and the `script` of a report include it as written. The manifest holds no paths or proxies: the machine names a Python interpreter that has the `camoucat` package and its browser build installed.
+
+```bash
+export ELEPHANT_CAMOUCAT_PYTHON=/opt/camoucat-venv/bin/python
+elephant-cli prepare list --state AZ --county Pinal --source monthly_reports \
+  --from 2026-10-01 --to 2026-10-31 --output-jsonl rows.jsonl --json
+```
+
+- Each invocation, and each `serve` request, gets one new headless session without a stored profile. It ends with the invocation, also after a failure, a timeout or a killed CLI.
+- `tools.page` has the methods [above](#attach-a-browser), WebSocket messages included. A string passed alone to `evaluate` must be a single expression.
+- All of the source's traffic goes through the browser: `tools.http` and `tools.capture.download` fail. Use `page.fetch` for downloads of up to 64 MiB.
+- `--source-proxy` becomes the browser's proxy, with proxy-side DNS and WebRTC off. `--cdp-url` and `--bidi-url` are rejected.
+- If Camoucat cannot start, the command exits `2` with `error_kind` set to `browser_unavailable` before the handler runs. There is no fallback to HTTP or another browser, and nothing is downloaded.
+- `assemble` and `transform` never need the browser.
 
 #### Legacy ZIP and CSV usage
 
@@ -1196,7 +1224,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 **Required inputs**
 
 - Single-line UTF-8 NDJSON requests on `stdin`, each with a positive integer `id`, CLI `args` (without the binary name), optional per-request `env` map, and optional `timeout_ms` handler execution deadline (applies to `prepare fetch` and `transform` handlers; does not bound `validate` or configuration/schema resolution).
-- Per-request `env` honours `HOME`, `GITHUB_TOKEN`, `ELEPHANT_OFFLINE`, `ELEPHANT_SCHEMA_CACHE_DIR`, `ELEPHANT_SCHEMA_MANIFEST_URL`, `ELEPHANT_SCHEMA_REFRESH_MINUTES`, `ELEPHANT_IPFS_GATEWAYS`, `ELEPHANT_CLI_CONFIGURATIONS`, `ELEPHANT_CLI_CONFIGURATIONS_REF`, and `ELEPHANT_GITHUB_URL`; other keys are ignored.
+- Per-request `env` honours `HOME`, `GITHUB_TOKEN`, `ELEPHANT_OFFLINE`, `ELEPHANT_SCHEMA_CACHE_DIR`, `ELEPHANT_SCHEMA_MANIFEST_URL`, `ELEPHANT_SCHEMA_REFRESH_MINUTES`, `ELEPHANT_IPFS_GATEWAYS`, `ELEPHANT_CLI_CONFIGURATIONS`, `ELEPHANT_CLI_CONFIGURATIONS_REF`, `ELEPHANT_GITHUB_URL`, and `ELEPHANT_CAMOUCAT_PYTHON`; other keys are ignored.
 
 **Outputs**
 
@@ -1324,6 +1352,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
+| `ELEPHANT_CAMOUCAT_PYTHON` | `prepare list`, `prepare fetch` | Absolute path of the Python interpreter for sources that [require Camoucat](#sources-that-require-a-browser). |
 | `OBSCURA_BIN`, `ELEPHANT_CDP_URL` | Legacy `prepare` | The obscura binary to start, or a running browser to attach to. |
 | `OBSCURA_ALLOW_PRIVATE_NETWORK` | `prepare` | `1` lets obscura reach loopback and private addresses. |
 | `ELEPHANT_ORANGE_API` | `prepare` | Base URL of the Orange County API, for testing. |
@@ -1353,7 +1382,7 @@ What changed:
 | `transform` | County scripts run as Node child processes | Replace the five-script bundle with a [handler package](#transform). Read named captures, write entities with `writeJson` and link them with `writeRelationship`. Handlers run on embedded QuickJS. |
 | `transform` handlers | `--transform-version 2` required; no npm packages | `--transform-zip` alone is enough; `cheerio` can be imported |
 | `prepare` flows | doT templates; the built-in `SEARCH_BY_PARCEL_ID` flow | Only `{{=it.<name>}}` is filled; write the flow as a `--browser-flow-file` (`--browser-flow-template` and `--browser-flow-parameters` are gone) |
-| `prepare` browser | Bundled Chromium through Puppeteer | `list` and `fetch` can attach through CDP or WebDriver BiDi. Legacy flows can launch obscura. |
+| `prepare` browser | Bundled Chromium through Puppeteer | `list` and `fetch` can attach through CDP or WebDriver BiDi, or start Camoucat for a source that requires it. Legacy flows can launch obscura. |
 | `prepare --input-csv` | With a multi-request flow or a browser flow | With a multi-request flow only |
 | `prepare` captures | Cleaned and formatted with Prettier | Cleaned, not reformatted |
 | Browser Flow v2 `page` | The whole Puppeteer `Page` | The methods listed under [prepare](#prepare) |
@@ -1364,6 +1393,7 @@ What changed:
 cargo test                                   # unit and CLI tests
 OBSCURA_BIN=/path/to/obscura cargo test      # also the legacy browser tests
 ELEPHANT_CHROME_BIN=/path/to/chrome cargo test  # also the local Chrome workflow tests
+ELEPHANT_CAMOUCAT_PYTHON=/path/to/venv/bin/python cargo test  # with a real Camoucat instead of the fake one
 cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 

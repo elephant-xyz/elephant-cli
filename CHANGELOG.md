@@ -1,3 +1,14 @@
+# [2.15.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.14.1...v2.15.0) (2026-12-23)
+
+### Features
+
+* A county manifest source can require a browser with `browser: {required: true, engine: camoucat}`. `prepare list`, `prepare fetch` and `serve` then start one Camoucat session per invocation from the interpreter in `ELEPHANT_CAMOUCAT_PYTHON` and supply `tools.page`. There is no fallback to another transport. `prepare --plan` and the `script` of a report include the field.
+* `error_kind` is `browser_unavailable` when that browser cannot start.
+
+### Build
+
+* The macOS binary is compiled on a Mac mini and only for version releases. `build-<commit>` pre-releases hold the Linux binaries.
+
 # [2.14.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.14.0...v2.14.1) (2026-12-23)
 
 ### Bug Fixes

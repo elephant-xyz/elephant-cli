@@ -18,7 +18,7 @@
 //! - `ELEPHANT_GITHUB_URL` replaces both GitHub hosts (`api.github.com` and `codeload.github.com`)
 //!   for tests.
 
-use crate::manifest::{Manifest, SourceMode};
+use crate::manifest::{Browser, Manifest, SourceMode};
 use crate::Fail;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -177,7 +177,7 @@ pub struct Found {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandlerKind {
-    Source { id: String, mode: SourceMode, host: String },
+    Source { id: String, mode: SourceMode, host: String, browser: Option<Browser> },
     Assembler { id: String },
     Transform { id: String, dataset: String, publication: String },
 }
@@ -199,7 +199,13 @@ impl Handler {
     /// Local checkouts report `commit: null` rather than a fake SHA.
     pub fn describe(&self) -> Value {
         let mut doc = match &self.kind {
-            HandlerKind::Source { id, mode, host } => json!({ "source": id, "mode": mode, "host": host, "step": "prepare" }),
+            HandlerKind::Source { id, mode, host, browser } => {
+                let mut source = json!({ "source": id, "mode": mode, "host": host, "step": "prepare" });
+                if let Some(browser) = browser {
+                    source["browser"] = json!(browser);
+                }
+                source
+            }
             HandlerKind::Transform { id, dataset, publication } => {
                 json!({ "transform": id, "dataset": dataset, "data_group": publication, "step": "transform" })
             }
@@ -644,7 +650,12 @@ impl Store {
             return Err(format!("{} has no source \"{id}\"; it has: {}", loaded.path, known.join(", ")).into());
         };
         let path = format!("states/{}/{}/sources/{id}/prepare/handler.js", loaded.state, loaded.county);
-        let kind = HandlerKind::Source { id: id.to_string(), mode: source.mode, host: source.host.clone() };
+        let kind = HandlerKind::Source {
+            id: id.to_string(),
+            mode: source.mode,
+            host: source.host.clone(),
+            browser: source.browser.clone(),
+        };
         self.build_handler(loaded, kind, path)
     }
 

@@ -1,7 +1,7 @@
 //! Run a prepare workflow once and publish its result only after the handler succeeds.
 use crate::transform::Package;
 use crate::{
-    capture, flow, js, nonempty, prepare,
+    camoucat, capture, flow, js, nonempty, prepare,
     property::{load, Work},
     ConfigScript, Done, Fail,
 };
@@ -58,6 +58,8 @@ fn build_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, Fail> {
 pub struct Runtime<'a> {
     pub config: (&'a crate::scripts::ConfigContext, &'a crate::scripts::StoreCache),
     pub http_pool: &'a mut HttpPool,
+    /// The interpreter for sources that require Camoucat (`ELEPHANT_CAMOUCAT_PYTHON`).
+    pub camoucat: Option<String>,
     pub timeout_override_ms: Option<u64>,
 }
 
@@ -85,7 +87,7 @@ const BULK_DOWNLOAD_LIMIT: u64 = 2 << 30;
 pub enum Operation {
     /// List records in an inclusive calendar date range
     #[command(
-        after_help = "Manifest sources require mode `list`.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --source-proxy socks5://127.0.0.1:1080 --output-jsonl rows.jsonl --json"
+        after_help = "Manifest sources require mode `list`.\nA manifest source that requires camoucat starts it from the interpreter in ELEPHANT_CAMOUCAT_PYTHON.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare list --prepare-zip workflow.zip --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --output-jsonl rows.jsonl --json\nelephant-cli prepare list --state CA --county Sacramento --source permits_services1 --from 2026-01-01 --to 2026-01-31 --source-proxy socks5://127.0.0.1:1080 --output-jsonl rows.jsonl --json"
     )]
     List {
         #[command(flatten)]
@@ -102,7 +104,7 @@ pub enum Operation {
     },
     /// Fetch one JSON record or request ZIP and save its named captures
     #[command(
-        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large captures (up to 2 GiB total) via tools.capture.download(name, { url }) for HTTP(S) GET or tools.capture.download(name, { url, postback: { target, filename } }) for a single public ASP.NET __EVENTTARGET form POST that returns a matching attachment ZIP.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
+        after_help = "Parcel and address records are optional. The ZIP can also supply a request inside either record.\nAn existing captures.json is extended. Capture names and paths must be unique.\nManifest sources support direct, list and bulk modes. Manifest bulk sources may stream large captures (up to 2 GiB total) via tools.capture.download(name, { url }) for HTTP(S) GET or tools.capture.download(name, { url, postback: { target, filename } }) for a single public ASP.NET __EVENTTARGET form POST that returns a matching attachment ZIP.\nA manifest source that requires camoucat starts it from the interpreter in ELEPHANT_CAMOUCAT_PYTHON.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic (tools.http.* and tools.capture.download) through a local SOCKS5 proxy with proxy-side DNS (fails closed with no direct fallback).\n\nelephant-cli prepare fetch --prepare-zip workflow.zip --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --prepare-zip workflow.zip --input request.zip --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --output-zip prepared.zip --json\nelephant-cli prepare fetch --state AZ --county Pinal --source assessor --input record.json --source-proxy socks5://127.0.0.1:1080 --output-zip prepared.zip --json"
     )]
     Fetch {
         #[command(flatten)]
@@ -182,6 +184,9 @@ impl Operation {
         let mut report = self.report(script);
         report["error"] = json!(error.to_string());
         report["error_kind"] = json!("workflow_failed");
+        if error.is::<camoucat::Unavailable>() {
+            report["error_kind"] = json!("browser_unavailable");
+        }
         if error.is::<crate::browser::Timeout>() {
             report["error_kind"] = json!("timeout");
         }
@@ -258,7 +263,8 @@ pub fn run(operation: &Operation) -> Result<Done, Fail> {
     let ctx = crate::scripts::ConfigContext::from_env();
     let cache = crate::scripts::StoreCache::default();
     let mut http_pool = HttpPool::default();
-    let mut rt = Runtime { config: (&ctx, &cache), http_pool: &mut http_pool, timeout_override_ms: None };
+    let camoucat = std::env::var(camoucat::PYTHON).ok();
+    let mut rt = Runtime { config: (&ctx, &cache), http_pool: &mut http_pool, camoucat, timeout_override_ms: None };
     run_with(operation, &mut rt)
 }
 
@@ -337,6 +343,10 @@ fn run_resolved(
     };
     let timeout_ms = runtime.timeout_override_ms.map_or(workflow.timeout_ms, |cap| workflow.timeout_ms.min(cap));
     let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms)).ok_or("--timeout-ms is too large")?;
+    let browser = matches!(
+        bundled,
+        Some(ConfigScript::Manifest(handler)) if matches!(handler.kind, crate::scripts::HandlerKind::Source { browser: Some(_), .. })
+    );
     let bulk_download = matches!(
         bundled,
         Some(ConfigScript::Manifest(handler))
@@ -352,7 +362,8 @@ fn run_resolved(
         timeout_ms,
         &prepared.0,
         bulk_download,
-        runtime.http_pool,
+        browser,
+        runtime,
     )?;
     let mut out = crate::temporary(output).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     let mut report = operation.report(bundled);
@@ -425,7 +436,8 @@ impl Workflow {
         timeout_ms: u64,
         prepared: &Path,
         bulk_download: bool,
-        http_pool: &mut HttpPool,
+        browser: bool,
+        runtime: &mut Runtime<'_>,
     ) -> Result<Value, Fail> {
         let mut result = None;
         let timeout = || crate::browser::Timeout(format!("Workflow timed out after {timeout_ms}ms"));
@@ -443,7 +455,7 @@ impl Workflow {
             }
         }
         let proxy_port = self.source_proxy.as_deref().map(parse_source_proxy).transpose()?;
-        let (agent, may_have_idle) = http_pool.get(proxy_port)?;
+        let (agent, may_have_idle) = runtime.http_pool.get(proxy_port)?;
         agent.cookie_jar_lock().clear();
         let mut captures = Vec::new();
         let mut source_url = None;
@@ -454,8 +466,16 @@ impl Workflow {
         };
         let mut remaining_bulk_bytes = BULK_DOWNLOAD_LIMIT;
         let endpoint = self.cdp_url.as_ref().or(self.bidi_url.as_ref());
+        if browser && endpoint.is_some() {
+            let reason = "the CLI starts it, so --cdp-url and --bidi-url cannot be used".to_owned();
+            return Err(camoucat::Unavailable(reason).into());
+        }
         let mut page = endpoint
             .map(|url| crate::attached::Page::connect(url, self.bidi_url.is_some(), self.target_id.as_deref(), deadline))
+            .transpose()
+            .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
+        let mut managed = browser
+            .then(|| camoucat::Camoucat::launch(runtime.camoucat.as_deref(), proxy_port, deadline))
             .transpose()
             .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
@@ -463,8 +483,17 @@ impl Workflow {
             if limited.is_some() {
                 return Err("HTTP 429 Too Many Requests".into());
             }
+            if let ("frames" | "screenshot" | "goto" | "evaluate", Some(browser)) = (method, managed.as_mut()) {
+                return browser.call(method, &args).map_err(|e| e.to_string());
+            }
+            // The site must see one client. Plain HTTP would be a second one, without the browser's session.
+            if browser && matches!(method, "http" | "download") {
+                return Err("this source requires camoucat: use tools.page instead of plain HTTP".into());
+            }
             match method {
-                "context" => Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some()})),
+                "context" => {
+                    Ok(json!({"action":action,"input":record,"params":params,"browser":page.is_some() || managed.is_some()}))
+                }
                 "frames" => page
                     .as_mut()
                     .ok_or("Browser attachment required")?

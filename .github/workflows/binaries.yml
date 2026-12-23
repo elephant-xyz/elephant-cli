@@ -1,7 +1,8 @@
 name: Binaries
 
-# Builds and tests elephant-cli for every platform it is distributed for and
+# Builds and tests elephant-cli for every Linux platform it is distributed for and
 # uploads one artifact per target: elephant-cli-<target>.tar.gz.
+# The macOS binary is never compiled on a GitHub runner: see scripts/release-macos.sh.
 # Called by build.yml on main. Release downloads these artifacts by run ID.
 on:
   workflow_call:
@@ -27,7 +28,6 @@ jobs:
           # static: any Linux, among them AWS Lambda (glibc 2.34 and older) and Alpine
           - { target: x86_64-unknown-linux-musl, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-latest }
     steps:
       - uses: actions/checkout@v4
       - name: Add the target

@@ -39,6 +39,34 @@ impl SourceMode {
 pub struct Source {
     pub mode: SourceMode,
     pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<Browser>,
+}
+
+/// The browser `prepare list` and `prepare fetch` must run this source in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Browser {
+    /// Always `true`: an optional browser has no meaning in v1.
+    pub required: bool,
+    /// Always `camoucat`.
+    pub engine: String,
+}
+
+impl Browser {
+    fn parse(node: &Node, owner: &str) -> Result<Self, Fail> {
+        let owner = format!("{owner} browser");
+        let fields = as_map(node, &owner)?;
+        reject_unknown(fields, &["required", "engine"], &owner)?;
+        let required = fields.get("required").ok_or_else(|| format!("{owner} is missing \"required\""))?;
+        if !matches!(required, Node::Scalar(text, ScalarStyle::Plain) if matches!(text.as_str(), "true" | "True" | "TRUE")) {
+            return Err(format!("{owner} required must be true").into());
+        }
+        let engine = text(fields, "engine", &owner)?;
+        if engine != "camoucat" {
+            return Err(format!("{owner} has unsupported engine \"{engine}\"; expected camoucat").into());
+        }
+        Ok(Self { required: true, engine: engine.to_string() })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -269,7 +297,7 @@ impl Manifest {
             }
             let owner = format!("source \"{id}\"");
             let fields = as_map(node, &owner)?;
-            reject_unknown(fields, &["mode", "host"], &owner)?;
+            reject_unknown(fields, &["mode", "host", "browser"], &owner)?;
             let mode = match text(fields, "mode", &owner)? {
                 "direct" => SourceMode::Direct,
                 "list" => SourceMode::List,
@@ -280,7 +308,8 @@ impl Manifest {
             if !valid_hostname(host) {
                 return Err(format!("{owner} has invalid hostname \"{host}\"").into());
             }
-            sources.insert(id.clone(), Source { mode, host: host.to_string() });
+            let browser = fields.get("browser").map(|node| Browser::parse(node, &owner)).transpose()?;
+            sources.insert(id.clone(), Source { mode, host: host.to_string(), browser });
         }
 
         let datasets_map = as_map(root.get("datasets").ok_or("manifest is missing required field \"datasets\"")?, "datasets")?;

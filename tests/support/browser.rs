@@ -1,4 +1,4 @@
-use super::{zip_of, Ran, Scratch};
+use super::{fixtures, write_file, zip_of, Ran, Scratch};
 use serde_json::{json, Value};
 use std::net::TcpListener;
 use std::thread;
@@ -118,4 +118,67 @@ impl Chrome {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+pub const REQUIRED: &str = ", browser: {required: true, engine: camoucat}";
+
+/// A county whose `reports` source has the given extra manifest fields.
+pub fn county(dir: &Scratch, browser: &str) {
+    let base = "conf/states/AZ/Pinal";
+    write_file(
+        &dir.0,
+        &format!("{base}/manifest.yaml"),
+        &format!(
+            "\
+version: 1
+sources:
+  reports: {{mode: list, host: reports.example.org{browser}}}
+  assessor: {{mode: direct, host: assessor.example.org}}
+datasets:
+  permits: {{sources: [reports]}}
+  parcels: {{sources: [assessor]}}
+transforms:
+  permit: {{dataset: permits}}
+  property: {{dataset: parcels}}
+publications:
+  Permit: [permit]
+  County: [property]
+"
+        ),
+    );
+    write_file(&dir.0, "row.json", "{}");
+    for path in ["sources/assessor/prepare", "sources/reports/prepare", "transforms/permit", "transforms/property"] {
+        write_file(&dir.0, &format!("{base}/{path}/handler.js"), "export async function fetch() {}\n");
+    }
+}
+
+/// The county with `handler` as its `reports` source, which requires the browser.
+pub fn reports(dir: &Scratch, handler: &str) {
+    county(dir, REQUIRED);
+    write_file(&dir.0, "conf/states/AZ/Pinal/sources/reports/prepare/handler.js", handler);
+}
+
+/// The interpreter ELEPHANT_CAMOUCAT_PYTHON names, for a real Camoucat, or the fake one.
+pub fn python() -> String {
+    std::env::var("ELEPHANT_CAMOUCAT_PYTHON").unwrap_or_else(|_| fixtures().join("camoucat/python").to_str().unwrap().to_owned())
+}
+
+/// Run a list handler in each real browser there is: Chrome over CDP and the Camoucat the CLI starts itself.
+pub fn list_in_real_browsers(js: &str, mut check: impl FnMut(&Scratch, Ran)) {
+    if let Some(chrome) = Chrome::start() {
+        let dir = Scratch::new();
+        let ran = list(&dir, js, &["--cdp-url", &chrome.url, "--timeout-ms", "10000"]);
+        check(&dir, ran);
+    }
+    if std::env::var_os("ELEPHANT_CAMOUCAT_PYTHON").is_none() {
+        eprintln!("skipped: set ELEPHANT_CAMOUCAT_PYTHON to run browser tests with Camoucat");
+        return;
+    }
+    let dir = Scratch::new();
+    reports(&dir, &format!("export async function list({{ tools: {{ page }} }}) {{ {js} }}"));
+    let args =
+        "prepare list --state AZ --county Pinal --source reports --from 2026-01-01 --to 2026-01-01 --output-jsonl rows.jsonl";
+    let conf = dir.path("conf");
+    let ran = dir.run_with(&args.split(' ').collect::<Vec<_>>(), &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())]);
+    check(&dir, ran);
 }
