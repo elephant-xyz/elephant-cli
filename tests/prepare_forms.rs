@@ -1,15 +1,13 @@
-//! Run a Prepare Workflow against a real DOM in a fresh, offline Chrome profile.
+//! Run a Prepare Workflow against the real DOM of a fresh Chrome profile and of a managed Camoucat session.
 mod support;
 use serde_json::{json, Value};
-use support::browser::{list, Chrome};
-use support::Scratch;
+use support::browser::list_in_real_browsers;
 
 fn check(script: &str, expected: Value) {
-    let Some(chrome) = Chrome::start() else { return };
-    let dir = Scratch::new();
-    let ran = list(&dir, script, &["--cdp-url", &chrome.url, "--timeout-ms", "5000"]);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(serde_json::from_str::<Value>(&dir.text("rows.jsonl")).unwrap(), expected);
+    list_in_real_browsers(script, |dir, ran| {
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(serde_json::from_str::<Value>(&dir.text("rows.jsonl")).unwrap(), expected);
+    });
 }
 
 #[test]

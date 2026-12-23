@@ -195,18 +195,19 @@ fn frame_history_also_limits_the_total_bytes_of_repeated_urls_and_payloads() {
 }
 
 #[test]
-fn chrome_observes_an_actual_reply_during_navigation() {
+fn real_browsers_observe_an_actual_reply_during_navigation() {
     use std::net::TcpListener;
-    use support::{browser::Chrome, http};
+    use support::http;
     use tungstenite::Message;
 
-    let Some(chrome) = Chrome::start() else { return };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("ws://{}/records", listener.local_addr().unwrap());
-    let peer = std::thread::spawn(move || {
-        let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
-        assert_eq!(socket.read().unwrap().to_text().unwrap(), "lookup");
-        socket.send(Message::Text("result".into())).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert_eq!(socket.read().unwrap().to_text().unwrap(), "lookup");
+            socket.send(Message::Text("result".into())).unwrap();
+        }
     });
     let html = format!("<script>const ws = new WebSocket('{endpoint}'); ws.onopen = () => ws.send('lookup')</script>");
     let server = http::serve(move |_| {
@@ -214,7 +215,6 @@ fn chrome_observes_an_actual_reply_during_navigation() {
         reply.headers.push(("Content-Type".to_owned(), "text/html".to_owned()));
         reply
     });
-    let dir = Scratch::new();
     let js = format!(
         r#"
         await page.goto('{}', {{ waitForWebSocket: 'frame' }});
@@ -223,17 +223,17 @@ fn chrome_observes_an_actual_reply_during_navigation() {
     "#,
         server.url
     );
-    let ran = browser::list(&dir, &js, &["--cdp-url", &chrome.url, "--timeout-ms", "10000", "--json"]);
-    assert_eq!(ran.code, 0, "{}", ran.stdout);
-    peer.join().unwrap();
-    let rows: Vec<Value> = dir.text("rows.jsonl").lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(
-        rows,
-        [
-            json!({"url":endpoint,"payload":"lookup","direction":"sent"}),
-            json!({"url":endpoint,"payload":"result","direction":"received"})
-        ]
-    );
+    browser::list_in_real_browsers(&js, |dir, ran| {
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let rows: Vec<Value> = dir.text("rows.jsonl").lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(
+            rows,
+            [
+                json!({"url":endpoint,"payload":"lookup","direction":"sent"}),
+                json!({"url":endpoint,"payload":"result","direction":"received"})
+            ]
+        );
+    });
 }
 
 #[test]

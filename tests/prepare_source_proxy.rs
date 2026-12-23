@@ -864,3 +864,39 @@ fn manifest_bulk_postback_routes_through_source_proxy_and_preserves_post_provena
     assert_eq!(manifest["captures"][0]["request"], expected_req);
     assert_eq!(serde_json::from_slice::<Value>(&files["source_http_request.json"]).unwrap(), expected_req);
 }
+
+#[test]
+fn a_required_browser_reaches_the_source_only_through_the_source_proxy() {
+    if std::env::var_os("ELEPHANT_CAMOUCAT_PYTHON").is_none() {
+        eprintln!("skipped: set ELEPHANT_CAMOUCAT_PYTHON to run browser tests with Camoucat");
+        return;
+    }
+    let site = http::serve(|_| http::ok("<p>October</p>"));
+    let dir = Scratch::new();
+    support::browser::reports(
+        &dir,
+        "export async function fetch({ tools: { page, capture } }) {
+            await page.goto('http://reports.county.invalid/index');
+            await capture.html('page');
+        }",
+    );
+    let proxy = start_socks5_forwarder(server_addr(&site.url));
+    let conf = dir.path("conf");
+    let args = "prepare fetch --state AZ --county Pinal --source reports --input row.json --output-zip out.zip --source-proxy";
+    let run = |proxy: &str| {
+        let args: Vec<&str> = args.split(' ').chain([proxy]).collect();
+        dir.run_with(&args, &[("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap())])
+    };
+    let ran = run(&proxy.url);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let seen = proxy.requests();
+    assert!(
+        seen.contains(&SocksConnect { atyp: 3, host: "reports.county.invalid".into(), port: 80 }),
+        "the proxy resolves the name: {seen:?}"
+    );
+
+    let before = site.requests().len();
+    let ran = run(&format!("socks5://127.0.0.1:{}", closed_loopback_port()));
+    assert_eq!(ran.code, 2, "a closed proxy must not fall back to a direct connection");
+    assert_eq!(site.requests().len(), before);
+}

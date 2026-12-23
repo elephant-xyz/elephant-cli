@@ -60,6 +60,7 @@ class Page:
         if "outerHTML" in script:
             return json.dumps(self.html)
         if "new Promise(() => {})" in script:
+            log("stuck")
             time.sleep(600)
         # page.fetch: the request is the JSON at the end of the call.
         url, options = json.loads(re.search(r"\(\.\.\.(\[.*\])\)\s*\)\) \?\? null\)$", script, re.S)[1])
@@ -71,7 +72,7 @@ class Page:
 
 class Camoucat:
     def __init__(self, **options):
-        log("launch " + json.dumps(options, sort_keys=True))
+        log(f"launch {os.getpid()} " + json.dumps(options, sort_keys=True))
 
     def __enter__(self):
         return self

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Stands in for a virtual environment's interpreter: runs the CLI's script (-I -u -c SCRIPT ...) against the fake
-# `camoucat` package next to this file. CAMOUCAT_LOG collects one line per launch and per close.
+# `camoucat` package next to this file. CAMOUCAT_LOG collects one line per launch
+# (process id, options) and per close.
 code=$4
 shift 4
 exec python3 -B -u -c "import sys

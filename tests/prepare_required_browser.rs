@@ -3,36 +3,11 @@
 mod support;
 
 use serde_json::json;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use support::browser::{county, python, reports, REQUIRED};
 use support::{entries, http, write_file, Ran, Scratch};
-
-fn county(dir: &Scratch, browser: &str) {
-    let base = "conf/states/AZ/Pinal";
-    write_file(
-        &dir.0,
-        &format!("{base}/manifest.yaml"),
-        &format!(
-            "\
-version: 1
-sources:
-  reports: {{mode: list, host: reports.example.org{browser}}}
-  assessor: {{mode: direct, host: assessor.example.org}}
-datasets:
-  permits: {{sources: [reports]}}
-  parcels: {{sources: [assessor]}}
-transforms:
-  permit: {{dataset: permits}}
-  property: {{dataset: parcels}}
-publications:
-  Permit: [permit]
-  County: [property]
-"
-        ),
-    );
-    write_file(&dir.0, "row.json", "{}");
-    for path in ["sources/assessor/prepare", "sources/reports/prepare", "transforms/permit", "transforms/property"] {
-        write_file(&dir.0, &format!("{base}/{path}/handler.js"), "export async function fetch() {}\n");
-    }
-}
 
 fn plan(dir: &Scratch) -> Ran {
     let conf = dir.path("conf");
@@ -84,7 +59,6 @@ fn rejects_every_other_browser_declaration() {
     }
 }
 
-const REQUIRED: &str = ", browser: {required: true, engine: camoucat}";
 const WORKBOOK: [u8; 6] = [0x50, 0x4b, 0x03, 0x04, 0x00, 0xff];
 
 /// The index opens a session. Only that session gets the workbook.
@@ -107,8 +81,7 @@ fn site() -> http::Server {
 /// Run one operation of the `reports` source with `handler`, in the fake Camoucat, or in the one
 /// ELEPHANT_CAMOUCAT_PYTHON names. The fake logs to browser.log.
 fn prepare(dir: &Scratch, operation: &str, handler: &str, flags: &[&str], env: &[(&str, &str)]) -> Ran {
-    county(dir, REQUIRED);
-    write_file(&dir.0, "conf/states/AZ/Pinal/sources/reports/prepare/handler.js", handler);
+    reports(dir, handler);
     let mut args = vec!["--json", "prepare", operation, "--state", "AZ", "--county", "Pinal", "--source", "reports"];
     args.extend(match operation {
         "list" => ["--from", "2026-10-01", "--to", "2026-10-31", "--output-jsonl", "rows.jsonl"].as_slice(),
@@ -126,12 +99,7 @@ fn prepare(dir: &Scratch, operation: &str, handler: &str, flags: &[&str], env: &
     dir.run_with(&args, &vars)
 }
 
-fn python() -> String {
-    std::env::var("ELEPHANT_CAMOUCAT_PYTHON")
-        .unwrap_or_else(|_| support::fixtures().join("camoucat/python").to_str().unwrap().to_owned())
-}
-
-/// What the fake Camoucat logged: `launch` with its options, then `close`. `None` with a real one.
+/// What the fake Camoucat logged: `launch`, then `close`. `None` with a real one.
 fn log(dir: &Scratch) -> Option<Vec<String>> {
     if std::env::var_os("ELEPHANT_CAMOUCAT_PYTHON").is_some() {
         return None;
@@ -242,11 +210,14 @@ fn a_missing_browser_build_is_reported_and_not_downloaded() {
 #[test]
 fn plain_http_cannot_replace_the_required_browser() {
     let site = site();
-    for call in ["http.get('URL')", "http.request({ url: 'URL', method: 'POST', body: 'a=b' })", "capture.download('a', { url: 'URL' })"]
+    for call in
+        ["http.get('URL')", "http.request({ url: 'URL', method: 'POST', body: 'a=b' })", "capture.download('a', { url: 'URL' })"]
     {
         let dir = Scratch::new();
-        let handler =
-            format!("export async function fetch({{ tools: {{ http, capture }} }}) {{ await {}; }}", call.replace("URL", &site.url));
+        let handler = format!(
+            "export async function fetch({{ tools: {{ http, capture }} }}) {{ await {}; }}",
+            call.replace("URL", &site.url)
+        );
         let ran = prepare(&dir, "fetch", &handler, &[], &[]);
         assert_eq!(ran.code, 2, "{call}");
         assert!(ran.stderr.contains("requires camoucat"), "{call}: {}", ran.stderr);
@@ -269,8 +240,133 @@ fn a_source_without_the_field_needs_no_browser() {
     );
     write_file(&dir.0, "conf/states/AZ/Pinal/sources/assessor/prepare/handler.js", &handler);
     let args = "--json prepare fetch --state AZ --county Pinal --source assessor --input row.json --output-zip out.zip";
-    let ran =
-        dir.run_with(&args.split(' ').collect::<Vec<_>>(), &[("ELEPHANT_CLI_CONFIGURATIONS", dir.path("conf").to_str().unwrap())]);
+    let ran = dir
+        .run_with(&args.split(' ').collect::<Vec<_>>(), &[("ELEPHANT_CLI_CONFIGURATIONS", dir.path("conf").to_str().unwrap())]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(ran.json()["script"].get("browser").is_none());
+}
+
+/// Wait until the process the fake browser ran in is gone.
+fn gone(dir: &Scratch) {
+    let text = dir.text("browser.log");
+    let pid = text.split(' ').nth(1).unwrap();
+    let start = Instant::now();
+    while Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success() {
+        assert!(start.elapsed() < Duration::from_secs(15), "camoucat {pid} is still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_session_ends_when_the_handler_throws_or_the_site_limits_the_rate() {
+    for (path, kind) in [("/index", "workflow_failed"), ("/limited", "rate_limited")] {
+        let site = http::serve(|request| match request.path.as_str() {
+            "/limited" => http::Reply { status: 429, headers: vec![("retry-after".into(), "7".into())], body: vec![] },
+            _ => http::ok("<p>October</p>"),
+        });
+        let dir = Scratch::new();
+        let handler = format!(
+            "export async function fetch({{ tools }}) {{ await tools.page.goto('{}{path}'); throw Error('changed layout'); }}",
+            site.url
+        );
+        let ran = prepare(&dir, "fetch", &handler, &[], &[]);
+        assert_eq!(ran.code, 2);
+        assert_eq!(ran.json()["error_kind"], kind, "{}", ran.stderr);
+        if let Some(log) = log(&dir) {
+            assert_eq!(log, ["launch", "close"]);
+        }
+    }
+}
+
+const STUCK: &str = "export async function fetch({ tools }) { await tools.page.evaluate(() => new Promise(() => {})); }";
+
+#[test]
+fn a_stuck_page_ends_at_the_deadline_with_its_browser() {
+    let dir = Scratch::new();
+    // A real browser can take ten seconds to start.
+    let deadline = if log(&dir).is_some() { "2000" } else { "60000" };
+    let ran = prepare(&dir, "fetch", STUCK, &["--timeout-ms", deadline], &[]);
+    assert_eq!(ran.code, 2);
+    assert_eq!(ran.json()["error_kind"], "timeout", "{}", ran.stderr);
+    if log(&dir).is_some() {
+        gone(&dir);
+    }
+}
+
+#[test]
+fn a_killed_cli_leaves_no_browser_behind() {
+    let dir = Scratch::new();
+    if log(&dir).is_none() {
+        return;
+    }
+    reports(&dir, STUCK);
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
+        .args("prepare fetch --state AZ --county Pinal --source reports --input row.json --output-zip out.zip".split(' '))
+        .current_dir(&dir.0)
+        .env("ELEPHANT_CLI_CONFIGURATIONS", dir.path("conf"))
+        .env("ELEPHANT_CAMOUCAT_PYTHON", python())
+        .env("CAMOUCAT_LOG", dir.path("browser.log"))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !log(&dir).unwrap().contains(&"stuck".to_owned()) {
+        assert!(start.elapsed() < Duration::from_secs(20), "the page call did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cli.kill().unwrap();
+    cli.wait().unwrap();
+    gone(&dir);
+}
+
+#[test]
+fn the_source_proxy_becomes_the_browsers_proxy() {
+    let dir = Scratch::new();
+    if log(&dir).is_none() {
+        return;
+    }
+    let site = site();
+    let ran = prepare(&dir, "fetch", &visit(&site), &["--source-proxy", "socks5://127.0.0.1:1080"], &[]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let text = dir.text("browser.log");
+    let options: serde_json::Value = serde_json::from_str(text.lines().next().unwrap().splitn(3, ' ').nth(2).unwrap()).unwrap();
+    assert_eq!(options["proxy"], json!({"server": "socks5://127.0.0.1:1080"}));
+    // Names resolve at the proxy, and no UDP goes around it.
+    assert_eq!(options["proxy_dns"], "exit");
+    assert_eq!(options["block_webrtc"], true);
+}
+
+#[test]
+fn serve_gives_each_request_its_own_session() {
+    let site = site();
+    let dir = Scratch::new();
+    reports(&dir, &visit(&site));
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
+        .args(["serve", "--threads", "1"])
+        .current_dir(&dir.0)
+        .env_remove("ELEPHANT_CAMOUCAT_PYTHON")
+        .env("CAMOUCAT_LOG", dir.path("browser.log"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let conf = dir.path("conf");
+    for (id, python) in [(1, python()), (2, python()), (3, String::new())] {
+        let request = json!({
+            "id": id,
+            "args": ["prepare", "fetch", "--state", "AZ", "--county", "Pinal", "--source", "reports",
+                     "--input", "row.json", "--output-zip", format!("out{id}.zip")],
+            "env": {"ELEPHANT_CLI_CONFIGURATIONS": conf, "ELEPHANT_CAMOUCAT_PYTHON": python}
+        });
+        writeln!(serve.stdin.as_mut().unwrap(), "{request}").unwrap();
+    }
+    let output = serve.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<serde_json::Value> = text.lines().skip(1).map(|line| serde_json::from_str(line).unwrap()).collect();
+    let codes: Vec<_> = replies.iter().map(|reply| reply["exit_code"].as_u64().unwrap()).collect();
+    assert_eq!(codes, [0, 0, 2], "{text}");
+    assert_eq!(replies[2]["report"]["error_kind"], "browser_unavailable");
+    if let Some(log) = log(&dir) {
+        assert_eq!(log, ["launch", "close", "launch", "close"]);
+    }
 }
