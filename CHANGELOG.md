@@ -1,3 +1,9 @@
+# [2.15.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.15.0...v2.15.1) (2026-12-23)
+
+### Performance
+
+* `prepare assemble` builds each record archive in memory and writes it at once, eight files at a time. The output is the same, byte for byte. Beside a process that keeps syncing the disk, a split on macOS goes from about 40 to about 750 records per second.
+
 # [2.15.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.14.1...v2.15.0) (2026-12-23)
 
 ### Features
