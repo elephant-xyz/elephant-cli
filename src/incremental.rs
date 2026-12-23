@@ -81,14 +81,13 @@ impl Priority {
             entities.as_object().into_iter().flat_map(|map| map.values()).filter_map(|entity| entity.get("source_http_request"));
         for request in linked.chain(embedded) {
             let url = request["url"].as_str().unwrap_or_default();
-            let host = crate::assemble::validate_http_url(url, "")
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .ok_or("a source_http_request has no valid http(s) url")?;
+            let invalid = "a source_http_request has no valid http(s) url";
+            let parsed = crate::assemble::validate_http_url(url, "").map_err(|_| invalid)?;
+            let host = parsed.host_str().ok_or(invalid)?.to_owned();
             let place = self
                 .entries
                 .iter()
-                .position(|entry| entry.hosts.contains(&host))
+                .position(|entry| entry.hosts.contains(&host) && entry.path.as_deref().is_none_or(|path| path == parsed.path()))
                 .ok_or_else(|| format!("the publication priority of {} does not list source host {host}", self.label))?;
             match &found {
                 Some((known, other)) if *known != place => {

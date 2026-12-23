@@ -24,6 +24,8 @@ pub struct Manifest {
 pub struct Preference {
     pub transform: String,
     pub hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -489,7 +491,7 @@ impl Manifest {
                 let mut entries: Vec<Preference> = Vec::with_capacity(items.len());
                 for item in items {
                     let fields = as_map(item, &format!("{owner} entry"))?;
-                    reject_unknown(fields, &["transform", "hosts"], &format!("{owner} entry"))?;
+                    reject_unknown(fields, &["transform", "hosts", "path"], &format!("{owner} entry"))?;
                     let transform = text(fields, "transform", &format!("{owner} entry"))?;
                     if !publications[group].iter().any(|known| known == transform) {
                         return Err(format!("{owner} transform \"{transform}\" is not in publication \"{group}\"").into());
@@ -505,19 +507,37 @@ impl Manifest {
                     if nodes.is_empty() {
                         return Err(format!("{owner} must list at least one host").into());
                     }
+                    let path = fields.get("path").map(|v| as_str(v, &format!("{owner} path"))).transpose()?;
+                    if let Some(route) = path {
+                        if route.len() > 1024
+                            || !route.starts_with('/')
+                            || route[1..].split('/').any(|segment| {
+                                segment.is_empty()
+                                    || segment.starts_with('.')
+                                    || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            })
+                        {
+                            return Err(format!("{owner} has invalid request path").into());
+                        }
+                    }
                     let mut hosts: Vec<String> = Vec::with_capacity(nodes.len());
                     for node in nodes {
                         let host = as_str(node, &format!("{owner} host"))?;
                         if !valid_hostname(host) {
                             return Err(format!("{owner} has invalid hostname \"{host}\"").into());
                         }
-                        // A host names one rank only.
-                        if entries.iter().flat_map(|known| &known.hosts).chain(&hosts).any(|known| known == host) {
+                        // A rule without a path owns the entire host.
+                        if hosts.iter().any(|h| h == host)
+                            || entries.iter().any(|known| {
+                                known.hosts.iter().any(|h| h == host)
+                                    && (path.is_none() || known.path.is_none() || known.path.as_deref() == path)
+                            })
+                        {
                             return Err(format!("publication_priority \"{group}\" lists host \"{host}\" twice").into());
                         }
                         hosts.push(host.to_string());
                     }
-                    entries.push(Preference { transform: transform.to_string(), hosts });
+                    entries.push(Preference { transform: transform.to_string(), hosts, path: path.map(str::to_owned) });
                 }
                 if let Some(missing) = publications[group].iter().find(|id| !entries.iter().any(|entry| entry.transform == **id))
                 {

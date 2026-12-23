@@ -389,3 +389,31 @@ fn embedded_requests_count_as_evidence_for_older_records() {
         assert_eq!(car(&scratch, "protected"), car(&scratch, batch));
     }
 }
+
+#[test]
+fn one_host_can_serve_both_detail_and_export_at_distinct_paths() {
+    let scratch = setup();
+    let path = scratch.path("configurations/states/FL/Lee/manifest.yaml");
+    let manifest = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("search.property-appraiser.org, assets.property-appraiser.org]", "search.property-appraiser.org], path: /detail")
+        .replace("files.property-appraiser.org]", "search.property-appraiser.org], path: /dal/download");
+    std::fs::write(&path, &manifest).unwrap();
+    record(&scratch, "website/p", "001", "DETAIL", &[SITE]);
+    record(&scratch, "csv/p", "001", "EXPORT", &["https://search.property-appraiser.org/dal/download"]);
+    merge(&scratch, "website", None, "first");
+    let next = merge(&scratch, "csv", Some("first"), "next");
+    assert_eq!(next["records"]["outranked"], 1);
+    assert!(car(&scratch, "first") == car(&scratch, "next"));
+    record(&scratch, "other/p", "001", "UNKNOWN", &["https://search.property-appraiser.org/detail/other"]);
+    assert_eq!(hash(&scratch, "other", None, "bad", &COUNTY).code, 2);
+    for bad in [
+        manifest.replace(", path: /detail", ""),
+        manifest.replace("/detail", "/dal/download"),
+        manifest.replace("/detail", "/../detail"),
+        manifest.replace("/detail", "/detail?test"),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(hash(&scratch, "website", None, "bad", &COUNTY).code, 2);
+    }
+}
