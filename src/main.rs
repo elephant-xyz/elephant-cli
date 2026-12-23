@@ -34,6 +34,7 @@ mod property;
 mod report;
 mod schemas;
 mod serve;
+mod signal;
 mod split;
 mod tables;
 mod transform;
@@ -48,6 +49,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand}
 use elephant_cli::diag;
 use serde_json::{json, Value};
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -185,6 +187,9 @@ struct Transform {
     /// map() reads to output fields. Direct reads record no mappings. Requires --transform-zip or --state
     #[arg(long)]
     embed_captures: bool,
+    /// Maximum time a transform handler may run, in milliseconds (capped at 600000)
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<NonZeroU64>,
 }
 
 #[derive(Args)]
@@ -824,7 +829,7 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let ctx = scripts::ConfigContext::from_env();
     let cache = scripts::StoreCache::default();
-    transform_with(args, &shared, (&ctx, &cache), None)
+    transform_with(args, &shared, (&ctx, &cache), args.timeout_ms.map(NonZeroU64::get))
 }
 
 fn transform_with(
@@ -874,6 +879,10 @@ fn transform_with(
     if args.embed_captures && package.is_none() {
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
+    let timeout_ms = match (timeout_ms, args.timeout_ms.map(NonZeroU64::get)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
@@ -1173,6 +1182,7 @@ fn main() -> ExitCode {
         }
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    signal::install();
     if let Command::Serve(args) = &cli.command {
         return match stray(&cli, &matches).map_or_else(|| serve::run(args), |reason| Err(reason.into())) {
             Ok(()) => ExitCode::SUCCESS,
@@ -1196,6 +1206,9 @@ fn main() -> ExitCode {
             eprintln!("error: {error}");
             if cli.json {
                 say(&format!("{}\n", failure(&cli, &error)));
+            }
+            if let Some(sig) = signal::caught() {
+                return ExitCode::from(128u8.saturating_add(sig as u8));
             }
             ExitCode::from(2)
         }

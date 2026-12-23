@@ -235,9 +235,11 @@ fn reads_a_line_once_on_a_short_image_and_across_the_middle_of_a_page() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod reader {
     use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
-    /// Populate a private cache with the embedded reader, then replace only that copy for the test.
-    fn stand_in(scratch: &Scratch, body: &str) -> support::Ran {
+    /// Populate a private cache with the embedded `mac-ocr` binary and return its path.
+    fn cached_reader(scratch: &Scratch) -> PathBuf {
         scratch.lexicon_v2();
         input(scratch);
         let home = scratch.0.to_str().unwrap();
@@ -247,13 +249,50 @@ mod reader {
         zip_of(&[("handler.js", "exports.handler = ({ ocr }) => ocr(Buffer.from('%PDF-'));")], &handler);
         assert_eq!(scratch.run_with(&args, &env).code, 2);
         let cache = scratch.path("Library/Caches/elephant-cli");
-        let reader = std::fs::read_dir(cache).unwrap().next().unwrap().unwrap().path();
+        std::fs::read_dir(cache).unwrap().next().unwrap().unwrap().path()
+    }
+
+    fn pid_alive(pid: &str) -> bool {
+        Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success()
+    }
+
+    fn wait_for_file(path: &Path) -> String {
+        let start = Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_exit(pid: &str) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if !pid_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !pid_alive(pid)
+    }
+
+    /// Populate a private cache with the embedded reader, then replace only that copy for the test.
+    fn stand_in(scratch: &Scratch, body: &str) -> support::Ran {
+        let reader = cached_reader(scratch);
+        let home = scratch.0.to_str().unwrap();
+        let env = [("HOME", home), ("TMPDIR", home)];
+        let args = ["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"];
+        let handler = scratch.path("handler.zip");
         std::fs::write(reader, format!("#!/bin/sh\n{body}\n")).unwrap();
 
         let source = "export const config = { timeoutMs: 1000 };\n\
                       export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
         zip_of(&[("handler.js", source)], &handler);
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let ran = scratch.run_with(&args, &env);
         assert_eq!(ran.code, 2, "{}", ran.stderr);
         assert!(began.elapsed().as_secs() < 10, "transform ran {:?}: {}", began.elapsed(), ran.stderr);
@@ -269,14 +308,161 @@ mod reader {
         let scratch = Scratch::new();
         stand_in(&scratch, r#"echo $$ > "$HOME/reader.pid"; exec sleep 30"#);
         let pid = scratch.text("reader.pid");
-        let running = std::process::Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success();
-        assert!(!running, "the reader outlived the handler");
+        assert!(!pid_alive(&pid), "the reader outlived the handler");
     }
 
     #[test]
     fn refuses_a_pdf_of_more_pages_than_ocr_reads() {
         let ran = stand_in(&Scratch::new(), "echo 1001");
         assert!(ran.stderr.contains("the PDF has 1001 pages; ocr reads at most 1000"), "{}", ran.stderr);
+    }
+
+    #[test]
+    fn stops_ocr_and_cleans_temp_dirs_on_sigterm() {
+        let scratch = Scratch::new();
+        let reader = cached_reader(&scratch);
+        std::fs::write(
+            &reader,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/reader.args\"\nprintf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        let handler = scratch.path("handler.zip");
+        let source = "export const config = { timeoutMs: 30000 };\n\
+                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
+        zip_of(&[("handler.js", source)], &handler);
+
+        let home = scratch.0.to_str().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
+            .args(["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"])
+            .current_dir(&scratch.0)
+            .env("ELEPHANT_SCHEMA_CACHE_DIR", scratch.path("schemas"))
+            .env("ELEPHANT_OFFLINE", "1")
+            .env("NO_COLOR", "1")
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cli_pid = child.id();
+
+        let reader_pid = wait_for_file(&scratch.path("reader.pid"));
+        let reader_args = scratch.text("reader.args");
+        let arg_lines: Vec<&str> = reader_args.lines().collect();
+        let timeout_idx = arg_lines.iter().position(|&a| a == "--timeout-ms").expect("mac-ocr did not receive --timeout-ms");
+        let passed_ms: u64 = arg_lines.get(timeout_idx + 1).expect("missing --timeout-ms value").parse().unwrap();
+        assert!(passed_ms > 0 && passed_ms <= 30_000, "unexpected --timeout-ms: {passed_ms}");
+
+        let signaled = Instant::now();
+        assert!(Command::new("kill").args(["-TERM", &cli_pid.to_string()]).status().unwrap().success());
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(signaled.elapsed() < Duration::from_secs(5), "slow exit after SIGTERM: {stderr}");
+        assert!(!output.status.success());
+        assert!(!stderr.contains("timed out"), "SIGTERM should not report a timeout: {stderr}");
+        assert!(!pid_alive(&reader_pid), "stand-in reader survived SIGTERM");
+        let leftover: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("elephant-ocr-") || name.starts_with("elephant-transform-"))
+            .collect();
+        assert!(leftover.is_empty(), "leaked scratch directories after SIGTERM: {leftover:?}");
+    }
+
+    #[test]
+    fn closes_ocr_stdin_pipe_when_parent_is_sigkilled() {
+        let scratch = Scratch::new();
+        let reader = cached_reader(&scratch);
+        // Block reading stdin; when elephant-cli is SIGKILLed, the kernel closes the pipe and `cat` exits immediately.
+        std::fs::write(&reader, "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$HOME/reader.pid\"\ncat >/dev/null\nexit 0\n").unwrap();
+        let handler = scratch.path("handler.zip");
+        let source = "export const config = { timeoutMs: 30000 };\n\
+                      export async function handler({ readCaptureBytes, ocr }) { ocr(readCaptureBytes('document')); }";
+        zip_of(&[("handler.js", source)], &handler);
+
+        let home = scratch.0.to_str().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_elephant-cli"))
+            .args(["transform", "--input-zip", "input.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"])
+            .current_dir(&scratch.0)
+            .env("ELEPHANT_SCHEMA_CACHE_DIR", scratch.path("schemas"))
+            .env("ELEPHANT_OFFLINE", "1")
+            .env("NO_COLOR", "1")
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let reader_pid = wait_for_file(&scratch.path("reader.pid"));
+        assert!(pid_alive(&reader_pid), "stand-in reader should block while stdin pipe is open");
+
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert!(wait_for_exit(&reader_pid), "stand-in reader did not observe stdin EOF after parent SIGKILL");
+    }
+
+    #[test]
+    fn real_mac_ocr_enforces_timeout_ms_and_parent_death_watchdogs() {
+        let scratch = Scratch::new();
+        let reader = cached_reader(&scratch);
+        let fifo = scratch.path("blocked.pdf");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        // 1. Invalid --timeout-ms 0 is rejected.
+        let bad = Command::new(&reader).args(["--timeout-ms", "0", "--count"]).arg(&fifo).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("--timeout-ms"), "{}", String::from_utf8_lossy(&bad.stderr));
+
+        // 2. Background --timeout-ms watchdog terminates a blocked mac-ocr with exit code 124.
+        let began = Instant::now();
+        let timed_out =
+            Command::new(&reader).args(["--timeout-ms", "150", "--count"]).arg(&fifo).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(timed_out.status.code(), Some(124), "{}", String::from_utf8_lossy(&timed_out.stderr));
+        assert!(String::from_utf8_lossy(&timed_out.stderr).contains("timed out after 150ms"));
+        assert!(began.elapsed() < Duration::from_secs(5));
+
+        // 3. Stdin FIFO EOF watchdog terminates mac-ocr promptly when its stdin pipe closes.
+        let mut piped = Command::new(&reader)
+            .args(["--timeout-ms", "30000", "--count"])
+            .arg(&fifo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = piped.stdin.take().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(piped.try_wait().unwrap().is_none(), "mac-ocr exited prematurely while stdin pipe was open");
+        let closed = Instant::now();
+        drop(stdin);
+        let status = piped.wait().unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert!(closed.elapsed() < Duration::from_secs(3), "mac-ocr did not exit promptly on stdin EOF");
+
+        // 4. Parent-death DispatchSource watchdog terminates mac-ocr when its parent is SIGKILLed (with /dev/null stdin).
+        let pid_file = scratch.path("real-mac-ocr.pid");
+        let mut parent = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "\"$1\" --timeout-ms 30000 --count \"$2\" </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\" > \"$3\"; exec sleep 30",
+                "_",
+                reader.to_str().unwrap(),
+                fifo.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ocr_pid = wait_for_file(&pid_file);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(pid_alive(&ocr_pid), "real mac-ocr exited prematurely while parent was alive");
+        parent.kill().unwrap();
+        let _ = parent.wait();
+        assert!(wait_for_exit(&ocr_pid), "real mac-ocr survived SIGKILL of its parent");
     }
 }
 

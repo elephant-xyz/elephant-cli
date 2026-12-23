@@ -34,30 +34,53 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
     image.then_some("image")
 }
 
-/// Run a program until it ends or the deadline passes, answering with what it printed.
+/// Run a program until it ends, the process is interrupted, or the deadline passes,
+/// answering with what it printed.
 ///
 /// Its output goes to `<out>` and `<out>.err` rather than to pipes, so a program that prints a lot
-/// cannot stall while this waits. At the deadline the program is killed and waited for.
+/// cannot stall while this waits. Stdin is kept open as a pipe until the child finishes so even an
+/// abrupt kill of this process delivers EOF to `mac-ocr`. On interruption or deadline expiry the
+/// program is killed and waited for.
 fn program(command: &mut Command, out: &Path, deadline: Instant) -> Result<String, String> {
+    if crate::signal::interrupted() {
+        let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
+        return Err(format!("ocr stopped `mac-ocr` on {label}"));
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("ocr stopped `mac-ocr` at the time limit".to_string());
+    }
+    let remaining_ms = deadline.saturating_duration_since(now).as_millis().clamp(1, u64::MAX as u128) as u64;
     let fail = |error: std::io::Error| format!("ocr: {}: {error}", out.display());
     let err = out.with_extension("err");
     let mut child = command
-        .stdin(Stdio::null())
+        .args(["--timeout-ms", &remaining_ms.to_string()])
+        .stdin(Stdio::piped())
         .stdout(std::fs::File::create(out).map_err(fail)?)
         .stderr(std::fs::File::create(&err).map_err(fail)?)
         .spawn()
         .map_err(|error| format!("ocr could not run its macOS reader: {error}"))?;
+    let stdin = child.stdin.take();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| format!("ocr: `mac-ocr`: {error}"))? {
             break status;
         }
+        if crate::signal::interrupted() {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
+            return Err(format!("ocr stopped `mac-ocr` on {label}"));
+        }
         if Instant::now() >= deadline {
+            drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
             return Err("ocr stopped `mac-ocr` at the time limit".to_string());
         }
         std::thread::sleep(POLL);
     };
+    drop(stdin);
     if !status.success() {
         let said = std::fs::read_to_string(&err).unwrap_or_default();
         let said = said.trim();

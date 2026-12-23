@@ -5,9 +5,9 @@
 // build.rs compiles it with swiftc and the binary embeds it (src/ocr.rs writes it out on first use).
 //
 // Usage:
-//   mac-ocr --count <file>
+//   mac-ocr [--timeout-ms <ms>] --count <file>
 //     Prints the number of pages: a PDF's pages, an image's frames (a TIFF may hold several).
-//   mac-ocr --pages 1,2,3 <file>
+//   mac-ocr [--timeout-ms <ms>] --pages 1,2,3 <file>
 //     Prints {"pages":[{"vision":"...","livetext":"..."}],"livetext":true|false}, one entry per
 //     page asked for, each engine's text in reading order: words grouped into rows by their
 //     vertical centre, rows read top to bottom and each left to right (the package's orderPage).
@@ -17,6 +17,8 @@
 // a macOS update, so a LiveText failure is reported as "livetext": false and Vision carries on.
 // A page is rendered at 300 dpi, or smaller so that its long side is at most 3300 pixels.
 import AppKit
+import Darwin
+import Dispatch
 import Foundation
 import ImageIO
 import ObjectiveC
@@ -26,8 +28,17 @@ import VisionKit
 
 typealias Box = (text: String, left: Double, top: Double, height: Double)
 
+func writeStderr(_ message: String) {
+  let bytes = Array(message.utf8)
+  bytes.withUnsafeBytes { buf in
+    if let base = buf.baseAddress {
+      _ = Darwin.write(STDERR_FILENO, base, buf.count)
+    }
+  }
+}
+
 func fail(_ message: String) -> Never {
-  FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
+  writeStderr(message + "\n")
   exit(2)
 }
 
@@ -182,7 +193,8 @@ let liveTextLoaded: Bool = {
   return NSClassFromString("VKCImageAnalyzer") != nil
 }()
 
-func livetext(_ image: CGImage) -> [Box]? {
+func livetext(_ image: CGImage, deadline overallDeadline: Date) -> [Box]? {
+  if Date() >= overallDeadline { return nil }
   guard liveTextLoaded, let analyzerClass = NSClassFromString("VKCImageAnalyzer") as? NSObject.Type,
     let requestClass = NSClassFromString("VKCImageAnalyzerRequest") as? NSObject.Type
   else { return nil }
@@ -220,18 +232,56 @@ func livetext(_ image: CGImage) -> [Box]? {
   guard analyzer.responds(to: processSelector) else { return nil }
   let processImp = analyzer.method(for: processSelector)
   unsafeBitCast(processImp, to: Process.self)(analyzer, processSelector, request, progress, completion)
-  let deadline = Date().addingTimeInterval(60)
+  let deadline = min(Date().addingTimeInterval(60), overallDeadline)
   while !done && Date() < deadline {
-    _ = CFRunLoopRunInMode(.defaultMode, 1.0, false)
+    let step = min(1.0, max(0.01, deadline.timeIntervalSinceNow))
+    _ = CFRunLoopRunInMode(.defaultMode, step, false)
   }
   return boxes
 }
 
+// MARK: - Watchdogs
+
+func installParentWatchdog() -> DispatchSourceProcess? {
+  let parentPid = getppid()
+  guard parentPid > 1 else { return nil }
+  let source = DispatchSource.makeProcessSource(
+    identifier: parentPid, eventMask: .exit, queue: DispatchQueue.global(qos: .utility))
+  source.setEventHandler {
+    _exit(1)
+  }
+  source.resume()
+  if getppid() != parentPid {
+    _exit(1)
+  }
+  return source
+}
+
+func installStdinPipeWatchdog() {
+  var st = stat()
+  guard fstat(STDIN_FILENO, &st) == 0, (st.st_mode & S_IFMT) == S_IFIFO else { return }
+  let thread = Thread {
+    var buf = [UInt8](repeating: 0, count: 64)
+    while true {
+      let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
+      if n > 0 { continue }
+      if n == -1 && errno == EINTR { continue }
+      _exit(1)
+    }
+  }
+  thread.name = "mac-ocr-stdin-watchdog"
+  thread.start()
+}
+
 // MARK: - Main
+
+let parentWatchdog = installParentWatchdog()
+installStdinPipeWatchdog()
 
 var count = false
 var pages: [Int] = []
 var files: [URL] = []
+var timeoutMs = 300_000
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let arg = args.next() {
   switch arg {
@@ -240,13 +290,27 @@ while let arg = args.next() {
   case "--pages":
     guard let value = args.next() else { fail("--pages needs a value") }
     pages = value.split(separator: ",").compactMap { Int($0) }
+  case "--timeout-ms":
+    guard let value = args.next(), let parsed = Int(value), parsed > 0 else {
+      fail("mac-ocr: --timeout-ms needs a positive integer")
+    }
+    timeoutMs = parsed
   default:
     files.append(URL(fileURLWithPath: arg))
   }
 }
 guard files.count == 1, let file = files.first else {
-  fail("usage: mac-ocr --count <file> | mac-ocr --pages 1,2 <file>")
+  fail("usage: mac-ocr [--timeout-ms <ms>] --count <file> | mac-ocr [--timeout-ms <ms>] --pages 1,2 <file>")
 }
+
+let effectiveTimeoutMs = timeoutMs
+let dispatchDeadline = DispatchTime.now() + .milliseconds(min(effectiveTimeoutMs, 86_400_000))
+let overallDeadline = Date().addingTimeInterval(Double(effectiveTimeoutMs) / 1000.0)
+DispatchQueue.global(qos: .utility).asyncAfter(deadline: dispatchDeadline) {
+  writeStderr("mac-ocr: timed out after \(effectiveTimeoutMs)ms\n")
+  _exit(124)
+}
+
 let isPDF = (try? FileHandle(forReadingFrom: file).read(upToCount: 5)) == "%PDF-".data(using: .ascii)
 
 if count {
@@ -289,11 +353,15 @@ for (i, image) in read.enumerated() {
 }
 var livePages: [[Box]] = []
 for image in read {
-  guard let boxes = livetext(image) else { break }
+  guard let boxes = livetext(image, deadline: overallDeadline) else { break }
   livePages.append(boxes)
 }
 let liveOK = livePages.count == read.count
-visionDone.wait()
+if visionDone.wait(timeout: dispatchDeadline) == .timedOut {
+  writeStderr("mac-ocr: timed out after \(effectiveTimeoutMs)ms\n")
+  _exit(124)
+}
+withExtendedLifetime(parentWatchdog) {}
 var result: [[String: String]] = []
 for i in read.indices {
   var page = ["vision": order(visionPages[i] ?? [])]

@@ -1588,6 +1588,10 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         Err(failed) => {
             let (logs, error) = failed.stderr.split_at(failed.log_bytes);
             eprint!("{}{logs}", failed.stdout);
+            if failed.interrupted {
+                let label = crate::signal::label(crate::signal::caught().unwrap_or(0));
+                return Err(format!("Assembler interrupted by {label}").into());
+            }
             if failed.timed_out {
                 return Err(timeout_err().into());
             }

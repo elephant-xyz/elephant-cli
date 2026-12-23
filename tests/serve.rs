@@ -1305,6 +1305,58 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
 }
 
 #[test]
+fn serve_transform_honors_tighter_of_job_and_flag_timeout_ms() {
+    let dir = Scratch::new();
+    dir.lexicon_v2();
+    zip_of(
+        &[
+            ("captures.json", r#"{"captures":[{"name":"detail","path":"captures/detail.html","type":"html"}]}"#),
+            ("captures/detail.html", "<html><body>hello</body></html>"),
+        ],
+        &dir.path("prepared.zip"),
+    );
+    zip_of(
+        &[("handler.js", "export const config = { timeoutMs: 300000 };\nexport async function handler() { for (;;) {} }\n")],
+        &dir.path("slow_tf.zip"),
+    );
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[]);
+
+    // Flag tighter than job timeout_ms -> honors flag (200ms)
+    let r1 = client.call(&json!({
+        "id": 1,
+        "args": [
+            "transform", "--transform-zip", "slow_tf.zip", "--input-zip", "prepared.zip",
+            "--timeout-ms", "200", "--output-zip", "out1.zip"
+        ],
+        "timeout_ms": 1500
+    }));
+    assert_eq!(r1["exit_code"], 2, "{r1}");
+    assert!(
+        r1["report"]["error"].as_str().unwrap_or("").contains("Transform v2 timed out after 200ms"),
+        "expected tighter flag cap 200ms: {r1}"
+    );
+
+    // Job timeout_ms tighter than flag -> honors job (200ms)
+    let r2 = client.call(&json!({
+        "id": 2,
+        "args": [
+            "transform", "--transform-zip", "slow_tf.zip", "--input-zip", "prepared.zip",
+            "--timeout-ms", "1500", "--output-zip", "out2.zip"
+        ],
+        "timeout_ms": 200
+    }));
+    assert_eq!(r2["exit_code"], 2, "{r2}");
+    assert!(
+        r2["report"]["error"].as_str().unwrap_or("").contains("Transform v2 timed out after 200ms"),
+        "expected tighter job cap 200ms: {r2}"
+    );
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn validate_gives_no_verdict_in_a_schema_outage_and_recovers_in_the_same_process() {
     let dir = Scratch::new();
     dir.copy("validate/clean", "clean");
