@@ -68,9 +68,9 @@ fn packs_a_data_group_into_the_block_the_reference_packer_wrote() {
         assert!(ran.stdout.contains("CAR written: out/county.car (3 blocks, root "), "{}", ran.stdout);
         let car = std::fs::read(scratch.path("out/county.car")).unwrap();
         assert!(car.windows(golden.len()).any(|window| window == golden), "{input}: the packed block is in the CAR");
-        let reopened = scratch.run(&["hash", "out/hashed.zip", "--output-car", "again.car"]);
+        let reopened = scratch.run(&["hash", "out/hashed.zip", "--output-zip", "again.zip", "--output-car", "again.car"]);
         assert_eq!(reopened.code, 0, "{}", reopened.stderr);
-        assert_eq!(entries(&scratch.path("hashed-data.zip")), zipped, "{input}: rehashing must keep the Seed blocks");
+        assert_eq!(entries(&scratch.path("again.zip")), zipped, "{input}: rehashing must keep the Seed blocks");
         assert!(std::fs::read(scratch.path("again.car")).unwrap() == car, "{input}: rehashing changed the CAR");
     }
 }

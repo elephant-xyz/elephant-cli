@@ -216,3 +216,34 @@ fn rejects_the_linked_option_before_writing_outputs() {
     assert!(!scratch.path("hash-results.csv").exists());
     assert!(!scratch.run(&["hash", "--help"]).stdout.contains("--linked"));
 }
+
+#[test]
+fn skips_hashed_zip_by_default_when_output_car_is_set() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    let ran = scratch.run(&["--json", "hash", "property", "--output-csv", "single.csv", "--output-car", "single.car"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json()["output_zip"], json!(null));
+    assert!(!scratch.path("hashed-data.zip").exists());
+    assert!(scratch.path("single.car").is_file());
+}
+
+#[test]
+fn writes_default_hashed_zip_when_output_car_is_omitted_unless_disabled() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    let expected = fixtures().join("hash/single/packed");
+
+    let default = scratch.run(&["--json", "hash", "property", "--output-csv", "default.csv"]);
+    assert_eq!(default.code, 0, "{}", default.stderr);
+    assert_eq!(default.json()["output_zip"], json!("hashed-data.zip"));
+    assert_eq!(entries(&scratch.path("hashed-data.zip")), entries(&expected.join("hashed.zip")));
+
+    std::fs::remove_file(scratch.path("hashed-data.zip")).unwrap();
+    let disabled = scratch.run(&["--json", "hash", "property", "--no-output-zip", "--output-csv", "disabled.csv"]);
+    assert_eq!(disabled.code, 0, "{}", disabled.stderr);
+    assert_eq!(disabled.json()["output_zip"], json!(null));
+    assert!(!scratch.path("hashed-data.zip").exists());
+}
