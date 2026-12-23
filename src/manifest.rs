@@ -19,7 +19,7 @@ pub struct Manifest {
     pub publication_priority: BTreeMap<String, Vec<Preference>>,
 }
 
-/// One transform in a publication's priority, recognised by the hosts of the requests its records link.
+/// One transform in a publication's priority, recognised by the URLs of the requests its records link or embed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Preference {
     pub transform: String,

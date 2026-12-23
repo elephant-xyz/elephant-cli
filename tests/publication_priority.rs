@@ -1,5 +1,5 @@
 //! `elephant-cli hash --state --county --data-group`: the `publication_priority` of a county manifest decides which
-//! source's record an identity keeps, by the hosts of the requests linked or embedded in the packed records.
+//! source's record an identity keeps, by the URLs of the requests linked or embedded in the packed records.
 
 mod support;
 
@@ -191,7 +191,7 @@ fn input_whose_source_is_unknown_or_mixed_is_refused_without_touching_any_output
     let base = car(&scratch, "base");
     std::fs::write(scratch.path("out.csv"), "keep").unwrap();
 
-    let unlisted = "does not list source host";
+    let unlisted = "does not list source ";
     let cases: [(&str, &[&str], &str); 9] = [
         ("none", &[], "no source_http_request is linked"),
         ("mixed", &[SITE, ROLL], "have different places"),
@@ -218,7 +218,7 @@ fn input_whose_source_is_unknown_or_mixed_is_refused_without_touching_any_output
     // A request linked only to a source document tells the source like any other.
     record_of(&scratch, "document-unlisted/p1", "P-1", "LOT 1 ROLL", &[], Some("https://county.example.com/detail"));
     let ran = hash(&scratch, "document-unlisted", Some("base"), "out", &COUNTY);
-    assert!(ran.code == 2 && ran.stderr.contains("does not list source host county.example.com"), "{}", ran.stderr);
+    assert!(ran.code == 2 && ran.stderr.contains("does not list source county.example.com/detail"), "{}", ran.stderr);
     record_of(&scratch, "document-site/p1", "P-1", "LOT 1 SITE", &[], Some(SITE));
     assert_eq!(merge(&scratch, "document-site", Some("base"), "document-site")["records"]["updated"], json!(1));
 
@@ -356,28 +356,37 @@ fn embedded_requests_count_as_evidence_for_older_records() {
     let scratch = Scratch::new();
     scratch.lexicon();
     support::priority_county(&scratch);
-    for (batch, address, property) in
-        [("web", SITE, ASSETS), ("file", ROLL, ROLL), ("mixed", SITE, ROLL), ("other", SITE, "https://other.example.org/data")]
-    {
+    for (batch, address, property) in [
+        ("web", SITE, Some(ASSETS)),
+        ("file", ROLL, Some(ROLL)),
+        ("null", ROLL, None),
+        ("mixed", SITE, Some(ROLL)),
+        ("other", SITE, Some("https://other.example.org/data")),
+    ] {
         let input = format!("{batch}/record");
         scratch.copy("hash/single/property", &input);
-        for (file, url) in [("address", address), ("property", property)] {
+        for (file, url) in [("address", Some(address)), ("property", property)] {
             let name = format!("{input}/{file}.json");
             let mut entity: Value = serde_json::from_str(&scratch.text(&name)).unwrap();
             if file == "property" {
                 entity["property_legal_description_text"] = Value::Null;
             }
-            entity["source_http_request"] = json!({"method": "GET", "url": url});
+            entity["source_http_request"] = url.map_or(Value::Null, |url| json!({"method": "GET", "url": url}));
             std::fs::write(scratch.path(&name), entity.to_string()).unwrap();
         }
     }
-    for batch in ["web", "file", "mixed", "other"] {
+    for batch in ["web", "file", "null", "mixed", "other"] {
         let plain = hash(&scratch, batch, None, batch, &[]);
         assert_eq!(plain.code, 0, "{}", plain.stderr);
     }
-    let upgraded = merge(&scratch, "web", Some("file"), "upgraded");
-    assert_eq!(upgraded["records"]["updated"], 1);
-    assert_eq!(car(&scratch, "upgraded"), car(&scratch, "web"));
+    // A null request says nothing, on input or in the baseline.
+    let null = hash(&scratch, "null", None, "null-ranked", &COUNTY);
+    assert_eq!(null.code, 0, "{}", null.stderr);
+    for base in ["file", "null"] {
+        let upgraded = merge(&scratch, "web", Some(base), "upgraded");
+        assert_eq!(upgraded["records"]["updated"], 1, "{base}");
+        assert_eq!(car(&scratch, "upgraded"), car(&scratch, "web"), "{base}");
+    }
     let kept = merge(&scratch, "file", Some("web"), "kept");
     assert_eq!(kept["records"]["outranked"], 1);
     assert_eq!(car(&scratch, "kept"), car(&scratch, "web"));
@@ -400,20 +409,27 @@ fn one_host_can_serve_both_detail_and_export_at_distinct_paths() {
         .replace("files.property-appraiser.org]", "search.property-appraiser.org], path: /dal/download");
     std::fs::write(&path, &manifest).unwrap();
     record(&scratch, "website/p", "001", "DETAIL", &[SITE]);
-    record(&scratch, "csv/p", "001", "EXPORT", &["https://search.property-appraiser.org/dal/download"]);
+    let export = "https://search.property-appraiser.org/dal/download";
+    record(&scratch, "csv/p", "001", "EXPORT", &[export]);
     merge(&scratch, "website", None, "first");
     let next = merge(&scratch, "csv", Some("first"), "next");
     assert_eq!(next["records"]["outranked"], 1);
     assert!(car(&scratch, "first") == car(&scratch, "next"));
+    let refused = |batch: &str, expected: &str| {
+        let ran = hash(&scratch, batch, None, "bad", &COUNTY);
+        assert!(ran.code == 2 && ran.stderr.contains(expected), "{expected}: {}", ran.stderr);
+    };
     record(&scratch, "other/p", "001", "UNKNOWN", &["https://search.property-appraiser.org/detail/other"]);
-    assert_eq!(hash(&scratch, "other", None, "bad", &COUNTY).code, 2);
-    for bad in [
-        manifest.replace(", path: /detail", ""),
-        manifest.replace("/detail", "/dal/download"),
-        manifest.replace("/detail", "/../detail"),
-        manifest.replace("/detail", "/detail?test"),
+    refused("other", "does not list source search.property-appraiser.org/detail/other");
+    record(&scratch, "mixed/p", "001", "MIXED", &[SITE, export]);
+    refused("mixed", "have different places");
+    for (path_rule, expected) in [
+        ("", "host \"search.property-appraiser.org\" twice"),
+        (", path: /dal/download", "host \"search.property-appraiser.org\" twice"),
+        (", path: /../detail", "invalid request path"),
+        (", path: /detail?test", "invalid request path"),
     ] {
-        std::fs::write(&path, bad).unwrap();
-        assert_eq!(hash(&scratch, "website", None, "bad", &COUNTY).code, 2);
+        std::fs::write(&path, manifest.replace(", path: /detail", path_rule)).unwrap();
+        refused("website", expected);
     }
 }

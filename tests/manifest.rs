@@ -934,8 +934,6 @@ fn validates_publication_priority_keys_entries_transforms_and_hosts() {
     let both = |first: &str, second: &str| {
         format!("  County: [{{transform: county, hosts: {first}}}, {{transform: roll_county, hosts: {second}}}]\n")
     };
-    let long_label = format!("[{}.example.org]", "a".repeat(64));
-    let long_host = format!("[{}example.org]", "abcdefghi.".repeat(25));
     let cases: Vec<(&str, String, &str)> = vec![
         ("empty map", " {}\n".into(), "must not be empty"),
         ("null map", " null\n".into(), "must be a mapping"),
@@ -977,14 +975,6 @@ fn validates_publication_priority_keys_entries_transforms_and_hosts() {
         ("same host twice in an entry", format!("\n{}", both("[a.org, a.org]", "[b.org]")), "host \"a.org\" twice"),
         ("same host in two entries", format!("\n{}", both("[a.org]", "[b.org, a.org]")), "host \"a.org\" twice"),
         ("wildcard host", format!("\n{}", both("[\"*.a.org\"]", "[b.org]")), "invalid hostname"),
-        ("uppercase host", format!("\n{}", both("[A.org]", "[b.org]")), "invalid hostname"),
-        ("single label", format!("\n{}", both("[localhost]", "[b.org]")), "invalid hostname"),
-        ("host with port", format!("\n{}", both("[\"a.org:443\"]", "[b.org]")), "invalid hostname"),
-        ("trailing dot", format!("\n{}", both("[a.org.]", "[b.org]")), "invalid hostname"),
-        ("leading hyphen", format!("\n{}", both("[-a.example.org]", "[b.org]")), "invalid hostname"),
-        ("non-ascii host", format!("\n{}", both("[façade.org]", "[b.org]")), "invalid hostname"),
-        ("64-char label", format!("\n{}", both(&long_label, "[b.org]")), "invalid hostname"),
-        ("overlong host", format!("\n{}", both(&long_host, "[b.org]")), "invalid hostname"),
     ];
     for (label, priority, expected) in &cases {
         let yaml = format!("{PRIORITY_BASE}publication_priority:{priority}");

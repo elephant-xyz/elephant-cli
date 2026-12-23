@@ -62,38 +62,39 @@ pub struct Priority {
 type Tier = Option<usize>;
 
 impl Priority {
-    /// The place all linked and embedded request hosts in a packed record agree on, or why there is none.
+    /// The place the URLs of all linked and embedded requests in a packed record agree on, or why there is none.
     fn place(&self, packed: &Value) -> Result<usize, String> {
-        let mut requests: BTreeSet<&str> = BTreeSet::new();
-        for (key, relation) in relations(packed) {
-            let (from, to) = key.split_once("_has_").unwrap_or_default();
-            let ends = [(from, &relation["from"]), (to, &relation["to"])];
-            requests.extend(
-                ends.iter().filter(|(class, _)| *class == "source_http_request").map(|(_, cid)| cid.as_str().unwrap_or_default()),
-            );
-        }
         let mut found: Option<(usize, String)> = None;
         let entities = &packed["entities"];
-        let linked = requests.into_iter().map(|cid| &entities[cid]);
-        // Earlier schemas store the request directly on the entity. Check both forms
-        // together so an unlisted or conflicting host cannot be masked by a link.
-        let embedded =
-            entities.as_object().into_iter().flat_map(|map| map.values()).filter_map(|entity| entity.get("source_http_request"));
+        let linked = relations(packed)
+            .flat_map(|(key, relation)| {
+                let (from, to) = key.split_once("_has_").unwrap_or_default();
+                [(from, &relation["from"]), (to, &relation["to"])]
+            })
+            .filter(|(class, _)| *class == "source_http_request")
+            .map(|(_, cid)| &entities[cid.as_str().unwrap_or_default()]);
+        // Earlier schemas store the request directly on the entity, or null for none. Check both forms
+        // together so an unlisted or conflicting URL cannot be masked by a link.
+        let embedded = entities
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.values())
+            .filter_map(|entity| entity.get("source_http_request").filter(|request| !request.is_null()));
         for request in linked.chain(embedded) {
-            let url = request["url"].as_str().unwrap_or_default();
-            let invalid = "a source_http_request has no valid http(s) url";
-            let parsed = crate::assemble::validate_http_url(url, "").map_err(|_| invalid)?;
-            let host = parsed.host_str().ok_or(invalid)?.to_owned();
+            let url = crate::assemble::validate_http_url(request["url"].as_str().unwrap_or_default(), "a source_http_request")?;
+            let (host, path) = (url.host_str().unwrap_or_default(), url.path());
             let place = self
                 .entries
                 .iter()
-                .position(|entry| entry.hosts.contains(&host) && entry.path.as_deref().is_none_or(|path| path == parsed.path()))
-                .ok_or_else(|| format!("the publication priority of {} does not list source host {host}", self.label))?;
+                .position(|entry| {
+                    entry.hosts.iter().any(|known| known == host) && entry.path.as_deref().is_none_or(|known| known == path)
+                })
+                .ok_or_else(|| format!("the publication priority of {} does not list source {host}{path}", self.label))?;
             match &found {
                 Some((known, other)) if *known != place => {
-                    return Err(format!("source hosts {other} and {host} have different places in the publication priority"));
+                    return Err(format!("sources {other} and {host}{path} have different places in the publication priority"));
                 }
-                _ => found = Some((place, host)),
+                _ => found = Some((place, format!("{host}{path}"))),
             }
         }
         found.map(|(place, _)| place).ok_or_else(|| "no source_http_request is linked or embedded to identify the source".into())

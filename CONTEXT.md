@@ -58,7 +58,7 @@ The `DataGroupIndex` version 2 root of a **County CAR**. It carries the schema C
 _Avoid_: Manifest, root file
 
 **Publication Priority**:
-The order in which a county manifest prefers the transforms of one data group. `hash` recognises a record's transform by the hosts of requests linked or embedded in its **Packed Data Group** and keeps the preferred record of each identity.
+The order in which a county manifest prefers the transforms of one data group. `hash` recognises a record's transform by the hosts, and exact paths where declared, of requests linked or embedded in its **Packed Data Group** and keeps the preferred record of each identity.
 _Avoid_: Source policy, rank list
 
 **Shard**:
