@@ -47,6 +47,7 @@ mod validate;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use elephant_cli::diag;
+use elephant_cli::manifest::Preference;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::num::NonZeroU64;
@@ -111,7 +112,7 @@ enum Command {
 #[derive(Args)]
 #[command(
     args_conflicts_with_subcommands = true,
-    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups (including selected\npublication_identities when declared) without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  otherwise                     one HTTP request\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
+    after_help = "Use prepare --plan --state <STATE> --county <COUNTY> --data-group <LABEL> [--data-group <LABEL>...] to resolve\na county manifest v1 into the minimal dependency graph for the requested data groups (including selected\npublication_identities and publication_priority when declared) without running handlers.\n\nUse prepare assemble --state <STATE> --county <COUNTY> --dataset <ID> --inputs <JSON> --output <DIR> [--offline] [--json]\nto run a county manifest v1 dataset assembler strictly offline and write one deterministic prepared ZIP per record plus index.jsonl.\nOnly datasets with an explicit `assemble` handler use this command; single-source passthrough datasets bypass it.\n\nUse prepare list or prepare fetch with a workflow ZIP or manifest source. Both run once with HTTP access.\nFetch accepts one JSON record or a request ZIP. Parcel and address records are optional.\nPass --source-proxy socks5://127.0.0.1:<port> on manifest sources without browser attachment to route acquisition HTTP(S) traffic through a local SOCKS5 proxy.\nPass --cdp-url or --bidi-url for navigation, forms, downloads and PNG screenshots.\nWebSocket frame observation requires --cdp-url.\nRun prepare list --help, prepare fetch --help or prepare assemble --help for arguments and examples.\n\nLegacy ZIP and CSV usage\nA ZIP containing source_http_request.json is enough. Without a complete pair of parcel and address records,\nprepare saves the request in source_http_request.json and lists the response as 'capture' in captures.json.\nThe filename defaults to capture.html or capture.json.\nSupply identifiers as strings. A flow template that uses request_identifier requires one.\n\nThe first matching mechanism answers the request\n  --multi-request-flow-file     several HTTP requests into one JSON file\n  (county Orange)               the Orange County, FL appraiser API\n  otherwise                     one HTTP request\n\nExamples:\n  elephant-cli prepare --plan --state AZ --county Pinal --data-group County --data-group Tax --json\n  elephant-cli prepare assemble --state CA --county \"San Diego\" --dataset permits_merged --inputs inputs.json --output ./assembled --offline --json\n  elephant-cli prepare request.zip --output-zip prepared.zip\n  elephant-cli prepare --input-csv parcels.csv --multi-request-flow-file flow.json --output-zip prepared.zip"
 )]
 struct Prepare {
     #[command(subcommand)]
@@ -259,7 +260,7 @@ struct ExportTables {
 
 #[derive(Args)]
 #[command(
-    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Records with one identity that are all in the baseline, or all in the input, must state the same facts: they may\n  differ only in their individual sources and the work ledgers of those. One is kept, the one with the most sources\n  and then the lowest CID. Different facts under one identity fail.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Records with one identity that are all in the baseline, or all in the input, must state the same facts: they may\n  differ only in their individual sources and the work ledgers of those. One is kept, the one with the most sources\n  and then the lowest CID. Different facts under one identity fail.\n  With --state, --county and --data-group, the publication_priority of the county manifest ranks the sources of the\n  group. For each identity, the preferred record wins in any order. The CLI checks the host, and the path\n  if the manifest declares one, of all requests linked or embedded in the packed record.\n  Unknown or mixed sources fail on input and stay protected in the baseline.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car --identity-field parcel_identifier \\\n    --base-car base.car --base-cid <BASE_ROOT_CID> --state FL --county Lee --data-group County\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -285,6 +286,15 @@ struct Hash {
     /// Expected root CID of --base-car (requires --base-car, --identity-field and --output-car)
     #[arg(long, value_name = "CID", requires_all = ["base_car", "identity_field", "output_car"])]
     base_cid: Option<String>,
+    /// State of the county manifest whose publication_priority applies (such as FL); requires --county, --data-group and --identity-field
+    #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "identity_field"])]
+    state: Option<String>,
+    /// County of that manifest (such as Lee)
+    #[arg(long, value_name = "COUNTY", requires_all = ["state", "data_group"])]
+    county: Option<String>,
+    /// Publication data group of that manifest the records belong to (such as County)
+    #[arg(long, value_name = "LABEL", requires_all = ["state", "county"])]
+    data_group: Option<String>,
 }
 
 #[derive(Args)]
@@ -557,6 +567,27 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         return Err(format!("{} is not a readable file", args.input.display()).into());
     }
     let base_cid = args.base_cid.as_deref().map(|raw| cids::parse_exact(raw, "--base-cid")).transpose()?;
+    let selected = match (&args.state, &args.county, &args.data_group) {
+        (Some(state), Some(county), Some(group)) => {
+            let loaded = scripts::available(state, county)?.manifest(state, county)?;
+            let manifest = loaded.manifest.select(&loaded.path, std::slice::from_ref(group))?;
+            Some(scripts::CountyManifest { manifest, ..loaded })
+        }
+        _ => None,
+    };
+    let priority = selected.as_ref().and_then(|loaded| loaded.manifest.publication_priority.first_key_value());
+    if let (Some((label, _)), Some(loaded)) = (priority, &selected) {
+        let declared = &loaded.manifest.publication_identities[label];
+        if *declared != args.identity_field {
+            return Err(format!(
+                "--identity-field {} differs from the publication_identities of {label} in {}: {}",
+                args.identity_field.join(", "),
+                loaded.path,
+                declared.join(", ")
+            )
+            .into());
+        }
+    }
     let identity = if args.identity_field.is_empty() {
         None
     } else {
@@ -570,7 +601,8 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
             }
         }
         let base = args.base_car.as_deref().zip(base_cid);
-        Some(hash::IdentityOptions { fields: &args.identity_field, base })
+        let priority = priority.map(|(label, entries)| incremental::Priority { label: label.clone(), entries: entries.clone() });
+        Some(hash::IdentityOptions { fields: &args.identity_field, base, priority })
     };
     let output_zip = args
         .output_zip
@@ -610,6 +642,13 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         if counts.duplicates > 0 {
             text += &format!("Duplicate copies left out: {}\n", counts.duplicates);
         }
+        if let (Some((_, entries)), Some(outranked), Some(protected)) = (priority, counts.outranked, counts.protected) {
+            text += &format!(
+                "Publication priority: {} (left out: {outranked} of a less preferred source, {protected} for a baseline record of \
+                 unknown source)\n",
+                ranked(entries)
+            );
+        }
     }
     if batch {
         text += &format!(
@@ -646,6 +685,13 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         json["identity_fields"] = json!(args.identity_field);
         json["base_cid"] = json!(base_cid.map(|cid| cid.to_string()));
         json["records"] = json!(counts);
+    }
+    if let Some(loaded) = &selected {
+        json["state"] = json!(loaded.state);
+        json["county"] = json!(loaded.county);
+        json["data_group"] = json!(loaded.manifest.publications.keys().next());
+        json["config_commit"] = json!(loaded.origin.commit());
+        json["publication_priority"] = json!(priority.map(|(_, entries)| entries));
     }
     Ok(Done { json, text, passed: outcome.failed.is_empty() })
 }
@@ -933,6 +979,11 @@ fn transform_with(
     }
 }
 
+/// `county > roll_county`: the transforms of a priority, preferred first.
+fn ranked(entries: &[Preference]) -> String {
+    entries.iter().map(|entry| entry.transform.as_str()).collect::<Vec<_>>().join(" > ")
+}
+
 fn plan(args: &Prepare) -> Result<Done, Fail> {
     let state = nonempty(args.state.as_deref().unwrap_or(""), "--state")?;
     let county = nonempty(args.county.as_deref().unwrap_or(""), "--county")?;
@@ -956,6 +1007,9 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
     });
     if !selected.publication_identities.is_empty() {
         json["publication_identities"] = json!(selected.publication_identities);
+    }
+    if !selected.publication_priority.is_empty() {
+        json["publication_priority"] = json!(selected.publication_priority);
     }
     let mut text = format!(
         "Prepare plan ({}/{})\n  Config commit:  {}\n  Manifest:       {}\n  Data groups:    {}\n  Sources ({}):\n",
@@ -986,6 +1040,12 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
         text += &format!("  Publication identities ({}):\n", selected.publication_identities.len());
         for (group, fields) in &selected.publication_identities {
             text += &format!("    {group}: {}\n", fields.join(", "));
+        }
+    }
+    if !selected.publication_priority.is_empty() {
+        text += &format!("  Publication priority ({}):\n", selected.publication_priority.len());
+        for (group, entries) in &selected.publication_priority {
+            text += &format!("    {group}: {}\n", ranked(entries));
         }
     }
     Ok(Done { json, text, passed: true })

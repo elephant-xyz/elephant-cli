@@ -15,6 +15,17 @@ pub struct Manifest {
     pub transforms: BTreeMap<String, Transform>,
     pub publications: BTreeMap<String, Vec<String>>,
     pub publication_identities: BTreeMap<String, Vec<String>>,
+    /// Transforms of a publication, preferred first.
+    pub publication_priority: BTreeMap<String, Vec<Preference>>,
+}
+
+/// One transform in a publication's priority, recognised by the URLs of the requests its records link or embed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Preference {
+    pub transform: String,
+    pub hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -275,7 +286,7 @@ impl Manifest {
         let root = as_map(&root_node, "manifest")?;
         reject_unknown(
             root,
-            &["version", "sources", "datasets", "transforms", "publications", "publication_identities"],
+            &["version", "sources", "datasets", "transforms", "publications", "publication_identities", "publication_priority"],
             "manifest",
         )?;
 
@@ -425,6 +436,17 @@ impl Manifest {
             }
         }
 
+        // A key of `field` has to spell its publication exactly.
+        let declared = |field: &str, group: &str| -> Result<(), Fail> {
+            if publications.contains_key(group) {
+                return Ok(());
+            }
+            if let Some(declared) = publications.keys().find(|known| canonical_group(known) == canonical_group(group)) {
+                return Err(format!("{field} key \"{group}\" must exactly match declared publication \"{declared}\"").into());
+            }
+            Err(format!("{field} references unknown publication \"{group}\"").into())
+        };
+
         let mut publication_identities: BTreeMap<String, Vec<String>> = BTreeMap::new();
         if let Some(identities_node) = root.get("publication_identities") {
             let identities_map = as_map(identities_node, "publication_identities")?;
@@ -432,15 +454,7 @@ impl Manifest {
                 return Err("manifest publication_identities must not be empty".into());
             }
             for (group, node) in identities_map {
-                if !publications.contains_key(group) {
-                    if let Some(declared) = publications.keys().find(|known| canonical_group(known) == canonical_group(group)) {
-                        return Err(format!(
-                            "publication_identities key \"{group}\" must exactly match declared publication \"{declared}\""
-                        )
-                        .into());
-                    }
-                    return Err(format!("publication_identities references unknown publication \"{group}\"").into());
-                }
+                declared("publication_identities", group)?;
                 let owner = format!("publication_identities \"{group}\"");
                 let items = as_seq(node, &owner)?;
                 if items.is_empty() {
@@ -461,7 +475,82 @@ impl Manifest {
             }
         }
 
-        Ok(Self { version, sources, datasets, transforms, publications, publication_identities })
+        let mut publication_priority: BTreeMap<String, Vec<Preference>> = BTreeMap::new();
+        if let Some(priority_node) = root.get("publication_priority") {
+            let priority_map = as_map(priority_node, "publication_priority")?;
+            if priority_map.is_empty() {
+                return Err("manifest publication_priority must not be empty".into());
+            }
+            for (group, node) in priority_map {
+                declared("publication_priority", group)?;
+                let owner = format!("publication_priority \"{group}\"");
+                let items = as_seq(node, &owner)?;
+                if items.len() < 2 {
+                    return Err(format!("{owner} must rank at least two transforms").into());
+                }
+                let mut entries: Vec<Preference> = Vec::with_capacity(items.len());
+                for item in items {
+                    let fields = as_map(item, &format!("{owner} entry"))?;
+                    reject_unknown(fields, &["transform", "hosts", "path"], &format!("{owner} entry"))?;
+                    let transform = text(fields, "transform", &format!("{owner} entry"))?;
+                    if !publications[group].iter().any(|known| known == transform) {
+                        return Err(format!("{owner} transform \"{transform}\" is not in publication \"{group}\"").into());
+                    }
+                    if entries.iter().any(|known| known.transform == transform) {
+                        return Err(format!("{owner} lists duplicate transform \"{transform}\"").into());
+                    }
+                    let owner = format!("{owner} transform \"{transform}\"");
+                    let nodes = as_seq(
+                        fields.get("hosts").ok_or_else(|| format!("{owner} is missing \"hosts\""))?,
+                        &format!("{owner} hosts"),
+                    )?;
+                    if nodes.is_empty() {
+                        return Err(format!("{owner} must list at least one host").into());
+                    }
+                    let path = fields.get("path").map(|v| as_str(v, &format!("{owner} path"))).transpose()?;
+                    if let Some(route) = path {
+                        if route.len() > 1024
+                            || !route.starts_with('/')
+                            || route[1..].split('/').any(|segment| {
+                                segment.is_empty()
+                                    || segment.starts_with('.')
+                                    || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            })
+                        {
+                            return Err(format!("{owner} has invalid request path").into());
+                        }
+                    }
+                    let mut hosts: Vec<String> = Vec::with_capacity(nodes.len());
+                    for node in nodes {
+                        let host = as_str(node, &format!("{owner} host"))?;
+                        if !valid_hostname(host) {
+                            return Err(format!("{owner} has invalid hostname \"{host}\"").into());
+                        }
+                        // A rule without a path owns the entire host.
+                        if hosts.iter().any(|h| h == host)
+                            || entries.iter().any(|known| {
+                                known.hosts.iter().any(|h| h == host)
+                                    && (path.is_none() || known.path.is_none() || known.path.as_deref() == path)
+                            })
+                        {
+                            return Err(format!("publication_priority \"{group}\" lists host \"{host}\" twice").into());
+                        }
+                        hosts.push(host.to_string());
+                    }
+                    entries.push(Preference { transform: transform.to_string(), hosts, path: path.map(str::to_owned) });
+                }
+                if let Some(missing) = publications[group].iter().find(|id| !entries.iter().any(|entry| entry.transform == **id))
+                {
+                    return Err(format!("{owner} does not rank transform \"{missing}\"").into());
+                }
+                if !publication_identities.contains_key(group) {
+                    return Err(format!("{owner} requires publication_identities for \"{group}\"").into());
+                }
+                publication_priority.insert(group.clone(), entries);
+            }
+        }
+
+        Ok(Self { version, sources, datasets, transforms, publications, publication_identities, publication_priority })
     }
 
     /// Resolve a publication key matching `group` (case-insensitive, spaces and `_` interchangeable).
@@ -495,6 +584,7 @@ impl Manifest {
             plan.publications.insert(name.to_string(), ids.to_vec());
         }
         plan.publication_identities.retain(|group, _| plan.publications.contains_key(group));
+        plan.publication_priority.retain(|group, _| plan.publications.contains_key(group));
         plan.transforms.retain(|id, _| plan.publications.values().flatten().any(|used| used == id));
         plan.datasets.retain(|id, _| plan.transforms.values().any(|transform| transform.dataset == *id));
         plan.sources.retain(|id, _| plan.datasets.values().any(|dataset| dataset.sources.contains(id)));

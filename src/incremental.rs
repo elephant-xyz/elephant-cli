@@ -5,19 +5,21 @@
 //! record per identity, spills only new blocks alongside the output CAR so large
 //! batches stay in bounded memory, reuses verified base blocks directly from
 //! mmap, and emits a compact, deterministic `DataGroupIndex` v2 CAR sorted by
-//! identity.
+//! identity. With a `Priority`, an identity keeps the record of its preferred
+//! source, whatever order the records come in.
 
 use crate::archive;
 use crate::canonical::canonical;
 use crate::car::{Car, Index, Place};
 use crate::cids::{self, DAG_JSON, RAW};
-use crate::hash::{Archive, SHARD};
+use crate::hash::{Archive, IdentityOptions, SHARD};
 use crate::ledger;
 use crate::packed;
 use crate::unixfs::{self, DAG_PB};
 use crate::validate::Shared;
 use crate::Fail;
 use cid::Cid;
+use elephant_cli::manifest::Preference;
 use serde::Serialize;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -39,6 +41,79 @@ pub struct Counts {
     pub preserved: u64,
     /// Copies left out because another record with their identity states the same facts.
     pub duplicates: u64,
+    /// With a priority: records left out because their identity has one from a preferred source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outranked: Option<u64>,
+    /// With a priority: input records left out because no rank can be given to the base record they would replace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected: Option<u64>,
+}
+
+/// The sources of one data group, preferred first.
+#[derive(Clone)]
+pub struct Priority {
+    /// The label every record has to carry: the priority of one group says nothing about another.
+    pub label: String,
+    pub entries: Vec<Preference>,
+}
+
+/// The place of a record's source in the priority, 0 first. `None`, a base record whose source is unknown, sorts before
+/// every place, so that nothing replaces it. Without a priority all records share one tier.
+type Tier = Option<usize>;
+
+impl Priority {
+    /// The place the URLs of all linked and embedded requests in a packed record agree on, or why there is none.
+    fn place(&self, packed: &Value) -> Result<usize, String> {
+        let mut found: Option<(usize, String)> = None;
+        let entities = &packed["entities"];
+        let linked = relations(packed)
+            .flat_map(|(key, relation)| {
+                let (from, to) = key.split_once("_has_").unwrap_or_default();
+                [(from, &relation["from"]), (to, &relation["to"])]
+            })
+            .filter(|(class, _)| *class == "source_http_request")
+            .map(|(_, cid)| &entities[cid.as_str().unwrap_or_default()]);
+        // Earlier schemas store the request directly on the entity, or null for none. Check both forms
+        // together so an unlisted or conflicting URL cannot be masked by a link.
+        let embedded = entities
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.values())
+            .filter_map(|entity| entity.get("source_http_request").filter(|request| !request.is_null()));
+        for request in linked.chain(embedded) {
+            let url = crate::assemble::validate_http_url(request["url"].as_str().unwrap_or_default(), "a source_http_request")?;
+            let (host, path) = (url.host_str().unwrap_or_default(), url.path());
+            let place = self
+                .entries
+                .iter()
+                .position(|entry| {
+                    entry.hosts.iter().any(|known| known == host) && entry.path.as_deref().is_none_or(|known| known == path)
+                })
+                .ok_or_else(|| format!("the publication priority of {} does not list source {host}{path}", self.label))?;
+            match &found {
+                Some((known, other)) if *known != place => {
+                    return Err(format!("sources {other} and {host}{path} have different places in the publication priority"));
+                }
+                _ => found = Some((place, format!("{host}{path}"))),
+            }
+        }
+        found.map(|(place, _)| place).ok_or_else(|| "no source_http_request is linked or embedded to identify the source".into())
+    }
+
+    fn owns(&self, packed: &Value) -> Result<(), String> {
+        match packed["label"] == self.label.as_str() {
+            true => Ok(()),
+            false => Err(format!("label {} is not the data group {} of the publication priority", packed["label"], self.label)),
+        }
+    }
+}
+
+/// Every relationship of a packed record, with its key.
+fn relations(packed: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    packed["relationships"].as_object().into_iter().flatten().flat_map(|(key, value)| {
+        let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+        items.iter().filter(|item| !item.is_null()).map(move |item| (key.as_str(), item))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -132,18 +207,15 @@ fn facts(packed: &Value) -> BTreeMap<&str, BTreeSet<String>> {
     {
         held.entry(key).or_default().insert(canonical(value));
     }
-    for (key, value) in packed["relationships"].as_object().into_iter().flatten() {
+    for (key, relation) in relations(packed) {
         let (from, to) = key.split_once("_has_").unwrap_or((key, key));
-        for relation in value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice).iter().filter(|item| !item.is_null())
-        {
-            let ends =
-                [(from, &relation["from"]), (to, &relation["to"])].map(|(class, cid)| (class, cid.as_str().unwrap_or_default()));
-            for (class, cid) in ends.into_iter().filter(|(_, cid)| !source(cid) && !ledger(cid)) {
-                held.entry(class).or_default().insert(cid.to_owned());
-            }
-            if !(to == "source_document" && source(ends[1].1) || to == "work" && ledger(ends[1].1)) {
-                held.entry(key).or_default().insert(canonical(relation));
-            }
+        let ends =
+            [(from, &relation["from"]), (to, &relation["to"])].map(|(class, cid)| (class, cid.as_str().unwrap_or_default()));
+        for (class, cid) in ends.into_iter().filter(|(_, cid)| !source(cid) && !ledger(cid)) {
+            held.entry(class).or_default().insert(cid.to_owned());
+        }
+        if !(to == "source_document" && source(ends[1].1) || to == "work" && ledger(ends[1].1)) {
+            held.entry(key).or_default().insert(canonical(relation));
         }
     }
     held
@@ -245,8 +317,29 @@ impl RecordRef {
     }
 }
 
+/// Keep the first tier of every identity. Returns how many records of later tiers were left out.
+fn preferred(ranked: BTreeMap<(IdentityKey, Tier), RecordRef>) -> (BTreeMap<IdentityKey, (Tier, RecordRef)>, u64) {
+    let all = ranked.len();
+    let mut kept: BTreeMap<IdentityKey, (Tier, RecordRef)> = BTreeMap::new();
+    for ((key, tier), record) in ranked {
+        kept.entry(key).or_insert((tier, record));
+    }
+    let left = (all - kept.len()) as u64;
+    (kept, left)
+}
+
+/// A verified base: its blocks, its schema, the one record each identity keeps, and what was left out.
+struct Baseline {
+    car: BaseCar,
+    schema: String,
+    records: BTreeMap<IdentityKey, (Tier, RecordRef)>,
+    duplicates: u64,
+    outranked: u64,
+}
+
 struct VerifiedRecord {
     key: IdentityKey,
+    tier: Tier,
     cid: Cid,
     place: Place,
     label: String,
@@ -256,15 +349,16 @@ struct VerifiedRecord {
 /// Load and verify a baseline `DataGroupIndex` v2 CAR against `expected_root`:
 /// exact root CID, full referenced block integrity and completeness (root, shards,
 /// packed records, UnixFS source trees), valid packed structure, schema consistency,
-/// and non-ambiguous identities. Of the records that state the same facts for one identity only one is returned; the
-/// last value counts the others.
+/// and non-ambiguous identities. Of the records that state the same facts for one identity only one is returned, and
+/// with a priority only the one of the preferred source.
 fn load_base(
     path: &Path,
     expected_root: Cid,
     fields: &[String],
+    priority: Option<&Priority>,
     shared: &Mutex<Shared>,
     threads: usize,
-) -> Result<(BaseCar, String, BTreeMap<IdentityKey, RecordRef>, u64), Fail> {
+) -> Result<Baseline, Fail> {
     if !path.is_file() {
         return Err(format!("base CAR {} is not a readable file", path.display()).into());
     }
@@ -323,7 +417,7 @@ fn load_base(
 
     // Verify packed record integrity, structure, identity, and source links in parallel batches.
     let mut verified: HashMap<Cid, Place> = HashMap::with_capacity(located.len());
-    let mut records: BTreeMap<IdentityKey, RecordRef> = BTreeMap::new();
+    let mut records: BTreeMap<(IdentityKey, Tier), RecordRef> = BTreeMap::new();
     let mut copies: Vec<RecordRef> = Vec::new();
 
     for batch in located.chunks(1 << 12) {
@@ -349,6 +443,13 @@ fn load_base(
             let label =
                 value["label"].as_str().ok_or_else(|| format!("base CAR record {cid} is missing a string label"))?.to_owned();
             let key = identity(&value, fields).map_err(|reason| format!("base CAR record {cid}: {reason}"))?;
+            let tier = match priority {
+                Some(priority) => {
+                    priority.owns(&value).map_err(|reason| format!("base CAR record {cid}: {reason}"))?;
+                    priority.place(&value).ok()
+                }
+                None => Some(0),
+            };
             let mut archives: BTreeMap<String, Cid> = BTreeMap::new();
             for entity in value["entities"].as_object().into_iter().flat_map(|e| e.values()) {
                 if let Some(root) = archive::require_link(entity).map_err(|error| format!("base CAR record {cid}: {error}"))? {
@@ -356,7 +457,7 @@ fn load_base(
                     archives.insert(root.to_string(), root);
                 }
             }
-            Ok(VerifiedRecord { key, cid: *cid, place: *place, label, archives: archives.into_values().collect() })
+            Ok(VerifiedRecord { key, tier, cid: *cid, place: *place, label, archives: archives.into_values().collect() })
         });
         for item in checked {
             let record = item?;
@@ -370,7 +471,7 @@ fn load_base(
             }
             verified.insert(record.cid, record.place);
             let copy = RecordRef { cid: record.cid, archives: record.archives };
-            match records.entry(record.key) {
+            match records.entry((record.key, record.tier)) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
                 }
@@ -378,7 +479,7 @@ fn load_base(
                     same_facts(car.bytes(verified[&held.get().cid]), car.bytes(record.place)).map_err(|reason| {
                         format!(
                             "duplicate identity ({}) in base CAR: records {} and {} {reason}",
-                            held.key(),
+                            held.key().0,
                             held.get().cid,
                             copy.cid
                         )
@@ -386,6 +487,18 @@ fn load_base(
                     copies.push(if copy.rank() < held.get().rank() { held.insert(copy) } else { copy });
                 }
             }
+        }
+    }
+
+    // Two records of one identity are compared by their places. Without one, neither can be left out.
+    for (((key, tier), one), ((next, _), other)) in records.iter().zip(records.iter().skip(1)) {
+        if tier.is_none() && key == next {
+            return Err(format!(
+                "duplicate identity ({key}) in base CAR: the publication priority gives record {} no place, so it cannot be \
+                 compared with {}",
+                one.cid, other.cid
+            )
+            .into());
         }
     }
 
@@ -429,59 +542,67 @@ fn load_base(
     }
     verified.extend(unixfs);
 
-    Ok((BaseCar { car, verified }, index.schema, records, copies.len() as u64))
+    let (records, outranked) = preferred(records);
+    Ok(Baseline { car: BaseCar { car, verified }, schema: index.schema, records, duplicates: copies.len() as u64, outranked })
 }
 
 /// Accumulates identity-keyed packed records (optionally over a verified baseline CAR)
 /// and emits a deterministic, compact County CAR.
 pub struct Builder {
     fields: Vec<String>,
+    priority: Option<Priority>,
     base: Option<BaseCar>,
     schema: Option<String>,
-    records: BTreeMap<IdentityKey, RecordRef>,
-    /// Each identity in the batch, with the record the base holds for it.
-    batch: HashMap<IdentityKey, Option<Cid>>,
+    /// The record the base keeps for each identity.
+    records: BTreeMap<IdentityKey, (Tier, RecordRef)>,
+    /// The record the input keeps for each identity and tier: a conflict within a tier shows whatever outranks it.
+    batch: BTreeMap<(IdentityKey, Tier), RecordRef>,
     staging: Staging,
-    counts: Counts,
+    duplicates: u64,
+    outranked: u64,
 }
 
 impl Builder {
     pub fn new<'a>(
-        fields: Vec<String>,
-        base: Option<(&Path, Cid)>,
+        identity: &IdentityOptions<'_>,
         output_car: &Path,
         outputs: impl IntoIterator<Item = (&'static str, &'a Path)>,
         shared: &Mutex<Shared>,
         threads: usize,
     ) -> Result<Self, Fail> {
-        let (base_car, schema, records, duplicates) = match base {
-            Some((path, expected_root)) => {
-                if let Ok(base_canon) = path.canonicalize() {
-                    for (flag, out) in outputs {
-                        if out.canonicalize().ok().as_ref() == Some(&base_canon) {
-                            return Err(format!(
-                                "{flag} ({}) must not point to the same file as --base-car ({})",
-                                out.display(),
-                                path.display()
-                            )
-                            .into());
-                        }
-                    }
-                }
-                let (loaded, schema, records, duplicates) = load_base(path, expected_root, &fields, shared, threads)?;
-                (Some(loaded), Some(schema), records, duplicates)
-            }
-            None => (None, None, BTreeMap::new(), 0),
-        };
-        Ok(Self {
-            fields,
-            base: base_car,
-            schema,
-            records,
-            batch: HashMap::new(),
+        let mut builder = Self {
+            fields: identity.fields.to_vec(),
+            priority: identity.priority.clone(),
+            base: None,
+            schema: None,
+            records: BTreeMap::new(),
+            batch: BTreeMap::new(),
             staging: Staging::new(output_car)?,
-            counts: Counts { duplicates, ..Counts::default() },
-        })
+            duplicates: 0,
+            outranked: 0,
+        };
+        let Some((path, expected_root)) = identity.base else {
+            return Ok(builder);
+        };
+        if let Ok(base_canon) = path.canonicalize() {
+            for (flag, out) in outputs {
+                if out.canonicalize().ok().as_ref() == Some(&base_canon) {
+                    return Err(format!(
+                        "{flag} ({}) must not point to the same file as --base-car ({})",
+                        out.display(),
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        let base = load_base(path, expected_root, identity.fields, identity.priority.as_ref(), shared, threads)?;
+        builder.base = Some(base.car);
+        builder.schema = Some(base.schema);
+        builder.records = base.records;
+        builder.duplicates = base.duplicates;
+        builder.outranked = base.outranked;
+        Ok(builder)
     }
 
     pub fn add(
@@ -499,24 +620,29 @@ impl Builder {
         let value: Value = serde_json::from_slice(packed_bytes)
             .map_err(|error| format!("{origin}: cannot parse packed record {cid}: {error}"))?;
         let key = identity(&value, &self.fields).map_err(|reason| format!("{origin}: {reason}"))?;
+        let place = match &self.priority {
+            Some(priority) => {
+                priority.owns(&value).and_then(|_| priority.place(&value)).map_err(|reason| format!("{origin}: {reason}"))?
+            }
+            None => 0,
+        };
+        let slot = (key, Some(place));
         let roots = archives.keys().map(|root| Cid::try_from(root.as_str())).collect::<Result<_, _>>()?;
         let record = RecordRef { cid, archives: roots };
-        let held = self.records.get(&key);
-        if !self.batch.contains_key(&key) {
-            self.batch.insert(key.clone(), held.map(|held| held.cid));
-        } else if let Some(held) = held {
+        if let Some(held) = self.batch.get(&slot) {
             let mut buf = Vec::new();
             let bytes = BlockSource { base: self.base.as_ref(), staged: &mut self.staging }.read(&held.cid, &mut buf)?;
             same_facts(bytes, packed_bytes).map_err(|reason| {
-                format!("duplicate identity ({key}) in input batch at {origin}: records {} and {cid} {reason}", held.cid)
+                format!("duplicate identity ({}) in input batch at {origin}: records {} and {cid} {reason}", slot.0, held.cid)
             })?;
-            self.counts.duplicates += 1;
+            self.duplicates += 1;
             if held.rank() <= record.rank() {
                 return Ok(());
             }
         }
+        self.batch.insert(slot, record);
         // The base already holds this record and its sources.
-        if held.is_some_and(|held| held.cid == cid) {
+        if self.base.as_ref().is_some_and(|base| base.verified.contains_key(&cid)) {
             return Ok(());
         }
         self.staging.put(cid, packed_bytes)?;
@@ -530,7 +656,6 @@ impl Builder {
                 staging.put(*block_cid, chunk)
             })?;
         }
-        self.records.insert(key, record);
         Ok(())
     }
 
@@ -543,10 +668,38 @@ impl Builder {
         if self.batch.is_empty() {
             return Err("a CAR requires at least one non-Seed data group".into());
         }
+        let (batch, left) = preferred(self.batch);
+        let mut counts = Counts { duplicates: self.duplicates, ..Counts::default() };
+        let (mut outranked, mut protected) = (self.outranked + left, 0);
+        for (key, (tier, record)) in batch {
+            match self.records.get(&key) {
+                None => counts.added += 1,
+                Some((_, held)) if held.cid == record.cid => {
+                    counts.unchanged += 1;
+                    continue;
+                }
+                Some((None, _)) => {
+                    protected += 1;
+                    continue;
+                }
+                Some((place, _)) if *place < tier => {
+                    outranked += 1;
+                    continue;
+                }
+                Some(_) => counts.updated += 1,
+            }
+            self.records.insert(key, (tier, record));
+        }
+        counts.total = self.records.len() as u64;
+        counts.preserved = counts.total - (counts.added + counts.updated + counts.unchanged);
+        if self.priority.is_some() {
+            (counts.outranked, counts.protected) = (Some(outranked), Some(protected));
+        }
+
         let mut source = BlockSource { base: self.base.as_ref(), staged: &mut self.staging };
         let mut writer = Archive::with_shard_limit(output_car, shard_limit)?;
         let mut buf = Vec::new();
-        for record in self.records.values() {
+        for (_, record) in self.records.values() {
             let bytes = source.read(&record.cid, &mut buf)?;
             writer.put_block(&record.cid, bytes)?;
             for archive_root in &record.archives {
@@ -554,17 +707,7 @@ impl Builder {
             }
             writer.record_group(&record.cid.to_string())?;
         }
-        let written = writer.finish(&schema)?;
-        for (key, base) in &self.batch {
-            match base {
-                None => self.counts.added += 1,
-                Some(cid) if *cid == self.records[key].cid => self.counts.unchanged += 1,
-                Some(_) => self.counts.updated += 1,
-            }
-        }
-        self.counts.total = self.records.len() as u64;
-        self.counts.preserved = self.counts.total.saturating_sub(self.counts.added + self.counts.updated + self.counts.unchanged);
-        Ok((written, self.counts))
+        Ok((writer.finish(&schema)?, counts))
     }
 }
 
@@ -642,12 +785,14 @@ mod tests {
         let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
         let mut builder = Builder {
             fields: vec!["id".to_string()],
+            priority: None,
             base: None,
             schema: None,
             records: BTreeMap::new(),
-            batch: HashMap::new(),
+            batch: BTreeMap::new(),
             staging: Staging::new(&out).unwrap(),
-            counts: Counts::default(),
+            duplicates: 0,
+            outranked: 0,
         };
         for id in [5i64, 1, 4, 2, 3] {
             let val = json!({ "entities": { "e": { "id": id } }, "label": "County", "relationships": {} });

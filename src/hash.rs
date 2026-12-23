@@ -465,6 +465,8 @@ pub struct Outcome {
 pub struct IdentityOptions<'a> {
     pub fields: &'a [String],
     pub base: Option<(&'a Path, cid::Cid)>,
+    /// The `publication_priority` of the selected data group.
+    pub priority: Option<incremental::Priority>,
 }
 
 type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
@@ -593,7 +595,7 @@ fn run_identity(
     let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
         .into_iter()
         .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
-    let mut builder = incremental::Builder::new(identity.fields.to_vec(), identity.base, output_car, outputs, shared, threads)?;
+    let mut builder = incremental::Builder::new(identity, output_car, outputs, shared, threads)?;
     let mut csv =
         BufWriter::new(crate::temporary(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;

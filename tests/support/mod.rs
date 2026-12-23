@@ -421,3 +421,40 @@ pub fn mock_github(head: &'static str, dir: PathBuf) -> http::Server {
         http::status(404)
     })
 }
+
+/// `configurations/states/FL/Lee`: County comes from the site (preferred, two hosts) and from the roll, Tax has no priority.
+pub fn priority_county(scratch: &Scratch) {
+    let base = scratch.path("configurations/states/FL/Lee");
+    write_file(
+        &base,
+        "manifest.yaml",
+        "\
+version: 1
+sources:
+  site: {mode: direct, host: www.leepa.org}
+  roll: {mode: bulk, host: www.leepa.org}
+datasets:
+  parcels: {sources: [site]}
+  rolls: {sources: [roll]}
+transforms:
+  county: {dataset: parcels}
+  roll_county: {dataset: rolls}
+  tax: {dataset: parcels}
+publications:
+  County: [county, roll_county]
+  Tax: [tax]
+publication_identities:
+  County: [parcel_identifier]
+  Tax: [parcel_identifier]
+publication_priority:
+  County:
+    - {transform: county, hosts: [search.property-appraiser.org, assets.property-appraiser.org]}
+    - {transform: roll_county, hosts: [files.property-appraiser.org]}
+",
+    );
+    for folder in
+        ["sources/site/prepare", "sources/roll/prepare", "transforms/county", "transforms/roll_county", "transforms/tax"]
+    {
+        write_file(&base, &format!("{folder}/handler.js"), "export async function handler() {}\n");
+    }
+}

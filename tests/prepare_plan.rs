@@ -391,3 +391,27 @@ publication_identities: {}
     assert!(failed.stderr.contains("states/AZ/Pinal/manifest.yaml"), "{}", failed.stderr);
     assert!(failed.json()["error"].as_str().unwrap().contains("publication_identities"), "{}", failed.stdout);
 }
+
+#[test]
+fn plans_publication_priority_for_selected_groups_only_and_omits_when_none() {
+    let scratch = Scratch::new();
+    support::priority_county(&scratch);
+    let env = [("ELEPHANT_CLI_CONFIGURATIONS", "configurations")];
+
+    let ranked = scratch.run_with(&plan_args("fl", "lee", &["county", "Tax"]), &env);
+    assert_eq!(ranked.code, 0, "{}\n{}", ranked.stdout, ranked.stderr);
+    assert_eq!(
+        ranked.json()["publication_priority"],
+        json!({ "County": [
+            { "transform": "county", "hosts": ["search.property-appraiser.org", "assets.property-appraiser.org"] },
+            { "transform": "roll_county", "hosts": ["files.property-appraiser.org"] },
+        ] })
+    );
+    let plain = scratch.run_with(&plan_args("FL", "Lee", &["Tax"]), &env);
+    assert_eq!(plain.code, 0, "{}\n{}", plain.stdout, plain.stderr);
+    assert!(plain.json().get("publication_priority").is_none(), "{}", plain.stdout);
+
+    let text = scratch.run_with(&["prepare", "--plan", "--state", "FL", "--county", "Lee", "--data-group", "County"], &env);
+    assert_eq!(text.code, 0, "{}\n{}", text.stdout, text.stderr);
+    assert!(text.stdout.contains("  Publication priority (1):\n    County: county > roll_county\n"), "{}", text.stdout);
+}
