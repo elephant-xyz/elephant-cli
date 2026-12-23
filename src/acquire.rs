@@ -466,6 +466,10 @@ impl Workflow {
         };
         let mut remaining_bulk_bytes = BULK_DOWNLOAD_LIMIT;
         let endpoint = self.cdp_url.as_ref().or(self.bidi_url.as_ref());
+        if browser && endpoint.is_some() {
+            let reason = "the CLI starts it, so --cdp-url and --bidi-url cannot be used".to_owned();
+            return Err(camoucat::Unavailable(reason).into());
+        }
         let mut page = endpoint
             .map(|url| crate::attached::Page::connect(url, self.bidi_url.is_some(), self.target_id.as_deref(), deadline))
             .transpose()
@@ -481,6 +485,10 @@ impl Workflow {
             }
             if let ("frames" | "screenshot" | "goto" | "evaluate", Some(browser)) = (method, managed.as_mut()) {
                 return browser.call(method, &args).map_err(|e| e.to_string());
+            }
+            // The site must see one client. Plain HTTP would be a second one, without the browser's session.
+            if browser && matches!(method, "http" | "download") {
+                return Err("this source requires camoucat: use tools.page instead of plain HTTP".into());
             }
             match method {
                 "context" => {

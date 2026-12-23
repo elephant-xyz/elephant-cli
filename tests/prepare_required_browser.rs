@@ -189,3 +189,88 @@ fn list_and_fetch_run_in_one_managed_session_each() {
     assert_eq!(paths, ["/index", "/index", "/report.xlsx"]);
     assert!(seen.iter().all(|request| request.header("user-agent").unwrap().contains("Firefox")));
 }
+
+/// A handler that visits the site first, so a request there proves that it ran.
+fn visit(site: &http::Server) -> String {
+    format!(
+        "export async function fetch({{ tools }}) {{
+            if (!tools.page) await tools.http.get('{0}/index');
+            await tools.page.goto('{0}/index');
+            await tools.capture.html('page');
+        }}",
+        site.url
+    )
+}
+
+#[test]
+fn fails_before_the_handler_runs_when_the_browser_is_unavailable() {
+    let site = site();
+    for (flags, python, reason) in [
+        ([].as_slice(), "", "set ELEPHANT_CAMOUCAT_PYTHON to the absolute path"),
+        (&[], "python3", "set ELEPHANT_CAMOUCAT_PYTHON to the absolute path"),
+        (&[], "/no/such/python", "cannot start /no/such/python"),
+        (&[], "/bin/echo", "camoucat"),
+        (&["--cdp-url", "ws://127.0.0.1:9"], "/bin/echo", "--cdp-url"),
+        (&["--bidi-url", "ws://127.0.0.1:9", "--target-id", "tab"], "/bin/echo", "--bidi-url"),
+    ] {
+        let dir = Scratch::new();
+        let ran = prepare(&dir, "fetch", &visit(&site), flags, &[("ELEPHANT_CAMOUCAT_PYTHON", python)]);
+        assert_eq!(ran.code, 2, "{python}: {}", ran.stdout);
+        let report = ran.json();
+        assert_eq!(report["error_kind"], "browser_unavailable", "{python}: {report}");
+        assert!(report["error"].as_str().unwrap().contains(reason), "{python}: {report}");
+        assert_eq!(report["script"]["browser"]["engine"], "camoucat");
+        assert!(!dir.path("out.zip").exists());
+    }
+    assert!(site.requests().is_empty());
+}
+
+#[test]
+fn a_missing_browser_build_is_reported_and_not_downloaded() {
+    let dir = Scratch::new();
+    if log(&dir).is_none() {
+        return;
+    }
+    let site = site();
+    let ran = prepare(&dir, "fetch", &visit(&site), &[], &[("CAMOUCAT_MISSING", "1")]);
+    assert_eq!(ran.code, 2);
+    assert_eq!(ran.json()["error_kind"], "browser_unavailable");
+    assert!(ran.stderr.contains("Camoucat is not installed"), "{}", ran.stderr);
+    assert!(site.requests().is_empty());
+}
+
+#[test]
+fn plain_http_cannot_replace_the_required_browser() {
+    let site = site();
+    for call in ["http.get('URL')", "http.request({ url: 'URL', method: 'POST', body: 'a=b' })", "capture.download('a', { url: 'URL' })"]
+    {
+        let dir = Scratch::new();
+        let handler =
+            format!("export async function fetch({{ tools: {{ http, capture }} }}) {{ await {}; }}", call.replace("URL", &site.url));
+        let ran = prepare(&dir, "fetch", &handler, &[], &[]);
+        assert_eq!(ran.code, 2, "{call}");
+        assert!(ran.stderr.contains("requires camoucat"), "{call}: {}", ran.stderr);
+        assert!(ran.stderr.contains("tools.page"), "{call}: {}", ran.stderr);
+    }
+    assert!(site.requests().is_empty());
+}
+
+#[test]
+fn a_source_without_the_field_needs_no_browser() {
+    let site = site();
+    let dir = Scratch::new();
+    county(&dir, REQUIRED);
+    let handler = format!(
+        "export async function fetch({{ tools }}) {{
+            if (tools.page) throw Error('unexpected page');
+            await tools.capture.save('page', await tools.http.get('{}/index'));
+        }}",
+        site.url
+    );
+    write_file(&dir.0, "conf/states/AZ/Pinal/sources/assessor/prepare/handler.js", &handler);
+    let args = "--json prepare fetch --state AZ --county Pinal --source assessor --input row.json --output-zip out.zip";
+    let ran =
+        dir.run_with(&args.split(' ').collect::<Vec<_>>(), &[("ELEPHANT_CLI_CONFIGURATIONS", dir.path("conf").to_str().unwrap())]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.json()["script"].get("browser").is_none());
+}
