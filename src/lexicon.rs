@@ -5,7 +5,7 @@
 //! links in the input, then resolve them and validate the linked objects.
 
 use crate::report::Row;
-use crate::schemas::Schemas;
+use crate::schemas::{Schemas, Trouble};
 use cid::Cid;
 use jsonschema::error::{TypeKind, ValidationErrorKind};
 use jsonschema::paths::Location;
@@ -469,13 +469,12 @@ impl Lexicon {
         links: Links,
         clean: bool,
         exact: &mut Vec<String>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Trouble> {
         match schema {
             Value::Object(fields) => {
                 if let Some(cid) = cid_link(fields) {
                     allowed.push(path.to_string());
-                    let linked =
-                        self.link(cid, schemas, links).map_err(|error| format!("Failed to resolve schema CID: {error}"))?;
+                    let linked = self.link(cid, schemas, links).map_err(|error| error.within("Failed to resolve schema CID"))?;
                     allowed.extend(linked.allowed.iter().map(|inner| join(path, inner)));
                     if clean {
                         exact.push(path.to_string());
@@ -526,11 +525,11 @@ impl Lexicon {
     }
 
     /// A linked schema, resolved once per CID.
-    fn link(&mut self, cid: &str, schemas: &mut Schemas, links: Links) -> Result<Arc<Linked>, String> {
+    fn link(&mut self, cid: &str, schemas: &mut Schemas, links: Links) -> Result<Arc<Linked>, Trouble> {
         if let Some(known) = self.linked.get(&(cid.to_string(), links)) {
             return Ok(known.clone());
         }
-        let raw = schemas.get(cid).map_err(|error| format!("Failed to load schema from CID {cid}: {error}"))?;
+        let raw = schemas.get(cid).map_err(|error| error.within(&format!("Failed to load schema from CID {cid}")))?;
         let (mut allowed, mut exact) = (Vec::new(), Vec::new());
         let schema = self.resolve(&raw, &mut allowed, "", schemas, links, true, &mut exact)?;
         let linked = Arc::new(Linked { schema, allowed, exact });
@@ -538,13 +537,15 @@ impl Lexicon {
         Ok(linked)
     }
 
-    /// A data group schema resolved and compiled, once per CID.
-    pub fn group(&mut self, cid: &str, schemas: &mut Schemas) -> Arc<Group> {
+    /// A data group schema resolved and compiled, once per CID. `Err` means it or a schema it links to is
+    /// unavailable: nothing is kept then, and the next call asks again.
+    pub fn group(&mut self, cid: &str, schemas: &mut Schemas) -> Result<Arc<Group>, Trouble> {
         if let Some(known) = self.groups.get(cid) {
-            return known.clone();
+            return Ok(known.clone());
         }
         let group = Arc::new(match schemas.get(cid) {
-            Err(reason) => Group::Missing(reason),
+            Err(trouble) if trouble.unavailable => return Err(trouble),
+            Err(trouble) => Group::Missing(trouble.reason),
             Ok(raw) => {
                 let properties = raw.get("properties").and_then(Value::as_object);
                 let shaped = raw.get("type").is_some_and(|kind| kind == "object")
@@ -556,7 +557,8 @@ impl Lexicon {
                 let mut allowed = Vec::new();
                 match self.resolve(&raw, &mut allowed, "", schemas, Links::Plain, true, &mut Vec::new()) {
                     _ if !shaped => Group::Invalid,
-                    Err(error) => Group::Broken(error),
+                    Err(trouble) if trouble.unavailable => return Err(trouble),
+                    Err(trouble) => Group::Broken(trouble.reason),
                     Ok(schema) => {
                         // The same schema with its links written as `Links::Repeats`, for the links where that is exact.
                         let mut exact = Vec::new();
@@ -581,7 +583,7 @@ impl Lexicon {
             }
         });
         self.groups.insert(cid.to_string(), group.clone());
-        group
+        Ok(group)
     }
 }
 
@@ -793,7 +795,7 @@ mod tests {
             std::fs::write(dir.join(format!("{cid}.json")), schema.to_string()).unwrap();
         }
         let mut cache = Schemas::new(Some(dir.clone()), true);
-        (Lexicon::new().group(&group, &mut cache), dir)
+        (Lexicon::new().group(&group, &mut cache).unwrap(), dir)
     }
 
     /// Findings as path and message.

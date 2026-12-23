@@ -23,6 +23,44 @@ pub fn manifest_url() -> String {
     std::env::var("ELEPHANT_SCHEMA_MANIFEST_URL").ok().filter(|url| !url.is_empty()).unwrap_or_else(|| MANIFEST.to_string())
 }
 
+/// Why a schema, or a block the input links to, cannot be used.
+#[derive(Debug, Clone)]
+pub struct Trouble {
+    pub reason: String,
+    /// It could not be read at all, which says nothing about the input. A retry may succeed.
+    pub unavailable: bool,
+}
+
+impl Trouble {
+    fn unavailable(reason: String) -> Self {
+        Self { reason, unavailable: true }
+    }
+
+    pub fn within(self, context: &str) -> Self {
+        Self { reason: format!("{context}: {}", self.reason), ..self }
+    }
+}
+
+impl From<String> for Trouble {
+    fn from(reason: String) -> Self {
+        Self { reason, unavailable: false }
+    }
+}
+
+impl From<Trouble> for String {
+    fn from(trouble: Trouble) -> Self {
+        trouble.reason
+    }
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Trouble {}
+
 /// Publish complete files only. Other processes can read the cache without locking.
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let failed = |error| format!("cannot write {}: {error}", path.display());
@@ -110,10 +148,10 @@ impl Schemas {
     }
 
     /// The bytes of a block, from the first gateway that serves bytes hashing to its CID.
-    pub fn fetch(&self, cid: &str) -> Result<Vec<u8>, String> {
+    pub fn fetch(&self, cid: &str) -> Result<Vec<u8>, Trouble> {
         let parsed = Cid::try_from(cid).map_err(|error| format!("{cid} is not a CID: {error}"))?;
         if self.config.offline {
-            return Err(format!("{cid} is not available: --offline is set"));
+            return Err(Trouble::unavailable(format!("{cid} is not available: --offline is set")));
         }
         for gateway in &self.config.gateways {
             let fetched = http(&format!("{gateway}/ipfs/{cid}?format=raw"), "application/vnd.ipld.raw", 15);
@@ -124,11 +162,11 @@ impl Schemas {
                 return Ok(bytes);
             }
         }
-        Err(format!("Failed to fetch from any IPFS gateway: {cid}"))
+        Err(Trouble::unavailable(format!("Failed to fetch from any IPFS gateway: {cid}")))
     }
 
     /// The schema for a CID, from memory, then the cache directory, then a gateway.
-    pub fn get(&mut self, cid: &str) -> Result<Value, String> {
+    pub fn get(&mut self, cid: &str) -> Result<Value, Trouble> {
         if let Some(known) = self.known.get(cid) {
             return Ok(known.clone());
         }
@@ -137,12 +175,15 @@ impl Schemas {
         let cached = std::fs::read(&file).ok();
         let bytes = match (cached, self.config.offline) {
             (Some(bytes), _) => bytes,
-            (None, true) => return Err(format!("schema {cid} is not in {} and --offline is set", self.config.dir.display())),
+            (None, true) => {
+                let reason = format!("schema {cid} is not in {} and --offline is set", self.config.dir.display());
+                return Err(Trouble::unavailable(reason));
+            }
             (None, false) => self.fetch(cid)?,
         };
         let schema: Value = serde_json::from_slice(&bytes).map_err(|error| format!("schema {cid}: {error}"))?;
         if !schema.is_object() {
-            return Err("Invalid JSON schema: not an object".to_string());
+            return Err("Invalid JSON schema: not an object".to_string().into());
         }
         if !file.exists() {
             let _ = store(&file, &bytes);
@@ -152,13 +193,12 @@ impl Schemas {
     }
 
     /// The schema CID of the data group a root file's `label` names, if the manifest has one.
-    pub fn group(&mut self, label: &str) -> Result<Option<String>, String> {
+    pub fn group(&mut self, label: &str) -> Result<Option<String>, Trouble> {
         // Share a single outcome across the batch, even during a cold outage.
-        let manifest = self
-            .manifest
-            .get_or_insert_with(|| manifest::load(&self.config))
-            .as_ref()
-            .map_err(|reason| format!("Failed to load schema manifest from Elephant Network ({reason})"))?;
+        let manifest =
+            self.manifest.get_or_insert_with(|| manifest::load(&self.config)).as_ref().map_err(|reason| {
+                Trouble::unavailable(format!("Failed to load schema manifest from Elephant Network ({reason})"))
+            })?;
         let spellings = [label.to_string(), label.replace(' ', "_"), label.replace('_', " ")];
         let Some(entry) = spellings.iter().find_map(|name| manifest.get(name)) else {
             return Ok(None);

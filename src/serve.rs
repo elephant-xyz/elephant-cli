@@ -11,7 +11,8 @@
 //! - Shutdown: EOF on stdin drains in-flight workers and exits `0`.
 
 use crate::{
-    acquire, given, property, schemas, scripts, stray, transform_with, validate, Cli, Command, Done, Fail, Prepare, Serve,
+    acquire, failure, given, property, schemas, scripts, stray, transform_with, validate, Cli, Command, Done, Fail, Prepare,
+    Serve,
 };
 use clap::builder::{BoolishValueParser, TypedValueParser};
 use clap::{CommandFactory, FromArgMatches};
@@ -204,11 +205,7 @@ fn execute_job(job: &Job, state: &State, http_pool: &mut acquire::HttpPool) -> R
         Ok(Ok(done)) => Response { id: job.id, exit_code: u8::from(!done.passed), report: done.json, stderr },
         Ok(Err(error)) => {
             stderr.push_str(&format!("error: {error}\n"));
-            let report = match &cli.command {
-                Command::Prepare(Prepare { operation: Some(operation), .. }) => operation.failure(&error),
-                _ => json!({ "error": error.to_string() }),
-            };
-            Response { id: job.id, exit_code: 2, report, stderr }
+            Response { id: job.id, exit_code: 2, report: failure(&cli, &error), stderr }
         }
         Err(payload) => {
             state.evict_schemas(&schema_cfg);

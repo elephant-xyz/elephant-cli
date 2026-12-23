@@ -1,3 +1,10 @@
+# [2.15.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.15.1...v2.15.2) (2026-12-23)
+
+### Bug Fixes
+
+* `validate` no longer reports `valid: false` when a schema or a linked block cannot be downloaded, or is not cached with `--offline`. It exits `2` with `error` and `error_kind: "dependency_unavailable"`, for a property, a directory, a county CAR and in `serve`. Findings about the input still exit `1`.
+* `serve` asks the gateways again on the next request instead of remembering a failed schema download.
+
 # [2.15.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.15.0...v2.15.1) (2026-12-23)
 
 ### Performance

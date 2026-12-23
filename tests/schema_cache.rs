@@ -2,8 +2,9 @@
 mod support;
 
 use serde_json::{json, Value};
+use support::gateway::manifest;
 use support::http::{ok, serve, status, Reply};
-use support::{fixtures, pack, Scratch};
+use support::{pack, Scratch};
 
 const VALIDATE: &[&str] = &["--json", "validate", "clean", "--output-csv", "errors.csv"];
 
@@ -13,10 +14,6 @@ fn prepared() -> Scratch {
     std::fs::remove_file(scratch.path("schemas/manifest.json")).unwrap();
     scratch.copy("validate/clean", "clean");
     scratch
-}
-
-fn manifest() -> Vec<u8> {
-    std::fs::read(fixtures().join("lexicon/manifest.json")).unwrap()
 }
 
 fn online(url: &str) -> [(&str, &str); 3] {
@@ -304,8 +301,8 @@ fn a_cold_outage_is_checked_once_per_batch() {
     scratch.copy("validate/batch", "batch");
     let server = serve(|_| status(502));
     let ran = scratch.run_with(&["--json", "validate", "batch"], &online(&server.url));
-    assert_eq!(ran.code, 1, "{}", ran.stderr);
-    assert_eq!(ran.json()["failed"], json!(["alpha", "beta"]));
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert_eq!(ran.json()["error_kind"], "dependency_unavailable");
     assert_eq!(server.requests().len(), 1);
 }
 

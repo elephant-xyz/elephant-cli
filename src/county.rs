@@ -527,7 +527,7 @@ impl Check<'_> {
         let mut groups = HashMap::new();
         for (schema, _) in entries.iter().flatten().flat_map(|entry| &entry.groups) {
             if !groups.contains_key(schema) {
-                groups.insert(schema.clone(), lexicon.group(schema, schemas));
+                groups.insert(schema.clone(), lexicon.group(schema, schemas)?);
             }
         }
         let groups = &groups;

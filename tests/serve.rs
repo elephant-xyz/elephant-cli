@@ -1303,3 +1303,34 @@ fn request_timeout_ms_enforces_deadline_and_zip_inputs_work() {
         assert!(ran.stderr.contains("does not apply to serve"), "{bad:?}: {}", ran.stderr);
     }
 }
+
+#[test]
+fn validate_gives_no_verdict_in_a_schema_outage_and_recovers_in_the_same_process() {
+    let dir = Scratch::new();
+    dir.copy("validate/clean", "clean");
+    dir.copy("validate/bad-value", "bad");
+    let gateway = support::gateway::Gateway::new(support::gateway::manifest(), vec![]);
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "4"], &gateway.env());
+    // Concurrent good and bad inputs, answered in any order.
+    let mut round = || -> HashMap<u64, Value> {
+        for id in 1..=8 {
+            let input = ["clean", "bad"][id % 2];
+            client.send(&json!({ "id": id, "args": ["validate", input, "--output-csv", format!("{id}.csv")] }));
+        }
+        (0..8).map(|_| client.recv()).map(|reply| (reply["id"].as_u64().unwrap(), reply)).collect()
+    };
+    let [group, relation, _] = support::gateway::nested();
+    for cid in [group, relation] {
+        gateway.fail(&cid);
+        for reply in round().values() {
+            assert_eq!(reply["exit_code"], 2, "{reply}");
+            assert_eq!(reply["report"]["error_kind"], "dependency_unavailable", "{reply}");
+            assert!(reply["report"]["error"].as_str().unwrap().contains(&cid), "{reply}");
+            assert!(reply["report"].get("valid").is_none(), "{reply}");
+        }
+    }
+    gateway.recover();
+    for (id, reply) in round() {
+        assert_eq!((&reply["exit_code"], &reply["report"]["valid"]), (&json!(id % 2), &json!(id % 2 == 0)), "{reply}");
+    }
+}

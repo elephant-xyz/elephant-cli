@@ -11,15 +11,16 @@ use crate::lexicon::{self, Group, Lexicon};
 use crate::packed;
 use crate::property::Property;
 use crate::report::Row;
-use crate::schemas::Schemas;
+use crate::schemas::{Schemas, Trouble};
 use crate::split;
 use crate::{archive, canonical};
 use cid::Cid;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// What every property of a run shares: compiled schemas and where they come from.
 pub struct Shared {
@@ -61,10 +62,10 @@ pub struct Scan {
 }
 
 /// Find a property's data-group roots. `Err` means it has none to work on.
-pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, String> {
+pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, Trouble> {
     let names: Vec<String> = property.names().into_iter().filter(|name| name.ends_with(".json")).collect();
     if names.is_empty() {
-        return Err("No data group JSON files found in the property directory".to_string());
+        return Err("No data group JSON files found in the property directory".to_string().into());
     }
     let parsed: BTreeMap<String, Value> =
         names.iter().filter_map(|name| Some((name.clone(), serde_json::from_slice(&property.read(name)?).ok()?))).collect();
@@ -78,13 +79,14 @@ pub fn scan(property: &Property, shared: &Mutex<Shared>) -> Result<Scan, String>
         }
     }
     if roots.is_empty() {
-        return Err("No files found to validate".to_string());
+        return Err("No files found to validate".to_string().into());
     }
     Ok(Scan { names, parsed, roots })
 }
 
-/// Validate one property. `Err` means it could not be checked at all.
-pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, String> {
+/// Validate one property. `Err` means it could not be checked at all, or not in full because a schema or
+/// a linked block is unavailable.
+pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, Trouble> {
     let Scan { names, mut parsed, roots } = scan(property, shared)?;
     // The lexicon checks the published link. Resolve local archive paths without writing back.
     let archives = |name: &str, value: &mut Value| {
@@ -157,6 +159,7 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         });
     }
 
+    let missing = RefCell::new(None);
     let source = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         // A file of the property is already parsed: a target many relationships link to is not read again for each.
         let cid = Cid::try_from(pointer).ok();
@@ -171,7 +174,9 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
             return Ok(Cow::Borrowed(value));
         }
         let bytes = match cid {
-            Some(_) => shared.lock().unwrap_or_else(|e| e.into_inner()).schemas.fetch(pointer)?,
+            Some(_) => shared.lock().unwrap_or_else(|e| e.into_inner()).schemas.fetch(pointer).inspect_err(|trouble| {
+                missing.replace(Some(trouble.clone()));
+            })?,
             None if pointer.starts_with("./") => property
                 .read(pointer)
                 .ok_or_else(|| format!("Failed to resolve pointer - not a valid CID or accessible file path: {pointer}"))?
@@ -203,7 +208,7 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         let group = {
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Shared { lexicon, schemas } = &mut *guard;
-            lexicon.group(cid, schemas)
+            lexicon.group(cid, schemas)?
         };
         let row = |path: &str, message: String| Row {
             property: property.name.clone(),
@@ -214,6 +219,9 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
             ..Row::default()
         };
         let (found, checked) = packed::validate(&group, value, &source);
+        if let Some(trouble) = missing.take() {
+            return Err(trouble);
+        }
         packing.extend(found.into_iter().map(|(path, message)| row(&path, message)));
         match (&*group, checked) {
             (_, Some(errors)) => {
@@ -231,9 +239,24 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
     Ok(Checked { groups: roots.len(), rows })
 }
 
-/// Validate every property of a batch on `threads` cores, in the order given.
-pub fn batch(children: &[PathBuf], shared: &Mutex<Shared>, threads: usize) -> Vec<Result<Checked, String>> {
-    crate::spread(children, threads, |child| Property::open(child).and_then(|opened| property(&opened, shared)))
+/// Validate every property of a batch on `threads` cores, in the order given. The first unavailable
+/// schema or block ends the batch: without it there is no verdict.
+// ponytail: a gateway that hangs costs each running thread its own timeouts, one after another, because a
+// fetch holds the lock on `shared`. Share the failure with the threads that wait if outages get slow.
+pub fn batch(children: &[PathBuf], shared: &Mutex<Shared>, threads: usize) -> Result<Vec<Result<Checked, String>>, Trouble> {
+    let outage = OnceLock::new();
+    let results = crate::spread(children, threads, |child| {
+        if outage.get().is_some() {
+            return Err(String::new());
+        }
+        property(&Property::open(child)?, shared).map_err(|trouble| {
+            if trouble.unavailable {
+                let _ = outage.set(trouble.clone());
+            }
+            trouble.reason
+        })
+    });
+    outage.into_inner().map_or(Ok(results), Err)
 }
 
 impl Shared {

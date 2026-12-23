@@ -152,7 +152,7 @@ Every command follows the same rules, so the CLI is easy to script and to drive 
 - **stdout carries the result.** Without options it is a short text report. With `--json` it is exactly one JSON document.
 - **stderr carries everything else**: warnings, per-item errors and the reason a command could not run.
 - **Exit codes:** `0` success; `1` the input was checked and failed (validation findings, a property that could not be hashed); `2` the command could not run (bad arguments, unreadable input, network or browser failure).
-- **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`.
+- **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`. `validate` and `transform` add `"error_kind": "dependency_unavailable"` when the schema manifest, a schema or a linked block cannot be read from the cache or any gateway. That says nothing about the input: retry it.
 - **Nothing prompts** and nothing needs a terminal. Only [`update`](#update) checks for new releases.
 - **`--help` on every command** lists its options, modes and examples.
 
@@ -869,6 +869,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 - `--output-csv`: one row per finding, with the columns `property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp`. For a CAR, `file_path` holds the block CID and `error_path` the check name, or the JSON path for a schema error.
 - stdout: the report. For a directory of properties it is `Properties processed: <n>, succeeded: <n>, failed: <n>`. For a CAR it lists root, blocks, properties, data groups validated and errors per check. With `--json`, a CAR report also includes `root` (and `expected_root` when `--expected-root` is set).
 - Exit code `1` when anything was found.
+- Exit code `2` with `error_kind` set to `dependency_unavailable`, and no verdict, when a schema or a linked block the input needs cannot be read. One such failure ends a directory or CAR run. A later run asks the gateways again.
 
 **Options**
 
