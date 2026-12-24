@@ -1,3 +1,9 @@
+# [2.17.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.0...v2.17.1) (2026-12-24)
+
+### Performance
+
+* `hash` with a baseline CAR no longer writes a temporary copy of the blocks. It needs free disk space only for the new CAR. The output is byte-identical.
+
 # [2.17.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.16.0...v2.17.0) (2026-12-23)
 
 ### Features
