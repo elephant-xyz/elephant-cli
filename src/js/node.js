@@ -512,13 +512,13 @@
           return loaded;
         };
         const fns = {
-          contains(a, b) {
+          contains: function contains(a, b) {
             return real().contains(...arguments);
           },
-          load(a, b) {
+          load: function load(a, b) {
             return Object.assign(real().load(...arguments), fns);
           },
-          merge(a, b) {
+          merge: function merge(a, b) {
             return real().merge(...arguments);
           },
         };

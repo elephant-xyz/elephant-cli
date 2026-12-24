@@ -16,7 +16,6 @@ use sha2::Digest;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::mem::MaybeUninit;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
@@ -102,7 +101,7 @@ fn eval_script_bytecode<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, bytes: &[u8]) -> rq
     let val = unsafe {
         let obj = qjs::JS_ReadObject(raw, bytes.as_ptr(), bytes.len() as _, qjs::JS_READ_OBJ_BYTECODE as i32);
         if qjs::JS_IsException(obj) {
-            return Err(rquickjs::Error::Exception);
+            return Err(if qjs::JS_HasException(raw) { rquickjs::Error::Exception } else { rquickjs::Error::Allocation });
         }
         let val = qjs::JS_EvalFunction(raw, obj);
         if qjs::JS_IsException(val) {
@@ -136,25 +135,30 @@ fn compile_and_eval_script<'js, T: FromJs<'js>>(
     let raw = ctx.as_raw().as_ptr();
     let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
     // SAFETY: `c_src` and `c_file` are NUL-terminated C strings valid across `JS_Eval`; `obj` is owned
-    // by this frame until freed on write error or consumed by `JS_EvalFunction`; `buf` is copied before `js_free`.
+    // by this frame until consumed by `JS_EvalFunction`; `buf` is copied before `js_free`; any pending
+    // exception from optional serialization is consumed and freed before evaluating `obj`.
     let (bytecode, val) = unsafe {
         let obj = qjs::JS_Eval(raw, c_src.as_ptr(), source.len() as _, c_file.as_ptr(), flags);
         if qjs::JS_IsException(obj) {
             return Err(rquickjs::Error::Exception);
         }
-        let mut len = MaybeUninit::uninit();
-        let buf = qjs::JS_WriteObject(raw, len.as_mut_ptr(), obj, qjs::JS_WRITE_OBJ_BYTECODE as i32);
-        if buf.is_null() || qjs::JS_HasException(raw) {
+        let mut len = 0;
+        let buf = qjs::JS_WriteObject(raw, &mut len, obj, qjs::JS_WRITE_OBJ_BYTECODE as i32);
+        let bytecode = if buf.is_null() || qjs::JS_HasException(raw) {
             if !buf.is_null() {
                 qjs::js_free(raw, buf.cast());
             }
-            qjs::JS_FreeValue(raw, obj);
-            return Err(rquickjs::Error::Exception);
-        }
-        let len = len.assume_init() as usize;
-        let slice = std::slice::from_raw_parts(buf, len);
-        let bytecode = (len <= BYTECODE_CACHE_MAX_BYTES && bytecode_readable(slice)).then(|| Arc::<[u8]>::from(slice));
-        qjs::js_free(raw, buf.cast());
+            if qjs::JS_HasException(raw) {
+                let exc = qjs::JS_GetException(raw);
+                qjs::JS_FreeValue(raw, exc);
+            }
+            None
+        } else {
+            let slice = std::slice::from_raw_parts(buf, len as usize);
+            let kept = (slice.len() <= BYTECODE_CACHE_MAX_BYTES && bytecode_readable(slice)).then(|| Arc::<[u8]>::from(slice));
+            qjs::js_free(raw, buf.cast());
+            kept
+        };
         let val = qjs::JS_EvalFunction(raw, obj);
         if qjs::JS_IsException(val) {
             return Err(rquickjs::Error::Exception);
@@ -1007,6 +1011,8 @@ export async function handler() {
   if ($.load !== cheerio.load || $.contains !== cheerio.contains || $.merge !== cheerio.merge) {
     throw new Error('cheerio API function identity mismatch');
   }
+  const $ctor = new cheerio.load('<p id="n">ctor</p>');
+  if ($ctor('#n').text() !== 'ctor') throw new Error('cheerio.load must stay constructible');
 }
 "#;
         run_files(&[("handler.js", html_source)], entry).unwrap();
@@ -1121,18 +1127,7 @@ export async function handler() {
     fn bytecode_header_check_rejects_unreasonable_atom_counts() {
         let header = |atoms: u32| {
             let mut buf = vec![0u8; 5];
-            let mut n = atoms;
-            loop {
-                let mut b = (n & 0x7f) as u8;
-                n >>= 7;
-                if n != 0 {
-                    b |= 0x80;
-                }
-                buf.push(b);
-                if n == 0 {
-                    break;
-                }
-            }
+            crate::car::leb(u64::from(atoms), &mut buf);
             buf
         };
         assert!(!bytecode_readable(&[0; 4]));
@@ -1150,5 +1145,52 @@ export async function handler() {
             assert!(bytecode_readable(&bytes));
             assert!(bytes[5] >= 2 && bytes[5] < 0x80, "expected small atom count at byte 5, got {}", bytes[5]);
         });
+    }
+
+    #[test]
+    fn serialization_oom_still_evaluates_script_and_deserialization_oom_returns_error() {
+        // Build a script whose nested function source makes serialized bytecode significantly larger than compile headroom.
+        let body: String =
+            (0..256).map(|i| format!("function f{i}() {{ return '{pad}_{i}'; }}\n", pad = "x".repeat(256))).collect();
+        let script = format!("(function () {{ {body} return f0().length; }})()");
+
+        // First measure serialized bytecode size and baseline memory usage.
+        let (baseline_bytes, serialized) = {
+            let rt = Runtime::new().unwrap();
+            let ctx = Context::full(&rt).unwrap();
+            let before = rt.memory_usage().malloc_size as usize;
+            let bytes = ctx.with(|ctx| {
+                let (bytes, n): (Option<Arc<[u8]>>, i32) = compile_and_eval_script(&ctx, &script, "big.js").unwrap();
+                assert_eq!(n, 258);
+                bytes.expect("unconstrained script should serialize")
+            });
+            (before, bytes)
+        };
+
+        // Sweep tight memory limits until we hit the window where compilation succeeds, serialization fails (returns None),
+        // and evaluation STILL succeeds without error or pending exception!
+        let mut observed_fallback = false;
+        let mut limit = baseline_bytes + 64 * 1024;
+        while limit < baseline_bytes + serialized.len() * 6 {
+            let rt = Runtime::new().unwrap();
+            let ctx = Context::full(&rt).unwrap();
+            rt.set_memory_limit(limit);
+            let res: rquickjs::Result<(Option<Arc<[u8]>>, i32)> =
+                ctx.with(|ctx| compile_and_eval_script(&ctx, &script, "big.js"));
+            if let Ok((None, 258)) = res {
+                observed_fallback = true;
+                break;
+            }
+            limit += 16 * 1024;
+        }
+        assert!(observed_fallback, "expected serialization OOM fallback to evaluate compiled script without caching");
+
+        // Deserialization under an impossibly tight memory limit must return Err cleanly (never panic or leave UB).
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let used = rt.memory_usage().malloc_size as usize;
+        rt.set_memory_limit(used + 256);
+        let err = ctx.with(|ctx| eval_script_bytecode::<i32>(&ctx, &serialized)).unwrap_err();
+        assert!(matches!(err, rquickjs::Error::Exception | rquickjs::Error::Allocation), "unexpected error: {err:?}");
     }
 }
