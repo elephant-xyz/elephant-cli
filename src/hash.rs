@@ -555,6 +555,9 @@ pub fn space(
     base: Option<&Path>,
     threads: usize,
 ) -> Result<Space, Fail> {
+    if output_car.is_none() && items.iter().all(|(_, to)| to.is_none()) {
+        return Space::new(keep, []);
+    }
     let sizes = crate::spread(items, threads, |(from, _)| most(from));
     // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
     let kept = base.and_then(|base| base.metadata().ok()).map_or(0, |meta| meta.len());
@@ -589,7 +592,7 @@ pub fn run(
     }
     let &(single, ref names, ref items) = inputs;
     let (file, output) = Output::create(output_csv)?;
-    let mut csv = BufWriter::new(file);
+    let mut csv = BufWriter::new(space.checked(file));
     let mut zips = Vec::new();
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
     let mut archive = output_car.map(|path| Archive::create(path, space)).transpose()?;
@@ -684,7 +687,7 @@ fn run_identity(
     // Fail before Pass 1 (and any --output-zip writes) if --output-car's directory is not writable.
     drop(crate::temporary(output_car).map_err(|error| format!("cannot write {}: {error}", output_car.display()))?);
     let (file, output) = Output::create(output_csv)?;
-    let mut csv = BufWriter::new(file);
+    let mut csv = BufWriter::new(space.checked(file));
     let mut zips = Vec::new();
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
     let load_item = |item: usize| load_property(&items[item].0, &names[item], shared);

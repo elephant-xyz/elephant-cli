@@ -1085,7 +1085,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 - `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` for legacy property entries. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
 - A [standalone data group](#standalone-data-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
-- All tables are written to a temporary folder inside `<output>` and moved into place at the end. Earlier files with the same names stay until then, so a repeated export needs space for both.
+- All tables are written to a temporary folder inside `<output>` and moved into place at the end. Earlier files with the same names stay until then, so a repeated export needs space for both. Links inside `<output>` must lead to the same disk.
 - `<output>/tables.json` holds the compact `CountyTables` v1 manifest. It records the county root and each part's CID as `{"/":"<cid>"}`, plus row and byte counts. Parts keep their UnixFS CIDs from `ipfs add --cid-version 1 --raw-leaves` with 256 KiB chunks.
 - `root` and `groups.<label>.tables` name the exact bytes of `tables.json` as one CIDv1 raw block (codec `0x55`, sha2-256). Read the full JSON at `/ipfs/<root>?format=raw`. The county CAR keeps its own CID in `countyRoot` and `groups.<label>.cid`.
 - `<output>/tables.car` carries just that raw block for Kubo and Filebase RPC import and for existing CAR readers. Keep both files together.

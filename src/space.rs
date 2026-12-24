@@ -150,6 +150,7 @@ impl Output {
             return Ok((File::create(path).map_err(failed)?, Output { path: path.to_path_buf(), staged: None }));
         }
         let path = target(path);
+        writable(&path).map_err(failed)?;
         let (file, staged) = crate::temporary(&path).map_err(failed)?.into_parts();
         Ok((file, Output { path, staged: Some(staged) }))
     }
@@ -165,6 +166,14 @@ impl Output {
 /// Not a device or a pipe.
 pub fn replaceable(path: &Path) -> bool {
     path.is_file() || !path.exists()
+}
+
+/// Refuse to replace a file that could not be overwritten: a rename does not look at its permissions.
+pub fn writable(path: &Path) -> std::io::Result<()> {
+    if path.is_file() {
+        File::options().write(true).open(path)?;
+    }
+    Ok(())
 }
 
 /// Behind a link the path it points to, whether or not there is a file yet.

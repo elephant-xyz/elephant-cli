@@ -193,8 +193,8 @@ fn export_tables_replaces_all_of_the_earlier_files_or_none() {
     let part = files.iter().rfind(|file| file.extension().is_some_and(|kind| kind == "parquet")).unwrap();
     std::fs::remove_file(part).unwrap();
     std::fs::create_dir(part).unwrap();
-    // The rest are files, and then links to nothing.
-    for linked in [false, true] {
+    // The rest are links to nothing, and then files.
+    for linked in [true, false] {
         for file in files.iter().filter(|file| *file != part) {
             std::fs::remove_file(file).unwrap();
             match linked {
@@ -214,7 +214,7 @@ fn export_tables_replaces_all_of_the_earlier_files_or_none() {
 }
 
 #[test]
-fn a_repeated_export_keeps_the_permissions_and_an_unreadable_page() {
+fn a_repeated_export_keeps_permissions_links_and_an_unreadable_page() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = Scratch::new();
     scratch.lexicon();
@@ -226,6 +226,19 @@ fn a_repeated_export_keeps_the_permissions_and_an_unreadable_page() {
     assert_eq!(scratch.run(&args).code, 0);
     let kept = std::fs::metadata(scratch.path("tables/tables.json")).unwrap().permissions().mode();
     assert_eq!(kept & 0o777, 0o600);
+
+    std::fs::remove_file(scratch.path("tables/tables.json")).unwrap();
+    std::fs::write(scratch.path("manifest.json"), "earlier").unwrap();
+    std::os::unix::fs::symlink("../manifest.json", scratch.path("tables/tables.json")).unwrap();
+    assert_eq!(scratch.run(&args).code, 0);
+    assert!(scratch.path("tables/tables.json").is_symlink());
+    assert_ne!(scratch.text("manifest.json"), "earlier");
+
+    std::fs::write(scratch.path("manifest.json"), "read only").unwrap();
+    mode("manifest.json", 0o444);
+    assert_eq!(scratch.run(&args).code, 2);
+    assert_eq!(scratch.text("manifest.json"), "read only");
+    mode("manifest.json", 0o600);
 
     std::fs::write(scratch.path("page.json"), r#"{"groups": {"earlier": {}}}"#).unwrap();
     mode("page.json", 0);
@@ -242,6 +255,18 @@ fn hash_writes_a_csv_to_a_pipe() {
     let ran = scratch.run(&["hash", "property", "--output-csv", "/dev/stdout"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(ran.stdout.starts_with("propertyCid,"), "{}", ran.stdout);
+}
+
+#[test]
+fn hash_does_not_replace_a_read_only_zip() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    std::fs::write(scratch.path("hashed.zip"), "read only").unwrap();
+    std::fs::set_permissions(scratch.path("hashed.zip"), PermissionsExt::from_mode(0o444)).unwrap();
+    assert_eq!(scratch.run(&["hash", "property", "--output-zip", "hashed.zip"]).code, 2);
+    assert_eq!(scratch.text("hashed.zip"), "read only");
 }
 
 /// Runs on a small disk of its own, which other builds fill at a chosen moment.

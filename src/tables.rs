@@ -15,7 +15,7 @@ use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
 use crate::schemas::{manifest_url, Schemas};
-use crate::space::{Checked, Output, Space};
+use crate::space::{self, Checked, Output, Space};
 use crate::split;
 use crate::unixfs;
 use crate::Fail;
@@ -970,14 +970,15 @@ fn identity(atlas: &Atlas, page: Option<&Value>) -> Result<[String; 3], Fail> {
 fn settle(from: &Path, to: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), Fail> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
+        let target = space::target(&to.join(entry.file_name()));
         let dir = entry.file_type()?.is_dir();
         if dir && target.is_dir() {
             settle(&entry.path(), &target, aside, moved)?;
             continue;
         }
-        let exists = target.symlink_metadata().is_ok_and(|meta| !meta.is_dir());
+        let exists = target.exists() && !target.is_dir();
         let earlier = (!dir && exists).then(|| (target.clone(), aside.join(moved.len().to_string())));
+        space::writable(&target).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
         if let Some(earlier) = earlier.as_ref().and_then(|(target, _)| target.metadata().ok()) {
             std::fs::set_permissions(entry.path(), earlier.permissions())?;
         }
@@ -1079,7 +1080,8 @@ pub fn export(
 
     std::fs::create_dir_all(output)?;
     // Earlier tables stay until all of these are written.
-    let staged = tempfile::tempdir_in(output)?;
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    let staged = tempfile::Builder::new().permissions(private).tempdir_in(output)?;
     let mut meta = vec![
         ("elephant.county_root".to_string(), root.to_string()),
         ("elephant.manifest_url".to_string(), manifest_url()),
