@@ -19,7 +19,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
@@ -31,6 +31,7 @@ const WORK_ROOT: &str = "/work";
 const MAX_ZIP_ENTRIES: usize = 65_536;
 const MAX_ZIP_BYTES: u64 = 1 << 30;
 const MAX_ZIP_CD_BYTES: u64 = 64 << 20;
+const MAX_ZIP64_EXTENSIBLE_BYTES: u64 = 64 * 1024;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 
 pub enum Package<'a> {
@@ -129,8 +130,7 @@ fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Res
     let mut cd_offset = u64::from(le_u32(&tail, pos + 16));
     let mut cd_limit = eocd_abs;
     let has_z64_locator = pos >= 20 && tail[pos - 20..pos - 16] == [0x50, 0x4b, 0x06, 0x07];
-    let needs_z64 = entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF;
-    if needs_z64 && !has_z64_locator {
+    if (cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && !has_z64_locator {
         return Err(invalid("missing ZIP64 end of central directory locator"));
     }
     if has_z64_locator {
@@ -146,6 +146,13 @@ fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Res
         if z64[0..4] != [0x50, 0x4b, 0x06, 0x06] {
             return Err(invalid("invalid ZIP64 end of central directory signature"));
         }
+        let z64_size = le_u64(&z64, 4);
+        if z64_size < 44
+            || z64_size - 44 > MAX_ZIP64_EXTENSIBLE_BYTES
+            || z64_off.checked_add(12).and_then(|v| v.checked_add(z64_size)) != Some(loc_abs)
+        {
+            return Err(invalid("invalid ZIP64 end of central directory record size"));
+        }
         entries = le_u64(&z64, 32);
         cd_size = le_u64(&z64, 40);
         cd_offset = le_u64(&z64, 48);
@@ -157,11 +164,41 @@ fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Res
     if cd_size > MAX_ZIP_CD_BYTES {
         return Err(format!("{}: archive central directory exceeds {MAX_ZIP_CD_BYTES} bytes", file.display()).into());
     }
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > cd_limit) || cd_limit.saturating_sub(cd_offset) > MAX_ZIP_CD_BYTES {
-        return Err(invalid("central directory bounds exceed archive"));
+    if cd_offset.checked_add(cd_size) != Some(cd_limit) {
+        return Err(invalid("central directory bounds do not match archive footer"));
     }
     if entries.saturating_mul(46) > cd_size {
         return Err(invalid("central directory entry count exceeds directory size"));
+    }
+    // Walk the bounded central directory sequentially so `ZipArchive::new` is guaranteed
+    // to accept this exact footer (no fallback to an earlier ambiguous EOCD).
+    opened.seek(SeekFrom::Start(cd_offset))?;
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, &mut *opened);
+    let mut cursor = 0u64;
+    let mut seen = 0u64;
+    let mut header = [0u8; 46];
+    while cursor < cd_size {
+        check_interrupted()?;
+        if seen >= entries || cd_size - cursor < 46 {
+            return Err(invalid("invalid central directory entry header"));
+        }
+        reader.read_exact(&mut header)?;
+        if header[0..4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(invalid("invalid central directory entry header"));
+        }
+        let skip = u64::from(u16::from_le_bytes([header[28], header[29]]))
+            + u64::from(u16::from_le_bytes([header[30], header[31]]))
+            + u64::from(u16::from_le_bytes([header[32], header[33]]));
+        let step = 46 + skip;
+        if step > cd_size - cursor {
+            return Err(invalid("truncated central directory entry"));
+        }
+        std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())?;
+        cursor += step;
+        seen += 1;
+    }
+    if seen != entries {
+        return Err(invalid("central directory entry count mismatch"));
     }
     opened.seek(SeekFrom::Start(0))?;
     Ok(())
@@ -250,7 +287,23 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
         }
     }
     check_interrupted()?;
-    let temp = crate::temporary(output).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    let dest = match output.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let resolved =
+                std::fs::canonicalize(output).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+            if !resolved.is_file() {
+                return Err(format!("cannot write {}: destination is not a regular file", output.display()).into());
+            }
+            resolved
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("cannot write {}: destination is not a regular file", output.display()).into());
+        }
+        Ok(_) => output.to_path_buf(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => output.to_path_buf(),
+        Err(error) => return Err(format!("cannot write {}: {error}", output.display()).into()),
+    };
+    let temp = crate::temporary(&dest).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     let mut writer = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, temp));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut listed = Vec::with_capacity(data.len());
@@ -267,20 +320,16 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
     buffered.flush()?;
     let temp = buffered.into_inner().map_err(|error| format!("cannot write {}: {}", output.display(), error.error()))?;
     check_interrupted()?;
-    temp.persist(output).map_err(|error| format!("cannot write {}: {}", output.display(), error.error))?;
+    temp.persist(&dest).map_err(|error| format!("cannot write {}: {}", output.display(), error.error))?;
     Ok(listed)
 }
 
 /// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
 fn seed(fs: &mut MemFs, shared: &Mutex<Shared>) -> Result<(), Fail> {
-    let (headers, row) = {
-        let text =
-            fs.read("input/seed.csv").map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
-        let mut reader = csv::Reader::from_reader(text);
-        let headers = reader.headers()?.clone();
-        let row = reader.records().next().ok_or("seed.csv has no data row")??;
-        (headers, row)
-    };
+    let text = fs.read("input/seed.csv").map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
+    let mut reader = csv::Reader::from_reader(text);
+    let headers = reader.headers()?.clone();
+    let row = reader.records().next().ok_or("seed.csv has no data row")??;
     let field =
         |name: &str| headers.iter().position(|header| header == name).and_then(|at| row.get(at)).unwrap_or("").to_string();
     let filled = |name: &str| Some(field(name)).filter(|value| !value.is_empty());

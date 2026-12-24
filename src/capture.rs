@@ -97,8 +97,7 @@ pub struct Staged {
     requests: BTreeMap<Option<String>, Vec<usize>>,
 }
 
-/// Read a capture at its relative path in the prepared input.
-pub fn read(fs: &MemFs, path: &str) -> Result<Vec<u8>, String> {
+fn resolve(path: &str) -> Option<String> {
     let invalid = path.is_empty()
         || path.len() > 4096
         || path.starts_with('/')
@@ -106,39 +105,21 @@ pub fn read(fs: &MemFs, path: &str) -> Result<Vec<u8>, String> {
         || path.ends_with("/.")
         || path == "."
         || path.split(['/', '\\']).any(|part| part == "..");
-    let parts: Vec<&str> =
-        if invalid { Vec::new() } else { path.split('/').filter(|part| !part.is_empty() && *part != ".").collect() };
-    (!parts.is_empty())
-        .then(|| format!("input/{}", parts.join("/")))
+    if invalid {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    (!parts.is_empty()).then(|| format!("input/{}", parts.join("/")))
+}
+
+/// Read a capture at its relative path in the prepared input.
+pub fn read(fs: &MemFs, path: &str) -> Result<Vec<u8>, String> {
+    resolve(path)
         .and_then(|rel| fs.read(&rel).ok().map(|bytes| bytes.to_vec()))
         .ok_or_else(|| format!("Invalid capture path: {path}"))
 }
 
-/// Keep local links relative to the entity, with a unique stem for each archive.
-pub fn stage(fs: &mut MemFs, used: &mut HashSet<String>, name: &str, mime: &str, bytes: &[u8]) -> Result<String, String> {
-    if name.trim().is_empty() {
-        return Err("Capture name must not be empty".to_string());
-    }
-    if bytes.is_empty() {
-        return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
-    }
-    let stem = entity_stem(name, used);
-    let file = format!("{stem}.tar.gz");
-    let archive = crate::archive::encode(name, mime, bytes)?;
-    fs.write(&format!("data/{file}"), archive).map_err(|error| format!("Failed writing {file}: {error}"))?;
-    let doc = json!({
-        "name": name,
-        "scope": "individual",
-        "content_type": mime,
-        "content_encoding": "tar.gz",
-        "content": {"/": format!("./{file}")},
-    });
-    fs.write(&format!("data/{stem}.json"), stringify(&doc).into_bytes())
-        .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
-    Ok(stem)
-}
-
-/// Stage every capture listed in `captures.json` beside its source document.
+/// Stage every capture listed in `captures.json` beside its source document without cloning capture bytes.
 pub fn stage_manifest(captures: &Value, fs: &mut MemFs, used: &mut HashSet<String>) -> Result<Staged, String> {
     let listed = captures["captures"].as_array().ok_or_else(|| "captures.json must contain a \"captures\" array".to_string())?;
     if listed.is_empty() {
@@ -151,8 +132,30 @@ pub fn stage_manifest(captures: &Value, fs: &mut MemFs, used: &mut HashSet<Strin
         let name = entry["name"].as_str().ok_or_else(|| "captures.json entry is missing a string \"name\"".to_string())?;
         let path = entry["path"].as_str().ok_or_else(|| format!("Capture \"{name}\" is missing a string \"path\""))?;
         let mime = content_type(entry["type"].as_str(), path);
-        let bytes = read(fs, path)?;
-        let stem = stage(fs, used, name, mime, &bytes)?;
+        let rel = resolve(path).ok_or_else(|| format!("Invalid capture path: {path}"))?;
+        let (stem, file, archive, doc) = {
+            let bytes = fs.read(&rel).map_err(|_| format!("Invalid capture path: {path}"))?;
+            if name.trim().is_empty() {
+                return Err("Capture name must not be empty".to_string());
+            }
+            if bytes.is_empty() {
+                return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
+            }
+            let stem = entity_stem(name, used);
+            let file = format!("{stem}.tar.gz");
+            let archive = crate::archive::encode(name, mime, bytes)?;
+            let doc = json!({
+                "name": name,
+                "scope": "individual",
+                "content_type": mime,
+                "content_encoding": "tar.gz",
+                "content": {"/": format!("./{file}")},
+            });
+            (stem, file, archive, doc)
+        };
+        fs.write(&format!("data/{file}"), archive).map_err(|error| format!("Failed writing {file}: {error}"))?;
+        fs.write(&format!("data/{stem}.json"), stringify(&doc).into_bytes())
+            .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
         by_name.entry(name.to_string()).or_insert_with(|| stem.clone());
         requests.entry(entry.get("request").map(stringify)).or_insert_with(Vec::new).push(stems.len());
         stems.push(stem);

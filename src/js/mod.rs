@@ -33,15 +33,10 @@ fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
 }
 
-fn check_nul(rel: &str) -> std::io::Result<()> {
+fn check_path(rel: &str) -> std::io::Result<()> {
     if rel.as_bytes().contains(&0) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"));
     }
-    Ok(())
-}
-
-fn check_path(rel: &str) -> std::io::Result<()> {
-    check_nul(rel)?;
     if rel.len() > MAX_PATH_BYTES || (!rel.is_empty() && rel.split('/').count() > MAX_PATH_DEPTH) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "in-memory path exceeds depth or length limit"));
     }
@@ -107,8 +102,9 @@ impl MemFs {
         self.files.contains_key(rel)
     }
 
+    /// Returns `(is_dir, size, mtime_ms)`. In-memory directories report `size == 0`.
     pub fn stat(&self, rel: &str) -> std::io::Result<(bool, u64, f64)> {
-        check_nul(rel)?;
+        check_path(rel)?;
         if let Some(&mtime) = self.dirs.get(rel) {
             return Ok((true, 0, mtime));
         }
@@ -116,7 +112,7 @@ impl MemFs {
     }
 
     pub fn read(&self, rel: &str) -> std::io::Result<&[u8]> {
-        check_nul(rel)?;
+        check_path(rel)?;
         if let Some((bytes, _)) = self.files.get(rel) {
             return Ok(bytes.as_slice());
         }
@@ -132,10 +128,11 @@ impl MemFs {
             return Err(std::io::ErrorKind::IsADirectory.into());
         }
         self.require_parent(rel)?;
-        let existed = self.files.contains_key(rel);
-        let prev = self.files.get(rel).map_or(0, |(existing, _)| existing.len());
-        let added = usize::from(!existed);
-        let Some(next_bytes) = self.bytes.saturating_sub(prev).checked_add(bytes.len()).filter(|&n| n <= MAX_MEMFS_BYTES) else {
+        let prev = self.files.get(rel).map(|(existing, _)| existing.len());
+        let added = usize::from(prev.is_none());
+        let Some(next_bytes) =
+            self.bytes.saturating_sub(prev.unwrap_or(0)).checked_add(bytes.len()).filter(|&n| n <= MAX_MEMFS_BYTES)
+        else {
             return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace byte limit exceeded"));
         };
         if self.files.len() + self.dirs.len() + added > MAX_MEMFS_ENTRIES {
@@ -144,7 +141,7 @@ impl MemFs {
         let now = now_ms();
         self.bytes = next_bytes;
         self.files.insert(rel.to_string(), (bytes, now));
-        if !existed {
+        if prev.is_none() {
             self.touch_parent(rel, now);
         }
         Ok(())
@@ -198,7 +195,7 @@ impl MemFs {
     }
 
     pub fn list(&self, rel: &str) -> std::io::Result<Vec<String>> {
-        check_nul(rel)?;
+        check_path(rel)?;
         if self.files.contains_key(rel) || self.has_file_ancestor(rel) {
             return Err(std::io::ErrorKind::NotADirectory.into());
         }
@@ -223,7 +220,7 @@ impl MemFs {
     }
 
     pub fn remove(&mut self, rel: &str, recursive: bool, force: bool) -> std::io::Result<()> {
-        check_nul(rel)?;
+        check_path(rel)?;
         if let Some((bytes, _)) = self.files.remove(rel) {
             self.bytes = self.bytes.saturating_sub(bytes.len());
             self.touch_parent(rel, now_ms());
@@ -369,21 +366,13 @@ pub struct Ran {
 #[derive(Clone)]
 struct Watch {
     dir: PathBuf,
-    in_memory: bool,
     out: Rc<RefCell<Ran>>,
 }
 
 impl Watch {
     fn note(watched: &Option<Self>, target: &Path, removing: bool) {
         let Some(watch) = watched else { return };
-        let hit = if watch.in_memory {
-            target.starts_with(&watch.dir) || (removing && watch.dir.starts_with(target))
-        } else {
-            // the deepest part that exists says where the call really lands
-            target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
-                real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))
-            })
-        };
+        let hit = target.starts_with(&watch.dir) || (removing && watch.dir.starts_with(target));
         watch.out.borrow_mut().mutated |= hit;
     }
 }
@@ -980,12 +969,7 @@ fn build<'js>(
                 TypedArray::<u8>::new(ctx, bytes)
             })?,
         )?;
-        let in_memory = fs.mem.is_some();
-        let watch = sandbox.watch.as_deref().map(|dir| Watch {
-            dir: if in_memory { dir.to_path_buf() } else { dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()) },
-            in_memory,
-            out: out.clone(),
-        });
+        let watch = sandbox.watch.as_deref().map(|dir| Watch { dir: dir.to_path_buf(), out: out.clone() });
         let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "writeText",

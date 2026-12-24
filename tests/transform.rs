@@ -25,19 +25,46 @@ fn text(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<&str, String> {
     files.iter().map(|(name, bytes)| (name.as_str(), String::from_utf8_lossy(bytes).into_owned())).collect()
 }
 
+/// Pointing `TMPDIR` at an existing regular file guarantees any disk-backed temp dir fails even as root.
+fn blocked_tmp(scratch: &Scratch) -> String {
+    let blocker = scratch.path("tmp-blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    blocker.to_string_lossy().into_owned()
+}
+
+/// Verify ZIP entries are written in sorted byte order with Deflate compression.
+fn assert_sorted_deflated(path: &std::path::Path) {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut names = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        names.push(entry.name().unwrap().to_string());
+    }
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "ZIP entries must be sorted");
+}
+
 #[test]
 fn turns_a_seed_row_into_the_seed_records() {
     let scratch = Scratch::new();
+    let blocked = blocked_tmp(&scratch);
     scratch.lexicon_v2();
     pack("transform/seed/input", &scratch.path("seed.zip"));
-    let ran = scratch.run(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "out.zip"]);
+    let ran = scratch.run_with(
+        &["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "out.zip"],
+        &[("TMPDIR", blocked.as_str())],
+    );
     assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
+    assert_sorted_deflated(&scratch.path("out.zip"));
     assert_eq!(text(&entries(&scratch.path("out.zip"))), text(&expected("seed")));
 }
 
 #[test]
 fn runs_a_handler_package_and_builds_the_root_from_its_relationships() {
     let scratch = Scratch::new();
+    let blocked = blocked_tmp(&scratch);
     scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     pack("transform/v2/handler", &scratch.path("handler.zip"));
@@ -54,8 +81,9 @@ fn runs_a_handler_package_and_builds_the_root_from_its_relationships() {
             "out.zip",
         ];
         args.extend(extra);
-        let ran = scratch.run(&args);
+        let ran = scratch.run_with(&args, &[("TMPDIR", blocked.as_str())]);
         assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("handler")), "{}", ran.stderr);
+        assert_sorted_deflated(&scratch.path("out.zip"));
         assert_eq!(text(&entries(&scratch.path("out.zip"))), text(&expected("v2")));
     }
 }
@@ -340,31 +368,38 @@ fn stages_a_distinct_archive_for_each_capture_even_when_their_stems_collide() {
 #[test]
 fn transform_v2_embed_captures_stages_and_autolinks_source_document() {
     let scratch = Scratch::new();
+    let blocked = blocked_tmp(&scratch);
     scratch.lexicon_source_document();
     pack("transform/v2/input", &scratch.path("input.zip"));
     pack("transform/v2/handler", &scratch.path("handler.zip"));
 
-    let ran = scratch.run(&[
-        "--json",
-        "transform",
-        "--input-zip",
-        "input.zip",
-        "--transform-zip",
-        "handler.zip",
-        "--data-group",
-        "County",
-        "--embed-captures",
-        "--output-zip",
-        "out.zip",
-    ]);
+    let ran = scratch.run_with(
+        &[
+            "--json",
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--output-zip",
+            "out.zip",
+        ],
+        &[("TMPDIR", blocked.as_str())],
+    );
     assert_eq!(ran.code, 0, "stderr: {}\nstdout: {}", ran.stderr, ran.stdout);
 
+    assert_sorted_deflated(&scratch.path("out.zip"));
     let files = entries(&scratch.path("out.zip"));
     assert!(
         files.contains_key("data/source_document_property_detail.json"),
         "missing embedded source_document: {:?}",
         files.keys().collect::<Vec<_>>()
     );
+    assert!(files.contains_key("data/source_document_property_detail.tar.gz"));
+    assert!(files.contains_key("data/work_ledger_1.json"));
     let doc: serde_json::Value = serde_json::from_slice(&files["data/source_document_property_detail.json"]).unwrap();
     assert_eq!(doc["name"], "property-detail");
     assert_eq!(doc["scope"], "individual");
@@ -488,68 +523,6 @@ fn rejects_inline_sources_written_directly_by_a_handler() {
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert!(ran.stderr.contains("tar.gz"), "{}", ran.stderr);
     assert!(!scratch.path("out.zip").exists());
-}
-
-#[test]
-fn runs_seed_and_handler_transforms_without_creating_temp_files() {
-    let scratch = Scratch::new();
-    // Pointing TMPDIR at an existing regular file guarantees any disk-backed workspace fails even as root.
-    let tmp_blocker = scratch.path("tmp-blocker");
-    std::fs::write(&tmp_blocker, b"not a directory").unwrap();
-    let env_blocked = [("TMPDIR", tmp_blocker.to_str().unwrap())];
-
-    // 1. Seed mode writes exact expected entries with zero temp files
-    scratch.lexicon_v2();
-    pack("transform/seed/input", &scratch.path("seed.zip"));
-    let ran =
-        scratch.run_with(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "seed-blocked.zip"], &env_blocked);
-    assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
-    assert_eq!(text(&entries(&scratch.path("seed-blocked.zip"))), text(&expected("seed")));
-
-    // 2. Handler mode (plain) writes exact expected entries with zero temp files
-    pack("transform/v2/input", &scratch.path("prepared.zip"));
-    pack("transform/v2/handler", &scratch.path("handler.zip"));
-    let ran = scratch.run_with(
-        &[
-            "--json",
-            "transform",
-            "--input-zip",
-            "prepared.zip",
-            "--transform-zip",
-            "handler.zip",
-            "--output-zip",
-            "v2-blocked.zip",
-        ],
-        &env_blocked,
-    );
-    assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("handler")), "{}", ran.stderr);
-    assert_eq!(text(&entries(&scratch.path("v2-blocked.zip"))), text(&expected("v2")));
-
-    // 3. Handler mode with --embed-captures + work ledger runs cleanly with zero temp files
-    scratch.lexicon_source_document();
-    let ran = scratch.run_with(
-        &[
-            "--json",
-            "transform",
-            "--input-zip",
-            "prepared.zip",
-            "--transform-zip",
-            "handler.zip",
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--output-zip",
-            "embed.zip",
-        ],
-        &env_blocked,
-    );
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let embed_files = entries(&scratch.path("embed.zip"));
-    assert!(embed_files.contains_key("data/source_document_property_detail.json"));
-    assert!(embed_files.contains_key("data/source_document_property_detail.tar.gz"));
-    assert!(embed_files.contains_key("data/work_ledger_1.json"));
-    let validated = scratch.run(&["--json", "validate", "embed.zip", "--output-csv", "errors.csv"]);
-    assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
 }
 
 #[test]
@@ -677,22 +650,73 @@ export async function handler({ readCapture, writeJson }) {
     assert!(pre_flooded.stderr.contains("exceeds 65536 entries"), "{}", pre_flooded.stderr);
     assert!(!scratch.path("z64-flood-out.zip").exists());
 
-    // 5. Real archive exceeding entry limit fails cleanly without producing output
-    let flood = scratch.path("flood.zip");
-    {
-        let file = std::fs::File::create(&flood).unwrap();
+    // 5. Exact entry-count boundaries: 65,535 (ZIP32) and 65,536 (ZIP64) succeed; 65,537 fails.
+    // Also check ZIP64 oversized extensible sector and conflicting EOCD candidates fail closed.
+    let write_many = |name: &str, total: u32| {
+        let path = scratch.path(name);
+        let file = std::fs::File::create(&path).unwrap();
         let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for i in 0..65_537u32 {
+        writer.start_file("captures.json", opts).unwrap();
+        writer.write_all(manifest.as_bytes()).unwrap();
+        writer.start_file("captures/doc.txt", opts).unwrap();
+        writer.write_all(b"safe").unwrap();
+        for i in 0..total - 2 {
             writer.start_file(format!("e{i}"), opts).unwrap();
             writer.write_all(&[]).unwrap();
         }
         writer.finish().unwrap();
+    };
+    for (zip_name, count, out_name) in [("max-zip32.zip", 65_535, "max32-out.zip"), ("max-zip64.zip", 65_536, "max64-out.zip")] {
+        write_many(zip_name, count);
+        let ok = run(zip_name, out_name);
+        assert_eq!(ok.code, 0, "{zip_name} ({count} entries) must succeed: {}", ok.stderr);
     }
+    write_many("flood.zip", 65_537);
     let flooded = run("flood.zip", "flood-out.zip");
     assert_eq!(flooded.code, 2, "{}", flooded.stdout);
     assert!(flooded.stderr.contains("exceeds"), "{}", flooded.stderr);
     assert!(!scratch.path("flood-out.zip").exists());
+
+    // Conflicting EOCD candidates (valid archive + appended fake exact-end EOCD pointing at non-CD bytes)
+    let mut conflicting_eocd = std::fs::read(scratch.path("traversal-input.zip")).unwrap();
+    let cd_off = 0u32;
+    let fake_cd_size = conflicting_eocd.len() as u32;
+    conflicting_eocd.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    conflicting_eocd.extend_from_slice(&[0u8; 4]);
+    conflicting_eocd.extend_from_slice(&1u16.to_le_bytes());
+    conflicting_eocd.extend_from_slice(&1u16.to_le_bytes());
+    conflicting_eocd.extend_from_slice(&fake_cd_size.to_le_bytes());
+    conflicting_eocd.extend_from_slice(&cd_off.to_le_bytes());
+    conflicting_eocd.extend_from_slice(&0u16.to_le_bytes());
+    std::fs::write(scratch.path("conflicting-eocd.zip"), conflicting_eocd).unwrap();
+    let bad_eocd = run("conflicting-eocd.zip", "bad-eocd-out.zip");
+    assert_eq!(bad_eocd.code, 2, "{}", bad_eocd.stdout);
+    assert!(!scratch.path("bad-eocd-out.zip").exists());
+
+    // ZIP64 oversized extensible data sector (> 64 KiB) rejected before ZipArchive::new
+    let mut z64_ext = Vec::new();
+    let ext_len = 65 * 1024u64;
+    z64_ext.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+    z64_ext.extend_from_slice(&(44 + ext_len).to_le_bytes());
+    z64_ext.extend_from_slice(&[0u8; 44]);
+    z64_ext.resize(56 + ext_len as usize, 0);
+    z64_ext.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+    z64_ext.extend_from_slice(&0u32.to_le_bytes());
+    z64_ext.extend_from_slice(&0u64.to_le_bytes());
+    z64_ext.extend_from_slice(&1u32.to_le_bytes());
+    z64_ext.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    z64_ext.extend_from_slice(&[0u8; 4]);
+    z64_ext.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    z64_ext.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    z64_ext.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    z64_ext.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    z64_ext.extend_from_slice(&0u16.to_le_bytes());
+    std::fs::write(scratch.path("z64-ext.zip"), z64_ext).unwrap();
+    let bad_z64_ext = run("z64-ext.zip", "z64-ext-out.zip");
+    assert_eq!(bad_z64_ext.code, 2, "{}", bad_z64_ext.stdout);
+    assert!(bad_z64_ext.stderr.contains("record size"), "{}", bad_z64_ext.stderr);
+    assert!(!scratch.path("z64-ext-out.zip").exists());
 
     // 6. Duplicate raw and duplicate normalized ZIP entry names are rejected cleanly
     let dup_path = scratch.path("dup.zip");
@@ -734,9 +758,8 @@ fn supports_multifile_cjs_and_esm_handlers_and_direct_vfs_operations_without_tem
     let scratch = Scratch::new();
     scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
-    let tmp_blocker = scratch.path("tmp-blocker");
-    std::fs::write(&tmp_blocker, b"not a directory").unwrap();
-    let env_blocked = [("TMPDIR", tmp_blocker.to_str().unwrap())];
+    let blocked = blocked_tmp(&scratch);
+    let env_blocked = [("TMPDIR", blocked.as_str())];
 
     // Multi-file CommonJS handler package (require relative module, folder index, JSON, and direct fs reads/writes)
     zip_of(
@@ -791,10 +814,19 @@ exports.handler = async ({ readCapture, writeJson }) => {
     errCode(() => require('./lib/Helper')),
     fs.existsSync('../DATA'),
   ];
-  // Deep path nesting and >4096-byte paths rejected by VFS caps
+  // Deep path nesting and >4096-byte paths rejected consistently across sync and promise fs APIs
   const deep = Array.from({ length: 70 }, (_, i) => `d${i}`).join('/');
-  const depth_code = errCode(() => fs.mkdirSync(deep, { recursive: true }));
-  const long_code = errCode(() => fs.writeFileSync('a'.repeat(4100), 'x'));
+  const longPath = 'a'.repeat(4100);
+  const path_limit_codes = [
+    errCode(() => fs.mkdirSync(deep, { recursive: true })),
+    errCode(() => fs.writeFileSync(longPath, 'x')),
+    errCode(() => fs.readFileSync(longPath, 'utf8')),
+    errCode(() => fs.statSync(longPath)),
+    errCode(() => fs.readdirSync(deep)),
+    errCode(() => fs.rmSync(longPath, { force: true })),
+    await asyncErrCode(() => fsp.readFile(longPath, 'utf8')),
+  ];
+  const dir_size = fs.statSync('scratch').size;
   await pause(5);
   fs.unlinkSync('scratch/nested/note.txt');
   const dirAfterUnlink = fs.statSync('scratch/nested').mtimeMs;
@@ -803,6 +835,7 @@ exports.handler = async ({ readCapture, writeJson }) => {
   await writeJson('property', {
     tag: cfg.tag + lib.suffix(),
     note,
+    dir_size,
     mtime_positive: st.mtimeMs > 0,
     dir_mtime_create: dirAfterCreate > dirBefore,
     dir_mtime_overwrite_unchanged: dirAfterOverwrite === dirAfterCreate,
@@ -810,8 +843,7 @@ exports.handler = async ({ readCapture, writeJson }) => {
     enotdir,
     nul_codes,
     case_sensitive,
-    depth_code,
-    long_code,
+    path_limit_codes,
     captures: manifest.captures.length,
     len: label(raw).length,
   });
@@ -830,6 +862,7 @@ exports.handler = async ({ readCapture, writeJson }) => {
         serde_json::from_slice(&entries(&scratch.path("cjs-out.zip"))["data/property.json"]).unwrap();
     assert_eq!(cjs_prop["tag"], "cjs-ok-idx");
     assert_eq!(cjs_prop["note"], "hello");
+    assert_eq!(cjs_prop["dir_size"], 0);
     assert_eq!(cjs_prop["mtime_positive"], true);
     assert_eq!(cjs_prop["dir_mtime_create"], true);
     assert_eq!(cjs_prop["dir_mtime_overwrite_unchanged"], true);
@@ -837,8 +870,7 @@ exports.handler = async ({ readCapture, writeJson }) => {
     assert_eq!(cjs_prop["enotdir"], json!(["ENOTDIR", "ENOTDIR", "ENOTDIR", "ENOTDIR", "ENOTDIR"]));
     assert_eq!(cjs_prop["nul_codes"], json!(["EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL"]));
     assert_eq!(cjs_prop["case_sensitive"], json!(["MODULE_NOT_FOUND", false]));
-    assert_eq!(cjs_prop["depth_code"], "EINVAL");
-    assert_eq!(cjs_prop["long_code"], "EINVAL");
+    assert_eq!(cjs_prop["path_limit_codes"], json!(["EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL"]));
     assert_eq!(cjs_prop["captures"], 1);
 
     // Multi-file ESM handler package (import relative .js and folder index)
@@ -867,4 +899,25 @@ export async function handler({ writeJson }) {
     let esm_prop: serde_json::Value =
         serde_json::from_slice(&entries(&scratch.path("esm-out.zip"))["data/property.json"]).unwrap();
     assert_eq!(esm_prop, json!({ "mode": "esm:ok" }));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_symlink_stays_intact_and_preserves_target_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
+    pack("transform/seed/input", &scratch.path("seed.zip"));
+    let target = scratch.path("target.zip");
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = scratch.path("link.zip");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let ran = scratch.run(&["transform", "--input-zip", "seed.zip", "--output-zip", "link.zip"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "output symlink was replaced");
+    assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(text(&entries(&target)), text(&expected("seed")));
 }
