@@ -179,7 +179,7 @@ elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 
 ### Disk space
 
-`hash` and `export-tables` check the free space on the disks of `--output-car`, `--output-zip` and `--output`. The CSV and JSON files are small and not checked in advance, so a run that writes only a CSV does not use `--keep-free`. They stop with exit code `2` when less than `--keep-free <BYTES>` would stay free. The default is `0`, so without the option they stop only when the disk is too small or full.
+`hash` and `export-tables` check the free space on the disks of `--output-car`, `--output-zip` and `--output`. They stop with exit code `2` when less than `--keep-free <BYTES>` would stay free. The default is `0`, so without the option they stop only when the disk is too small or full. The CSV and JSON files are small and not checked in advance, so a run that writes only a CSV does not use `--keep-free`.
 
 - **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
 - **`export-tables` has no estimate.** Tables take from under 1% to about a quarter of the CAR in published groups, and more with `--decode-source-documents`. It only checks that `--keep-free` is available before it starts.
