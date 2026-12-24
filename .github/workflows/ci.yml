@@ -55,6 +55,10 @@ jobs:
         if: runner.os == 'Linux' && !matrix.target
         run: echo "ELEPHANT_CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
 
+      - name: Let the disk space tests mount a small disk of their own
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run the tests
         run: cargo test --locked
 
