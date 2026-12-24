@@ -495,13 +495,16 @@ fn runs_seed_and_handler_transforms_without_creating_temp_files() {
     let scratch = Scratch::new();
     let empty_tmp = scratch.path("empty-tmp");
     std::fs::create_dir_all(&empty_tmp).unwrap();
+    // Pointing TMPDIR at an existing regular file guarantees any disk-backed workspace fails even as root.
+    let tmp_blocker = scratch.path("tmp-blocker");
+    std::fs::write(&tmp_blocker, b"not a directory").unwrap();
     let env_empty = [("TMPDIR", empty_tmp.to_str().unwrap())];
-    let env_missing = [("TMPDIR", "/nonexistent-elephant-tmpdir")];
+    let env_blocked = [("TMPDIR", tmp_blocker.to_str().unwrap())];
 
     // 1. Seed mode writes exact expected entries with zero temp files
     scratch.lexicon_v2();
     pack("transform/seed/input", &scratch.path("seed.zip"));
-    for (out, env) in [("seed-empty.zip", env_empty), ("seed-missing.zip", env_missing)] {
+    for (out, env) in [("seed-empty.zip", env_empty), ("seed-blocked.zip", env_blocked)] {
         let ran = scratch.run_with(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", out], &env);
         assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
         assert_eq!(text(&entries(&scratch.path(out))), text(&expected("seed")));
@@ -510,7 +513,7 @@ fn runs_seed_and_handler_transforms_without_creating_temp_files() {
     // 2. Handler mode (plain) writes exact expected entries with zero temp files
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     pack("transform/v2/handler", &scratch.path("handler.zip"));
-    for (out, env) in [("v2-empty.zip", env_empty), ("v2-missing.zip", env_missing)] {
+    for (out, env) in [("v2-empty.zip", env_empty), ("v2-blocked.zip", env_blocked)] {
         let ran = scratch.run_with(
             &["--json", "transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", out],
             &env,
@@ -535,7 +538,7 @@ fn runs_seed_and_handler_transforms_without_creating_temp_files() {
             "--output-zip",
             "embed.zip",
         ],
-        &env_missing,
+        &env_blocked,
     );
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let embed_files = entries(&scratch.path("embed.zip"));
@@ -633,6 +636,47 @@ export async function handler({ readCapture, writeJson }) {
     assert_eq!(flooded.code, 2, "{}", flooded.stdout);
     assert!(flooded.stderr.contains("exceeds"), "{}", flooded.stderr);
     assert!(!scratch.path("flood-out.zip").exists());
+
+    // 4. Duplicate ZIP entry names are rejected cleanly
+    let dup_path = scratch.path("dup.zip");
+    zip_of(&[("captures.json", manifest), ("captures/doc1.txt", "one"), ("captures/doc2.txt", "two")], &dup_path);
+    let mut raw = std::fs::read(&dup_path).unwrap();
+    for pos in 0..raw.len().saturating_sub(17) {
+        if &raw[pos..pos + 17] == b"captures/doc2.txt" {
+            raw[pos..pos + 17].copy_from_slice(b"captures/doc1.txt");
+        }
+    }
+    std::fs::write(&dup_path, raw).unwrap();
+    let dup = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "dup.zip",
+        "--transform-zip",
+        "traversal-handler.zip",
+        "--output-zip",
+        "dup-out.zip",
+    ]);
+    assert_eq!(dup.code, 2, "{}", dup.stdout);
+    assert!(dup.stderr.contains("duplicate"), "{}", dup.stderr);
+    assert!(!scratch.path("dup-out.zip").exists());
+
+    // 5. Capture paths ending with '/' or '/.' are rejected cleanly
+    for bad_path in ["captures/doc.txt/", "captures/doc.txt/."] {
+        let bad_manifest = json!({"version":2,"captures":[{"name":"doc","path":bad_path}]}).to_string();
+        zip_of(&[("captures.json", &bad_manifest), ("captures/doc.txt", "safe")], &scratch.path("bad-cap.zip"));
+        let bad = scratch.run(&[
+            "transform",
+            "--input-zip",
+            "bad-cap.zip",
+            "--transform-zip",
+            "traversal-handler.zip",
+            "--output-zip",
+            "bad-cap-out.zip",
+        ]);
+        assert_eq!(bad.code, 2, "{bad_path}: {}", bad.stdout);
+        assert!(bad.stderr.contains("Invalid capture path"), "{bad_path}: {}", bad.stderr);
+        assert!(!scratch.path("bad-cap-out.zip").exists());
+    }
 }
 
 #[test]
@@ -640,7 +684,9 @@ fn supports_multifile_cjs_and_esm_handlers_and_direct_vfs_operations_without_tem
     let scratch = Scratch::new();
     scratch.lexicon_v2();
     pack("transform/v2/input", &scratch.path("prepared.zip"));
-    let env_missing = [("TMPDIR", "/nonexistent-elephant-tmpdir")];
+    let tmp_blocker = scratch.path("tmp-blocker");
+    std::fs::write(&tmp_blocker, b"not a directory").unwrap();
+    let env_blocked = [("TMPDIR", tmp_blocker.to_str().unwrap())];
 
     // Multi-file CommonJS handler package (require relative module, folder index, JSON, and direct fs reads/writes)
     zip_of(
@@ -655,16 +701,38 @@ const fs = require('fs');
 const cfg = require('./config.json');
 const lib = require('./lib');
 const { label } = require('./lib/helper');
+const errCode = (fn) => { try { fn(); return null; } catch (e) { return e.code; } };
 exports.handler = async ({ readCapture, writeJson }) => {
   const manifest = JSON.parse(fs.readFileSync('../input/captures.json', 'utf8'));
   fs.mkdirSync('scratch/nested', { recursive: true });
   fs.writeFileSync('scratch/nested/note.txt', 'hello');
+  const st = fs.statSync('scratch/nested/note.txt');
   const note = fs.readFileSync('scratch/nested/note.txt', 'utf8');
+  // POSIX ENOTDIR when traversing through a regular file (including force rm)
+  const enotdir = [
+    errCode(() => fs.readFileSync('scratch/nested/note.txt/child', 'utf8')),
+    errCode(() => fs.statSync('scratch/nested/note.txt/child')),
+    errCode(() => fs.readdirSync('scratch/nested/note.txt/child')),
+    errCode(() => fs.writeFileSync('scratch/nested/note.txt/child', 'x')),
+    errCode(() => fs.rmSync('scratch/nested/note.txt/child', { force: true })),
+  ];
+  // Case-sensitive lookups: ./lib/Helper and ../DATA must not alias ./lib/helper.js or ../data
+  const case_sensitive = [
+    errCode(() => require('./lib/Helper')),
+    fs.existsSync('../DATA'),
+  ];
+  // Deep path nesting rejected by VFS depth cap
+  const deep = Array.from({ length: 70 }, (_, i) => `d${i}`).join('/');
+  const depth_code = errCode(() => fs.mkdirSync(deep, { recursive: true }));
   fs.rmSync('scratch', { recursive: true });
   const raw = await readCapture('property-detail');
   await writeJson('property', {
     tag: cfg.tag + lib.suffix(),
     note,
+    mtime_positive: st.mtimeMs > 0,
+    enotdir,
+    case_sensitive,
+    depth_code,
     captures: manifest.captures.length,
     len: label(raw).length,
   });
@@ -676,13 +744,17 @@ exports.handler = async ({ readCapture, writeJson }) => {
     );
     let cjs = scratch.run_with(
         &["transform", "--input-zip", "prepared.zip", "--transform-zip", "cjs-handler.zip", "--output-zip", "cjs-out.zip"],
-        &env_missing,
+        &env_blocked,
     );
     assert_eq!(cjs.code, 0, "{}", cjs.stderr);
     let cjs_prop: serde_json::Value =
         serde_json::from_slice(&entries(&scratch.path("cjs-out.zip"))["data/property.json"]).unwrap();
     assert_eq!(cjs_prop["tag"], "cjs-ok-idx");
     assert_eq!(cjs_prop["note"], "hello");
+    assert_eq!(cjs_prop["mtime_positive"], true);
+    assert_eq!(cjs_prop["enotdir"], json!(["ENOTDIR", "ENOTDIR", "ENOTDIR", "ENOTDIR", "ENOTDIR"]));
+    assert_eq!(cjs_prop["case_sensitive"], json!(["MODULE_NOT_FOUND", false]));
+    assert_eq!(cjs_prop["depth_code"], "EINVAL");
     assert_eq!(cjs_prop["captures"], 1);
 
     // Multi-file ESM handler package (import relative .js and folder index)
@@ -705,7 +777,7 @@ export async function handler({ writeJson }) {
     );
     let esm = scratch.run_with(
         &["transform", "--input-zip", "prepared.zip", "--transform-zip", "esm-handler.zip", "--output-zip", "esm-out.zip"],
-        &env_missing,
+        &env_blocked,
     );
     assert_eq!(esm.code, 0, "{}", esm.stderr);
     let esm_prop: serde_json::Value =

@@ -99,8 +99,12 @@ pub struct Staged {
 
 /// Read a capture at its relative path in the prepared input.
 pub fn read(fs: &MemFs, path: &str) -> Result<Vec<u8>, String> {
-    let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
-    let normalized = inside.then(|| {
+    let invalid = path.starts_with('/')
+        || path.ends_with('/')
+        || path.ends_with("/.")
+        || path == "."
+        || path.split(['/', '\\']).any(|part| part == "..");
+    let normalized = (!invalid).then(|| {
         let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
         if parts.is_empty() {
             "input".to_string()

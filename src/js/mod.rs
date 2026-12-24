@@ -24,80 +24,130 @@ const CHEERIO: &str = include_str!("../../assets/cheerio.js");
 /// Source units and their canonical paths (`docs/source-units.md`): one function expression, called with cheerio.
 const UNITS: &str = include_str!("../../assets/units.js");
 
-/// In-memory sandbox filesystem rooted at `Sandbox::root`, keyed by normalized
-/// relative paths (`""` for root, `"data/property.json"` for files).
+const MAX_MEMFS_BYTES: usize = 1 << 30;
+const MAX_MEMFS_ENTRIES: usize = 131_072;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_DEPTH: usize = 64;
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+fn check_path(rel: &str) -> std::io::Result<()> {
+    if rel.len() > MAX_PATH_BYTES || (!rel.is_empty() && rel.split('/').count() > MAX_PATH_DEPTH) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "in-memory path exceeds depth or length limit"));
+    }
+    Ok(())
+}
+
+/// Case-sensitive POSIX in-memory sandbox filesystem rooted at `Sandbox::root`,
+/// keyed by normalized relative paths (`""` for root, `"data/property.json"` for files).
 pub struct MemFs {
-    dirs: BTreeSet<String>,
-    files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeMap<String, f64>,
+    files: BTreeMap<String, (Vec<u8>, f64)>,
+    bytes: usize,
 }
 
 impl MemFs {
     pub fn new() -> Self {
-        Self { dirs: BTreeSet::from([String::new()]), files: BTreeMap::new() }
+        Self { dirs: BTreeMap::from([(String::new(), now_ms())]), files: BTreeMap::new(), bytes: 0 }
+    }
+
+    fn has_file_ancestor(&self, rel: &str) -> bool {
+        let mut end = rel.len();
+        while let Some(slash) = rel[..end].rfind('/') {
+            if self.files.contains_key(&rel[..slash]) {
+                return true;
+            }
+            end = slash;
+        }
+        false
+    }
+
+    fn missing(&self, rel: &str) -> std::io::Error {
+        let kind = if self.has_file_ancestor(rel) { std::io::ErrorKind::NotADirectory } else { std::io::ErrorKind::NotFound };
+        kind.into()
     }
 
     pub fn exists(&self, rel: &str) -> bool {
-        self.files.contains_key(rel) || self.dirs.contains(rel)
+        self.files.contains_key(rel) || self.dirs.contains_key(rel)
     }
 
     pub fn is_file(&self, rel: &str) -> bool {
         self.files.contains_key(rel)
     }
 
-    pub fn stat(&self, rel: &str) -> std::io::Result<(bool, u64)> {
-        if self.dirs.contains(rel) {
-            return Ok((true, 0));
+    pub fn stat(&self, rel: &str) -> std::io::Result<(bool, u64, f64)> {
+        if let Some(&mtime) = self.dirs.get(rel) {
+            return Ok((true, 0, mtime));
         }
-        self.files.get(rel).map(|bytes| (false, bytes.len() as u64)).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        self.files.get(rel).map(|(bytes, mtime)| (false, bytes.len() as u64, *mtime)).ok_or_else(|| self.missing(rel))
     }
 
     pub fn read(&self, rel: &str) -> std::io::Result<&[u8]> {
-        if let Some(bytes) = self.files.get(rel) {
+        if let Some((bytes, _)) = self.files.get(rel) {
             return Ok(bytes.as_slice());
         }
-        let kind = if self.dirs.contains(rel) { std::io::ErrorKind::IsADirectory } else { std::io::ErrorKind::NotFound };
-        Err(kind.into())
+        if self.dirs.contains_key(rel) {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        Err(self.missing(rel))
     }
 
     pub fn write(&mut self, rel: &str, bytes: Vec<u8>) -> std::io::Result<()> {
-        if rel.is_empty() || self.dirs.contains(rel) {
+        check_path(rel)?;
+        if rel.is_empty() || self.dirs.contains_key(rel) {
             return Err(std::io::ErrorKind::IsADirectory.into());
         }
-        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if self.files.contains_key(parent) {
+        if self.has_file_ancestor(rel) {
             return Err(std::io::ErrorKind::NotADirectory.into());
         }
-        if !self.dirs.contains(parent) {
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !self.dirs.contains_key(parent) {
             return Err(std::io::ErrorKind::NotFound.into());
         }
-        self.files.insert(rel.to_string(), bytes);
+        let prev = self.files.get(rel).map_or(0, |(existing, _)| existing.len());
+        let added = usize::from(!self.files.contains_key(rel));
+        let Some(next_bytes) = self.bytes.saturating_sub(prev).checked_add(bytes.len()).filter(|&n| n <= MAX_MEMFS_BYTES) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace byte limit exceeded"));
+        };
+        if self.files.len() + self.dirs.len() + added > MAX_MEMFS_ENTRIES {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+        }
+        self.bytes = next_bytes;
+        self.files.insert(rel.to_string(), (bytes, now_ms()));
         Ok(())
     }
 
     pub fn mkdir(&mut self, rel: &str, recursive: bool) -> std::io::Result<()> {
+        check_path(rel)?;
+        let now = now_ms();
         if rel.is_empty() {
             return if recursive {
-                self.dirs.insert(String::new());
+                self.dirs.entry(String::new()).or_insert(now);
                 Ok(())
             } else {
                 Err(std::io::ErrorKind::AlreadyExists.into())
             };
         }
         if !recursive {
-            if self.dirs.contains(rel) || self.files.contains_key(rel) {
+            if self.dirs.contains_key(rel) || self.files.contains_key(rel) {
                 return Err(std::io::ErrorKind::AlreadyExists.into());
             }
-            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-            if self.files.contains_key(parent) {
+            if self.has_file_ancestor(rel) {
                 return Err(std::io::ErrorKind::NotADirectory.into());
             }
-            if !self.dirs.contains(parent) {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if !self.dirs.contains_key(parent) {
                 return Err(std::io::ErrorKind::NotFound.into());
             }
-            self.dirs.insert(rel.to_string());
+            if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
+                return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+            }
+            self.dirs.insert(rel.to_string(), now);
             return Ok(());
         }
-        if !self.dirs.contains("") {
+        if !self.dirs.contains_key("") {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let mut cur = String::new();
@@ -110,23 +160,21 @@ impl MemFs {
                 let kind = if cur == rel { std::io::ErrorKind::AlreadyExists } else { std::io::ErrorKind::NotADirectory };
                 return Err(kind.into());
             }
-        }
-        cur.clear();
-        for part in rel.split('/') {
-            if !cur.is_empty() {
-                cur.push('/');
+            if !self.dirs.contains_key(&cur) {
+                if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
+                    return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+                }
+                self.dirs.insert(cur.clone(), now);
             }
-            cur.push_str(part);
-            self.dirs.insert(cur.clone());
         }
         Ok(())
     }
 
     pub fn list(&self, rel: &str) -> std::io::Result<Vec<String>> {
-        if self.files.contains_key(rel) {
+        if self.files.contains_key(rel) || self.has_file_ancestor(rel) {
             return Err(std::io::ErrorKind::NotADirectory.into());
         }
-        if !self.dirs.contains(rel) {
+        if !self.dirs.contains_key(rel) {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
@@ -134,7 +182,8 @@ impl MemFs {
         for key in self
             .dirs
             .range(prefix.clone()..)
-            .take_while(|k| k.starts_with(&prefix))
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, _)| k)
             .chain(self.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k))
         {
             let rest = &key[prefix.len()..];
@@ -146,17 +195,18 @@ impl MemFs {
     }
 
     pub fn remove(&mut self, rel: &str, recursive: bool, force: bool) -> std::io::Result<()> {
-        if self.files.remove(rel).is_some() {
+        if let Some((bytes, _)) = self.files.remove(rel) {
+            self.bytes = self.bytes.saturating_sub(bytes.len());
             return Ok(());
         }
-        if self.dirs.contains(rel) {
+        if self.dirs.contains_key(rel) {
             if !recursive {
                 let empty = if rel.is_empty() {
                     self.files.is_empty() && self.dirs.len() <= 1
                 } else {
                     let prefix = format!("{rel}/");
                     !self.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
-                        && !self.dirs.range(prefix.clone()..).next().is_some_and(|k| k.starts_with(&prefix))
+                        && !self.dirs.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
                 };
                 if !empty {
                     return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
@@ -167,13 +217,25 @@ impl MemFs {
             if rel.is_empty() {
                 self.dirs.clear();
                 self.files.clear();
+                self.bytes = 0;
                 return Ok(());
             }
             let prefix = format!("{rel}/");
             self.dirs.remove(rel);
-            self.dirs.retain(|k| !k.starts_with(&prefix));
-            self.files.retain(|k, _| !k.starts_with(&prefix));
+            self.dirs.retain(|k, _| !k.starts_with(&prefix));
+            let removed_bytes = &mut self.bytes;
+            self.files.retain(|k, (bytes, _)| {
+                if k.starts_with(&prefix) {
+                    *removed_bytes = removed_bytes.saturating_sub(bytes.len());
+                    false
+                } else {
+                    true
+                }
+            });
             return Ok(());
+        }
+        if self.has_file_ancestor(rel) {
+            return Err(std::io::ErrorKind::NotADirectory.into());
         }
         if force {
             Ok(())
@@ -182,13 +244,16 @@ impl MemFs {
         }
     }
 
-    /// Snapshot every file under `dir/` with `dir/` stripped (for in-memory `Property`).
-    pub fn files_under(&self, dir: &str) -> BTreeMap<String, Vec<u8>> {
+    /// Names of regular files directly in `dir/` (sorted by byte order).
+    pub fn direct_file_names(&self, dir: &str) -> Vec<String> {
         let prefix = format!("{dir}/");
         self.files
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .map(|(k, v)| (k[prefix.len()..].to_string(), v.clone()))
+            .filter_map(|(k, _)| {
+                let rest = &k[prefix.len()..];
+                (!rest.contains('/')).then(|| rest.to_string())
+            })
             .collect()
     }
 
@@ -197,9 +262,9 @@ impl MemFs {
         let prefix = format!("{dir}/");
         self.files
             .into_iter()
-            .filter_map(|(k, v)| {
+            .filter_map(|(k, (bytes, _))| {
                 let rest = k.strip_prefix(&prefix)?;
-                (!rest.contains('/')).then(|| (rest.to_string(), v))
+                (!rest.contains('/')).then(|| (rest.to_string(), bytes))
             })
             .collect()
     }
@@ -301,14 +366,7 @@ struct Fs {
 impl Fs {
     fn rel(&self, path: &Path) -> std::io::Result<String> {
         let stripped = path.strip_prefix(&self.root).map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-        Ok(stripped
-            .components()
-            .filter_map(|part| match part {
-                Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/"))
+        Ok(stripped.to_string_lossy().into_owned())
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -327,10 +385,7 @@ impl Fs {
 
     fn stat(&self, path: &Path) -> std::io::Result<(bool, u64, f64)> {
         match &self.mem {
-            Some(mem) => {
-                let (is_dir, size) = mem.borrow().stat(&self.rel(path)?)?;
-                Ok((is_dir, size, 0.0))
-            }
+            Some(mem) => mem.borrow().stat(&self.rel(path)?),
             None => {
                 let found = std::fs::metadata(path)?;
                 let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
@@ -437,6 +492,8 @@ fn refuse(ctx: &Ctx<'_>, error: &std::io::Error, call: &str, path: &str) -> rqui
         Kind::NotADirectory => ("ENOTDIR", "not a directory"),
         Kind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
         Kind::DirectoryNotEmpty => ("ENOTEMPTY", "directory not empty"),
+        Kind::InvalidInput => ("EINVAL", "invalid argument"),
+        Kind::OutOfMemory => ("ENOMEM", "cannot allocate memory"),
         _ => ("EIO", "i/o error"),
     };
     Exception::throw_message(ctx, &format!("{code}: {text}, {call} '{path}'"))
@@ -473,11 +530,7 @@ fn module(source: &str) -> bool {
 }
 
 /// ES module names: built-ins by name, files by their path inside the sandbox.
-struct Files {
-    fs: Fs,
-}
-
-impl Resolver for Files {
+impl Resolver for Fs {
     fn resolve<'js>(
         &mut self,
         ctx: &Ctx<'js>,
@@ -491,7 +544,7 @@ impl Resolver for Files {
         let from = Path::new(base).parent().unwrap_or(Path::new("/"));
         let wanted = from.join(name).to_string_lossy().into_owned();
         for candidate in [wanted.clone(), format!("{wanted}.js"), format!("{wanted}.mjs"), format!("{wanted}/index.js")] {
-            if let Some(file) = inside(&self.fs.root, &candidate).filter(|file| self.fs.is_file(file)) {
+            if let Some(file) = inside(&self.root, &candidate).filter(|file| self.is_file(file)) {
                 return Ok(file.to_string_lossy().into_owned());
             }
         }
@@ -499,7 +552,7 @@ impl Resolver for Files {
     }
 }
 
-impl Loader for Files {
+impl Loader for Fs {
     fn load<'js>(
         &mut self,
         ctx: &Ctx<'js>,
@@ -507,8 +560,8 @@ impl Loader for Files {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
         if name.starts_with('/') {
-            let path = reach(ctx, &self.fs.root, "open", name)?;
-            let source = self.fs.read_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
+            let path = reach(ctx, &self.root, "open", name)?;
+            let source = self.read_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
         // A built-in: its CommonJS exports, re-exported by name.
@@ -590,7 +643,7 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
     let stop = limit.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || crate::signal::interrupted() || Instant::now() > stop.get())));
     let fs = Fs { root: sandbox.root.clone(), mem: sandbox.mem.clone() };
-    runtime.set_loader(Files { fs: fs.clone() }, Files { fs: fs.clone() });
+    runtime.set_loader(fs.clone(), fs.clone());
     let rejections = unhandled.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
         let mut waiting = rejections.borrow_mut();

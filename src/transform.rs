@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -73,32 +73,40 @@ fn link(name: &str) -> Value {
     json!({ "/": format!("./{name}") })
 }
 
+fn check_interrupted() -> Result<(), Fail> {
+    if let Some(sig) = crate::signal::caught() {
+        return Err(format!("Transform interrupted by signal {sig}").into());
+    }
+    Ok(())
+}
+
 /// Unpack a ZIP archive into `prefix/` inside `fs` without touching the host filesystem.
 /// Entries escaping the archive root are ignored; total entries and bytes are bounded.
 fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
     let opened = std::fs::File::open(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    if opened.metadata()?.len() > MAX_ZIP_BYTES {
+        return Err(format!("{}: archive size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
+    }
     let mut archive = zip::ZipArchive::new(opened).map_err(|error| format!("{} is not a ZIP file: {error}", file.display()))?;
+    if archive.has_duplicate_names() {
+        return Err(format!("{}: archive contains duplicate entry names", file.display()).into());
+    }
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(format!("{}: archive exceeds {MAX_ZIP_ENTRIES} entries", file.display()).into());
     }
     fs.mkdir(prefix, true)?;
     let mut remaining = MAX_ZIP_BYTES;
     for at in 0..archive.len() {
+        check_interrupted()?;
         let entry = archive.by_index(at)?;
         let Some(name) = entry.enclosed_name() else {
             continue;
         };
-        let parts: Vec<String> = name
-            .components()
-            .filter_map(|part| match part {
-                Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect();
-        if parts.is_empty() {
+        let name_str = name.to_string_lossy();
+        if name_str.is_empty() {
             continue;
         }
-        let rel = format!("{prefix}/{}", parts.join("/"));
+        let rel = format!("{prefix}/{name_str}");
         if entry.is_dir() {
             fs.mkdir(&rel, true)?;
             continue;
@@ -106,13 +114,22 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
         if let Some((parent, _)) = rel.rsplit_once('/') {
             fs.mkdir(parent, true)?;
         }
-        if entry.size() > remaining {
+        let declared = entry.size();
+        if declared > remaining {
             return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
         }
-        let mut bytes = Vec::with_capacity((entry.size() as usize).min(1 << 20));
+        let mut bytes = Vec::new();
         entry.take(remaining + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > remaining {
             return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
+        }
+        if bytes.len() as u64 != declared {
+            return Err(format!(
+                "{}: entry {name_str} size mismatch (declared {declared}, read {})",
+                file.display(),
+                bytes.len()
+            )
+            .into());
         }
         remaining -= bytes.len() as u64;
         fs.write(&rel, bytes)?;
@@ -123,6 +140,7 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
 /// Pack staged `data/` files in memory as the output ZIP and flush once to `output`.
 fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
     for (name, bytes) in data.iter().filter(|(name, _)| name.ends_with(".json")) {
+        check_interrupted()?;
         let parsed = parse_json(name, bytes)?;
         for doc in crate::archive::documents(&parsed) {
             crate::archive::pointer(doc).map_err(|error| format!("{name}: {error}"))?;
@@ -130,25 +148,33 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
     }
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, bytes) in &data {
+    let mut listed = Vec::with_capacity(data.len());
+    for (name, bytes) in data {
+        check_interrupted()?;
         writer.start_file(format!("data/{name}"), options)?;
-        writer.write_all(bytes)?;
+        writer.write_all(&bytes)?;
+        drop(bytes);
+        listed.push(name);
     }
     let archive = writer.finish()?.into_inner();
+    check_interrupted()?;
     if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(output, archive).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
-    Ok(data.into_keys().collect())
+    Ok(listed)
 }
 
 /// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
 fn seed(fs: &mut MemFs, shared: &Mutex<Shared>) -> Result<(), Fail> {
-    let text =
-        fs.read("input/seed.csv").map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?.to_vec();
-    let mut reader = csv::Reader::from_reader(text.as_slice());
-    let headers = reader.headers()?.clone();
-    let row = reader.records().next().ok_or("seed.csv has no data row")??;
+    let (headers, row) = {
+        let text =
+            fs.read("input/seed.csv").map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
+        let mut reader = csv::Reader::from_reader(text);
+        let headers = reader.headers()?.clone();
+        let row = reader.records().next().ok_or("seed.csv has no data row")??;
+        (headers, row)
+    };
     let field =
         |name: &str| headers.iter().position(|header| header == name).and_then(|at| row.get(at)).unwrap_or("").to_string();
     let filled = |name: &str| Some(field(name)).filter(|value| !value.is_empty());
@@ -396,13 +422,13 @@ struct Coverage {
 }
 
 fn write_ledgers(
-    fs: &mut MemFs,
+    fs: &Rc<RefCell<MemFs>>,
     ledgers: BTreeMap<String, Coverage>,
     entities: &HashSet<String>,
     written: &mut HashSet<String>,
     relations: &mut Vec<(String, Vec<String>)>,
 ) -> Result<(), Fail> {
-    let property = Property::in_memory("data", PathBuf::from(WORK_ROOT).join("data"), fs.files_under("data"));
+    let property = Property::in_memory("data", PathBuf::from(WORK_ROOT).join("data"), Rc::clone(fs), "data");
     let mut targets = BTreeMap::new();
     for (at, (document, Coverage { units, error, mut strip, reads })) in ledgers.into_iter().enumerate() {
         let automatic = strip.is_empty() && reads.is_empty();
@@ -424,8 +450,11 @@ fn write_ledgers(
             }
             if !targets.contains_key(&entity) {
                 let rel = format!("data/{entity}.json");
-                let bytes = fs.read(&rel).map_err(|error| format!("cannot read {rel}: {error}"))?;
-                let value = parse_json(&rel, bytes)?;
+                let value = {
+                    let store = fs.borrow();
+                    let bytes = store.read(&rel).map_err(|error| format!("cannot read {rel}: {error}"))?;
+                    parse_json(&rel, bytes)?
+                };
                 targets.insert(entity.clone(), (crate::hash::entity_cid(&property, &entity)?, value));
             }
             let (cid, value) = &targets[&entity];
@@ -452,12 +481,13 @@ fn write_ledgers(
             Ok(name)
         };
         let work = claim(format!("work_ledger_{}", at + 1))?;
-        save(fs, &format!("data/{work}.json"), &value)?;
+        let mut store = fs.borrow_mut();
+        save(&mut store, &format!("data/{work}.json"), &value)?;
         let edge = claim(format!("{work}_has_source_document"))?;
-        relationship(fs, relations, &edge, "work_has_source_document".into(), &work, &document)?;
+        relationship(&mut store, relations, &edge, "work_has_source_document".into(), &work, &document)?;
         for (index, ((class, _), entity)) in owners.into_iter().enumerate() {
             let name = claim(format!("{class}_has_{work}_{}", index + 1))?;
-            relationship(fs, relations, &name, format!("{class}_has_work"), &entity, &work)?;
+            relationship(&mut store, relations, &name, format!("{class}_has_work"), &entity, &work)?;
         }
     }
     Ok(())
@@ -746,7 +776,7 @@ fn handled(
         if let Some(name) = strips.keys().next() {
             return Err(format!("{name} links to no embedded source_document by work_has_source_document").into());
         }
-        write_ledgers(&mut fs.borrow_mut(), ledgers, &entities, &mut written, &mut relations)?;
+        write_ledgers(fs, ledgers, &entities, &mut written, &mut relations)?;
         capture::autolink(
             staged,
             &mut fs.borrow_mut(),
