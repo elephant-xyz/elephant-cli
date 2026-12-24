@@ -252,12 +252,14 @@ fn same_facts(one: &[u8], other: &[u8]) -> Result<(), String> {
     Err(format!("state different facts in {}", kinds.into_iter().collect::<Vec<_>>().join(", ")))
 }
 
-/// Whether two records of one identity are captures of one thing at two times: they come from the same requests, and
-/// these name every value of the identity. The request of a file with many records does not.
-fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<bool, serde_json::Error> {
-    let asked = |bytes: &[u8]| -> Result<BTreeSet<String>, serde_json::Error> {
-        Ok(requests(&serde_json::from_slice(bytes)?).map(canonical).collect())
-    };
+/// The requests of a packed record, each in canonical form.
+fn asked(bytes: &[u8]) -> Result<BTreeSet<String>, serde_json::Error> {
+    Ok(requests(&serde_json::from_slice(bytes)?).map(canonical).collect())
+}
+
+/// The requests two records of one identity share if they are captures of one thing at two times: they come from the
+/// same requests, and these name every value of the identity.
+fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTreeSet<String>>, serde_json::Error> {
     let requests = asked(one)?;
     let named = |atom: &IdentityAtom| {
         let text = match atom {
@@ -271,7 +273,8 @@ fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<bool, serde
             .iter()
             .any(|request| request.match_indices(&text).any(|(at, _)| whole((&request[..at], &request[at + text.len()..]))))
     };
-    Ok(key.0.iter().all(named) && requests == asked(other)?)
+    let same = key.0.iter().all(named) && requests == asked(other)?;
+    Ok(same.then_some(requests))
 }
 
 /// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for zero-copy block reuse.
@@ -423,6 +426,7 @@ fn load_base(
     let mut records: BTreeMap<(IdentityKey, Tier), RecordRef> = BTreeMap::new();
     let mut copies: Vec<RecordRef> = Vec::new();
     let mut superseded: Vec<String> = Vec::new();
+    let mut captures: HashMap<BTreeSet<String>, IdentityKey> = HashMap::new();
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
@@ -483,25 +487,39 @@ fn load_base(
                     let (one, other) = (car.bytes(verified[&held.get().cid]), car.bytes(record.place));
                     let replaces = match same_facts(one, other) {
                         Ok(()) => copy.rank() < held.get().rank(),
-                        // A record does not tell when it was captured. A build without identities adds its inputs in
-                        // order, so the later place in the CAR is the only sign of the newer capture.
-                        Err(_) if recaptured(&held.key().0, one, other)? => {
-                            superseded.push(format!("({}): {} replaced by {}", held.key().0, held.get().cid, copy.cid));
-                            true
-                        }
                         Err(reason) => {
-                            return Err(format!(
-                                "duplicate identity ({}) in base CAR: records {} and {} {reason}",
-                                held.key().0,
-                                held.get().cid,
-                                copy.cid
-                            )
-                            .into());
+                            let key = &held.key().0;
+                            let requests = recaptured(key, one, other)?.ok_or_else(|| {
+                                format!(
+                                    "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
+                                    held.get().cid,
+                                    copy.cid
+                                )
+                            })?;
+                            captures.insert(requests, key.clone());
+                            // A record does not tell when it was captured. A build without identities adds its inputs in
+                            // order, so the later place in the CAR is the only sign of the newer capture.
+                            superseded.push(format!("({key}): {} replaced by {}", held.get().cid, copy.cid));
+                            true
                         }
                     };
                     copies.push(if replaces { held.insert(copy) } else { copy });
                 }
             }
+        }
+    }
+
+    // A request that also gave records of other identities, such as a bulk file, does not tell which are one record.
+    for (cid, place) in located.iter().filter(|_| !captures.is_empty()) {
+        let bytes = car.bytes(*place);
+        let Some(key) = captures.get(&asked(bytes)?) else { continue };
+        let other = identity(&serde_json::from_slice(bytes)?, fields)?;
+        if other != *key {
+            return Err(format!(
+                "duplicate identity ({key}) in base CAR: its records state different facts, and record {cid} of ({other}) \
+                 comes from the same requests"
+            )
+            .into());
         }
     }
 

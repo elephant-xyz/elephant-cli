@@ -1062,6 +1062,16 @@ fn refuses_different_facts_under_one_identity_and_names_what_differs_without_val
             assert!(!scratch.path("refused.car").exists() && !scratch.path("refused.csv").exists());
         }
     }
+    // A file can have the identity in its name by chance. It also holds records of other identities.
+    let dated = json!({"method": "GET", "url": "https://county.example.com/roll-2025-12-22.csv"});
+    for (name, parcel, legal) in [("a", "12", "LOT 1"), ("b", "12", "SECRET LOT"), ("c", "13", "LOT 3")] {
+        download_from(&scratch, "dated", name, parcel, legal, 1, &dated);
+    }
+    let root = publish(&scratch, "dated");
+    let args = ["--identity-field", "parcel_identifier", "--base-car", "dated.car", "--base-cid", &root];
+    let ran = id_hash(&scratch, "new", "refused", &args);
+    assert!(ran.code == 2 && ran.stderr.contains("comes from the same requests"), "{}{}", ran.stdout, ran.stderr);
+
     // Nor do captures of one record in the input tell which is newer.
     download(&scratch, "captures", "a", "P-1", "LOT 1", 1);
     download(&scratch, "captures", "b", "P-1", "LOT 2", 2);
