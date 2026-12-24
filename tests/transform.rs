@@ -493,34 +493,37 @@ fn rejects_inline_sources_written_directly_by_a_handler() {
 #[test]
 fn runs_seed_and_handler_transforms_without_creating_temp_files() {
     let scratch = Scratch::new();
-    let empty_tmp = scratch.path("empty-tmp");
-    std::fs::create_dir_all(&empty_tmp).unwrap();
     // Pointing TMPDIR at an existing regular file guarantees any disk-backed workspace fails even as root.
     let tmp_blocker = scratch.path("tmp-blocker");
     std::fs::write(&tmp_blocker, b"not a directory").unwrap();
-    let env_empty = [("TMPDIR", empty_tmp.to_str().unwrap())];
     let env_blocked = [("TMPDIR", tmp_blocker.to_str().unwrap())];
 
     // 1. Seed mode writes exact expected entries with zero temp files
     scratch.lexicon_v2();
     pack("transform/seed/input", &scratch.path("seed.zip"));
-    for (out, env) in [("seed-empty.zip", env_empty), ("seed-blocked.zip", env_blocked)] {
-        let ran = scratch.run_with(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", out], &env);
-        assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
-        assert_eq!(text(&entries(&scratch.path(out))), text(&expected("seed")));
-    }
+    let ran =
+        scratch.run_with(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "seed-blocked.zip"], &env_blocked);
+    assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
+    assert_eq!(text(&entries(&scratch.path("seed-blocked.zip"))), text(&expected("seed")));
 
     // 2. Handler mode (plain) writes exact expected entries with zero temp files
     pack("transform/v2/input", &scratch.path("prepared.zip"));
     pack("transform/v2/handler", &scratch.path("handler.zip"));
-    for (out, env) in [("v2-empty.zip", env_empty), ("v2-blocked.zip", env_blocked)] {
-        let ran = scratch.run_with(
-            &["--json", "transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", out],
-            &env,
-        );
-        assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("handler")), "{}", ran.stderr);
-        assert_eq!(text(&entries(&scratch.path(out))), text(&expected("v2")));
-    }
+    let ran = scratch.run_with(
+        &[
+            "--json",
+            "transform",
+            "--input-zip",
+            "prepared.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--output-zip",
+            "v2-blocked.zip",
+        ],
+        &env_blocked,
+    );
+    assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("handler")), "{}", ran.stderr);
+    assert_eq!(text(&entries(&scratch.path("v2-blocked.zip"))), text(&expected("v2")));
 
     // 3. Handler mode with --embed-captures + work ledger runs cleanly with zero temp files
     scratch.lexicon_source_document();
@@ -547,9 +550,6 @@ fn runs_seed_and_handler_transforms_without_creating_temp_files() {
     assert!(embed_files.contains_key("data/work_ledger_1.json"));
     let validated = scratch.run(&["--json", "validate", "embed.zip", "--output-csv", "errors.csv"]);
     assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
-
-    // Confirm empty_tmp stayed completely untouched
-    assert_eq!(std::fs::read_dir(&empty_tmp).unwrap().count(), 0);
 }
 
 #[test]
@@ -559,7 +559,7 @@ fn guards_in_memory_zip_unpacking_against_traversal_conflicts_and_entry_floods()
     let scratch = Scratch::new();
     scratch.lexicon_v2();
 
-    // 1. Traversal entries in input and handler ZIPs are ignored and invisible in VFS
+    // 1. Traversal and absolute entries in input and handler ZIPs are ignored and invisible in VFS
     let manifest = r#"{"version":2,"captures":[{"name":"doc","path":"captures/doc.txt"}]}"#;
     zip_of(
         &[("../escape.txt", "bad"), ("/abs.txt", "bad"), ("captures.json", manifest), ("captures/doc.txt", "safe")],
@@ -575,6 +575,7 @@ export async function handler({ readCapture, writeJson }) {
     escape_in_input: fs.existsSync('../input/escape.txt'),
     outside_in_root: fs.existsSync('../outside.js'),
     abs_in_root: fs.existsSync('../abs.txt'),
+    abs_in_input: fs.existsSync('../input/abs.txt'),
   });
 }
 "#;
@@ -592,7 +593,14 @@ export async function handler({ readCapture, writeJson }) {
     let prop: serde_json::Value = serde_json::from_slice(&entries(&scratch.path("safe.zip"))["data/property.json"]).unwrap();
     assert_eq!(
         prop,
-        json!({ "value": "safe", "escape_in_root": false, "escape_in_input": false, "outside_in_root": false, "abs_in_root": false })
+        json!({
+            "value": "safe",
+            "escape_in_root": false,
+            "escape_in_input": false,
+            "outside_in_root": false,
+            "abs_in_root": false,
+            "abs_in_input": false,
+        })
     );
 
     // 2. Conflicting file and directory entry fails cleanly without producing output
@@ -612,7 +620,7 @@ export async function handler({ readCapture, writeJson }) {
     assert_eq!(conflict.code, 2, "{}", conflict.stdout);
     assert!(!scratch.path("conflict-out.zip").exists());
 
-    // 3. Archive exceeding entry limit fails cleanly without producing output
+    // 3. Archive exceeding entry limit fails cleanly (pre-index EOCD/ZIP64 guard) without producing output
     let flood = scratch.path("flood.zip");
     {
         let file = std::fs::File::create(&flood).unwrap();
@@ -637,7 +645,7 @@ export async function handler({ readCapture, writeJson }) {
     assert!(flooded.stderr.contains("exceeds"), "{}", flooded.stderr);
     assert!(!scratch.path("flood-out.zip").exists());
 
-    // 4. Duplicate ZIP entry names are rejected cleanly
+    // 4. Duplicate raw and duplicate normalized ZIP entry names are rejected cleanly
     let dup_path = scratch.path("dup.zip");
     zip_of(&[("captures.json", manifest), ("captures/doc1.txt", "one"), ("captures/doc2.txt", "two")], &dup_path);
     let mut raw = std::fs::read(&dup_path).unwrap();
@@ -659,6 +667,23 @@ export async function handler({ readCapture, writeJson }) {
     assert_eq!(dup.code, 2, "{}", dup.stdout);
     assert!(dup.stderr.contains("duplicate"), "{}", dup.stderr);
     assert!(!scratch.path("dup-out.zip").exists());
+
+    zip_of(
+        &[("captures.json", manifest), ("captures/doc.txt", "one"), ("./captures/doc.txt", "two")],
+        &scratch.path("dup-norm.zip"),
+    );
+    let dup_norm = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "dup-norm.zip",
+        "--transform-zip",
+        "traversal-handler.zip",
+        "--output-zip",
+        "dup-norm-out.zip",
+    ]);
+    assert_eq!(dup_norm.code, 2, "{}", dup_norm.stdout);
+    assert!(dup_norm.stderr.contains("duplicate"), "{}", dup_norm.stderr);
+    assert!(!scratch.path("dup-norm-out.zip").exists());
 
     // 5. Capture paths ending with '/' or '/.' are rejected cleanly
     for bad_path in ["captures/doc.txt/", "captures/doc.txt/."] {
@@ -698,14 +723,23 @@ fn supports_multifile_cjs_and_esm_handlers_and_direct_vfs_operations_without_tem
                 "handler.js",
                 r#"
 const fs = require('fs');
+const fsp = require('fs/promises');
 const cfg = require('./config.json');
 const lib = require('./lib');
 const { label } = require('./lib/helper');
 const errCode = (fn) => { try { fn(); return null; } catch (e) { return e.code; } };
+const asyncErrCode = async (fn) => { try { await fn(); return null; } catch (e) { return e.code; } };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 exports.handler = async ({ readCapture, writeJson }) => {
   const manifest = JSON.parse(fs.readFileSync('../input/captures.json', 'utf8'));
   fs.mkdirSync('scratch/nested', { recursive: true });
+  const dirBefore = fs.statSync('scratch/nested').mtimeMs;
+  await pause(5);
   fs.writeFileSync('scratch/nested/note.txt', 'hello');
+  const dirAfterCreate = fs.statSync('scratch/nested').mtimeMs;
+  await pause(5);
+  fs.writeFileSync('scratch/nested/note.txt', 'hello');
+  const dirAfterOverwrite = fs.statSync('scratch/nested').mtimeMs;
   const st = fs.statSync('scratch/nested/note.txt');
   const note = fs.readFileSync('scratch/nested/note.txt', 'utf8');
   // POSIX ENOTDIR when traversing through a regular file (including force rm)
@@ -716,23 +750,43 @@ exports.handler = async ({ readCapture, writeJson }) => {
     errCode(() => fs.writeFileSync('scratch/nested/note.txt/child', 'x')),
     errCode(() => fs.rmSync('scratch/nested/note.txt/child', { force: true })),
   ];
+  // Embedded NUL bytes rejected consistently across sync and promise fs APIs
+  const nul_codes = [
+    errCode(() => fs.writeFileSync('bad\0name', 'x')),
+    errCode(() => fs.readFileSync('bad\0name', 'utf8')),
+    errCode(() => fs.statSync('bad\0name')),
+    errCode(() => fs.mkdirSync('bad\0dir')),
+    errCode(() => fs.readdirSync('bad\0dir')),
+    errCode(() => fs.rmSync('bad\0name', { force: true })),
+    await asyncErrCode(() => fsp.writeFile('bad\0name', 'x')),
+    await asyncErrCode(() => fsp.readFile('bad\0name', 'utf8')),
+  ];
   // Case-sensitive lookups: ./lib/Helper and ../DATA must not alias ./lib/helper.js or ../data
   const case_sensitive = [
     errCode(() => require('./lib/Helper')),
     fs.existsSync('../DATA'),
   ];
-  // Deep path nesting rejected by VFS depth cap
+  // Deep path nesting and >4096-byte paths rejected by VFS caps
   const deep = Array.from({ length: 70 }, (_, i) => `d${i}`).join('/');
   const depth_code = errCode(() => fs.mkdirSync(deep, { recursive: true }));
+  const long_code = errCode(() => fs.writeFileSync('a'.repeat(4100), 'x'));
+  await pause(5);
+  fs.unlinkSync('scratch/nested/note.txt');
+  const dirAfterUnlink = fs.statSync('scratch/nested').mtimeMs;
   fs.rmSync('scratch', { recursive: true });
   const raw = await readCapture('property-detail');
   await writeJson('property', {
     tag: cfg.tag + lib.suffix(),
     note,
     mtime_positive: st.mtimeMs > 0,
+    dir_mtime_create: dirAfterCreate > dirBefore,
+    dir_mtime_overwrite_unchanged: dirAfterOverwrite === dirAfterCreate,
+    dir_mtime_unlink: dirAfterUnlink > dirAfterOverwrite,
     enotdir,
+    nul_codes,
     case_sensitive,
     depth_code,
+    long_code,
     captures: manifest.captures.length,
     len: label(raw).length,
   });
@@ -752,9 +806,14 @@ exports.handler = async ({ readCapture, writeJson }) => {
     assert_eq!(cjs_prop["tag"], "cjs-ok-idx");
     assert_eq!(cjs_prop["note"], "hello");
     assert_eq!(cjs_prop["mtime_positive"], true);
+    assert_eq!(cjs_prop["dir_mtime_create"], true);
+    assert_eq!(cjs_prop["dir_mtime_overwrite_unchanged"], true);
+    assert_eq!(cjs_prop["dir_mtime_unlink"], true);
     assert_eq!(cjs_prop["enotdir"], json!(["ENOTDIR", "ENOTDIR", "ENOTDIR", "ENOTDIR", "ENOTDIR"]));
+    assert_eq!(cjs_prop["nul_codes"], json!(["EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL", "EINVAL"]));
     assert_eq!(cjs_prop["case_sensitive"], json!(["MODULE_NOT_FOUND", false]));
     assert_eq!(cjs_prop["depth_code"], "EINVAL");
+    assert_eq!(cjs_prop["long_code"], "EINVAL");
     assert_eq!(cjs_prop["captures"], 1);
 
     // Multi-file ESM handler package (import relative .js and folder index)

@@ -33,7 +33,15 @@ fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
 }
 
+fn check_nul(rel: &str) -> std::io::Result<()> {
+    if rel.as_bytes().contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"));
+    }
+    Ok(())
+}
+
 fn check_path(rel: &str) -> std::io::Result<()> {
+    check_nul(rel)?;
     if rel.len() > MAX_PATH_BYTES || (!rel.is_empty() && rel.split('/').count() > MAX_PATH_DEPTH) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "in-memory path exceeds depth or length limit"));
     }
@@ -53,6 +61,11 @@ impl MemFs {
         Self { dirs: BTreeMap::from([(String::new(), now_ms())]), files: BTreeMap::new(), bytes: 0 }
     }
 
+    /// Remaining file-byte capacity under `MAX_MEMFS_BYTES`.
+    pub fn remaining_bytes(&self) -> u64 {
+        MAX_MEMFS_BYTES.saturating_sub(self.bytes) as u64
+    }
+
     fn has_file_ancestor(&self, rel: &str) -> bool {
         let mut end = rel.len();
         while let Some(slash) = rel[..end].rfind('/') {
@@ -62,6 +75,26 @@ impl MemFs {
             end = slash;
         }
         false
+    }
+
+    fn require_parent(&self, rel: &str) -> std::io::Result<()> {
+        if self.has_file_ancestor(rel) {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !self.dirs.contains_key(parent) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+
+    fn touch_parent(&mut self, rel: &str, now: f64) {
+        if !rel.is_empty() {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if let Some(mtime) = self.dirs.get_mut(parent) {
+                *mtime = now;
+            }
+        }
     }
 
     fn missing(&self, rel: &str) -> std::io::Error {
@@ -78,6 +111,7 @@ impl MemFs {
     }
 
     pub fn stat(&self, rel: &str) -> std::io::Result<(bool, u64, f64)> {
+        check_nul(rel)?;
         if let Some(&mtime) = self.dirs.get(rel) {
             return Ok((true, 0, mtime));
         }
@@ -85,6 +119,7 @@ impl MemFs {
     }
 
     pub fn read(&self, rel: &str) -> std::io::Result<&[u8]> {
+        check_nul(rel)?;
         if let Some((bytes, _)) = self.files.get(rel) {
             return Ok(bytes.as_slice());
         }
@@ -99,23 +134,22 @@ impl MemFs {
         if rel.is_empty() || self.dirs.contains_key(rel) {
             return Err(std::io::ErrorKind::IsADirectory.into());
         }
-        if self.has_file_ancestor(rel) {
-            return Err(std::io::ErrorKind::NotADirectory.into());
-        }
-        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if !self.dirs.contains_key(parent) {
-            return Err(std::io::ErrorKind::NotFound.into());
-        }
+        self.require_parent(rel)?;
+        let existed = self.files.contains_key(rel);
         let prev = self.files.get(rel).map_or(0, |(existing, _)| existing.len());
-        let added = usize::from(!self.files.contains_key(rel));
+        let added = usize::from(!existed);
         let Some(next_bytes) = self.bytes.saturating_sub(prev).checked_add(bytes.len()).filter(|&n| n <= MAX_MEMFS_BYTES) else {
             return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace byte limit exceeded"));
         };
         if self.files.len() + self.dirs.len() + added > MAX_MEMFS_ENTRIES {
             return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
         }
+        let now = now_ms();
         self.bytes = next_bytes;
-        self.files.insert(rel.to_string(), (bytes, now_ms()));
+        self.files.insert(rel.to_string(), (bytes, now));
+        if !existed {
+            self.touch_parent(rel, now);
+        }
         Ok(())
     }
 
@@ -134,17 +168,12 @@ impl MemFs {
             if self.dirs.contains_key(rel) || self.files.contains_key(rel) {
                 return Err(std::io::ErrorKind::AlreadyExists.into());
             }
-            if self.has_file_ancestor(rel) {
-                return Err(std::io::ErrorKind::NotADirectory.into());
-            }
-            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-            if !self.dirs.contains_key(parent) {
-                return Err(std::io::ErrorKind::NotFound.into());
-            }
+            self.require_parent(rel)?;
             if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
                 return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
             }
             self.dirs.insert(rel.to_string(), now);
+            self.touch_parent(rel, now);
             return Ok(());
         }
         if !self.dirs.contains_key("") {
@@ -165,12 +194,14 @@ impl MemFs {
                     return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
                 }
                 self.dirs.insert(cur.clone(), now);
+                self.touch_parent(&cur, now);
             }
         }
         Ok(())
     }
 
     pub fn list(&self, rel: &str) -> std::io::Result<Vec<String>> {
+        check_nul(rel)?;
         if self.files.contains_key(rel) || self.has_file_ancestor(rel) {
             return Err(std::io::ErrorKind::NotADirectory.into());
         }
@@ -195,8 +226,10 @@ impl MemFs {
     }
 
     pub fn remove(&mut self, rel: &str, recursive: bool, force: bool) -> std::io::Result<()> {
+        check_nul(rel)?;
         if let Some((bytes, _)) = self.files.remove(rel) {
             self.bytes = self.bytes.saturating_sub(bytes.len());
+            self.touch_parent(rel, now_ms());
             return Ok(());
         }
         if self.dirs.contains_key(rel) {
@@ -212,6 +245,7 @@ impl MemFs {
                     return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
                 }
                 self.dirs.remove(rel);
+                self.touch_parent(rel, now_ms());
                 return Ok(());
             }
             if rel.is_empty() {
@@ -232,6 +266,7 @@ impl MemFs {
                     true
                 }
             });
+            self.touch_parent(rel, now_ms());
             return Ok(());
         }
         if self.has_file_ancestor(rel) {
@@ -402,13 +437,7 @@ impl Fs {
     }
 
     fn read_string(&self, path: &Path) -> std::io::Result<String> {
-        match &self.mem {
-            Some(mem) => {
-                let bytes = mem.borrow().read(&self.rel(path)?)?.to_vec();
-                String::from_utf8(bytes).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-            }
-            None => std::fs::read_to_string(path),
-        }
+        String::from_utf8(self.read(path)?).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
 
     fn write(&self, path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
@@ -1056,4 +1085,43 @@ fn describe_rejection_value(value: &Value<'_>) -> String {
         return num.to_string();
     }
     "[object]".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memfs_tracks_bytes_across_overwrites_removals_and_enforces_path_boundaries() {
+        let mut fs = MemFs::new();
+        assert_eq!(fs.remaining_bytes(), MAX_MEMFS_BYTES as u64);
+
+        fs.mkdir("d", false).unwrap();
+        fs.write("d/a", vec![1; 100]).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 100) as u64);
+
+        // Overwrite shrinks/grows byte accounting accurately
+        fs.write("d/a", vec![2; 40]).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 40) as u64);
+        fs.write("d/b", vec![3; 60]).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 100) as u64);
+
+        // Single-file remove and recursive directory remove both reclaim bytes
+        fs.remove("d/a", false, false).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 60) as u64);
+        fs.remove("d", true, false).unwrap();
+        assert_eq!(fs.remaining_bytes(), MAX_MEMFS_BYTES as u64);
+
+        // Exact 4,096-byte path passes; 4,097-byte path fails with InvalidInput
+        let exact_len = "a".repeat(MAX_PATH_BYTES);
+        fs.write(&exact_len, vec![1]).unwrap();
+        let too_long = "a".repeat(MAX_PATH_BYTES + 1);
+        assert_eq!(fs.write(&too_long, vec![1]).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        // Exact 64-component path passes; 65-component path fails with InvalidInput
+        let exact_depth = (0..MAX_PATH_DEPTH).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+        fs.mkdir(&exact_depth, true).unwrap();
+        let too_deep = (0..=MAX_PATH_DEPTH).map(|i| format!("e{i}")).collect::<Vec<_>>().join("/");
+        assert_eq!(fs.mkdir(&too_deep, true).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

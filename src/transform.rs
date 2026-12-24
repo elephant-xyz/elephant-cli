@@ -19,7 +19,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
@@ -30,6 +30,8 @@ static REASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0
 const WORK_ROOT: &str = "/work";
 const MAX_ZIP_ENTRIES: usize = 65_536;
 const MAX_ZIP_BYTES: u64 = 1 << 30;
+const MAX_ZIP_CD_BYTES: u64 = 64 << 20;
+const IO_CHUNK_BYTES: usize = 64 * 1024;
 
 pub enum Package<'a> {
     Bytes(&'a [u8]),
@@ -80,13 +82,72 @@ fn check_interrupted() -> Result<(), Fail> {
     Ok(())
 }
 
+fn le_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+/// Enforce entry-count and central-directory size limits from the ZIP EOCD/ZIP64 footer
+/// before `ZipArchive::new` allocates the central-directory index.
+fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Result<(), Fail> {
+    let tail_start = len.saturating_sub(65_557 + 20);
+    opened.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = Vec::new();
+    opened.read_to_end(&mut tail)?;
+    let eocd_pos = (0..=tail.len().saturating_sub(22)).rev().find(|&pos| {
+        tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06]
+            && pos + 22 + usize::from(u16::from_le_bytes([tail[pos + 20], tail[pos + 21]])) == tail.len()
+    });
+    if let Some(pos) = eocd_pos {
+        let mut entries = u64::from(u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]));
+        let mut cd_size = u64::from(le_u32(&tail, pos + 12));
+        let cd_offset = u64::from(le_u32(&tail, pos + 16));
+        if entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+            if let Some(loc_pos) = pos.checked_sub(20).filter(|&p| tail[p..p + 4] == [0x50, 0x4b, 0x06, 0x07]) {
+                let z64_off = le_u64(&tail, loc_pos + 8);
+                if z64_off.checked_add(56).is_some_and(|end| end <= len) {
+                    opened.seek(SeekFrom::Start(z64_off))?;
+                    let mut z64 = [0u8; 56];
+                    opened.read_exact(&mut z64)?;
+                    if z64[0..4] == [0x50, 0x4b, 0x06, 0x06] {
+                        entries = le_u64(&z64, 32);
+                        cd_size = le_u64(&z64, 40);
+                    }
+                }
+            }
+        }
+        if entries > MAX_ZIP_ENTRIES as u64 {
+            return Err(format!("{}: archive exceeds {MAX_ZIP_ENTRIES} entries", file.display()).into());
+        }
+        if cd_size > MAX_ZIP_CD_BYTES {
+            return Err(format!("{}: archive central directory exceeds {MAX_ZIP_CD_BYTES} bytes", file.display()).into());
+        }
+    }
+    opened.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
 /// Unpack a ZIP archive into `prefix/` inside `fs` without touching the host filesystem.
-/// Entries escaping the archive root are ignored; total entries and bytes are bounded.
+/// Entries escaping the archive root or using absolute paths are ignored; total entries and bytes are bounded.
 fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
-    let opened = std::fs::File::open(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-    if opened.metadata()?.len() > MAX_ZIP_BYTES {
+    let mut opened = std::fs::File::open(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    let len = opened.metadata()?.len();
+    if len > MAX_ZIP_BYTES {
         return Err(format!("{}: archive size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
     }
+    check_zip_directory(&mut opened, file, len)?;
     let mut archive = zip::ZipArchive::new(opened).map_err(|error| format!("{} is not a ZIP file: {error}", file.display()))?;
     if archive.has_duplicate_names() {
         return Err(format!("{}: archive contains duplicate entry names", file.display()).into());
@@ -96,9 +157,13 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
     }
     fs.mkdir(prefix, true)?;
     let mut remaining = MAX_ZIP_BYTES;
+    let mut chunk = [0u8; IO_CHUNK_BYTES];
     for at in 0..archive.len() {
         check_interrupted()?;
-        let entry = archive.by_index(at)?;
+        let mut entry = archive.by_index(at)?;
+        if entry.name().is_ok_and(|raw| raw.starts_with('/') || raw.starts_with('\\')) {
+            continue;
+        }
         let Some(name) = entry.enclosed_name() else {
             continue;
         };
@@ -111,17 +176,28 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
             fs.mkdir(&rel, true)?;
             continue;
         }
+        if fs.is_file(&rel) {
+            return Err(format!("{}: duplicate normalized entry {name_str}", file.display()).into());
+        }
         if let Some((parent, _)) = rel.rsplit_once('/') {
             fs.mkdir(parent, true)?;
         }
         let declared = entry.size();
-        if declared > remaining {
+        let budget = remaining.min(fs.remaining_bytes());
+        if declared > budget {
             return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
         }
         let mut bytes = Vec::new();
-        entry.take(remaining + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > remaining {
-            return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
+        loop {
+            check_interrupted()?;
+            let read = entry.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            if bytes.len() as u64 + read as u64 > budget {
+                return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
+            }
+            bytes.extend_from_slice(&chunk[..read]);
         }
         if bytes.len() as u64 != declared {
             return Err(format!(
@@ -152,8 +228,10 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
     for (name, bytes) in data {
         check_interrupted()?;
         writer.start_file(format!("data/{name}"), options)?;
-        writer.write_all(&bytes)?;
-        drop(bytes);
+        for slice in bytes.chunks(IO_CHUNK_BYTES) {
+            check_interrupted()?;
+            writer.write_all(slice)?;
+        }
         listed.push(name);
     }
     let archive = writer.finish()?.into_inner();
@@ -162,6 +240,10 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(output, archive).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    if check_interrupted().is_err() {
+        let _ = std::fs::remove_file(output);
+        check_interrupted()?;
+    }
     Ok(listed)
 }
 
