@@ -457,6 +457,8 @@ pub struct Outcome {
     pub car: Option<(u64, String)>,
     /// Record-level counts when running in identity mode.
     pub records: Option<incremental::Counts>,
+    /// The first `NAMED` base records that a later capture replaced, by identity and CIDs.
+    pub superseded: Vec<String>,
     /// Data groups written packed.
     pub packed: usize,
     /// Data groups that could not be packed, and `<property>: <file>` for the first `NAMED` of them.
@@ -744,6 +746,7 @@ fn run_identity(
         }
     }
     csv.flush()?;
+    outcome.superseded = builder.superseded.iter().take(NAMED).cloned().collect();
     let (car, counts) = builder.finish(output_car, space, threads, load_item)?;
     zips.into_iter().chain([output]).try_for_each(Output::commit)?;
     outcome.car = Some(car);

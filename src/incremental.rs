@@ -41,6 +41,9 @@ pub struct Counts {
     pub preserved: u64,
     /// Copies left out because another record with their identity states the same facts.
     pub duplicates: u64,
+    /// Those of `duplicates` that a later capture in the base replaced, when there are any: their facts can differ.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded: Option<u64>,
     /// With a priority: records left out because their identity has one from a preferred source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outranked: Option<u64>,
@@ -57,6 +60,9 @@ pub struct Priority {
     pub entries: Vec<Preference>,
 }
 
+/// The class of a request entity, and the field of older schemas that holds one.
+const REQUEST: &str = "source_http_request";
+
 /// The place of a record's source in the priority, 0 first. `None`, a base record whose source is unknown, sorts before
 /// every place, so that nothing replaces it. Without a priority all records share one tier.
 type Tier = Option<usize>;
@@ -65,22 +71,7 @@ impl Priority {
     /// The place the URLs of all linked and embedded requests in a packed record agree on, or why there is none.
     fn place(&self, packed: &Value) -> Result<usize, String> {
         let mut found: Option<(usize, String)> = None;
-        let entities = &packed["entities"];
-        let linked = relations(packed)
-            .flat_map(|(key, relation)| {
-                let (from, to) = key.split_once("_has_").unwrap_or_default();
-                [(from, &relation["from"]), (to, &relation["to"])]
-            })
-            .filter(|(class, _)| *class == "source_http_request")
-            .map(|(_, cid)| &entities[cid.as_str().unwrap_or_default()]);
-        // Earlier schemas store the request directly on the entity, or null for none. Check both forms
-        // together so an unlisted or conflicting URL cannot be masked by a link.
-        let embedded = entities
-            .as_object()
-            .into_iter()
-            .flat_map(|map| map.values())
-            .filter_map(|entity| entity.get("source_http_request").filter(|request| !request.is_null()));
-        for request in linked.chain(embedded) {
+        for request in requests(packed) {
             let url = crate::assemble::validate_http_url(request["url"].as_str().unwrap_or_default(), "a source_http_request")?;
             let (host, path) = (url.host_str().unwrap_or_default(), url.path());
             let place = self
@@ -114,6 +105,26 @@ fn relations(packed: &Value) -> impl Iterator<Item = (&str, &Value)> {
         let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
         items.iter().filter(|item| !item.is_null()).map(move |item| (key.as_str(), item))
     })
+}
+
+/// Every request a packed record links or embeds.
+fn requests(packed: &Value) -> impl Iterator<Item = &Value> {
+    let entities = &packed["entities"];
+    let linked = relations(packed)
+        .flat_map(|(key, relation)| {
+            let (from, to) = key.split_once("_has_").unwrap_or_default();
+            [(from, &relation["from"]), (to, &relation["to"])]
+        })
+        .filter(|(class, _)| *class == REQUEST)
+        .map(|(_, cid)| &entities[cid.as_str().unwrap_or_default()]);
+    // Earlier schemas store the request directly on the entity, or null for none. Check both forms
+    // together so an unlisted or conflicting URL cannot be masked by a link.
+    let embedded = entities
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.values())
+        .filter_map(|entity| entity.get(REQUEST).filter(|request| !request.is_null()));
+    linked.chain(embedded)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -195,8 +206,9 @@ pub fn identity(packed: &Value, fields: &[String]) -> Result<IdentityKey, String
 }
 
 /// What a packed record states, by kind: the entities of each class and the relationships under each key. Individual
-/// source documents, the work ledgers of those documents and the relationships to either are left out. A link to one
-/// of them under any other key stays, so a record that uses one in an unknown way never equals another.
+/// source documents, the work ledgers of those documents, the requests and the relationships to any of them are left
+/// out: they tell how a fact was found, and a site can name one document differently on each visit. A link to one of
+/// them under any other key stays, so a record that uses one in an unknown way never equals another.
 fn facts(packed: &Value) -> BTreeMap<&str, BTreeSet<String>> {
     let entity = |cid: &str| &packed["entities"][cid];
     let source = |cid: &str| matches!(archive::require_link(entity(cid)), Ok(Some(_)));
@@ -211,10 +223,10 @@ fn facts(packed: &Value) -> BTreeMap<&str, BTreeSet<String>> {
         let (from, to) = key.split_once("_has_").unwrap_or((key, key));
         let ends =
             [(from, &relation["from"]), (to, &relation["to"])].map(|(class, cid)| (class, cid.as_str().unwrap_or_default()));
-        for (class, cid) in ends.into_iter().filter(|(_, cid)| !source(cid) && !ledger(cid)) {
+        for (class, cid) in ends.into_iter().filter(|(class, cid)| *class != REQUEST && !source(cid) && !ledger(cid)) {
             held.entry(class).or_default().insert(cid.to_owned());
         }
-        if !(to == "source_document" && source(ends[1].1) || to == "work" && ledger(ends[1].1)) {
+        if !(to == REQUEST || to == "source_document" && source(ends[1].1) || to == "work" && ledger(ends[1].1)) {
             held.entry(key).or_default().insert(canonical(relation));
         }
     }
@@ -238,6 +250,31 @@ fn same_facts(one: &[u8], other: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("state different facts in {}", kinds.into_iter().collect::<Vec<_>>().join(", ")))
+}
+
+/// The requests of a packed record, each in canonical form.
+fn asked(bytes: &[u8]) -> Result<BTreeSet<String>, serde_json::Error> {
+    Ok(requests(&serde_json::from_slice(bytes)?).map(canonical).collect())
+}
+
+/// The requests two records of one identity share if they are captures of one thing at two times: they come from the
+/// same requests, and these name every value of the identity.
+fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTreeSet<String>>, serde_json::Error> {
+    let requests = asked(one)?;
+    let named = |atom: &IdentityAtom| {
+        let text = match atom {
+            IdentityAtom::Int(number) => number.to_string(),
+            IdentityAtom::Str(text) => text.clone(),
+        };
+        // The parcel 20 is not in roll-2012.csv, roll%20.csv or the latitude 26.20.
+        let inside = |next: char| next.is_alphanumeric() || matches!(next, '%' | '.');
+        let whole = |(before, after): (&str, &str)| !before.ends_with(inside) && !after.starts_with(inside);
+        requests
+            .iter()
+            .any(|request| request.match_indices(&text).any(|(at, _)| whole((&request[..at], &request[at + text.len()..]))))
+    };
+    let same = key.0.iter().all(named) && requests == asked(other)?;
+    Ok(same.then_some(requests))
 }
 
 /// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for zero-copy block reuse.
@@ -302,6 +339,7 @@ struct Baseline {
     schema: String,
     records: BTreeMap<IdentityKey, (Tier, RecordRef)>,
     duplicates: u64,
+    superseded: Vec<String>,
     outranked: u64,
 }
 
@@ -317,8 +355,8 @@ struct VerifiedRecord {
 /// Load and verify a baseline `DataGroupIndex` v2 CAR against `expected_root`:
 /// exact root CID, full referenced block integrity and completeness (root, shards,
 /// packed records, UnixFS source trees), valid packed structure, schema consistency,
-/// and non-ambiguous identities. Of the records that state the same facts for one identity only one is returned, and
-/// with a priority only the one of the preferred source.
+/// and non-ambiguous identities. Of the records that state the same facts for one identity only one is returned, of
+/// several captures of one record the last in the CAR, and with a priority only the one of the preferred source.
 fn load_base(
     path: &Path,
     expected_root: Cid,
@@ -387,6 +425,10 @@ fn load_base(
     let mut verified: HashMap<Cid, Place> = HashMap::with_capacity(located.len());
     let mut records: BTreeMap<(IdentityKey, Tier), RecordRef> = BTreeMap::new();
     let mut copies: Vec<RecordRef> = Vec::new();
+    let mut superseded: Vec<String> = Vec::new();
+    let mut captures: HashMap<BTreeSet<String>, IdentityKey> = HashMap::new();
+    // Identities with copies from different requests. Which of those a later capture replaces cannot be told.
+    let mut mixed: HashSet<(IdentityKey, Tier)> = HashSet::new();
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
@@ -444,17 +486,50 @@ fn load_base(
                     free.insert(copy);
                 }
                 Entry::Occupied(mut held) => {
-                    same_facts(car.bytes(verified[&held.get().cid]), car.bytes(record.place)).map_err(|reason| {
-                        format!(
-                            "duplicate identity ({}) in base CAR: records {} and {} {reason}",
-                            held.key().0,
-                            held.get().cid,
-                            copy.cid
-                        )
-                    })?;
-                    copies.push(if copy.rank() < held.get().rank() { held.insert(copy) } else { copy });
+                    let (one, other) = (car.bytes(verified[&held.get().cid]), car.bytes(record.place));
+                    let replaces = match same_facts(one, other) {
+                        Ok(()) => {
+                            if asked(one)? != asked(other)? {
+                                mixed.insert(held.key().clone());
+                            }
+                            copy.rank() < held.get().rank()
+                        }
+                        Err(reason) => {
+                            let key = &held.key().0;
+                            // Records with the same sources come from one response, not from two captures.
+                            let requests = recaptured(key, one, other)?
+                                .filter(|_| held.get().archives != copy.archives && !mixed.contains(held.key()))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
+                                        held.get().cid,
+                                        copy.cid
+                                    )
+                                })?;
+                            captures.insert(requests, key.clone());
+                            // A record does not tell when it was captured. A build without identities adds its inputs in
+                            // order, so the later place in the CAR is the only sign of the newer capture.
+                            superseded.push(format!("({key}): {} replaced by {}", held.get().cid, copy.cid));
+                            true
+                        }
+                    };
+                    copies.push(if replaces { held.insert(copy) } else { copy });
                 }
             }
+        }
+    }
+
+    // A request that also gave records of other identities, such as a bulk file, does not tell which are one record.
+    for (cid, place) in located.iter().filter(|_| !captures.is_empty()) {
+        let bytes = car.bytes(*place);
+        let Some(key) = captures.get(&asked(bytes)?) else { continue };
+        let other = identity(&serde_json::from_slice(bytes)?, fields)?;
+        if other != *key {
+            return Err(format!(
+                "duplicate identity ({key}) in base CAR: its records state different facts, and record {cid} of ({other}) \
+                 comes from the same requests"
+            )
+            .into());
         }
     }
 
@@ -511,7 +586,14 @@ fn load_base(
     verified.extend(unixfs);
 
     let (records, outranked) = preferred(records);
-    Ok(Baseline { car: BaseCar { car, verified }, schema: index.schema, records, duplicates: copies.len() as u64, outranked })
+    Ok(Baseline {
+        car: BaseCar { car, verified },
+        schema: index.schema,
+        records,
+        duplicates: copies.len() as u64,
+        superseded,
+        outranked,
+    })
 }
 
 /// Accumulates identity-keyed packed record metadata (optionally over a verified
@@ -530,6 +612,8 @@ pub struct Builder {
     /// One-slot cache of the last reloaded input property during duplicate checks in `add`.
     cached: Option<(usize, Loaded)>,
     duplicates: u64,
+    /// The base records that a later capture replaced, by identity and CIDs.
+    pub superseded: Vec<String>,
     outranked: u64,
 }
 
@@ -549,6 +633,7 @@ impl Builder {
             batch: BTreeMap::new(),
             cached: None,
             duplicates: 0,
+            superseded: Vec::new(),
             outranked: 0,
         };
         let Some((path, expected_root)) = identity.base else {
@@ -571,6 +656,7 @@ impl Builder {
         builder.schema = Some(base.schema);
         builder.records = base.records;
         builder.duplicates = base.duplicates;
+        builder.superseded = base.superseded;
         builder.outranked = base.outranked;
         Ok(builder)
     }
@@ -651,7 +737,8 @@ impl Builder {
             return Err("a CAR requires at least one non-Seed data group".into());
         }
         let (batch, left) = preferred(self.batch);
-        let mut counts = Counts { duplicates: self.duplicates, ..Counts::default() };
+        let superseded = Some(self.superseded.len() as u64).filter(|count| *count > 0);
+        let mut counts = Counts { duplicates: self.duplicates, superseded, ..Counts::default() };
         let (mut outranked, mut protected) = (self.outranked + left, 0);
         for (key, (tier, record)) in batch {
             match self.records.get(&key) {
