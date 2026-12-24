@@ -1860,14 +1860,6 @@ publications:
     assert!(r4["report"].get("validation").is_none(), "{r4}");
     assert!(!dir.path("skip.zip").exists());
 
-    // Zero CSV files created during the entire serve session!
-    let csvs: Vec<_> = std::fs::read_dir(&dir.0)
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "csv"))
-        .collect();
-    assert!(csvs.is_empty(), "unexpected CSV files created: {csvs:?}");
-
     // 5. Online schema outage during transform --validate -> exit 2 dependency_unavailable, then recovers!
     let gateway = support::gateway::Gateway::from_dir("lexicon-source-document");
     let manifest_json: Value =
@@ -1901,6 +1893,7 @@ publications:
     assert_eq!(r6["exit_code"], 0, "{r6}");
     assert_eq!(r6["report"]["validation"]["valid"], true);
     assert!(dir.path("recovered.zip").is_file());
+    dir.assert_no_csv();
 
     let (code, _) = client.finish();
     assert_eq!(code, 0);

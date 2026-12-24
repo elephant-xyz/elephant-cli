@@ -981,6 +981,8 @@ fn validates_transformed_output_in_memory_without_temp_files_or_csv() {
     let report = combined.json();
     assert_eq!(report["command"], "transform");
     assert_eq!(report["mode"], "handler");
+    assert_eq!(report["input"], "input.zip");
+    assert_eq!(report["input_zip"], "input.zip");
     assert_eq!(report["output_zip"], "combined.zip");
     assert_eq!(report["files"], baseline.json()["files"]);
     assert_eq!(
@@ -999,14 +1001,7 @@ fn validates_transformed_output_in_memory_without_temp_files_or_csv() {
     let text_run = scratch.run_with(&county_args("handler.zip", "combined-text.zip", &["--validate"]), &env);
     assert_eq!(text_run.code, 0, "{}", text_run.stderr);
     assert!(text_run.stdout.contains("Validation:     passed (1 data group)"), "{}", text_run.stdout);
-
-    // Zero CSV files written anywhere in scratch dir.
-    let csvs: Vec<_> = std::fs::read_dir(&scratch.0)
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "csv"))
-        .collect();
-    assert!(csvs.is_empty(), "unexpected CSV files created: {csvs:?}");
+    scratch.assert_no_csv();
 }
 
 #[test]
@@ -1142,6 +1137,8 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
         let report = combined.json();
         assert_eq!(report["command"], "transform", "{name}: {report}");
         assert_eq!(report["mode"], "handler", "{name}: {report}");
+        assert_eq!(report["input"], "input.zip", "{name}: {report}");
+        assert_eq!(report["input_zip"], "input.zip", "{name}: {report}");
         assert!(report.get("output_zip").is_none(), "{name}: output_zip should be omitted: {report}");
         assert!(report.get("files").is_none(), "{name}: files should be omitted: {report}");
         assert_eq!(report["validation"]["valid"], false, "{name}: {report}");
@@ -1271,7 +1268,15 @@ fn transform_validate_fails_closed_on_missing_schema_or_roots_and_matches_seed()
     assert_eq!(missing_cid.json()["error_kind"], "dependency_unavailable", "{}", missing_cid.stdout);
     assert!(!scratch.path("missing-cid-out.zip").exists());
 
-    // 5. Seed mode with --validate matches standalone transform (seed) + validate.
+    // 5. .car destination rejected when --validate is set, preserving existing file.
+    let car_sentinel = b"keep-car";
+    std::fs::write(scratch.path("result.CAR"), car_sentinel).unwrap();
+    let car_dest = scratch.run(&county_args("handler.zip", "result.CAR", &["--json", "--validate"]));
+    assert_eq!(car_dest.code, 2, "{}", car_dest.stdout);
+    assert!(car_dest.json()["error"].as_str().unwrap().contains(".car"), "{}", car_dest.stdout);
+    assert_eq!(std::fs::read(scratch.path("result.CAR")).unwrap(), car_sentinel);
+
+    // 6. Seed mode with --validate matches standalone transform (seed) + validate.
     pack("transform/seed/input", &scratch.path("seed.zip"));
     let seed_standalone = scratch.run(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "seed-out.zip"]);
     assert_eq!(seed_standalone.code, 0, "{}", seed_standalone.stderr);

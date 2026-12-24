@@ -1055,6 +1055,9 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
         .into_direct_files("data");
     check_sources(&data)?;
     let (data, validation) = if options.validate {
+        if options.output.to_string_lossy().to_ascii_lowercase().ends_with(".car") {
+            return Err(format!("--validate cannot check a .car destination: {}", options.output.display()).into());
+        }
         let staged = Rc::new(data);
         let checked = crate::validate::property(
             &Property::staged_zip(zip_stem(options.output), PathBuf::new(), Rc::clone(&staged)),

@@ -93,6 +93,16 @@ impl Scratch {
         csv(&self.text(name))
     }
 
+    /// Assert that no CSV files were created in this scratch directory.
+    pub fn assert_no_csv(&self) {
+        let csvs: Vec<_> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "csv"))
+            .collect();
+        assert!(csvs.is_empty(), "unexpected CSV files created: {csvs:?}");
+    }
+
     /// Structured validation error objects converted from a standalone `validate` CSV report.
     pub fn validation_errors(&self, csv_name: &str) -> Vec<Value> {
         self.rows(csv_name)
