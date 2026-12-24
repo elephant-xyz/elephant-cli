@@ -596,7 +596,7 @@ pub(crate) fn load_property(path: &Path, name: &str, shared: &Mutex<Shared>) -> 
             .remove(&entry.cid)
             .ok_or_else(|| format!("{name}: missing packed block {} for {}", entry.cid, entry.file))?;
         let cid = cid::Cid::try_from(entry.cid.as_str()).map_err(|error| format!("{name}: {error}"))?;
-        entries.insert(entry.file, incremental::Materialized { schema: entry.schema, cid, bytes, archives: entry.archives });
+        entries.insert(cid, incremental::Materialized { bytes, archives: entry.archives });
     }
     Ok(incremental::Loaded { name: name.to_owned(), entries })
 }
@@ -617,6 +617,8 @@ fn run_identity(
         .into_iter()
         .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
     let mut builder = incremental::Builder::new(identity, outputs, shared, threads)?;
+    // Fail before Pass 1 (and any --output-zip writes) if --output-car's directory is not writable.
+    drop(crate::temporary(output_car).map_err(|error| format!("cannot write {}: {error}", output_car.display()))?);
     let mut csv =
         BufWriter::new(crate::temporary(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
@@ -643,10 +645,13 @@ fn run_identity(
                         .get(&entry.cid)
                         .ok_or_else(|| format!("missing packed block {} for {}", entry.cid, entry.file))?;
                     let cid = cid::Cid::try_from(entry.cid.as_str())?;
-                    let archives =
-                        entry.archives.keys().map(|root| cid::Cid::try_from(root.as_str())).collect::<Result<Vec<_>, _>>()?;
                     builder.add(
-                        incremental::Record { schema: &entry.schema, cid, bytes, archives, item, name, file: entry.file },
+                        &entry.schema,
+                        cid,
+                        bytes,
+                        &entry.archives,
+                        item,
+                        &format!("{name}: {}", entry.file),
                         load_item,
                     )?;
                 }

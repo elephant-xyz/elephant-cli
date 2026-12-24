@@ -1244,3 +1244,76 @@ fn hashes_multi_group_property_zips_and_shared_sources_identically_to_single_gro
     assert_eq!(merged["car"]["root"], expected["car"]["root"]);
     assert_eq!(std::fs::read(scratch.path("merged.car")).unwrap(), expected_bytes);
 }
+
+#[test]
+fn allows_output_zip_to_overwrite_input_in_identity_mode_and_checks_output_car_dir_first() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let tar = make_pdf_tar_gz(&incompressible_pdf(777, 300_000));
+
+    write_record_with_source(&scratch, "src/p1", "P-1", "LOT 1", &tar);
+    write_record_with_source(&scratch, "src/p2", "P-2", "LOT 2", &tar);
+    std::fs::create_dir_all(scratch.path("batch")).unwrap();
+    support::zip_dir(&scratch.path("src/p1"), &scratch.path("batch/p1.zip"));
+    support::zip_dir(&scratch.path("src/p2"), &scratch.path("batch/p2.zip"));
+
+    let ref_batch = id_hash(&scratch, "batch", "ref_batch", &["--identity-field", "parcel_identifier"]);
+    assert_eq!(ref_batch.code, 0, "{}", ref_batch.stderr);
+    let ref_single = id_hash(&scratch, "batch/p1.zip", "ref_single", &["--identity-field", "parcel_identifier"]);
+    assert_eq!(ref_single.code, 0, "{}", ref_single.stderr);
+
+    // 1. Batch: --output-zip points to the input directory itself (overwrites input ZIPs in Pass 1).
+    let in_place_batch = scratch.run(&[
+        "--json",
+        "hash",
+        "batch",
+        "--output-zip",
+        "batch",
+        "--output-csv",
+        "in_place_batch.csv",
+        "--output-car",
+        "in_place_batch.car",
+        "--identity-field",
+        "parcel_identifier",
+    ]);
+    assert_eq!(in_place_batch.code, 0, "stderr={} stdout={}", in_place_batch.stderr, in_place_batch.stdout);
+    assert_eq!(std::fs::read(scratch.path("in_place_batch.car")).unwrap(), std::fs::read(scratch.path("ref_batch.car")).unwrap());
+
+    // 2. Single ZIP: --output-zip points to the input ZIP itself.
+    support::zip_dir(&scratch.path("src/p1"), &scratch.path("single.zip"));
+    let in_place_single = scratch.run(&[
+        "--json",
+        "hash",
+        "single.zip",
+        "--output-zip",
+        "single.zip",
+        "--output-csv",
+        "in_place_single.csv",
+        "--output-car",
+        "in_place_single.car",
+        "--identity-field",
+        "parcel_identifier",
+    ]);
+    assert_eq!(in_place_single.code, 0, "stderr={} stdout={}", in_place_single.stderr, in_place_single.stdout);
+    assert_eq!(
+        std::fs::read(scratch.path("in_place_single.car")).unwrap(),
+        std::fs::read(scratch.path("ref_single.car")).unwrap()
+    );
+
+    // 3. Unwritable --output-car path fails before Pass 1 writes any --output-zip.
+    std::fs::write(scratch.path("not_a_dir"), b"blocker").unwrap();
+    let bad_dir = scratch.run(&[
+        "hash",
+        "src/p1",
+        "--output-zip",
+        "should_not_exist.zip",
+        "--output-csv",
+        "bad.csv",
+        "--output-car",
+        "not_a_dir/out.car",
+        "--identity-field",
+        "parcel_identifier",
+    ]);
+    assert_eq!(bad_dir.code, 2, "stdout={}", bad_dir.stdout);
+    assert!(!scratch.path("should_not_exist.zip").exists(), "--output-zip was written despite unwritable --output-car dir");
+}
