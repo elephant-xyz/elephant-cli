@@ -35,6 +35,7 @@ mod report;
 mod schemas;
 mod serve;
 mod signal;
+mod space;
 mod split;
 mod tables;
 mod transform;
@@ -225,7 +226,7 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
@@ -256,11 +257,14 @@ struct ExportTables {
     /// to source_documents/<property or group CID>/<name>.pdf. Number colliding filenames, ignoring case.
     #[arg(long)]
     decode_source_documents: bool,
+    /// Bytes that must stay free on the disk of --output
+    #[arg(long, value_name = "BYTES", default_value_t = 0)]
+    keep_free: u64,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Records with one identity that are all in the baseline, or all in the input, must state the same facts: they may\n  differ only in their individual sources and the work ledgers of those. One is kept, the one with the most sources\n  and then the lowest CID. Different facts under one identity fail.\n  With --state, --county and --data-group, the publication_priority of the county manifest ranks the sources of the\n  group. For each identity, the preferred record wins in any order. The CLI checks the host, and the path\n  if the manifest declares one, of all requests linked or embedded in the packed record.\n  Unknown or mixed sources fail on input and stay protected in the baseline.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car --identity-field parcel_identifier \\\n    --base-car base.car --base-cid <BASE_ROOT_CID> --state FL --county Lee --data-group County\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Records with one identity that are all in the baseline, or all in the input, must state the same facts: they may\n  differ only in their individual sources and the work ledgers of those. One is kept, the one with the most sources\n  and then the lowest CID. Different facts under one identity fail.\n  With --state, --county and --data-group, the publication_priority of the county manifest ranks the sources of the\n  group. For each identity, the preferred record wins in any order. The CLI checks the host, and the path\n  if the manifest declares one, of all requests linked or embedded in the packed record.\n  Unknown or mixed sources fail on input and stay protected in the baseline.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n\nDisk space:\n  Before reading records, the free space must hold the unpacked inputs, the whole --base-car, any hashed ZIPs and\n  --keep-free. It is checked again while writing. Too little ends the run with exit 2 and, with --json, error_kind\n  insufficient_disk_space, available_bytes and, before writing, needed_bytes. Existing files stay as they were.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car --identity-field parcel_identifier \\\n    --base-car base.car --base-cid <BASE_ROOT_CID> --state FL --county Lee --data-group County\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -295,6 +299,9 @@ struct Hash {
     /// Publication data group of that manifest the records belong to (such as County)
     #[arg(long, value_name = "LABEL", requires_all = ["state", "county"])]
     data_group: Option<String>,
+    /// Bytes that must stay free on the disks of the CAR and the hashed ZIPs
+    #[arg(long, value_name = "BYTES", default_value_t = 0)]
+    keep_free: u64,
 }
 
 #[derive(Args)]
@@ -608,9 +615,12 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         .output_zip
         .as_deref()
         .or_else(|| (!args.no_output_zip && args.output_car.is_none()).then_some(Path::new("hashed-data.zip")));
+    let inputs = hash::inputs(&args.input, output_zip)?;
+    let output_car = args.output_car.as_deref();
+    let space = hash::space(args.keep_free, &inputs, output_zip, output_car, args.base_car.as_deref(), threads())?;
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
-    let outcome =
-        hash::run(&args.input, output_zip, &args.output_csv, args.output_car.as_deref(), identity.as_ref(), &shared, threads())?;
+    let outcome = hash::run(&inputs, &args.output_csv, output_car, identity.as_ref(), &space, &shared, threads())
+        .map_err(|error| space.explain(error))?;
     for error in &outcome.errors {
         eprintln!("error: {error}");
     }
@@ -721,8 +731,10 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         state: args.state.clone(),
         fips: args.fips.clone(),
     });
-    let exported = tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &mut schemas)
-        .map_err(|error| format!("Failed to export tables: {error}"))?;
+    let space = space::Space::new(args.keep_free, &[(&args.output, 0)])?;
+    let exported =
+        tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &space, &mut schemas)
+            .map_err(|error| space.explain(format!("Failed to export tables: {error}").into()))?;
     let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let listed: serde_json::Map<String, Value> =
         exported.tables.iter().map(|(name, rows, parts)| (name.clone(), json!({ "rows": rows, "parts": parts }))).collect();
@@ -756,8 +768,8 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         text += &format!("Atlas page written: {} group {group}\n", page.display());
     }
     if let Some(path) = &args.output_json {
-        std::fs::write(path, serde_json::to_string_pretty(&summary)?)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let bytes = serde_json::to_string_pretty(&summary)?;
+        space.write(path, bytes.as_bytes()).map_err(|error| space.explain(error))?;
     }
     Ok(Done { json: document("export-tables", &args.input, &summary), text, passed: true })
 }
@@ -1218,6 +1230,13 @@ pub(crate) fn failure(cli: &Cli, error: &Fail) -> Value {
     let mut report = json!({ "error": error.to_string() });
     if error.downcast_ref::<schemas::Trouble>().is_some_and(|trouble| trouble.unavailable) {
         report["error_kind"] = json!("dependency_unavailable");
+    }
+    if let Some(shortage) = error.downcast_ref::<space::Shortage>() {
+        report["error_kind"] = json!("insufficient_disk_space");
+        if let Some(needed) = shortage.needed {
+            report["needed_bytes"] = json!(needed);
+        }
+        report["available_bytes"] = json!(shortage.available);
     }
     report
 }

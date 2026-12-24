@@ -1,0 +1,280 @@
+//! The disk space `hash` and `export-tables` need: refused before anything is written, given up
+//! while writing, and in both cases without a trace in the files that were there before.
+
+mod support;
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use support::{zip_dir, Ran, Scratch};
+
+/// Every file below a directory with its bytes, and every directory with none.
+fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(next) = open.pop() {
+        for entry in std::fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                found.insert(name, None);
+                open.push(path);
+                continue;
+            }
+            found.insert(name, Some(std::fs::read(&path).unwrap()));
+        }
+    }
+    found
+}
+
+/// The refusal of a run that lacks space, on stdout and by exit code.
+fn refused(ran: &Ran) -> Value {
+    assert_eq!(ran.code, 2, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    let report = ran.json();
+    assert_eq!(report["error_kind"], "insufficient_disk_space", "{report}");
+    assert!(report["available_bytes"].is_u64(), "{report}");
+    assert!(ran.stderr.contains(report["error"].as_str().unwrap()), "{}", ran.stderr);
+    report
+}
+
+const TB: u64 = 1_000_000_000_000;
+/// More than any disk has: 1,000,000 TB.
+const HUGE: u64 = 1_000_000 * TB;
+
+#[test]
+fn hash_refuses_before_writing_and_names_both_numbers() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/batch/county", "county");
+    let first = ["--output-csv", "base.csv", "--output-car", "base.car", "--identity-field", "parcel_identifier"];
+    let base = scratch.run(&[&["--json", "hash", "county"][..], &first].concat());
+    assert_eq!(base.code, 0, "{}", base.stderr);
+    let root = base.json()["car"]["root"].as_str().unwrap().to_owned();
+    for (name, bytes) in [("next.car", "an earlier CAR"), ("next.csv", "an earlier CSV")] {
+        std::fs::write(scratch.path(name), bytes).unwrap();
+    }
+    let before = tree(&scratch.0);
+    let huge = HUGE.to_string();
+    let plain =
+        ["county", "--output-csv", "next.csv", "--output-car", "next.car", "--output-zip", "new/zips", "--keep-free", &huge];
+    let merge = [&plain[..], &["--identity-field", "parcel_identifier", "--base-car", "base.car", "--base-cid", &root]].concat();
+
+    let mut estimates = Vec::new();
+    for args in [&plain[..], &merge] {
+        let ran = scratch.run(&[&["--json", "hash"][..], args].concat());
+        let report = refused(&ran);
+        assert!(report["available_bytes"].as_u64().unwrap() < HUGE, "{report}");
+        estimates.push(report["needed_bytes"].as_u64().unwrap() - HUGE);
+        assert_eq!(tree(&scratch.0), before, "a refused run writes nothing");
+    }
+    // The base CAR is copied into the new one, so it counts in full.
+    let car = std::fs::metadata(scratch.path("base.car")).unwrap().len();
+    assert_eq!(estimates[1], estimates[0] + car);
+
+    let text = scratch.run(&[&["hash"][..], &plain].concat());
+    assert_eq!((text.code, text.stdout.as_str()), (2, ""));
+    assert!(text.stderr.starts_with("error: insufficient disk space"), "{}", text.stderr);
+    assert!(text.stderr.contains("1000000.0 TB") && text.stderr.contains("B available"), "{}", text.stderr);
+}
+
+#[test]
+fn the_estimate_of_hash_covers_what_it_writes() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/batch/county", "county");
+    // A ZIP packs this text to a small part of what it takes in the CAR.
+    let property = scratch.path("county/prop-a/property.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&property).unwrap()).unwrap();
+    value["property_legal_description_text"] = "LOT 1 BLOCK A ".repeat(20_000).into();
+    std::fs::write(&property, value.to_string()).unwrap();
+    std::fs::create_dir(scratch.path("long")).unwrap();
+    zip_dir(&scratch.path("county/prop-a"), &scratch.path("long/one.zip"));
+    let size = |name: &str| std::fs::metadata(scratch.path(name)).unwrap().len();
+    for (keys, name) in [(&[][..], "plain"), (&["--identity-field", "parcel_identifier"][..], "keyed")] {
+        let (car, csv, zips) = (format!("{name}.car"), format!("{name}.csv"), format!("{name}-zips"));
+        let args =
+            [&["--json", "hash", "long", "--output-car", &car, "--output-csv", &csv, "--output-zip", &zips][..], keys].concat();
+        let huge = HUGE.to_string();
+        let estimate =
+            refused(&scratch.run(&[&args[..], &["--keep-free", &huge]].concat()))["needed_bytes"].as_u64().unwrap() - HUGE;
+        let ran = scratch.run(&args);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let written = size(&car) + size(&format!("{zips}/one.zip"));
+        assert!(size(&car) > 10 * size("long/one.zip"), "the record must be compressible");
+        assert!((written..written * 5 / 4).contains(&estimate), "{estimate} estimated, {written} written");
+    }
+}
+
+#[test]
+fn export_tables_refuses_before_writing_when_less_is_free_than_to_keep() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("export-tables", "in");
+    let before = tree(&scratch.0);
+    let huge = HUGE.to_string();
+    let args = ["export-tables", "in/county.car", "--output", "tables", "--keep-free", &huge];
+    let ran = scratch.run(&[&["--json"][..], &args].concat());
+    let report = refused(&ran);
+    assert!(report.get("needed_bytes").is_none(), "the size of the tables is not known: {report}");
+    let text = scratch.run(&args);
+    assert_eq!((text.code, text.stdout.as_str()), (2, ""));
+    assert!(text.stderr.contains("1000000.0 TB to keep free") && text.stderr.contains("B available"), "{}", text.stderr);
+    assert_eq!(tree(&scratch.0), before);
+}
+
+/// Runs on a small disk of its own, which other builds fill at a chosen moment.
+#[cfg(target_os = "linux")]
+mod filling {
+    use super::*;
+    use std::process::Command;
+    use support::entries;
+
+    const MIB: u64 = 1 << 20;
+
+    /// Whether this user can mount a filesystem in a namespace; some containers forbid it. CI has to allow it.
+    fn isolated() -> bool {
+        let made = Command::new("unshare").args(["-Urm", "true"]).status().is_ok_and(|status| status.success());
+        assert!(made || std::env::var_os("CI").is_none(), "CI cannot mount the small disk of these tests");
+        made
+    }
+
+    /// A record in `in/deed` whose source holds `len` bytes that do not compress.
+    fn record(scratch: &Scratch, len: usize) {
+        scratch.lexicon_source_document();
+        scratch.copy("transform/v2/input", "prepared");
+        let mut state = 7u64;
+        let noise = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        });
+        let pdf: Vec<u8> = b"%PDF-1.7\n".iter().copied().chain(noise.take(len)).collect();
+        std::fs::write(scratch.path("prepared/captures/deed.pdf"), pdf).unwrap();
+        let captures =
+            r#"{"version": 2, "sourceUrl": "https://example.com", "captures": [{"name": "deed", "path": "captures/deed.pdf"}]}"#;
+        std::fs::write(scratch.path("prepared/captures.json"), captures).unwrap();
+        scratch.embed_captures();
+        std::fs::create_dir_all(scratch.path("in/deed")).unwrap();
+        for (name, bytes) in entries(&scratch.path("transformed.zip")) {
+            let name = name.strip_prefix("data/").unwrap();
+            let folder = if name.ends_with(".tar.gz") { "source.tar.gz" } else { "in/deed" };
+            let target = scratch.path(folder);
+            std::fs::write(if target.is_dir() { target.join(name) } else { target }, bytes).unwrap();
+            if name.ends_with(".tar.gz") {
+                let made = Command::new("mkfifo").arg(scratch.path("in/deed").join(name)).status().unwrap();
+                assert!(made.success());
+            }
+        }
+        std::fs::create_dir(scratch.path("before")).unwrap();
+    }
+
+    /// Run the CLI with `disk/` a filesystem of `size` bytes that starts as a copy of `before/`, and check
+    /// that it ends as one. The source of the record is a pipe: the CLI, past its check before writing,
+    /// waits for it while another build takes `other` bytes of the disk.
+    fn run(scratch: &Scratch, size: u64, other: u64, args: &[&str]) -> Ran {
+        let script = r#"
+            mount -t tmpfs -o "size=$1" tmpfs disk && cp -r before/. disk/ || exit 99
+            pipe=$(echo in/deed/*.tar.gz) other=$2; shift 2
+            "$@" & cli=$!
+            if [ "$other" != 0 ]; then
+                exec 3> "$pipe"
+                head -c "$other" /dev/zero > disk/other-build
+                cat source.tar.gz >&3
+                mv source.tar.gz "$pipe"
+                exec 3>&-
+            fi
+            wait $cli; code=$?
+            rm -f disk/other-build; mkdir after; cp -r disk/. after/
+            exit $code"#;
+        std::fs::create_dir(scratch.path("disk")).unwrap();
+        let cli = scratch.command(args, &[]);
+        let ran = Command::new("timeout")
+            .args(["60", "unshare", "-Urm", "sh", "-c", script, "sh", &size.to_string(), &other.to_string()])
+            .arg(cli.get_program())
+            .args(cli.get_args())
+            .envs(cli.get_envs().filter_map(|(name, value)| Some((name, value?))))
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap();
+        let ran = Ran::from(ran);
+        assert_ne!(ran.code, 99, "no private filesystem: {}", ran.stderr);
+        ran
+    }
+
+    /// One run of `hash` that loses its space, with earlier outputs and a base CAR on the same disk.
+    /// Sizes are in MiB. Returns the bytes that were left.
+    fn lost(source: usize, size: u64, other: f64, keep: u64, extra: &[&str]) -> u64 {
+        let scratch = Scratch::new();
+        record(&scratch, source * MIB as usize);
+        scratch.copy("hash/batch/county", "county");
+        let key = ["--identity-field", "parcel_identifier"];
+        let first = ["--json", "hash", "county", "--output-car", "before/base.car", "--output-csv", "before/next.csv"];
+        let base = scratch.run(&[&first[..], &key].concat());
+        assert_eq!(base.code, 0, "{}", base.stderr);
+        std::fs::create_dir(scratch.path("before/zips")).unwrap();
+        for name in ["next.car", "zips/deed.zip"] {
+            std::fs::write(scratch.path("before").join(name), name).unwrap();
+        }
+        let keep = (keep * MIB).to_string();
+        let root = base.json()["car"]["root"].as_str().unwrap().to_owned();
+        let merge = ["--identity-field", "parcel_identifier", "--base-car", "disk/base.car", "--base-cid", &root];
+        let fixed = ["--json", "hash", "--output-csv", "disk/next.csv", "--output-car", "disk/next.car", "--keep-free", &keep];
+        let merge = if extra.contains(&"merge") { &merge[..] } else { &[] };
+        let extra: Vec<&str> = extra.iter().copied().filter(|word| *word != "merge").collect();
+        let ran = run(&scratch, size * MIB, (other * MIB as f64) as u64, &[&fixed, merge, &extra].concat());
+        let report = refused(&ran);
+        assert!(report.get("needed_bytes").is_none(), "{report}");
+        assert_eq!(tree(&scratch.path("after")), tree(&scratch.path("before")));
+        report["available_bytes"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn hash_gives_up_when_another_build_takes_the_space() {
+        if !isolated() {
+            return;
+        }
+        for extra in [&["in"][..], &["in", "merge"]] {
+            // 1 MiB of the 2.5 MiB left, then only 0.5 MiB, for a CAR of 1 MiB.
+            let left = lost(1, 8, 5.5, 2, extra);
+            assert!((MIB..2 * MIB).contains(&left), "{left}");
+            assert_eq!(lost(1, 8, 7.5, 0, extra), 0);
+        }
+        // A hashed ZIP that does not fit ends the run of a batch too, and an earlier ZIP stays.
+        assert_eq!(lost(1, 8, 7.5, 0, &["in/deed", "--output-zip", "disk/zips/deed.zip"]), 0);
+        assert_eq!(lost(1, 8, 7.5, 0, &["in", "--output-zip", "disk/zips"]), 0);
+    }
+
+    #[test]
+    fn hash_checks_the_space_as_it_writes_and_not_only_at_the_end() {
+        if !isolated() {
+            return;
+        }
+        // 40 MiB do not fit in the 36 MiB left, and 32 of them already leave less than 10.
+        let left = lost(40, 48, 12.0, 10, &["in"]);
+        assert!((1..10 * MIB).contains(&left), "{left}");
+    }
+
+    #[test]
+    fn export_tables_gives_up_and_keeps_the_earlier_tables() {
+        if !isolated() {
+            return;
+        }
+        const PAGE: u64 = 4096;
+        let decode = ["--decode-source-documents"];
+        // The PDF of 1 MiB leaves less than 7 MiB, or does not fit at all. The tables alone do not fit in 40 KiB.
+        for (size, keep, extra) in [(8 * MIB, 7 * MIB, &decode[..]), (MIB, 0, &decode), (10 * PAGE, 0, &[])] {
+            let scratch = Scratch::new();
+            record(&scratch, MIB as usize);
+            for name in ["tables/tables.json", "tables/property/part-00000.parquet", "tables/property/part-00001.parquet"] {
+                support::write_file(&scratch.path("before"), name, "earlier");
+            }
+            let page = r#"{"county": "lee", "state": "FL", "fips": "12071", "groups": {}}"#;
+            support::write_file(&scratch.path("before"), "page.json", page);
+            let keep = keep.to_string();
+            let args = ["--json", "export-tables", "county.car", "--output", "disk/tables", "--atlas-page", "disk/page.json"];
+            let ran = run(&scratch, size, 0, &[&args[..], &["--keep-free", &keep], extra].concat());
+            let report = refused(&ran);
+            assert_eq!(report["available_bytes"].as_u64().unwrap() > 0, keep != "0", "{report}");
+            assert_eq!(tree(&scratch.path("after")), tree(&scratch.path("before")));
+        }
+    }
+}

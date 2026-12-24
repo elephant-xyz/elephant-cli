@@ -16,6 +16,7 @@ use crate::cids::{self, DAG_JSON, RAW};
 use crate::hash::{Archive, IdentityOptions, SHARD};
 use crate::ledger;
 use crate::packed;
+use crate::space::Space;
 use crate::unixfs::{self, DAG_PB};
 use crate::validate::Shared;
 use crate::Fail;
@@ -629,16 +630,18 @@ impl Builder {
     pub fn finish(
         self,
         output_car: &Path,
+        space: &Space,
         threads: usize,
         load: impl Fn(usize) -> Result<Loaded, String> + Sync,
     ) -> Result<((u64, String), Counts), Fail> {
-        self.write(output_car, SHARD, threads, load)
+        self.write(output_car, SHARD, space, threads, load)
     }
 
     fn write(
         mut self,
         output_car: &Path,
         shard_limit: usize,
+        space: &Space,
         threads: usize,
         load: impl Fn(usize) -> Result<Loaded, String> + Sync,
     ) -> Result<((u64, String), Counts), Fail> {
@@ -675,7 +678,7 @@ impl Builder {
             (counts.outranked, counts.protected) = (Some(outranked), Some(protected));
         }
 
-        let mut writer = Archive::with_shard_limit(output_car, shard_limit)?;
+        let mut writer = Archive::with_shard_limit(output_car, shard_limit, space)?;
         let records: Vec<RecordRef> = self.records.into_values().map(|(_, record)| record).collect();
         let width = threads.max(1);
         let mut at = 0;
@@ -713,7 +716,7 @@ impl Builder {
     }
 }
 
-fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive) -> Result<(), Fail> {
+fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(), Fail> {
     let place = *base.verified.get(&record.cid).ok_or_else(|| format!("missing base block {}", record.cid))?;
     writer.put_block(&record.cid, base.car.bytes(place))?;
     for archive_root in &record.archives {
@@ -722,7 +725,7 @@ fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive) -> Result
     writer.record_group(&record.cid.to_string())
 }
 
-fn emit_input(cid: &Cid, entry: &Materialized, writer: &mut Archive) -> Result<(), Fail> {
+fn emit_input(cid: &Cid, entry: &Materialized, writer: &mut Archive<'_>) -> Result<(), Fail> {
     writer.put_block(cid, &entry.bytes)?;
     for tar_bytes in entry.archives.values() {
         unixfs::blocks(tar_bytes.as_slice(), |block_cid, chunk| {
@@ -737,7 +740,7 @@ fn emit_input(cid: &Cid, entry: &Materialized, writer: &mut Archive) -> Result<(
 
 /// Emit all UnixFS blocks under `root` from the verified base CAR in bottom-up level order
 /// (leaves first, ending with `root`), matching `unixfs::blocks` and deduplicating within the current shard.
-fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive) -> Result<(), Fail> {
+fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(), Fail> {
     let mut levels: Vec<Vec<Cid>> = vec![vec![*root]];
     while let Some(current) = levels.last() {
         let mut next = Vec::new();
@@ -819,7 +822,7 @@ mod tests {
             stored.push((cid, bytes));
         }
         let ((_, root), counts) = builder
-            .write(&out, 2, 2, |item| {
+            .write(&out, 2, &Space::new(0, &[]).unwrap(), 2, |item| {
                 let (cid, bytes) = &stored[item];
                 Ok(Loaded {
                     name: format!("item-{item}"),
@@ -969,7 +972,7 @@ mod tests {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
             }
             mutate(&zip0);
-            let err = builder.finish(&out, 2, load).unwrap_err().to_string();
+            let err = builder.finish(&out, &Space::new(0, &[]).unwrap(), 2, load).unwrap_err().to_string();
             assert!(err.contains(expected_err), "expected error containing {expected_err:?}, got: {err}");
             assert_eq!(std::fs::read(&out).unwrap(), b"prior-car-bytes", "existing output CAR must stay untouched");
             assert_eq!(std::fs::read_dir(&out_dir).unwrap().flatten().count(), 1, "no temporary CAR file may remain");
@@ -1083,7 +1086,7 @@ mod tests {
             for item in 0..indices.len() {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
             }
-            builder.write(out, 2, 2, load).unwrap()
+            builder.write(out, 2, &Space::new(0, &[]).unwrap(), 2, load).unwrap()
         };
 
         let ((_, base_root), _) = build(&[0, 2, 4], None, &base_car);

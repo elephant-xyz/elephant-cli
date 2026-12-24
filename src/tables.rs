@@ -15,6 +15,7 @@ use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
 use crate::schemas::{manifest_url, Schemas};
+use crate::space::{replaceable, Space};
 use crate::split;
 use crate::unixfs;
 use crate::Fail;
@@ -97,7 +98,8 @@ const GROUP_FOOTER_PER_COLUMN: u64 = 512;
 const PAGE_INDEX_PER_COLUMN: u64 = 160;
 
 /// Rows of one table, streamed into `part-NNNNN.parquet` files.
-struct Writer {
+struct Writer<'a> {
+    space: &'a Space,
     table: Table,
     dir: PathBuf,
     cap: u64,
@@ -109,7 +111,7 @@ struct Writer {
     total: u64,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn push(&mut self, values: Vec<Cell>) -> Result<(), Fail> {
         // An upper bound on the bytes a row adds: UTF-8 bytes plus the 4-byte length prefix for
         // text, 8 for everything else, plus a definition level. Compression only makes it smaller.
@@ -184,6 +186,7 @@ impl Writer {
             self.open = Some(Open { file, writer, rows: 0, groups: 0 });
         }
         let open = self.open.as_mut().expect("just opened");
+        let before = open.writer.bytes_written();
         let mut group = open.writer.next_row_group()?;
         let mut at = 0;
         while let Some(mut column) = group.next_column()? {
@@ -235,7 +238,7 @@ impl Writer {
         open.groups += 1;
         self.rows.clear();
         self.pending = 0;
-        Ok(())
+        Ok(self.space.wrote((open.writer.bytes_written() - before) as u64)?)
     }
 
     /// Finish the open part and record its CID.
@@ -397,7 +400,8 @@ struct Export<'a> {
     schemas: &'a mut Schemas,
     classes: HashMap<String, Table>,
     chains: HashMap<String, HashMap<String, (Table, Table)>>,
-    writers: Vec<Writer>,
+    writers: Vec<Writer<'a>>,
+    space: &'a Space,
     output: &'a Path,
     cap: u64,
     meta: Vec<(String, String)>,
@@ -418,7 +422,7 @@ struct Export<'a> {
 
 /// Decode text into its row and write PDFs to disk.
 fn extract_source(
-    output: &Path,
+    (output, space): (&Path, &Space),
     property: &str,
     root: &Cid,
     block: &mut Value,
@@ -450,13 +454,13 @@ fn extract_source(
         file = format!("{stem}-{suffix}{extension}");
         suffix += 1;
     }
-    std::fs::write(dir.join(file), raw)?;
-    Ok(())
+    std::fs::write(dir.join(file), &raw)?;
+    Ok(space.wrote(raw.len() as u64)?)
 }
 
 /// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
 /// stays below `DRAIN`, so large tables never fragment small tables into tiny row groups.
-fn drain_writers(writers: &mut [Writer]) -> Result<(), Fail> {
+fn drain_writers(writers: &mut [Writer<'_>]) -> Result<(), Fail> {
     for writer in writers.iter_mut() {
         if writer.pending >= WRITER_DRAIN {
             writer.flush()?;
@@ -474,7 +478,7 @@ fn drain_writers(writers: &mut [Writer]) -> Result<(), Fail> {
     Ok(())
 }
 
-impl Export<'_> {
+impl<'a> Export<'a> {
     /// Returns true on the first occurrence of `cid` across the entire archive,
     /// matching an unbounded `HashSet<Cid>` with zero false positives.
     fn claim(&mut self, cid: Cid) -> bool {
@@ -555,7 +559,7 @@ impl Export<'_> {
     }
 
     /// The writer of a table, created on first use.
-    fn writer(&mut self, table: &Table) -> Result<&mut Writer, Fail> {
+    fn writer(&mut self, table: &Table) -> Result<&mut Writer<'a>, Fail> {
         let signature = |table: &Table| {
             let columns: Vec<String> = table.columns.iter().map(|(name, kind)| format!("{name}:{}", kind.name())).collect();
             columns.join(",")
@@ -572,6 +576,7 @@ impl Export<'_> {
             Some(at) => at,
             None => {
                 self.writers.push(Writer {
+                    space: self.space,
                     table: table.clone(),
                     dir: self.output.to_path_buf(),
                     cap: self.cap,
@@ -606,7 +611,7 @@ impl Export<'_> {
                     return Ok(());
                 }
                 if first || pdf {
-                    extract_source(self.output, property, &root, &mut block, &mut self.sources, view)
+                    extract_source((self.output, self.space), property, &root, &mut block, &mut self.sources, view)
                         .map_err(|error| format!("source_document {cid}: {error}"))?;
                 }
             }
@@ -959,12 +964,27 @@ fn identity(atlas: &Atlas, page: Option<&Value>) -> Result<[String; 3], Fail> {
     Ok([county, state, fips])
 }
 
+/// Move finished files into a directory. They replace those of the same name, and all others stay.
+fn settle(from: &Path, to: &Path) -> Result<(), Fail> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() && target.is_dir() {
+            settle(&entry.path(), &target)?;
+            continue;
+        }
+        std::fs::rename(entry.path(), &target).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+    }
+    Ok(())
+}
+
 pub fn export(
     file: &Path,
     output: &Path,
     cap: u64,
     atlas: Option<&Atlas>,
     decode_source_documents: bool,
+    space: &Space,
     schemas: &mut Schemas,
 ) -> Result<Exported, Fail> {
     let car = Car::open(file)?;
@@ -1025,6 +1045,8 @@ pub fn export(
     }
 
     std::fs::create_dir_all(output)?;
+    // Earlier tables stay until all of these are written.
+    let staged = tempfile::tempdir_in(output)?;
     let mut meta = vec![
         ("elephant.county_root".to_string(), root.to_string()),
         ("elephant.manifest_url".to_string(), manifest_url()),
@@ -1038,7 +1060,8 @@ pub fn export(
         classes: HashMap::new(),
         chains: HashMap::new(),
         writers: Vec::new(),
-        output,
+        space,
+        output: staged.path(),
         cap,
         meta,
         local_seen: HashSet::new(),
@@ -1169,13 +1192,14 @@ pub fn export(
     })
     .to_string();
     let tables_root = cids::of(cids::RAW, document.as_bytes());
-    std::fs::write(output.join("tables.json"), &document)?;
+    std::fs::write(staged.path().join("tables.json"), &document)?;
     // Keep the one-block CAR for RPC import and consumers of the car field.
     let mut bytes = car::header(&[tables_root]);
     car::put(&mut bytes, &tables_root, document.as_bytes())?;
-    File::create(output.join("tables.car"))?.write_all(&bytes)?;
+    std::fs::write(staged.path().join("tables.car"), &bytes)?;
 
     let mut group = None;
+    let mut written = None;
     if let (Some(atlas), Some(([county, state, fips], label, schema))) = (atlas, registered) {
         let mut page = page.and_then(|page| page.as_object().cloned()).unwrap_or_default();
         page.insert("county".to_string(), json!(county));
@@ -1191,11 +1215,16 @@ pub fn export(
         groups.insert(label.clone(), json!({ "cid": root.to_string(), "schema": schema, "tables": tables_root.to_string() }));
         // ponytail: byte order of group keys; 1.x used locale collation, the same for snake_case labels
         page.insert("groups".to_string(), Value::Object(groups.into_iter().collect()));
-        if let Some(parent) = atlas.page.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&atlas.page, format!("{}\n", serde_json::to_string_pretty(&page)?))?;
+        let target = replaceable(&atlas.page).ok_or_else(|| format!("{} is not a file", atlas.page.display()))?;
+        let mut file = crate::temporary(&target)?;
+        file.write_all(format!("{}\n", serde_json::to_string_pretty(&page)?).as_bytes())?;
+        written = Some((file, target));
         group = Some(label);
+    }
+    space.look()?;
+    settle(staged.path(), output)?;
+    if let Some((file, target)) = written {
+        file.persist(&target).map_err(|error| format!("cannot write {}: {}", target.display(), error.error))?;
     }
     Ok(Exported {
         root: tables_root.to_string(),
@@ -1352,7 +1381,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cap: u64 = 4 << 20;
         let columns = ["cid", "name", "content", "url"];
+        let space = Space::new(0, &[]).unwrap();
         let mut writer = Writer {
+            space: &space,
             table: Table {
                 name: "source_document".to_string(),
                 columns: columns.iter().map(|name| (name.to_string(), Kind::Text)).collect(),
@@ -1408,7 +1439,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
+        let space = Space::new(0, &[]).unwrap();
         let make = |name: &str| Writer {
+            space: &space,
             table: Table { name: name.to_string(), columns: vec![("v".to_string(), Kind::Text)], source: "test".to_string() },
             dir: dir.clone(),
             cap: 1 << 30,

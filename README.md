@@ -10,6 +10,7 @@
 - [Installation](#installation)
   - [AWS Lambda](#aws-lambda)
 - [Conventions](#conventions)
+  - [Disk space](#disk-space)
   - [Schema cache](#schema-cache)
 - [Workflow](#workflow)
 - [Commands](#commands)
@@ -151,7 +152,7 @@ Every command follows the same rules, so the CLI is easy to script and to drive 
 - **stdout carries the result.** Without options it is a short text report. With `--json` it is exactly one JSON document.
 - **stderr carries everything else**: warnings, per-item errors and the reason a command could not run.
 - **Exit codes:** `0` success; `1` the input was checked and failed (validation findings, a property that could not be hashed); `2` the command could not run (bad arguments, unreadable input, network or browser failure).
-- **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`. `validate` and `transform` add `"error_kind": "dependency_unavailable"` when the schema manifest, a schema or a linked block cannot be read from the cache or any gateway. That says nothing about the input: retry it.
+- **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`. `validate` and `transform` add `"error_kind": "dependency_unavailable"` when the schema manifest, a schema or a linked block cannot be read from the cache or any gateway. That says nothing about the input: retry it. `hash` and `export-tables` add `"error_kind": "insufficient_disk_space"` when the [disk is too full](#disk-space).
 - **Nothing prompts** and nothing needs a terminal. Only [`update`](#update) checks for new releases.
 - **`--help` on every command** lists its options, modes and examples.
 
@@ -175,6 +176,22 @@ elephant-cli --json hash ./county-outputs --output-car county.car | jq -r .car.r
 # The findings themselves on stdout (the report moves to stderr)
 elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 ```
+
+### Disk space
+
+`hash` and `export-tables` check the free space on the disks of `--output-car`, `--output-zip` and `--output`. They stop with exit code `2` when less than `--keep-free <BYTES>` would stay free. The default is `0`, so without the option they stop only when the disk is too small or full.
+
+- **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked input files plus the whole `--base-car`. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
+- **`export-tables` has no estimate.** Tables take from under 1% to about a quarter of the CAR in published groups, and more with `--decode-source-documents`. It only checks that `--keep-free` is available before it starts.
+- **While writing**, both commands check again every 16 MiB and before they put the CAR or tables in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
+
+With `--json`, stdout then holds the numbers in bytes. `needed_bytes` is the estimate plus `--keep-free`. It is left out when there is no estimate: for `export-tables`, and for a run that had already started. `available_bytes` is `0` when the system reports a full disk or a used-up quota.
+
+```json
+{"error":"insufficient disk space in /data: 104.9 GB needed (89.9 GB estimated, 15.0 GB to keep free), 60.2 GB available","error_kind":"insufficient_disk_space","needed_bytes":104900000000,"available_bytes":60200000000}
+```
+
+The run removes its own unfinished files. The inputs, `--base-car` and earlier outputs stay as they were. Hashed ZIPs are written one by one, so those already complete stay as well.
 
 ### Schema cache
 
@@ -896,6 +913,7 @@ elephant-cli --json validate county.car | jq .errors
 | `--state <STATE>` | State of the county manifest whose [publication priority](#publication-priority) applies (such as `FL`). Requires `--county`, `--data-group` and `--identity-field`. | None |
 | `--county <COUNTY>` | County of that manifest (such as `Lee`). | None |
 | `--data-group <LABEL>` | Publication data group of that manifest the records belong to (such as `County`). | None |
+| `--keep-free <BYTES>` | Bytes that must stay [free on the disks](#disk-space) of the CAR and the hashed ZIPs. A plain integer. | `0` |
 
 **Examples**
 
@@ -1067,6 +1085,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 - `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` for legacy property entries. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
 - A [standalone data group](#standalone-data-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
+- All tables are written to a temporary folder inside `<output>` and moved into place at the end. Earlier files with the same names stay until then, so a repeated export needs space for both.
 - `<output>/tables.json` holds the compact `CountyTables` v1 manifest. It records the county root and each part's CID as `{"/":"<cid>"}`, plus row and byte counts. Parts keep their UnixFS CIDs from `ipfs add --cid-version 1 --raw-leaves` with 256 KiB chunks.
 - `root` and `groups.<label>.tables` name the exact bytes of `tables.json` as one CIDv1 raw block (codec `0x55`, sha2-256). Read the full JSON at `/ipfs/<root>?format=raw`. The county CAR keeps its own CID in `countyRoot` and `groups.<label>.cid`.
 - `<output>/tables.car` carries just that raw block for Kubo and Filebase RPC import and for existing CAR readers. Keep both files together.
@@ -1088,6 +1107,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
 | `--decode-source-documents` | Decode individual `tar.gz` sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, numbering colliding filenames, including names that differ only in case. Without this flag, the row holds the archive CID as text. Both modes reject inline source documents. | Off |
+| `--keep-free <BYTES>` | Bytes that must stay [free on the disk](#disk-space) of `--output`. A plain integer. | `0` |
 
 **Example**
 

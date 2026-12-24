@@ -14,6 +14,7 @@ use crate::car;
 use crate::cids::{self, RAW};
 use crate::incremental;
 use crate::property::Property;
+use crate::space::{replaceable, Space};
 use crate::validate::{scan, Shared};
 use crate::Fail;
 use serde_json::{Map, Value};
@@ -268,7 +269,7 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
 
 /// Only a single index entry has a common CID for the ZIP's wrapping folder.
 /// Multiple standalone groups share a flat set of CID-named blocks, readable by Property::open.
-fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> {
+fn zip(file: &Path, property: &Property, hashed: &Hashed, space: &Space) -> Result<(), String> {
     let prefix = match (&hashed.property_cid, hashed.entries.as_slice()) {
         (Some(cid), _) => format!("{cid}/"),
         (_, [entry]) => format!("{}/", entry.cid),
@@ -288,9 +289,6 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
         entries.insert(format!("{prefix}{name}"), bytes);
     }
     let failed = |error: &dyn std::fmt::Display| format!("cannot write {}: {error}", file.display());
-    if let Some(parent) = file.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| failed(&error))?;
-    }
     // Build in memory and write once because the writer seeks back over every entry it finishes.
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let fixed_epoch = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("valid DOS epoch");
@@ -303,11 +301,12 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
         writer.write_all(&bytes).map_err(|error| failed(&error))?;
     }
     let bytes = writer.finish().map_err(|error| failed(&error))?.into_inner();
-    std::fs::write(file, bytes).map_err(|error| failed(&error))
+    space.write(file, &bytes).map_err(|error| error.to_string())
 }
 
 /// Publish only after all records have agreed on a single schema.
-pub(crate) struct Archive {
+pub(crate) struct Archive<'a> {
+    space: &'a Space,
     path: PathBuf,
     out: BufWriter<NamedTempFile>,
     schema: Option<String>,
@@ -324,12 +323,12 @@ fn linked(cid: &str) -> String {
     format!("{{\"/\":\"{cid}\"}}")
 }
 
-impl Archive {
-    pub(crate) fn create(path: &Path) -> Result<Archive, Fail> {
-        Self::with_shard_limit(path, SHARD)
+impl<'a> Archive<'a> {
+    pub(crate) fn create(path: &Path, space: &'a Space) -> Result<Self, Fail> {
+        Self::with_shard_limit(path, SHARD, space)
     }
 
-    pub(crate) fn with_shard_limit(path: &Path, shard_limit: usize) -> Result<Archive, Fail> {
+    pub(crate) fn with_shard_limit(path: &Path, shard_limit: usize, space: &'a Space) -> Result<Self, Fail> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -339,6 +338,7 @@ impl Archive {
         // The root is only known at the end: a placeholder of the same length holds its place.
         out.write_all(&car::header(&[cids::of(cids::DAG_JSON, b"{}")]))?;
         Ok(Archive {
+            space,
             path: path.to_path_buf(),
             out,
             schema: None,
@@ -354,7 +354,7 @@ impl Archive {
     pub(crate) fn put_block(&mut self, cid: &cid::Cid, bytes: &[u8]) -> Result<(), Fail> {
         car::put(&mut self.out, cid, bytes)?;
         self.blocks += 1;
-        Ok(())
+        Ok(self.space.wrote(bytes.len() as u64)?)
     }
 
     pub(crate) fn mark_written(&mut self, cid: cid::Cid) -> bool {
@@ -422,6 +422,7 @@ impl Archive {
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&car::header(&[cid::Cid::try_from(root.as_str())?]))?;
         self.out.flush()?;
+        self.space.look()?;
         self.out
             .into_inner()
             .map_err(|e| e.into_error())?
@@ -469,9 +470,10 @@ pub struct IdentityOptions<'a> {
     pub priority: Option<incremental::Priority>,
 }
 
-type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
+/// Whether there is one input, the names of the inputs, and each input with its hashed ZIP.
+pub type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
 
-fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
+pub fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
     let children = crate::property::children(input);
     let single = children.is_empty();
     let names = match single {
@@ -496,53 +498,103 @@ fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
     Ok((single, names, items))
 }
 
-fn hash_one((from, to): &(PathBuf, Option<PathBuf>), shared: &Mutex<Shared>) -> Result<Hashed, String> {
+/// How many files a directory holds, and their bytes.
+fn held(dir: &Path) -> (u64, u64) {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().fold((0, 0), |(files, bytes), entry| {
+        let (more, size) = match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            true => held(&entry.path()),
+            false => (1, std::fs::metadata(entry.path()).map_or(0, |meta| meta.len())),
+        };
+        (files + more, bytes + size)
+    })
+}
+
+/// The most bytes one input adds to the CAR and takes as a hashed ZIP, from file sizes and the ZIP's
+/// directory alone. An input that cannot be read counts as empty: reading it later names the reason.
+fn most(input: &Path) -> (u64, u64) {
+    // Opening a pipe would take its bytes away from the run.
+    let opened = input.is_file().then(|| zip::ZipArchive::new(File::open(input).ok()?).ok()).flatten();
+    let (files, unpacked, stored) = match opened {
+        Some(mut archive) => {
+            let sizes = (0..archive.len()).filter_map(|at| Some(archive.by_index_raw(at).ok()?.size()));
+            let unpacked = sizes.fold(0, u64::saturating_add);
+            (archive.len() as u64, unpacked, std::fs::metadata(input).map_or(0, |meta| meta.len()))
+        }
+        None => {
+            let (files, bytes) = held(input);
+            (files, bytes, bytes)
+        }
+    };
+    // What the blocks of a packed record and of a chunked source, or the entries of a ZIP, add to a file:
+    // its CID wherever it is named, and the chunk CIDs or DEFLATE headers of a large one.
+    let around = |bytes: u64, each: u64| bytes.saturating_add(bytes / 2048).saturating_add(files * each);
+    (around(unpacked, 128), around(stored, 256))
+}
+
+/// Check that the CAR and the hashed ZIPs of the inputs fit next to what is there.
+pub fn space(
+    keep: u64,
+    (_, _, items): &HashInputs,
+    output_zip: Option<&Path>,
+    output_car: Option<&Path>,
+    base: Option<&Path>,
+    threads: usize,
+) -> Result<Space, Fail> {
+    let sizes = crate::spread(items, threads, |(from, _)| most(from));
+    let (blocks, zips) =
+        sizes.into_iter().fold((0u64, 0u64), |sum, one| (sum.0.saturating_add(one.0), sum.1.saturating_add(one.1)));
+    // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
+    let kept = base.and_then(|base| base.metadata().ok()).map_or(0, |meta| meta.len());
+    let car = output_car.map(|path| (path, blocks.saturating_add(kept)));
+    Space::new(keep, &car.into_iter().chain(output_zip.map(|path| (path, zips))).collect::<Vec<_>>())
+}
+
+fn hash_one((from, to): &(PathBuf, Option<PathBuf>), space: &Space, shared: &Mutex<Shared>) -> Result<Hashed, String> {
     let opened = Property::open(from)?;
     let hashed = property(&opened, shared)?;
     if let Some(to) = to {
-        zip(to, &opened, &hashed)?;
+        zip(to, &opened, &hashed, space)?;
     }
     Ok(hashed)
 }
 
 /// Hash a single property or every property of a batch directory.
 pub fn run(
-    input: &Path,
-    output_zip: Option<&Path>,
+    inputs: &HashInputs,
     output_csv: &Path,
     output_car: Option<&Path>,
     identity: Option<&IdentityOptions<'_>>,
+    space: &Space,
     shared: &Mutex<Shared>,
     threads: usize,
 ) -> Result<Outcome, Fail> {
     if let Some(identity) = identity {
         let output_car = output_car.ok_or("--identity-field requires --output-car")?;
-        return run_identity(input, output_zip, output_csv, output_car, identity, shared, threads);
+        return run_identity(inputs, output_csv, output_car, identity, space, shared, threads);
     }
-    let (single, names, items) = inputs(input, output_zip)?;
-    if let Some(parent) = output_csv.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut csv =
-        BufWriter::new(File::create(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
+    let &(single, ref names, ref items) = inputs;
+    let failed = |error: std::io::Error| format!("cannot write {}: {error}", output_csv.display());
+    // An earlier CSV stays until the run succeeds.
+    let target = replaceable(output_csv);
+    let staged = target.as_deref().map(crate::temporary).transpose().map_err(failed)?;
+    let mut csv = BufWriter::new(match &staged {
+        Some(staged) => staged.as_file().try_clone()?,
+        None => File::create(output_csv).map_err(failed)?,
+    });
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
-    let mut archive = output_car.map(Archive::create).transpose()?;
+    let mut archive = output_car.map(|path| Archive::create(path, space)).transpose()?;
     let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     // Each result holds its source archives until written. Keep only one
     // property per worker in memory, preserving the order of the inputs.
     for slice in items.chunks(threads) {
-        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
+        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, space, shared));
         for result in results {
             let name = &names[done];
             done += 1;
             let hashed = match result {
                 Ok(hashed) => hashed,
-                Err(reason) if single => {
-                    drop(csv);
-                    let _ = std::fs::remove_file(output_csv);
-                    return Err(reason.into());
-                }
+                Err(reason) if single || space.ended(&reason) => return Err(reason.into()),
                 Err(reason) => {
                     outcome.errors.push(format!("{name}: {reason}"));
                     outcome.failed.push(name.clone());
@@ -577,6 +629,9 @@ pub fn run(
     if let Some(archive) = archive.filter(|a| a.count > 0 || outcome.failed.is_empty()) {
         outcome.car = Some(archive.close()?);
     }
+    if let Some((staged, target)) = staged.zip(target) {
+        staged.persist(target).map_err(|error| failed(error.error))?;
+    }
     Ok(outcome)
 }
 
@@ -604,15 +659,14 @@ pub(crate) fn load_property(path: &Path, name: &str, shared: &Mutex<Shared>) -> 
 /// Fail-safe identity-keyed CAR build: any invalid input, identity error, identity with different facts,
 /// or schema mismatch aborts before persisting the output CAR or CSV.
 fn run_identity(
-    input: &Path,
-    output_zip: Option<&Path>,
+    &(single, ref names, ref items): &HashInputs,
     output_csv: &Path,
     output_car: &Path,
     identity: &IdentityOptions<'_>,
+    space: &Space,
     shared: &Mutex<Shared>,
     threads: usize,
 ) -> Result<Outcome, Fail> {
-    let (single, names, items) = inputs(input, output_zip)?;
     let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
         .into_iter()
         .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
@@ -626,7 +680,7 @@ fn run_identity(
     let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     for slice in items.chunks(threads) {
-        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
+        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, space, shared));
         for result in results {
             let item = done;
             let name = &names[item];
@@ -666,7 +720,7 @@ fn run_identity(
         }
     }
     let csv = csv.into_inner().map_err(|e| e.into_error())?;
-    let (car, counts) = builder.finish(output_car, threads, load_item)?;
+    let (car, counts) = builder.finish(output_car, space, threads, load_item)?;
     csv.persist(output_csv).map_err(|e| format!("cannot write {}: {e}", output_csv.display()))?;
     outcome.car = Some(car);
     outcome.records = Some(counts);
