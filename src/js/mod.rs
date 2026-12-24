@@ -30,10 +30,14 @@ const UNITS: &str = include_str!("../../assets/units.js");
 
 const BYTECODE_CACHE_LIMIT: usize = 256;
 const BYTECODE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// QuickJS `JS_ReadObject` rejects bytecode headers with more than 1,000,000 atoms.
+const MAX_BYTECODE_ATOMS: u64 = 1_000_000;
+const UNITS_CALL: &str = "(function (api, name, raw) { return JSON.stringify(api[name](...JSON.parse(raw))); })";
 
 static NODE_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
 static CHEERIO_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
 static UNITS_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
+static UNITS_CALL_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
 static BYTECODE_CACHE: LazyLock<Mutex<BytecodeCache>> = LazyLock::new(|| Mutex::new(BytecodeCache::default()));
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -109,6 +113,19 @@ fn eval_script_bytecode<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, bytes: &[u8]) -> rq
     T::from_js(ctx, val)
 }
 
+fn bytecode_readable(bytes: &[u8]) -> bool {
+    // QuickJS bytecode header: BC_VERSION (u8), checksum (u32), then unsigned LEB128 atom count.
+    let Some(rest) = bytes.get(5..) else { return false };
+    let mut atoms = 0u64;
+    for (shift, &byte) in rest.iter().take(5).enumerate() {
+        atoms |= u64::from(byte & 0x7f) << (shift * 7);
+        if byte & 0x80 == 0 {
+            return atoms <= MAX_BYTECODE_ATOMS;
+        }
+    }
+    false
+}
+
 fn compile_and_eval_script<'js, T: FromJs<'js>>(
     ctx: &Ctx<'js>,
     source: &str,
@@ -135,7 +152,8 @@ fn compile_and_eval_script<'js, T: FromJs<'js>>(
             return Err(rquickjs::Error::Exception);
         }
         let len = len.assume_init() as usize;
-        let bytecode = (len <= BYTECODE_CACHE_MAX_BYTES).then(|| Arc::<[u8]>::from(std::slice::from_raw_parts(buf, len)));
+        let slice = std::slice::from_raw_parts(buf, len);
+        let bytecode = (len <= BYTECODE_CACHE_MAX_BYTES && bytecode_readable(slice)).then(|| Arc::<[u8]>::from(slice));
         qjs::js_free(raw, buf.cast());
         let val = qjs::JS_EvalFunction(raw, obj);
         if qjs::JS_IsException(val) {
@@ -346,8 +364,8 @@ fn module(source: &str) -> bool {
     })
 }
 
-/// ES module names: built-ins by name, sandbox files by `sandbox:/<relative-path>` so logical filenames
-/// compiled into cached CJS wrappers still resolve relative dynamic `import()` paths back into `root`.
+/// ES module names: built-ins by name, sandbox files by their physical path inside `root`.
+/// Cached CJS wrappers compile with `sandbox:/<relative-path>` so relative dynamic `import()` resolves back into `root`.
 struct FilesResolver {
     root: PathBuf,
 }
@@ -365,15 +383,6 @@ impl Resolver for FilesResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        if let Some(rel) = name.strip_prefix("sandbox:/") {
-            let candidate = self.root.join(rel).to_string_lossy().into_owned();
-            if let Some(file) = inside(&self.root, &candidate).filter(|file| file.is_file()) {
-                if let Some(id) = sandbox_module_id(&self.root, &file) {
-                    return Ok(id);
-                }
-            }
-            return Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}' imported from {base}")));
-        }
         if !name.starts_with('.') && !name.starts_with('/') {
             return Ok(name.strip_prefix("node:").unwrap_or(name).to_string());
         }
@@ -385,7 +394,7 @@ impl Resolver for FilesResolver {
         let wanted = from.join(name).to_string_lossy().into_owned();
         for candidate in [wanted.clone(), format!("{wanted}.js"), format!("{wanted}.mjs"), format!("{wanted}/index.js")] {
             if let Some(file) = inside(&self.root, &candidate).filter(|file| file.is_file()) {
-                return Ok(sandbox_module_id(&self.root, &file).unwrap_or_else(|| file.to_string_lossy().into_owned()));
+                return Ok(file.to_string_lossy().into_owned());
             }
         }
         Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}' imported from {base}")))
@@ -402,17 +411,13 @@ impl Loader for FilesLoader {
         // ESM modules use `Module::declare` directly rather than `Module::load`: pinned QuickJS-ng
         // (`rquickjs-sys 0.14`) has a null-dereference on OOM in `JS_ReadModule` -> `js_free_module_def`
         // and resolves imported modules mid-deserialization, which breaks mixed circular graphs.
-        if let Some((entry_id, source)) = &self.entry {
-            if entry_id == name {
-                return Module::declare(ctx.clone(), name, source.as_str());
+        if name.starts_with('/') {
+            if let Some((entry_path, source)) = &self.entry {
+                if entry_path == name {
+                    return Module::declare(ctx.clone(), name, source.as_str());
+                }
             }
-        }
-        let fs_path = name
-            .strip_prefix("sandbox:/")
-            .map(|rel| self.root.join(rel).to_string_lossy().into_owned())
-            .or_else(|| name.starts_with('/').then(|| name.to_string()));
-        if let Some(target) = fs_path {
-            let path = reach(ctx, &self.root, "open", &target)?;
+            let path = reach(ctx, &self.root, "open", name)?;
             let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
@@ -462,12 +467,7 @@ pub fn units(name: &str, arguments: &serde_json::Value) -> Result<serde_json::Va
         let load_cheerio = Function::new(ctx.clone(), load_cheerio).map_err(explain)?;
         let factory: Function = eval_static(&ctx, &UNITS_BYTECODE, UNITS, "units.js").map_err(explain)?;
         let api: Object = factory.call((load_cheerio,)).map_err(explain)?;
-        let invoke: Function = eval_cached(
-            &ctx,
-            "(function (api, name, raw) { return JSON.stringify(api[name](...JSON.parse(raw))); })",
-            "units_call.js",
-        )
-        .map_err(explain)?;
+        let invoke: Function = eval_static(&ctx, &UNITS_CALL_BYTECODE, UNITS_CALL, "units_call.js").map_err(explain)?;
         let answer: String = invoke.call((api, name, arguments.to_string())).map_err(explain)?;
         serde_json::from_str(&answer).map_err(|error| error.to_string())
     })
@@ -495,8 +495,7 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
     let name = file.to_string_lossy().into_owned();
     let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
     let esm = module(&source);
-    let esm_target = sandbox_module_id(&sandbox.root, file).unwrap_or_else(|| name.clone());
-    let (loader_entry, cjs_source) = if esm { (Some((esm_target.clone(), source)), None) } else { (None, Some(source)) };
+    let (loader_entry, cjs_source) = if esm { (Some((name.clone(), source)), None) } else { (None, Some(source)) };
     let runtime = Runtime::new().map_err(broken)?;
     runtime.set_memory_limit(2 << 30);
     runtime.set_max_stack_size(8 << 20);
@@ -547,10 +546,9 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         };
         let host = build(&ctx, sandbox, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
         let entry_fn: Function = eval_cached(&ctx, entry, "entry.js").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
-        let target = if esm { esm_target.as_str() } else { name.as_str() };
         let started = host
             .get::<_, Function>("invoke")
-            .and_then(|invoke| invoke.call::<_, Promise>((target, entry_fn, esm, cjs_source.as_deref())));
+            .and_then(|invoke| invoke.call::<_, Promise>((name.as_str(), entry_fn, esm, cjs_source.as_deref())));
         let promise = match started {
             Ok(promise) => promise,
             Err(_) if exit.get() == Some(0) => return Ok(()),
@@ -996,7 +994,8 @@ export async function handler() {
         assert_eq!(stripped["kind"], "json");
         assert_eq!(CHEERIO_LOADS.with(Cell::get) - before, 0, "pure JSON handler and units must never load cheerio.js");
 
-        // HTML handler loads cheerio once even when both units.page and cheerio.load run.
+        // HTML handler loads cheerio once even when both units.page and cheerio.load run,
+        // and returned Cheerio APIs preserve function identity with the module exports.
         let html_source = r#"
 import * as cheerio from 'cheerio';
 import units from 'units';
@@ -1005,6 +1004,9 @@ export async function handler() {
   if (page.kind !== 'html' || page.units[0].value !== 'hello') throw new Error('bad html units');
   const $ = cheerio.load('<p id="a">ok</p>');
   if ($('#a').text() !== 'ok') throw new Error('bad cheerio.load');
+  if ($.load !== cheerio.load || $.contains !== cheerio.contains || $.merge !== cheerio.merge) {
+    throw new Error('cheerio API function identity mismatch');
+  }
 }
 "#;
         run_files(&[("handler.js", html_source)], entry).unwrap();
@@ -1113,5 +1115,40 @@ export async function handler() {
         assert!(byte_cache.get(&make_key(10_000)).is_none(), "oldest entry evicted by byte cap");
         assert!(byte_cache.get(&make_key(10_001)).is_some());
         assert!(byte_cache.get(&make_key(10_002)).is_some());
+    }
+
+    #[test]
+    fn bytecode_header_check_rejects_unreasonable_atom_counts() {
+        let header = |atoms: u32| {
+            let mut buf = vec![0u8; 5];
+            let mut n = atoms;
+            loop {
+                let mut b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n != 0 {
+                    b |= 0x80;
+                }
+                buf.push(b);
+                if n == 0 {
+                    break;
+                }
+            }
+            buf
+        };
+        assert!(!bytecode_readable(&[0; 4]));
+        assert!(bytecode_readable(&header(0)));
+        assert!(bytecode_readable(&header(MAX_BYTECODE_ATOMS as u32)));
+        assert!(!bytecode_readable(&header(MAX_BYTECODE_ATOMS as u32 + 1)));
+        assert!(!bytecode_readable(&[0, 0, 0, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x80]));
+
+        // Verify the header layout matches real QuickJS-serialized bytecode.
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let (bytes, _): (Option<Arc<[u8]>>, Object) = compile_and_eval_script(&ctx, "({ a: 1, b: 2 })", "t.js").unwrap();
+            let bytes = bytes.expect("small script should serialize");
+            assert!(bytecode_readable(&bytes));
+            assert!(bytes[5] >= 2 && bytes[5] < 0x80, "expected small atom count at byte 5, got {}", bytes[5]);
+        });
     }
 }

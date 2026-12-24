@@ -511,12 +511,20 @@
           }
           return loaded;
         };
+        const fns = {
+          contains(a, b) {
+            return real().contains(...arguments);
+          },
+          load(a, b) {
+            return Object.assign(real().load(...arguments), fns);
+          },
+          merge(a, b) {
+            return real().merge(...arguments);
+          },
+        };
         const exports = Object.defineProperty({}, '__esModule', { value: true });
-        for (const key of ['contains', 'load', 'merge']) {
-          const fn = function (a, b) {
-            return real()[key](...arguments);
-          };
-          Object.defineProperty(exports, key, { get: () => fn, enumerable: true });
+        for (const key of Object.keys(fns)) {
+          Object.defineProperty(exports, key, { get: () => fns[key], enumerable: true });
         }
         packages.cheerio = exports;
       }
