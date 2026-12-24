@@ -1,3 +1,10 @@
+# [2.19.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.18.0...v2.19.0) (2026-12-24)
+
+### Features
+
+* `hash` and `export-tables` check the free disk space before and while they write. `--keep-free <BYTES>` leaves that much free. A run without enough space exits `2` with `error_kind: "insufficient_disk_space"`, removes its own unfinished files and leaves earlier outputs as they were (#368).
+* `hash` puts hashed ZIPs and the CSV in place only after the CAR is complete, and refuses one path for two outputs (#368).
+
 # [2.18.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.3...v2.18.0) (2026-12-24)
 
 ### Features
