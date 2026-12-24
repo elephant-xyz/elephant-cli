@@ -1,3 +1,9 @@
+# [2.17.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.1...v2.17.2) (2026-12-24)
+
+### Performance
+
+* `transform` and `serve` lazy-load `cheerio.js` only when HTML is parsed and cache compiled QuickJS bytecode across invocations with strict per-invocation isolation (#365).
+
 # [2.17.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.0...v2.17.1) (2026-12-24)
 
 ### Performance
