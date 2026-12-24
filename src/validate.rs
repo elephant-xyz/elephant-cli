@@ -37,25 +37,11 @@ pub struct Checked {
 
 impl Checked {
     pub fn to_json(&self) -> Value {
-        let errors: Vec<Value> = self
-            .rows
-            .iter()
-            .map(|row| {
-                json!({
-                    "property_cid": row.property,
-                    "data_group_cid": row.group,
-                    "file_path": row.file,
-                    "error_path": row.path,
-                    "error_message": row.message,
-                    "current_value": row.value,
-                })
-            })
-            .collect();
         json!({
             "valid": self.rows.is_empty(),
             "data_groups": self.groups,
             "error_count": self.rows.len(),
-            "errors": errors,
+            "errors": self.rows,
         })
     }
 }

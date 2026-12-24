@@ -302,14 +302,10 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
 }
 
 /// Verify every staged JSON file parses and every individual source links to a tar.gz archive.
-fn check_sources(fs: &MemFs) -> Result<(), Fail> {
-    for name in fs.direct_file_names("data") {
-        if !name.ends_with(".json") {
-            continue;
-        }
+fn check_sources(data: &BTreeMap<String, Vec<u8>>) -> Result<(), Fail> {
+    for (name, bytes) in data.iter().filter(|(name, _)| name.ends_with(".json")) {
         check_interrupted()?;
-        let bytes = fs.read(&format!("data/{name}")).map_err(|error| format!("cannot read data/{name}: {error}"))?;
-        let parsed = parse_json(&name, bytes)?;
+        let parsed = parse_json(name, bytes)?;
         for doc in crate::archive::documents(&parsed) {
             crate::archive::pointer(doc).map_err(|error| format!("{name}: {error}"))?;
         }
@@ -1053,23 +1049,25 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
         seed(&mut store, shared)?;
         "seed"
     };
-    check_sources(&fs.borrow())?;
-    let validation = if options.validate {
+    let data = Rc::try_unwrap(fs)
+        .map_err(|_| "internal error: transform filesystem still referenced")?
+        .into_inner()
+        .into_direct_files("data");
+    check_sources(&data)?;
+    let (data, validation) = if options.validate {
+        let staged = Rc::new(data);
         let checked = crate::validate::property(
-            &Property::staged_zip(zip_stem(options.output), PathBuf::new(), Rc::clone(&fs), "data"),
+            &Property::staged_zip(zip_stem(options.output), PathBuf::new(), Rc::clone(&staged)),
             shared,
         )?;
         check_interrupted()?;
         if !checked.rows.is_empty() {
             return Ok(Done::Invalid { mode, validation: checked });
         }
-        Some(checked)
+        let data = Rc::try_unwrap(staged).map_err(|_| "internal error: staged data still referenced")?;
+        (data, Some(checked))
     } else {
-        None
+        (data, None)
     };
-    let data = Rc::try_unwrap(fs)
-        .map_err(|_| "internal error: transform filesystem still referenced")?
-        .into_inner()
-        .into_direct_files("data");
     Ok(Done::Produced { mode, files: pack(data, options.output)?, validation })
 }

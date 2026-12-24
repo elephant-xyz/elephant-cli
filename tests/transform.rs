@@ -1097,6 +1097,21 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
             }
             "#,
         ),
+        (
+            "cid-mismatch",
+            r#"
+            import fs from 'node:fs';
+            export async function handler({ input, writeJson, writeRelationship }) {
+                const cid = 'bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'SingleFamily', property_legal_description_text: null });
+                await writeJson('address', input.address);
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+                fs.unlinkSync('../data/address.json');
+                fs.writeFileSync(`../data/${cid}.json`, JSON.stringify(input.address));
+                fs.writeFileSync('../data/rel_addr.json', JSON.stringify({ from: { '/': './property.json' }, to: { '/': cid } }));
+            }
+            "#,
+        ),
     ];
 
     let env = [("TMPDIR", blocked.as_str())];
@@ -1236,7 +1251,27 @@ fn transform_validate_fails_closed_on_missing_schema_or_roots_and_matches_seed()
     assert_eq!(missing_schema.json()["error_kind"], "dependency_unavailable", "{}", missing_schema.stdout);
     assert!(!scratch.path("missing-schema-out.zip").exists());
 
-    // 4. Seed mode with --validate matches standalone transform (seed) + validate.
+    // 4. Unresolved external CID link offline -> exit 2 with dependency_unavailable, no output ZIP.
+    zip_of(
+        &[(
+            "handler.js",
+            r#"import fs from 'node:fs';
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'SingleFamily', property_legal_description_text: null });
+                await writeJson('address', input.address);
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+                fs.unlinkSync('../data/address.json');
+                fs.writeFileSync('../data/rel_addr.json', JSON.stringify({ from: { '/': './property.json' }, to: { '/': 'bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } }));
+            }"#,
+        )],
+        &scratch.path("missing-cid.zip"),
+    );
+    let missing_cid = scratch.run(&county_args("missing-cid.zip", "missing-cid-out.zip", &["--json", "--validate"]));
+    assert_eq!(missing_cid.code, 2, "stderr={} stdout={}", missing_cid.stderr, missing_cid.stdout);
+    assert_eq!(missing_cid.json()["error_kind"], "dependency_unavailable", "{}", missing_cid.stdout);
+    assert!(!scratch.path("missing-cid-out.zip").exists());
+
+    // 5. Seed mode with --validate matches standalone transform (seed) + validate.
     pack("transform/seed/input", &scratch.path("seed.zip"));
     let seed_standalone = scratch.run(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "seed-out.zip"]);
     assert_eq!(seed_standalone.code, 0, "{}", seed_standalone.stderr);

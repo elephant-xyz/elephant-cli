@@ -1875,15 +1875,12 @@ publications:
             .unwrap();
     let prop_cid = manifest_json["property"]["ipfsCid"].as_str().unwrap();
     gateway.fail(prop_cid);
-    let online_cache = dir.path("online-schemas");
-    let mut online_env: serde_json::Map<String, Value> =
-        gateway.env().into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    online_env.insert("ELEPHANT_SCHEMA_CACHE_DIR".into(), json!(online_cache.to_string_lossy()));
-    let online_env = Value::Object(online_env);
+    let online_env = HashMap::from(gateway.env());
     let online_req = |id: u64, out: &str| {
         json!({
             "id": id,
             "args": [
+                "--schema-cache", "online-schemas",
                 "transform",
                 "--input-zip", "input.zip",
                 "--transform-zip", "ok_handler.zip",
