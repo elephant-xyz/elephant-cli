@@ -1711,3 +1711,190 @@ fn serve_transform_enforces_timeout_and_memory_limit_across_repeated_invocations
     let (code, _) = client.finish();
     assert_eq!(code, 0);
 }
+
+#[test]
+fn serve_transform_validate_reuses_schemas_matches_standalone_and_writes_no_csv() {
+    let dir = Scratch::new();
+    dir.lexicon_source_document();
+    support::pack("transform/v2/input", &dir.path("input.zip"));
+    support::pack("transform/v2/handler", &dir.path("ok_handler.zip"));
+
+    let conf = dir.path("conf");
+    write_file(
+        &conf,
+        "states/AZ/Pinal/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor:
+    mode: direct
+    host: example.com
+datasets:
+  assessor:
+    sources: [assessor]
+transforms:
+  t_bad:
+    dataset: assessor
+  t_skip:
+    dataset: assessor
+publications:
+  County: [t_bad, t_skip]
+",
+    );
+    write_file(&conf, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_bad/handler.js",
+        r#"
+        export async function handler({ input, writeJson, writeRelationship }) {
+            await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'BogusType' });
+            await writeJson('address', input.address);
+            await writeJson('orphan', { unused: true });
+            await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+        }
+        "#,
+    );
+    write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_skip/handler.js",
+        "export async function handler({ skip }) { skip('NO_RECORD'); }\n",
+    );
+
+    // Baseline standalone transform + validate for t_bad
+    let t_one = dir.run_with(
+        &[
+            "--json",
+            "transform",
+            "--state",
+            "AZ",
+            "--county",
+            "Pinal",
+            "--transform",
+            "t_bad",
+            "--input-zip",
+            "input.zip",
+            "--embed-captures",
+            "--output-zip",
+            "bad.zip",
+        ],
+        &[("ELEPHANT_CLI_CONFIGURATIONS", &conf.to_string_lossy())],
+    );
+    assert_eq!(t_one.code, 0, "{}", t_one.stderr);
+    let v_one = dir.run(&["--json", "validate", "bad.zip", "--output-csv", "bad.csv"]);
+    assert_eq!(v_one.code, 1, "{}", v_one.stdout);
+    let expected_errors = dir.validation_errors("bad.csv");
+    std::fs::remove_file(dir.path("bad.zip")).unwrap();
+    std::fs::remove_file(dir.path("bad.csv")).unwrap();
+
+    // Point TMPDIR at a regular file so any temp dir allocation fails.
+    let tmp_blocker = dir.path("tmp-blocker");
+    std::fs::write(&tmp_blocker, b"not a dir").unwrap();
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[("TMPDIR", &tmp_blocker.to_string_lossy())]);
+    let env_conf = json!({ "ELEPHANT_CLI_CONFIGURATIONS": conf.to_string_lossy() });
+
+    let ok_req = |id: u64, out: &str| {
+        json!({
+            "id": id,
+            "args": [
+                "--offline", "transform",
+                "--input-zip", "input.zip",
+                "--transform-zip", "ok_handler.zip",
+                "--data-group", "County",
+                "--embed-captures",
+                "--validate",
+                "--output-zip", out
+            ]
+        })
+    };
+
+    // 1. Valid transform --validate offline -> exit 0, writes output zip, structured validation ok.
+    let r1 = client.call(&ok_req(1, "ok1.zip"));
+    assert_eq!(r1["exit_code"], 0, "{r1}");
+    assert_eq!(r1["report"]["validation"], json!({ "valid": true, "data_groups": 1, "error_count": 0, "errors": [] }));
+    assert!(dir.path("ok1.zip").is_file());
+
+    // 2. Remove the on-disk schema cache completely; second request MUST still pass using warm in-memory Schemas!
+    std::fs::remove_dir_all(dir.path("schemas")).unwrap();
+    let r2 = client.call(&ok_req(2, "ok2.zip"));
+    assert_eq!(r2["exit_code"], 0, "warm cached Schemas should serve offline without disk reload: {r2}");
+    assert_eq!(r2["report"]["validation"]["valid"], true);
+    assert!(dir.path("ok2.zip").is_file());
+
+    // 3. Invalid transform --validate -> exit 1, no output zip, exact parity with standalone validate!
+    let r3 = client.call(&json!({
+        "id": 3,
+        "args": [
+            "--offline", "transform",
+            "--state", "AZ", "--county", "Pinal", "--transform", "t_bad",
+            "--input-zip", "input.zip",
+            "--embed-captures",
+            "--validate",
+            "--output-zip", "bad.zip"
+        ],
+        "env": env_conf
+    }));
+    assert_eq!(r3["exit_code"], 1, "{r3}");
+    assert!(!dir.path("bad.zip").exists(), "invalid transform --validate must not write output zip");
+    assert!(r3["report"].get("output_zip").is_none(), "{r3}");
+    assert!(r3["report"].get("files").is_none(), "{r3}");
+    assert_eq!(r3["report"]["validation"]["valid"], false);
+    assert_eq!(r3["report"]["validation"]["error_count"], expected_errors.len());
+    assert_eq!(r3["report"]["validation"]["errors"], json!(expected_errors));
+
+    // 4. Manifest outcome (skip) with --validate -> exit 1, no validation run, no output zip.
+    let r4 = client.call(&json!({
+        "id": 4,
+        "args": [
+            "--offline", "transform",
+            "--state", "AZ", "--county", "Pinal", "--transform", "t_skip",
+            "--input-zip", "input.zip",
+            "--validate",
+            "--output-zip", "skip.zip"
+        ],
+        "env": env_conf
+    }));
+    assert_eq!(r4["exit_code"], 1, "{r4}");
+    assert_eq!(r4["report"]["outcome"], "skipped");
+    assert_eq!(r4["report"]["reason"], "NO_RECORD");
+    assert!(r4["report"].get("validation").is_none(), "{r4}");
+    assert!(!dir.path("skip.zip").exists());
+
+    // 5. Online schema outage during transform --validate -> exit 2 dependency_unavailable, then recovers!
+    let gateway = support::gateway::Gateway::from_dir("lexicon-source-document");
+    let manifest_json: Value =
+        serde_json::from_slice(&std::fs::read(support::fixtures().join("lexicon-source-document/manifest.json")).unwrap())
+            .unwrap();
+    let prop_cid = manifest_json["property"]["ipfsCid"].as_str().unwrap();
+    gateway.fail(prop_cid);
+    let online_env = HashMap::from(gateway.env());
+    let online_req = |id: u64, out: &str| {
+        json!({
+            "id": id,
+            "args": [
+                "--schema-cache", "online-schemas",
+                "transform",
+                "--input-zip", "input.zip",
+                "--transform-zip", "ok_handler.zip",
+                "--data-group", "County",
+                "--validate",
+                "--output-zip", out
+            ],
+            "env": online_env
+        })
+    };
+    let r5 = client.call(&online_req(5, "outage.zip"));
+    assert_eq!(r5["exit_code"], 2, "{r5}");
+    assert_eq!(r5["report"]["error_kind"], "dependency_unavailable", "{r5}");
+    assert!(!dir.path("outage.zip").exists());
+
+    gateway.recover();
+    let r6 = client.call(&online_req(6, "recovered.zip"));
+    assert_eq!(r6["exit_code"], 0, "{r6}");
+    assert_eq!(r6["report"]["validation"]["valid"], true);
+    assert!(dir.path("recovered.zip").is_file());
+    dir.assert_no_csv();
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}

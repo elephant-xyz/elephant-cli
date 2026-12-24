@@ -15,6 +15,7 @@ enum Files {
     Dir(PathBuf),
     Zip(BTreeMap<String, Vec<u8>>),
     Mem { fs: Rc<RefCell<MemFs>>, dir: String },
+    Staged { data: Rc<BTreeMap<String, Vec<u8>>>, index: BTreeMap<String, String> },
 }
 
 /// The files of one property. Names are relative to the property, with `/` separators.
@@ -78,6 +79,22 @@ impl Property {
         Property { name: name.into(), base, files: Files::Mem { fs, dir: dir.into() } }
     }
 
+    /// A live view of staged files that `transform` will pack into a ZIP,
+    /// applying the same path normalization and hidden-entry filtering as `Property::open`.
+    pub fn staged_zip(name: impl Into<String>, base: PathBuf, data: Rc<BTreeMap<String, Vec<u8>>>) -> Property {
+        let index = data
+            .keys()
+            .filter_map(|raw| {
+                let norm = raw.replace('\\', "/");
+                if norm.ends_with('/') || norm.split('/').any(hidden) {
+                    return None;
+                }
+                Some((norm, raw.clone()))
+            })
+            .collect();
+        Property { name: name.into(), base, files: Files::Staged { data, index } }
+    }
+
     pub fn open(path: &Path) -> Result<Property, String> {
         let base = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let base = base.canonicalize().unwrap_or(base);
@@ -117,6 +134,7 @@ impl Property {
             Files::Zip(entries) => entries.keys().filter(|name| !name.contains('/')).cloned().collect(),
             Files::Dir(dir) => names(dir),
             Files::Mem { fs, dir } => fs.borrow().direct_file_names(dir),
+            Files::Staged { index, .. } => index.keys().filter(|name| !name.contains('/')).cloned().collect(),
         }
     }
 
@@ -130,6 +148,9 @@ impl Property {
             Files::Zip(entries) => entries.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice())),
             Files::Dir(dir) => std::fs::read(dir.join(name)).ok().map(Cow::Owned),
             Files::Mem { fs, dir } => fs.borrow().read(&format!("{dir}/{name}")).ok().map(|bytes| Cow::Owned(bytes.to_vec())),
+            Files::Staged { data, index } => {
+                index.get(name).and_then(|raw| data.get(raw)).map(|bytes| Cow::Borrowed(bytes.as_slice()))
+            }
         }
     }
 

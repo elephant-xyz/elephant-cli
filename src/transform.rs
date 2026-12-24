@@ -46,6 +46,7 @@ pub struct Options<'a> {
     pub group: Option<&'a str>,
     pub embed_captures: bool,
     pub allow_outcomes: bool,
+    pub validate: bool,
     pub timeout_ms: Option<u64>,
 }
 
@@ -59,6 +60,11 @@ pub enum Done {
         mode: &'static str,
         /// The files written under `data/` in the output ZIP.
         files: Vec<String>,
+        validation: Option<crate::validate::Checked>,
+    },
+    Invalid {
+        mode: &'static str,
+        validation: crate::validate::Checked,
     },
     Decided(Decision),
 }
@@ -295,8 +301,8 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Stream staged `data/` files into a buffered destination-side temporary ZIP and persist atomically.
-fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
+/// Verify every staged JSON file parses and every individual source links to a tar.gz archive.
+fn check_sources(data: &BTreeMap<String, Vec<u8>>) -> Result<(), Fail> {
     for (name, bytes) in data.iter().filter(|(name, _)| name.ends_with(".json")) {
         check_interrupted()?;
         let parsed = parse_json(name, bytes)?;
@@ -304,6 +310,21 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
             crate::archive::pointer(doc).map_err(|error| format!("{name}: {error}"))?;
         }
     }
+    Ok(())
+}
+
+fn zip_stem(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let name = resolved.file_name().unwrap_or_default().to_string_lossy();
+    if name.to_ascii_lowercase().ends_with(".zip") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.into_owned()
+    }
+}
+
+/// Stream staged `data/` files into a buffered destination-side temporary ZIP and persist atomically.
+fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
     check_interrupted()?;
     let (dest, existing_perms) = match output.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -1032,5 +1053,24 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
         .map_err(|_| "internal error: transform filesystem still referenced")?
         .into_inner()
         .into_direct_files("data");
-    Ok(Done::Produced { mode, files: pack(data, options.output)? })
+    check_sources(&data)?;
+    let (data, validation) = if options.validate {
+        if options.output.to_string_lossy().to_ascii_lowercase().ends_with(".car") {
+            return Err(format!("--validate cannot check a .car destination: {}", options.output.display()).into());
+        }
+        let staged = Rc::new(data);
+        let checked = crate::validate::property(
+            &Property::staged_zip(zip_stem(options.output), PathBuf::new(), Rc::clone(&staged)),
+            shared,
+        )?;
+        check_interrupted()?;
+        if !checked.rows.is_empty() {
+            return Ok(Done::Invalid { mode, validation: checked });
+        }
+        let data = Rc::try_unwrap(staged).map_err(|_| "internal error: staged data still referenced")?;
+        (data, Some(checked))
+    } else {
+        (data, None)
+    };
+    Ok(Done::Produced { mode, files: pack(data, options.output)?, validation })
 }
