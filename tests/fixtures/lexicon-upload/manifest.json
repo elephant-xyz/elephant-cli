@@ -1,0 +1,26 @@
+{
+  "data_group_index": {
+    "ipfsCid": "bafkreidlhukxjc5xxfhqpggxopjs7fana3c5dyo3fndounashkgjzspjqy",
+    "type": "class"
+  },
+  "data_group_index_shard": {
+    "ipfsCid": "bafkreifec6vg7azkltoyvbnxdy6rss55d632dm3cbgfue47xydtbfhqdvq",
+    "type": "class"
+  },
+  "data_group_reference": {
+    "ipfsCid": "bafkreib5b535yqcv3ftxdo6xchuhf4mz4kmtkzmcj6vnnxgzjxb22iz6si",
+    "type": "class"
+  },
+  "data_group_index_to_data_group_index_shard": {
+    "ipfsCid": "bafkreihmgr4fhfvjwb2wkt5nlzlvfnx2ukllj2vdu2mjo3ebfh7zxqrfo4",
+    "type": "relationship"
+  },
+  "data_group_index_shard_to_data_group_reference": {
+    "ipfsCid": "bafkreifhy6ojc3umdtwbgxxj6m24hgzacayrnozyium6vea6ytjihwivqy",
+    "type": "relationship"
+  },
+  "Upload": {
+    "ipfsCid": "bafkreiegpvk2hzlhjq6ldsqmdnoivrkc6wwe2fxl5yww3g2cep4z3n4z5m",
+    "type": "dataGroup"
+  }
+}

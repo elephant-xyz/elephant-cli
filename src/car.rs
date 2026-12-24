@@ -220,12 +220,14 @@ pub fn put(out: &mut impl Write, cid: &Cid, bytes: &[u8]) -> Result<(), Fail> {
     Ok(())
 }
 
-/// DataGroupIndex v2 has a single schema for all shards. Its schema CID is
-/// metadata, not a link to another block in the archive.
+/// The index of a county CAR: a DataGroupIndex v2 root, or a v3 Upload root (see `index.rs`). Either
+/// has a single schema for all shards. Its schema CID is metadata, not a link to another block.
 pub struct Index {
     pub schema: String,
     pub count: u64,
+    /// The shard blocks (v2) or the parts (v3), each listing data groups.
     pub shards: Vec<Cid>,
+    upload: Option<crate::index::Upload>,
 }
 
 fn pointers(value: &serde_json::Value) -> Option<Vec<Cid>> {
@@ -240,21 +242,52 @@ fn pointers(value: &serde_json::Value) -> Option<Vec<Cid>> {
 }
 
 impl Index {
-    pub fn read(root: &serde_json::Value) -> Result<Self, &'static str> {
+    /// Whether a root is a county index of either version.
+    pub fn is(root: &serde_json::Value) -> bool {
+        root["label"] == "DataGroupIndex" || root["label"] == crate::index::LABEL
+    }
+
+    pub fn version(&self) -> u8 {
+        if self.upload.is_some() {
+            3
+        } else {
+            2
+        }
+    }
+
+    pub fn read(root: &serde_json::Value) -> Result<Self, String> {
+        if root["label"] == crate::index::LABEL {
+            let upload = crate::index::Upload::read(root)?;
+            return Ok(Self {
+                schema: upload.schema.clone(),
+                count: upload.count,
+                shards: upload.parts.clone(),
+                upload: Some(upload),
+            });
+        }
         if root["version"] != 2 || root.as_object().is_none_or(|fields| fields.len() != 5) {
-            return Err("expected a DataGroupIndex with version 2 and only label, version, schema, count and shards");
+            return Err("expected a DataGroupIndex with version 2 and only label, version, schema, count and shards".into());
         }
         let schema = root["schema"].as_str().filter(|text| crate::cids::parses(text)).ok_or("schema must be a CID string")?;
         let count = root["count"].as_u64().filter(|count| *count > 0).ok_or("count must be a positive integer")?;
         let shards = pointers(&root["shards"]).ok_or("shards must be a nonempty array of DAG-JSON links")?;
-        Ok(Self { schema: schema.to_owned(), count, shards })
+        Ok(Self { schema: schema.to_owned(), count, shards, upload: None })
     }
 
-    pub fn groups(shard: &serde_json::Value) -> Result<Vec<Cid>, &'static str> {
+    /// A v3 part as the packed Upload group the lexicon checks (see `index::Upload::slice`).
+    pub fn slice(&self, part: &serde_json::Value) -> Option<serde_json::Value> {
+        self.upload.as_ref()?.slice(part)
+    }
+
+    /// The data groups one shard (v2) or part (v3) lists, checked against the index.
+    pub fn groups(&self, cid: &Cid, shard: &serde_json::Value) -> Result<Vec<Cid>, String> {
+        if let Some(upload) = &self.upload {
+            return upload.groups(cid, shard);
+        }
         shard
             .as_object()
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| pointers(fields.get("groups")?))
-            .ok_or("a shard must contain only groups, a nonempty array of DAG-JSON links")
+            .ok_or_else(|| "a shard must contain only groups, a nonempty array of DAG-JSON links".into())
     }
 }

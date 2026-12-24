@@ -652,6 +652,7 @@ impl Entry {
 
 struct Head {
     schema: Option<String>,
+    index: Option<car::Index>,
     root: Cid,
     shards: Vec<Cid>,
     declared: Value,
@@ -678,9 +679,10 @@ fn read_head(car: &Car) -> Result<Head, Fail> {
     };
     let head: Value =
         serde_json::from_slice(car.bytes(place)).map_err(|_| format!("root: root block is not dag-json ({root})"))?;
-    if head["label"] == "DataGroupIndex" {
+    if car::Index::is(&head) {
         let index = car::Index::read(&head).map_err(|e| format!("root: {e} ({root})"))?;
-        return Ok(Head { root, schema: Some(index.schema), shards: index.shards, declared: index.count.into() });
+        let (schema, shards, declared) = (Some(index.schema.clone()), index.shards.clone(), index.count.into());
+        return Ok(Head { root, schema, index: Some(index), shards, declared });
     }
     let shards: Option<Vec<Cid>> = head["shards"].as_array().and_then(|shards| shards.iter().map(link).collect());
     let shape = [
@@ -692,7 +694,7 @@ fn read_head(car: &Car) -> Result<Head, Fail> {
     if let Some((_, message)) = shape.iter().find(|(ok, _)| !ok) {
         return Err(format!("root: {message} ({root})").into());
     }
-    Ok(Head { root, schema: None, shards: shards.unwrap_or_default(), declared: head["properties"].clone() })
+    Ok(Head { root, schema: None, index: None, shards: shards.unwrap_or_default(), declared: head["properties"].clone() })
 }
 
 /// Parse one shard block and verify its property & data-group links exist in `view`.
@@ -705,7 +707,9 @@ fn parse_shard(head: &Head, shard: &Cid, place: Place, view: &ShardView<'_>) -> 
     };
     let body: Value = serde_json::from_slice(view.car.bytes(place)).unwrap_or(Value::Null);
     if let Some(schema) = &head.schema {
-        return car::Index::groups(&body)
+        let index = head.index.as_ref().ok_or("index: no index")?;
+        return index
+            .groups(shard, &body)
             .map_err(|e| format!("index: {e} ({shard})"))?
             .into_iter()
             .map(|data| {

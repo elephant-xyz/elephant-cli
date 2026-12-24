@@ -284,6 +284,30 @@ fn transform_runs_an_uploaded_configuration_and_records_it_in_every_work_ledger(
     let errors = std::fs::read_to_string(scratch.path("out-errors.csv")).unwrap_or_default();
     assert_eq!(ran.code, 0, "{}\n{}\n{errors}", ran.stdout, ran.stderr);
 
+    // The county CAR's v3 index records the same configuration.
+    let ran = scratch.run_with(
+        &[
+            "--json",
+            "hash",
+            "outputs",
+            "--configuration",
+            &group,
+            "--format-version",
+            "3",
+            "--output-csv",
+            "county.csv",
+            "--output-car",
+            "county.car",
+        ],
+        &with(&online(&scratch, &server.url, "1")),
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let (root, _) = support::read_car(&scratch.path("county.car"));
+    let index = root["relationships"]["data_group_index_has_data_group_index_shard"][0]["from"].as_str().unwrap();
+    assert_eq!(root["entities"][index]["configuration"], group.as_str());
+    let ran = scratch.run(&["hash", "outputs", "--configuration", &group, "--output-car", "v2.car"]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+
     // A configuration checked once runs again offline, without the gateway.
     let fetched = server.requests().len();
     let ran = run("http://127.0.0.1:9", "1");
@@ -355,7 +379,11 @@ fn configuration_applies_to_prepare_and_transform_only() {
         "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
     ]);
     assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.contains("--configuration applies to prepare and transform only"), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("--configuration applies to prepare, transform and hash --format-version 3 only"),
+        "{}",
+        ran.stderr
+    );
     let ran = scratch.run(&[
         "transform",
         "--configuration",
