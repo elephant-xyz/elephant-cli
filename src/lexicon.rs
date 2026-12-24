@@ -407,7 +407,14 @@ fn walk<'a>(
                                 || option.get("properties").as_ref().is_some_and(truthy)
                                 || !kind.as_ref().is_some_and(truthy))
                     });
-                if !allows {
+                // A property that is itself an IPLD link to a real block (`block_cid`) is checked as the link.
+                let block = |schema: &Value| {
+                    schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .is_some_and(|named| named.len() == 1 && named.contains_key("/"))
+                };
+                if !allows || schema.is_some_and(block) || options(schema).any(block) {
                     return Ok(data.clone());
                 }
                 if pointer.is_empty() {

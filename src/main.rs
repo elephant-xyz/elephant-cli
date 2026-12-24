@@ -19,6 +19,7 @@ mod canonical;
 mod capture;
 mod car;
 mod cids;
+mod configuration;
 mod county;
 mod frames;
 mod hash;
@@ -81,6 +82,11 @@ struct Cli {
     /// Read only cached schemas and county configurations regardless of age, and keep transform handlers off the network
     #[arg(long, global = true, env = "ELEPHANT_OFFLINE", value_parser = clap::builder::BoolishValueParser::new())]
     offline: bool,
+    /// prepare and transform: run the county scripts of this uploaded Configuration data group (its CID) instead of
+    /// cli-configurations, after checking every file against its CID; transform records it in each work ledger.
+    /// Read from ELEPHANT_CAR_GATEWAY (default http://127.0.0.1:8080) once, then from ~/.elephant-cli/configurations
+    #[arg(long, global = true, verbatim_doc_comment, value_name = "CID", env = "ELEPHANT_CONFIGURATION")]
+    configuration: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -153,12 +159,30 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the temporary workspace.\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n  elephant-cli transform --export-configuration --state FL --county Lee --fips 12071 --output-zip lee/lee.zip\n  elephant-cli transform --configuration <CID> --state FL --county Lee --transform property \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --export-configuration, every manifest.yaml and handler.js of states/<STATE>/<County> becomes the Configuration\ndata group: hash it, upload it, and pass its CID (the hash CSV's dataCid) as --configuration to run those exact files.\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
-    #[arg(long, value_name = "PATH")]
-    input_zip: PathBuf,
+    #[arg(long, value_name = "PATH", required_unless_present = "export_configuration")]
+    input_zip: Option<PathBuf>,
+    /// Write the Configuration data group of --state --county (every manifest.yaml and handler.js of its folder in
+    /// cli-configurations) to --output-zip, for hash and upload; the packed group's CID is the configuration's CID
+    #[arg(
+        long,
+        verbatim_doc_comment,
+        requires_all = ["state", "county", "fips"],
+        conflicts_with_all = ["input_zip", "transform_zip", "transform", "source", "data_group", "embed_captures", "timeout_ms"]
+    )]
+    export_configuration: bool,
+    /// The county's 5-digit FIPS code, with --export-configuration
+    #[arg(long, value_name = "FIPS", requires = "export_configuration")]
+    fips: Option<String>,
+    /// When the county folder last changed (RFC 3339), with --export-configuration [default: its last commit]
+    #[arg(long, value_name = "DATE", requires = "export_configuration")]
+    configuration_date: Option<String>,
+    /// A description of the configuration, with --export-configuration
+    #[arg(long, value_name = "TEXT", requires = "export_configuration")]
+    description: Option<String>,
     /// ZIP to write, holding data/*.json and any data/*.tar.gz source archives
     #[arg(long, value_name = "PATH", default_value = "transformed-data.zip")]
     output_zip: PathBuf,
@@ -888,6 +912,10 @@ fn transform_with(
     (ctx, cache): (&scripts::ConfigContext, &scripts::StoreCache),
     timeout_ms: Option<u64>,
 ) -> Result<Done, Fail> {
+    if args.export_configuration {
+        return export_configuration(args, shared, (ctx, cache));
+    }
+    let input = args.input_zip.as_deref().ok_or("--input-zip is required")?;
     let selected = match (&args.state, &args.county, &args.data_group, &args.source, &args.transform) {
         (Some(state), Some(county), None, None, Some(id)) => {
             let state = nonempty(state, "--state")?;
@@ -930,8 +958,11 @@ fn transform_with(
         return Err("--embed-captures applies to --transform-zip or --state only".into());
     }
     let timeout_ms = [timeout_ms, args.timeout_ms.map(NonZeroU64::get)].into_iter().flatten().min();
+    // A script from an uploaded configuration is recorded in every work ledger.
+    let configuration = selected.as_ref().and(ctx.configuration.as_ref()).map(|(cid, _)| cid.as_str());
     let options = transform::Options {
-        input: &args.input_zip,
+        input,
+        configuration,
         output: &args.output_zip,
         package,
         // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
@@ -952,7 +983,7 @@ fn transform_with(
                 args.output_zip.display(),
                 selected.as_ref().map(ConfigScript::line).unwrap_or_default(),
             );
-            let mut json = json!({ "command": "transform", "mode": mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": files });
+            let mut json = json!({ "command": "transform", "mode": mode, "input_zip": input, "output_zip": args.output_zip, "files": files });
             if let Some(selected) = &selected {
                 json["script"] = selected.describe();
             }
@@ -969,7 +1000,7 @@ fn transform_with(
             let json = json!({
                 "command": "transform",
                 "mode": "handler",
-                "input_zip": args.input_zip,
+                "input_zip": input,
                 "script": selected.describe(),
                 "outcome": outcome,
                 "reason": reason,
@@ -977,6 +1008,85 @@ fn transform_with(
             Ok(Done { json, text, passed: false })
         }
     }
+}
+
+/// `transform --export-configuration`: the Configuration data group of one county folder, as a transform ZIP.
+fn export_configuration(
+    args: &Transform,
+    shared: &Mutex<validate::Shared>,
+    (ctx, cache): (&scripts::ConfigContext, &scripts::StoreCache),
+) -> Result<Done, Fail> {
+    let state = nonempty(args.state.as_deref().unwrap_or(""), "--state")?;
+    let county = nonempty(args.county.as_deref().unwrap_or(""), "--county")?;
+    let fips = nonempty(args.fips.as_deref().unwrap_or(""), "--fips")?;
+    if ctx.configuration.is_some() {
+        return Err("--export-configuration reads cli-configurations and cannot run from --configuration".into());
+    }
+    let store = cache.get_or_load(ctx, (state, county))?;
+    let (folder, files) = store.county_files(state, county)?;
+    let date = match &args.configuration_date {
+        Some(date) => date.clone(),
+        None => scripts::last_change(ctx, &store, &folder)?,
+    };
+    let schema = shared
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .schemas
+        .group(configuration::LABEL)
+        .map_err(|trouble| Fail::from(trouble.within("Transform failed")))?
+        .ok_or("Transform failed: the lexicon has no Configuration data group")?;
+    let exported = configuration::export(&configuration::Export {
+        identifier: &folder,
+        fips,
+        date: &date,
+        description: args.description.as_deref(),
+        schema: &schema,
+        files: &files,
+        output: &args.output_zip,
+    })
+    .map_err(|error| format!("Transform failed: {error}"))?;
+    let origin = store.origin();
+    let text = format!(
+        "Configuration exported\n  Configuration:  {folder}\n  Date:           {date}\n  Scripts:        {}\n  Merkle CID:     {}\n  Source:         {} {}\n  Output ZIP:     {}\n",
+        exported.scripts,
+        exported.merkle,
+        origin.repository(),
+        origin.commit().unwrap_or("local"),
+        args.output_zip.display(),
+    );
+    let json = json!({
+        "command": "transform",
+        "mode": "configuration",
+        "input": { "state": state, "county": county },
+        "output_zip": args.output_zip,
+        "configuration": {
+            "configuration_identifier": folder,
+            "configuration_date": date,
+            "merkle_cid": exported.merkle,
+            "scripts": exported.scripts,
+            "repository": origin.repository(),
+            "commit": origin.commit(),
+        },
+        "files": exported.files,
+    });
+    Ok(Done { json, text, passed: true })
+}
+
+/// `--configuration`: fetch and check the uploaded configuration once, before the command looks for a script.
+fn load_configuration(cli: &Cli) -> Result<(), Fail> {
+    let Some(cid) = cli.configuration.as_deref().map(str::trim).filter(|cid| !cid.is_empty()) else {
+        return Ok(());
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let gateway = std::env::var("ELEPHANT_CAR_GATEWAY").ok().filter(|value| !value.is_empty());
+    let source = configuration::Source {
+        gateway: gateway.unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
+        cache: home.join(".elephant-cli").join("configurations"),
+        offline: cli.offline,
+    };
+    configuration::load(cid, &source).map_err(|error| format!("--configuration: {error}"))?;
+    scripts::configuration(cid, source.cache.join(cid));
+    Ok(())
 }
 
 /// `county > roll_county`: the transforms of a priority, preferred first.
@@ -1005,6 +1115,9 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
         "transforms": selected.transforms,
         "publications": selected.publications,
     });
+    if let Some(cid) = loaded.origin.configuration() {
+        json["configuration"] = json!(cid);
+    }
     if !selected.publication_identities.is_empty() {
         json["publication_identities"] = json!(selected.publication_identities);
     }
@@ -1012,10 +1125,13 @@ fn plan(args: &Prepare) -> Result<Done, Fail> {
         json["publication_priority"] = json!(selected.publication_priority);
     }
     let mut text = format!(
-        "Prepare plan ({}/{})\n  Config commit:  {}\n  Manifest:       {}\n  Data groups:    {}\n  Sources ({}):\n",
+        "Prepare plan ({}/{})\n  {}\n  Manifest:       {}\n  Data groups:    {}\n  Sources ({}):\n",
         loaded.state,
         loaded.county,
-        loaded.origin.commit().unwrap_or("local"),
+        match loaded.origin.configuration() {
+            Some(cid) => format!("Configuration:  {cid}"),
+            None => format!("Config commit:  {}", loaded.origin.commit().unwrap_or("local")),
+        },
         loaded.path,
         data_groups.join(", "),
         selected.sources.len(),
@@ -1174,6 +1290,9 @@ pub(crate) fn given(matches: &ArgMatches, id: &str) -> bool {
 
 /// `--offline`, `--schema-cache`, or `--json` given on the command line to a command they cannot apply to.
 fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
+    if given(matches, "configuration") && !matches!(cli.command, Command::Prepare(_) | Command::Transform(_)) {
+        return Some("--configuration applies to prepare and transform only".to_string());
+    }
     if let Command::Serve(_) = &cli.command {
         let option = ["offline", "schema_cache", "json"].into_iter().find(|id| given(matches, id))?;
         return Some(format!(
@@ -1253,7 +1372,8 @@ fn main() -> ExitCode {
         };
     }
     scripts::offline(cli.offline);
-    match stray(&cli, &matches).map_or_else(|| run(&cli), |reason| Err(reason.into())) {
+    let checked = stray(&cli, &matches).map_or_else(|| load_configuration(&cli), |reason| Err(reason.into()));
+    match checked.and_then(|()| run(&cli)) {
         Ok(done) => {
             match (piped(&cli), cli.json) {
                 (true, _) => eprint!("{}", done.text),

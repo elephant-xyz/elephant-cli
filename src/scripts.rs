@@ -15,6 +15,9 @@
 //!   runs fall back only to the commit that exact ref last named, never to another cached commit.
 //! - `ELEPHANT_CLI_CONFIGURATIONS` runs from a local checkout and never claims a commit SHA. It
 //!   cannot be combined with `ELEPHANT_CLI_CONFIGURATIONS_REF`.
+//! - `--configuration <cid>` runs an uploaded Configuration data group instead. The binary fetches and checks it
+//!   first (`configuration.rs`) and names the checked copy with `configuration`; it cannot be combined with
+//!   `ELEPHANT_CLI_CONFIGURATIONS` or `ELEPHANT_CLI_CONFIGURATIONS_REF`.
 //! - `ELEPHANT_GITHUB_URL` replaces both GitHub hosts (`api.github.com` and `codeload.github.com`)
 //!   for tests.
 
@@ -35,6 +38,12 @@ const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
 const STORE_CACHE_LIMIT: usize = 256;
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
+static CONFIGURATION: OnceLock<(String, PathBuf)> = OnceLock::new();
+
+/// `--configuration`: run the scripts of this uploaded configuration (its CID), checked and kept in `dir`.
+pub fn configuration(cid: &str, dir: PathBuf) {
+    let _ = CONFIGURATION.set((cid.to_string(), dir));
+}
 
 /// `--offline` (or `ELEPHANT_OFFLINE`): read configurations from the download cache only.
 pub fn offline(on: bool) {
@@ -44,16 +53,33 @@ pub fn offline(on: bool) {
 /// Where a loaded cli-configurations snapshot came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
-    Local { root: PathBuf },
-    Remote { repository: String, commit: String },
+    Local {
+        root: PathBuf,
+    },
+    Remote {
+        repository: String,
+        commit: String,
+    },
+    /// An uploaded Configuration data group, by CID.
+    Uploaded {
+        cid: String,
+    },
 }
 
 impl Origin {
     /// Full 40-hex commit SHA for remote configurations; `None` for local checkouts.
     pub fn commit(&self) -> Option<&str> {
         match self {
-            Self::Local { .. } => None,
+            Self::Local { .. } | Self::Uploaded { .. } => None,
             Self::Remote { commit, .. } => Some(commit.as_str()),
+        }
+    }
+
+    /// The CID of an uploaded configuration; `None` for cli-configurations.
+    pub fn configuration(&self) -> Option<&str> {
+        match self {
+            Self::Uploaded { cid } => Some(cid.as_str()),
+            _ => None,
         }
     }
 
@@ -61,6 +87,7 @@ impl Origin {
         match self {
             Self::Local { root } => root.display().to_string(),
             Self::Remote { repository, .. } => repository.clone(),
+            Self::Uploaded { cid } => format!("ipfs://{cid}"),
         }
     }
 
@@ -68,6 +95,7 @@ impl Origin {
         match self {
             Self::Local { root } => root.display().to_string(),
             Self::Remote { repository, commit } => format!("{repository} {}", &commit[..commit.len().min(7)]),
+            Self::Uploaded { cid } => format!("configuration {cid}"),
         }
     }
 }
@@ -77,6 +105,8 @@ impl Origin {
 pub struct ConfigContext {
     pub local_dir: Option<PathBuf>,
     pub remote: Remote,
+    /// `--configuration`: the CID of an uploaded configuration and the directory holding its checked files.
+    pub configuration: Option<(String, PathBuf)>,
 }
 
 impl ConfigContext {
@@ -102,6 +132,7 @@ impl ConfigContext {
                 archive_url: url.unwrap_or_else(|| "https://codeload.github.com".to_string()),
                 token: get("GITHUB_TOKEN"),
             },
+            configuration: CONFIGURATION.get().cloned(),
         }
     }
 }
@@ -215,6 +246,9 @@ impl Handler {
         doc["county"] = json!(self.county);
         doc["repository"] = json!(self.origin.repository());
         doc["commit"] = json!(self.origin.commit());
+        if let Some(cid) = self.origin.configuration() {
+            doc["configuration"] = json!(cid);
+        }
         doc["path"] = json!(self.path);
         doc["sha256"] = json!(self.sha256);
         doc
@@ -238,7 +272,7 @@ pub struct CountyManifest {
     pub manifest: Manifest,
 }
 
-type Files = BTreeMap<String, Vec<u8>>;
+pub type Files = BTreeMap<String, Vec<u8>>;
 
 /// One immutable snapshot of `cli-configurations` (either one local checkout or one exact commit).
 #[derive(Debug, Clone)]
@@ -562,14 +596,61 @@ impl Store {
         if ctx.local_dir.is_some() && ctx.remote.reference.is_some() {
             return Err("cannot set both ELEPHANT_CLI_CONFIGURATIONS and ELEPHANT_CLI_CONFIGURATIONS_REF".into());
         }
+        if let Some((cid, dir)) = &ctx.configuration {
+            if ctx.local_dir.is_some() || ctx.remote.reference.is_some() {
+                return Err(
+                    "--configuration cannot be combined with ELEPHANT_CLI_CONFIGURATIONS or ELEPHANT_CLI_CONFIGURATIONS_REF"
+                        .into(),
+                );
+            }
+            return Self::from_uploaded(cid, dir, county);
+        }
         if let Some(dir) = &ctx.local_dir {
             return Self::from_local(dir, Some(county));
         }
         Self::from_remote(&ctx.remote, Some(county))
     }
 
+    /// Load the checked files of an uploaded configuration. It holds one county, which must be the one asked for.
+    pub fn from_uploaded(cid: &str, dir: &Path, (state, county): County) -> Result<Self, Fail> {
+        let identifier = std::fs::read_to_string(dir.join(".identifier"))
+            .map_err(|error| format!("configuration {cid} is not loaded in {}: {error}", dir.display()))?;
+        let identifier = identifier.trim();
+        let matches = match identifier.split('/').collect::<Vec<_>>().as_slice() {
+            ["states", st, co] => same(state, st) && same(county, co),
+            _ => false,
+        };
+        if !matches {
+            return Err(format!("configuration {cid} is for {identifier}, not {state}/{county}").into());
+        }
+        let files = walk_tree(dir, &dir.join(identifier))?;
+        Ok(Self { root: dir.to_path_buf(), origin: Origin::Uploaded { cid: cid.to_string() }, files, manifests_available: true })
+    }
+
     pub fn origin(&self) -> &Origin {
         &self.origin
+    }
+
+    /// The folder of one county as the store spells it (`states/<ST>/<County>`) and every file in it, by path inside
+    /// the folder: what `transform --export-configuration` turns into a Configuration data group.
+    pub fn county_files(&self, state: &str, county: &str) -> Result<(String, Files), Fail> {
+        let mut folder = None;
+        let mut found = Files::new();
+        for (path, bytes) in &self.files {
+            let parts: Vec<&str> = path.splitn(4, '/').collect();
+            let ["states", st, co, rest] = parts.as_slice() else { continue };
+            if !(same(state, st) && same(county, co)) {
+                continue;
+            }
+            let named = format!("states/{st}/{co}");
+            if folder.as_ref().is_some_and(|folder| *folder != named) {
+                return Err(format!("{state}/{county} names two folders: {} and {named}", folder.unwrap_or_default()).into());
+            }
+            folder = Some(named);
+            found.insert(rest.to_string(), bytes.clone());
+        }
+        let folder = folder.ok_or_else(|| format!("no states/{state}/{county} folder in {}", self.origin.label()))?;
+        Ok((folder, found))
     }
 
     fn require_handler(&self, path: &str) -> Result<&[u8], Fail> {
@@ -746,6 +827,39 @@ impl Store {
             path,
             bytes: bytes.clone(),
         })
+    }
+}
+
+/// When a county folder last changed: the date of the last commit that touched it, from GitHub for a downloaded
+/// commit and from git for a local checkout. The same scripts then always give the same configuration.
+pub fn last_change(ctx: &ConfigContext, store: &Store, folder: &str) -> Result<String, Fail> {
+    let hint = "pass --configuration-date";
+    match store.origin() {
+        Origin::Remote { repository, commit } => {
+            if ctx.remote.offline {
+                return Err(format!("cannot ask GitHub when {folder} last changed while offline; {hint}").into());
+            }
+            let url = format!("{}/repos/{repository}/commits?path={folder}&sha={commit}&per_page=1", ctx.remote.api_url);
+            let body = get(&url, "application/vnd.github+json", ctx.remote.token.as_deref())
+                .map_err(|error| format!("cannot ask GitHub when {folder} last changed ({error}); {hint}"))?;
+            let listed: Value = serde_json::from_slice(&body).map_err(|error| format!("{url}: {error}"))?;
+            let date = listed[0]["commit"]["committer"]["date"].as_str();
+            Ok(date.ok_or_else(|| format!("GitHub names no commit for {folder} at {commit}; {hint}"))?.to_string())
+        }
+        Origin::Local { root } => {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["log", "-1", "--format=%cI", "--", folder])
+                .output()
+                .map_err(|error| format!("cannot run git in {} ({error}); {hint}", root.display()))?;
+            let date = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !output.status.success() || date.is_empty() {
+                return Err(format!("git names no commit for {folder} in {}; {hint}", root.display()).into());
+            }
+            Ok(date)
+        }
+        Origin::Uploaded { cid } => Err(format!("configuration {cid} is already uploaded; {hint}").into()),
     }
 }
 

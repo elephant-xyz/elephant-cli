@@ -46,6 +46,8 @@ struct Entry {
     blocks: BTreeMap<String, Vec<u8>>,
     /// Complete tar.gz files by UnixFS root. The ZIP keeps these whole and the CAR stores their blocks.
     archives: BTreeMap<String, Vec<u8>>,
+    /// Other files a `block_cid` links (a configuration's scripts), by UnixFS root, kept and stored the same way.
+    files: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -66,6 +68,7 @@ struct Work<'a> {
     parsed: &'a BTreeMap<String, Value>,
     blocks: BTreeMap<String, Vec<u8>>,
     archives: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
     /// The files being hashed, outermost first, to stop a cycle of links.
     open: Vec<String>,
     /// The CID of every JSON file already hashed, by name: a file many relationships link to (a capture's
@@ -78,6 +81,8 @@ enum Field {
     Document,
     Entities,
     IpfsUrl,
+    /// A `block_cid`: a link to a file stored whole as UnixFS.
+    Block,
     Other,
 }
 
@@ -88,7 +93,15 @@ pub fn entity_cid(property: &Property, name: &str) -> Result<String, String> {
 
 impl<'a> Work<'a> {
     fn new(property: &'a Property, parsed: &'a BTreeMap<String, Value>) -> Self {
-        Self { property, parsed, blocks: BTreeMap::new(), archives: BTreeMap::new(), open: Vec::new(), done: HashMap::new() }
+        Self {
+            property,
+            parsed,
+            blocks: BTreeMap::new(),
+            archives: BTreeMap::new(),
+            files: BTreeMap::new(),
+            open: Vec::new(),
+            done: HashMap::new(),
+        }
     }
 
     /// The CID a pointer to a file resolves to; a JSON file becomes a block.
@@ -143,6 +156,11 @@ impl<'a> Work<'a> {
                 items.iter().map(|item| self.resolve(item, field, folder)).collect::<Result<_, _>>().map(Value::Array)
             }
             Value::Object(fields) => {
+                if let (1, Some(Value::String(pointer)), Field::Block) = (fields.len(), fields.get("/"), field) {
+                    let (cid, bytes) = crate::configuration::local(self.property, pointer, folder)?;
+                    self.files.entry(cid.clone()).or_insert_with(|| bytes.into_owned());
+                    return Ok(serde_json::json!({ "/": cid }));
+                }
                 if let (1, Some(Value::String(pointer))) = (fields.len(), fields.get("/")) {
                     if cids::parses(pointer) {
                         // Rehashing a ZIP must retain the blocks the Seed links to.
@@ -172,6 +190,7 @@ impl<'a> Work<'a> {
                             (Field::Document, "entities") => Field::Entities,
                             (Field::Entities, _) => Field::Document,
                             (_, "ipfs_url") => Field::IpfsUrl,
+                            (Field::Document, "block_cid") => Field::Block,
                             _ => Field::Other,
                         };
                         resolved.insert(key.clone(), self.resolve(inner, next, folder)?);
@@ -261,6 +280,7 @@ fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Hashed, Strin
             seed: seeded(group),
             blocks: work.blocks,
             archives: work.archives,
+            files: work.files,
         });
     }
     Ok(hashed)
@@ -282,6 +302,9 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed) -> Result<(), String> 
         .collect();
     for (cid, bytes) in hashed.entries.iter().flat_map(|entry| &entry.archives) {
         entries.insert(format!("{prefix}{cid}.tar.gz"), Cow::Borrowed(bytes));
+    }
+    for (cid, bytes) in hashed.entries.iter().flat_map(|entry| &entry.files) {
+        entries.insert(format!("{prefix}{cid}.{}", crate::configuration::STORED), Cow::Borrowed(bytes));
     }
     for name in property.names().into_iter().filter(|name| image(name)) {
         let bytes = property.read(&name).ok_or_else(|| format!("cannot read {name}"))?;
@@ -385,7 +408,7 @@ impl Archive {
     }
 
     fn add(&mut self, entry: &Entry) -> Result<(), Fail> {
-        let Entry { schema, cid, file, blocks, archives, .. } = entry;
+        let Entry { schema, cid, file, blocks, archives, files, .. } = entry;
         let first = self.schema.get_or_insert_with(|| schema.clone());
         if first != schema {
             return Err(format!(
@@ -396,7 +419,7 @@ impl Archive {
         }
         let bytes = blocks.get(cid).ok_or_else(|| format!("missing packed block {cid} for {file}"))?;
         self.put_block(&cid::Cid::try_from(cid.as_str())?, bytes)?;
-        for bytes in archives.values() {
+        for bytes in archives.values().chain(files.values()) {
             crate::unixfs::blocks(bytes.as_slice(), |cid, chunk| {
                 if self.mark_written(*cid) {
                     self.put_block(cid, chunk)?;
@@ -639,6 +662,9 @@ fn run_identity(
             outcome.groups += hashed.entries.len();
             for entry in hashed.entries {
                 writeln!(csv, "{owner},{},{},{},", entry.schema, entry.cid, entry.file)?;
+                if !entry.files.is_empty() {
+                    return Err(format!("{name}: {}: a configuration cannot be hashed with --identity-field", entry.file).into());
+                }
                 if !entry.seed {
                     let bytes = entry
                         .blocks

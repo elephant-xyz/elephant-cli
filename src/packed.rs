@@ -33,13 +33,16 @@ fn linked(value: &Value) -> bool {
     }
 }
 
-/// An individual source's content is the only link that can leave a packed group.
+/// Only two links can leave a packed group: an individual source's `content`, and the `block_cid` of an
+/// entity that names a real block (a configuration's script file).
 pub fn extra_links(value: &Value) -> bool {
     let extra_link = |entity: &Value| {
-        if crate::archive::individual(entity) && link(&entity["content"]).is_some() {
-            return entity.as_object().is_some_and(|fields| fields.iter().any(|(key, v)| key != "content" && linked(v)));
-        }
-        linked(entity)
+        let allowed = match () {
+            _ if crate::archive::individual(entity) && link(&entity["content"]).is_some() => "content",
+            _ if link(&entity["block_cid"]).is_some() => "block_cid",
+            _ => return linked(entity),
+        };
+        entity.as_object().is_some_and(|fields| fields.iter().any(|(key, v)| key != allowed && linked(v)))
     };
     value.as_object().is_some_and(|root| {
         root.iter().any(|(key, v)| match (key.as_str(), v) {

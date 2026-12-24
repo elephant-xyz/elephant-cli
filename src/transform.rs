@@ -32,6 +32,8 @@ pub enum Package<'a> {
 
 pub struct Options<'a> {
     pub input: &'a Path,
+    /// The CID of the uploaded configuration the handler came from, written into every work ledger.
+    pub configuration: Option<&'a str>,
     pub output: &'a Path,
     pub package: Option<Package<'a>>,
     pub group: Option<&'a str>,
@@ -338,6 +340,7 @@ struct Coverage {
 
 fn write_ledgers(
     data: &Path,
+    configuration: Option<&str>,
     ledgers: BTreeMap<String, Coverage>,
     entities: &HashSet<String>,
     written: &mut HashSet<String>,
@@ -376,7 +379,7 @@ fn write_ledgers(
         }
         let cid = crate::hash::entity_cid(&property, &document)?;
         let named = |error: String| format!("The work ledger of {document}: {error}");
-        let value = match error.map_or_else(|| ledger::checked(&held, &cid), Err) {
+        let mut value = match error.map_or_else(|| ledger::checked(&held, &cid), Err) {
             Ok(value) => value,
             Err(error) if automatic => {
                 diag::writeln(&format!("Writing an empty work ledger for {document}: {error}"));
@@ -390,6 +393,9 @@ fn write_ledgers(
             }
             Ok(name)
         };
+        if let Some(configuration) = configuration {
+            value["configuration"] = json!(configuration);
+        }
         let work = claim(format!("work_ledger_{}", at + 1))?;
         save(&data.join(format!("{work}.json")), &value)?;
         let edge = claim(format!("{work}_has_source_document"))?;
@@ -409,6 +415,7 @@ fn handled(
     embed_captures: bool,
     allow_outcomes: bool,
     timeout_override_ms: Option<u64>,
+    configuration: Option<&str>,
     shared: &Mutex<Shared>,
 ) -> Result<Option<Decision>, Fail> {
     let (input, data) = (work.join("input"), work.join("data"));
@@ -676,7 +683,7 @@ fn handled(
         if let Some(name) = strips.keys().next() {
             return Err(format!("{name} links to no embedded source_document by work_has_source_document").into());
         }
-        write_ledgers(&data, ledgers, &entities, &mut written, &mut relations)?;
+        write_ledgers(&data, configuration, ledgers, &entities, &mut written, &mut relations)?;
         capture::autolink(
             staged,
             &data,
@@ -733,6 +740,7 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
             options.embed_captures,
             options.allow_outcomes,
             options.timeout_ms,
+            options.configuration,
             shared,
         )? {
             return Ok(Done::Decided(decided));
