@@ -2,11 +2,12 @@
 //!
 //! Recovers a deterministic identity tuple from each packed record's `entities`,
 //! optionally loads and verifies a baseline `DataGroupIndex` v2 CAR, keeps one
-//! record per identity, spills only new blocks alongside the output CAR so large
-//! batches stay in bounded memory, reuses verified base blocks directly from
-//! mmap, and emits a compact, deterministic `DataGroupIndex` v2 CAR sorted by
-//! identity. With a `Priority`, an identity keeps the record of its preferred
-//! source, whatever order the records come in.
+//! record per identity without spooling new blocks to disk so large batches stay
+//! in bounded memory, reuses verified base blocks directly from mmap, re-reads
+//! only needed input properties in final order on the second pass, and emits a
+//! compact, deterministic `DataGroupIndex` v2 CAR sorted by identity. With a
+//! `Priority`, an identity keeps the record of its preferred source, whatever
+//! order the records come in.
 
 use crate::archive;
 use crate::canonical::canonical;
@@ -26,8 +27,6 @@ use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -247,59 +246,25 @@ struct BaseCar {
     verified: HashMap<Cid, Place>,
 }
 
-/// Bounded-memory temporary store for newly hashed blocks alongside `--output-car`.
-struct Staging {
-    writer: BufWriter<File>,
-    len: u64,
-    blocks: HashMap<Cid, (u64, usize)>,
+/// One re-materialized packed record and its source archives for an input property entry.
+pub struct Materialized {
+    pub bytes: Vec<u8>,
+    pub archives: BTreeMap<String, Vec<u8>>,
 }
 
-impl Staging {
-    fn new(output_car: &Path) -> Result<Self, Fail> {
-        let file = crate::temporary(output_car)
-            .map_err(|error| format!("cannot create staging file for {}: {error}", output_car.display()))?
-            .into_file();
-        Ok(Self { writer: BufWriter::new(file), len: 0, blocks: HashMap::new() })
-    }
-
-    fn put(&mut self, cid: Cid, bytes: &[u8]) -> Result<(), Fail> {
-        if self.blocks.contains_key(&cid) {
-            return Ok(());
-        }
-        let offset = self.len;
-        self.writer.write_all(bytes)?;
-        self.len += bytes.len() as u64;
-        self.blocks.insert(cid, (offset, bytes.len()));
-        Ok(())
-    }
-
-    fn read<'a>(&mut self, cid: &Cid, buf: &'a mut Vec<u8>) -> Result<&'a [u8], Fail> {
-        let (offset, size) = *self.blocks.get(cid).ok_or_else(|| format!("missing staged block {cid}"))?;
-        buf.resize(size, 0);
-        self.writer.seek(SeekFrom::Start(offset))?;
-        self.writer.get_mut().read_exact(buf)?;
-        // The next block is appended.
-        self.writer.seek(SeekFrom::Start(self.len))?;
-        Ok(buf.as_slice())
-    }
+/// Re-read non-Seed entries of one input property, keyed by packed record CID so
+/// renaming files (such as `--output-zip` overwriting the input with `<cid>.json`)
+/// does not break Pass 2 lookups.
+pub struct Loaded {
+    pub name: String,
+    pub entries: HashMap<Cid, Materialized>,
 }
 
-struct BlockSource<'a> {
-    base: Option<&'a BaseCar>,
-    staged: &'a mut Staging,
-}
-
-impl<'a> BlockSource<'a> {
-    fn read<'b>(&mut self, cid: &Cid, buf: &'b mut Vec<u8>) -> Result<&'b [u8], Fail>
-    where
-        'a: 'b,
-    {
-        if let Some(base) = self.base {
-            if let Some(place) = base.verified.get(cid) {
-                return Ok(base.car.bytes(*place));
-            }
-        }
-        self.staged.read(cid, buf)
+impl Loaded {
+    fn get(&self, cid: &Cid) -> Result<&Materialized, Fail> {
+        self.entries
+            .get(cid)
+            .ok_or_else(|| format!("{}: input changed between passes: record {cid} is no longer present", self.name).into())
     }
 }
 
@@ -307,6 +272,8 @@ struct RecordRef {
     cid: Cid,
     /// Individual source archive UnixFS root CIDs in sorted CID string order.
     archives: Vec<Cid>,
+    /// `None` for verified `--base-car` records; `Some(index)` for input items re-read on demand.
+    item: Option<usize>,
 }
 
 impl RecordRef {
@@ -470,7 +437,7 @@ fn load_base(
                 .into());
             }
             verified.insert(record.cid, record.place);
-            let copy = RecordRef { cid: record.cid, archives: record.archives };
+            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None };
             match records.entry((record.key, record.tier)) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
@@ -546,8 +513,10 @@ fn load_base(
     Ok(Baseline { car: BaseCar { car, verified }, schema: index.schema, records, duplicates: copies.len() as u64, outranked })
 }
 
-/// Accumulates identity-keyed packed records (optionally over a verified baseline CAR)
-/// and emits a deterministic, compact County CAR.
+/// Accumulates identity-keyed packed record metadata (optionally over a verified
+/// baseline CAR) in the first pass and emits a deterministic, compact County CAR
+/// on the second pass by streaming base blocks from mmap and re-reading needed
+/// input properties in final order.
 pub struct Builder {
     fields: Vec<String>,
     priority: Option<Priority>,
@@ -557,7 +526,8 @@ pub struct Builder {
     records: BTreeMap<IdentityKey, (Tier, RecordRef)>,
     /// The record the input keeps for each identity and tier: a conflict within a tier shows whatever outranks it.
     batch: BTreeMap<(IdentityKey, Tier), RecordRef>,
-    staging: Staging,
+    /// One-slot cache of the last reloaded input property during duplicate checks in `add`.
+    cached: Option<(usize, Loaded)>,
     duplicates: u64,
     outranked: u64,
 }
@@ -565,7 +535,6 @@ pub struct Builder {
 impl Builder {
     pub fn new<'a>(
         identity: &IdentityOptions<'_>,
-        output_car: &Path,
         outputs: impl IntoIterator<Item = (&'static str, &'a Path)>,
         shared: &Mutex<Shared>,
         threads: usize,
@@ -577,7 +546,7 @@ impl Builder {
             schema: None,
             records: BTreeMap::new(),
             batch: BTreeMap::new(),
-            staging: Staging::new(output_car)?,
+            cached: None,
             duplicates: 0,
             outranked: 0,
         };
@@ -605,13 +574,16 @@ impl Builder {
         Ok(builder)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add(
         &mut self,
         schema: &str,
         cid: Cid,
         packed_bytes: &[u8],
         archives: &BTreeMap<String, Vec<u8>>,
+        item: usize,
         origin: &str,
+        load: impl Fn(usize) -> Result<Loaded, String>,
     ) -> Result<(), Fail> {
         let first = self.schema.get_or_insert_with(|| schema.to_owned());
         if first != schema {
@@ -628,11 +600,21 @@ impl Builder {
         };
         let slot = (key, Some(place));
         let roots = archives.keys().map(|root| Cid::try_from(root.as_str())).collect::<Result<_, _>>()?;
-        let record = RecordRef { cid, archives: roots };
+        let record = RecordRef { cid, archives: roots, item: Some(item) };
         if let Some(held) = self.batch.get(&slot) {
-            let mut buf = Vec::new();
-            let bytes = BlockSource { base: self.base.as_ref(), staged: &mut self.staging }.read(&held.cid, &mut buf)?;
-            same_facts(bytes, packed_bytes).map_err(|reason| {
+            let checked = if held.cid == cid {
+                same_facts(packed_bytes, packed_bytes)
+            } else if let Some(bytes) = self.base.as_ref().and_then(|base| Some(base.car.bytes(*base.verified.get(&held.cid)?))) {
+                same_facts(bytes, packed_bytes)
+            } else {
+                let held_item = held.item.ok_or_else(|| format!("missing base block {}", held.cid))?;
+                let loaded = match &mut self.cached {
+                    Some((cached_item, loaded)) if *cached_item == held_item => loaded,
+                    entry => &entry.insert((held_item, load(held_item)?)).1,
+                };
+                same_facts(&loaded.get(&held.cid)?.bytes, packed_bytes)
+            };
+            checked.map_err(|reason| {
                 format!("duplicate identity ({}) in input batch at {origin}: records {} and {cid} {reason}", slot.0, held.cid)
             })?;
             self.duplicates += 1;
@@ -641,29 +623,26 @@ impl Builder {
             }
         }
         self.batch.insert(slot, record);
-        // The base already holds this record and its sources.
-        if self.base.as_ref().is_some_and(|base| base.verified.contains_key(&cid)) {
-            return Ok(());
-        }
-        self.staging.put(cid, packed_bytes)?;
-        for tar_bytes in archives.values() {
-            let base = self.base.as_ref();
-            let staging = &mut self.staging;
-            unixfs::blocks(tar_bytes.as_slice(), |block_cid, chunk| {
-                if base.is_some_and(|loaded| loaded.verified.contains_key(block_cid)) {
-                    return Ok(());
-                }
-                staging.put(*block_cid, chunk)
-            })?;
-        }
         Ok(())
     }
 
-    pub fn finish(self, output_car: &Path) -> Result<((u64, String), Counts), Fail> {
-        self.write(output_car, SHARD)
+    pub fn finish(
+        self,
+        output_car: &Path,
+        threads: usize,
+        load: impl Fn(usize) -> Result<Loaded, String> + Sync,
+    ) -> Result<((u64, String), Counts), Fail> {
+        self.write(output_car, SHARD, threads, load)
     }
 
-    fn write(mut self, output_car: &Path, shard_limit: usize) -> Result<((u64, String), Counts), Fail> {
+    fn write(
+        mut self,
+        output_car: &Path,
+        shard_limit: usize,
+        threads: usize,
+        load: impl Fn(usize) -> Result<Loaded, String> + Sync,
+    ) -> Result<((u64, String), Counts), Fail> {
+        self.cached = None;
         let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
         if self.batch.is_empty() {
             return Err("a CAR requires at least one non-Seed data group".into());
@@ -696,32 +675,76 @@ impl Builder {
             (counts.outranked, counts.protected) = (Some(outranked), Some(protected));
         }
 
-        let mut source = BlockSource { base: self.base.as_ref(), staged: &mut self.staging };
         let mut writer = Archive::with_shard_limit(output_car, shard_limit)?;
-        let mut buf = Vec::new();
-        for (_, record) in self.records.values() {
-            let bytes = source.read(&record.cid, &mut buf)?;
-            writer.put_block(&record.cid, bytes)?;
-            for archive_root in &record.archives {
-                emit_unixfs(archive_root, &mut source, &mut writer)?;
+        let records: Vec<RecordRef> = self.records.into_values().map(|(_, record)| record).collect();
+        let width = threads.max(1);
+        let mut at = 0;
+        // ponytail: properties normally hold one or a few groups; many groups interleaved
+        // across more inputs than `width` will reload a property in each window where it appears.
+        while at < records.len() {
+            let mut batch_items: Vec<usize> = Vec::with_capacity(width);
+            let mut end = at;
+            while end < records.len() {
+                if let Some(item) = records[end].item {
+                    if !batch_items.contains(&item) {
+                        if batch_items.len() == width {
+                            break;
+                        }
+                        batch_items.push(item);
+                    }
+                }
+                end += 1;
             }
-            writer.record_group(&record.cid.to_string())?;
+            let loaded = crate::spread(&batch_items, width, |item| load(*item));
+            let ready: HashMap<usize, Loaded> =
+                batch_items.into_iter().zip(loaded).map(|(item, result)| Ok((item, result?))).collect::<Result<_, String>>()?;
+            for record in &records[at..end] {
+                match record.item {
+                    None => emit_base(record, self.base.as_ref().ok_or("missing base CAR")?, &mut writer)?,
+                    Some(item) => {
+                        let loaded = ready.get(&item).ok_or_else(|| format!("missing re-read input item {item}"))?;
+                        emit_input(&record.cid, loaded.get(&record.cid)?, &mut writer)?;
+                    }
+                }
+            }
+            at = end;
         }
         Ok((writer.finish(&schema)?, counts))
     }
 }
 
-/// Emit all UnixFS blocks under `root` in bottom-up level order (leaves first, ending with `root`),
-/// matching `unixfs::blocks` and deduplicating within the current shard.
-fn emit_unixfs(root: &Cid, source: &mut BlockSource<'_>, writer: &mut Archive) -> Result<(), Fail> {
+fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive) -> Result<(), Fail> {
+    let place = *base.verified.get(&record.cid).ok_or_else(|| format!("missing base block {}", record.cid))?;
+    writer.put_block(&record.cid, base.car.bytes(place))?;
+    for archive_root in &record.archives {
+        emit_unixfs(archive_root, base, writer)?;
+    }
+    writer.record_group(&record.cid.to_string())
+}
+
+fn emit_input(cid: &Cid, entry: &Materialized, writer: &mut Archive) -> Result<(), Fail> {
+    writer.put_block(cid, &entry.bytes)?;
+    for tar_bytes in entry.archives.values() {
+        unixfs::blocks(tar_bytes.as_slice(), |block_cid, chunk| {
+            if writer.mark_written(*block_cid) {
+                writer.put_block(block_cid, chunk)?;
+            }
+            Ok(())
+        })?;
+    }
+    writer.record_group(&cid.to_string())
+}
+
+/// Emit all UnixFS blocks under `root` from the verified base CAR in bottom-up level order
+/// (leaves first, ending with `root`), matching `unixfs::blocks` and deduplicating within the current shard.
+fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive) -> Result<(), Fail> {
     let mut levels: Vec<Vec<Cid>> = vec![vec![*root]];
-    let mut buf = Vec::new();
     while let Some(current) = levels.last() {
         let mut next = Vec::new();
         for cid in current {
             if cid.codec() == DAG_PB {
-                let bytes = source.read(cid, &mut buf)?;
-                let children = unixfs::links(bytes).map_err(|err| format!("{cid}: {err}"))?;
+                let place = *base.verified.get(cid).ok_or_else(|| format!("missing base block {cid}"))?;
+                let children = unixfs::links(base.car.bytes(place)).map_err(|err| format!("{cid}: {err}"))?;
                 next.extend(children);
             }
         }
@@ -733,8 +756,8 @@ fn emit_unixfs(root: &Cid, source: &mut BlockSource<'_>, writer: &mut Archive) -
     for level in levels.into_iter().rev() {
         for cid in level {
             if writer.mark_written(cid) {
-                let bytes = source.read(&cid, &mut buf)?;
-                writer.put_block(&cid, bytes)?;
+                let place = *base.verified.get(&cid).ok_or_else(|| format!("missing base block {cid}"))?;
+                writer.put_block(&cid, base.car.bytes(place))?;
             }
         }
     }
@@ -783,24 +806,27 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let out = dir.path().join("multi.car");
         let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
-        let mut builder = Builder {
-            fields: vec!["id".to_string()],
-            priority: None,
-            base: None,
-            schema: None,
-            records: BTreeMap::new(),
-            batch: BTreeMap::new(),
-            staging: Staging::new(&out).unwrap(),
-            duplicates: 0,
-            outranked: 0,
-        };
-        for id in [5i64, 1, 4, 2, 3] {
+        let fields = vec!["id".to_string()];
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let mut builder = Builder::new(&opts, [], &test_shared(), 1).unwrap();
+        let mut stored: Vec<(Cid, Vec<u8>)> = Vec::new();
+        for (item, id) in [5i64, 1, 4, 2, 3].into_iter().enumerate() {
             let val = json!({ "entities": { "e": { "id": id } }, "label": "County", "relationships": {} });
             let text = canonical(&val);
             let cid = cids::of_json(&val, &text);
-            builder.add(schema, cid, text.as_bytes(), &BTreeMap::new(), "test").unwrap();
+            let bytes = text.into_bytes();
+            builder.add(schema, cid, &bytes, &BTreeMap::new(), item, "test", |_| Err("unexpected".into())).unwrap();
+            stored.push((cid, bytes));
         }
-        let ((_, root), counts) = builder.write(&out, 2).unwrap();
+        let ((_, root), counts) = builder
+            .write(&out, 2, 2, |item| {
+                let (cid, bytes) = &stored[item];
+                Ok(Loaded {
+                    name: format!("item-{item}"),
+                    entries: HashMap::from([(*cid, Materialized { bytes: bytes.clone(), archives: BTreeMap::new() })]),
+                })
+            })
+            .unwrap();
         assert_eq!(counts.total, 5);
         let car = Car::open(&out).unwrap();
         assert_eq!(car.roots, vec![Cid::try_from(root.as_str()).unwrap()]);
@@ -821,5 +847,252 @@ mod tests {
             .map(|shard| Index::groups(&serde_json::from_slice(blocks[shard]).unwrap()).unwrap().len())
             .collect();
         assert_eq!(shard_sizes, vec![2, 2, 1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn does_not_spool_new_blocks_to_temporary_file_before_finish() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let out_dir = dir.path().canonicalize().unwrap();
+        let out = out_dir.join("out.car");
+        let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
+        let shared = Shared::new(crate::schemas::Schemas::new(None, true));
+        let fields = vec!["id".to_string()];
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let mut builder = Builder::new(&opts, [("--output-car", out.as_path())], &shared, 1).unwrap();
+        let val = json!({ "entities": { "e": { "id": 1 } }, "label": "County", "relationships": {} });
+        let text = canonical(&val);
+        let cid = cids::of_json(&val, &text);
+        let archive_bytes = vec![0xab; 512 * 1024];
+        let archive_cid = unixfs::cid(archive_bytes.as_slice()).unwrap().to_string();
+        let archives = BTreeMap::from([(archive_cid, archive_bytes)]);
+        builder.add(schema, cid, text.as_bytes(), &archives, 0, "test", |_| Err("unexpected".into())).unwrap();
+
+        let prefix = out_dir.to_string_lossy().into_owned();
+        let spooled: Vec<String> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .map(|target| target.to_string_lossy().into_owned())
+            .filter(|target| target.starts_with(&prefix))
+            .collect();
+        assert!(spooled.is_empty(), "expected no temporary block spool file in output dir, found: {spooled:?}");
+    }
+
+    fn make_tar_gz(bytes: &[u8]) -> Vec<u8> {
+        archive::encode("deed", "application/pdf", bytes).unwrap()
+    }
+
+    fn write_county_zip(path: &Path, parcel_id: &str, legal: &str, tar_gz: &[u8]) {
+        let property = serde_json::to_vec(&json!({
+            "parcel_identifier": parcel_id,
+            "property_type": "SingleFamily",
+            "property_legal_description_text": legal
+        }))
+        .unwrap();
+        let address = serde_json::to_vec(&json!({ "unnormalized_address": "100 Main St", "county_name": "Lee" })).unwrap();
+        let req = serde_json::to_vec(&json!({ "method": "GET", "url": "https://example.com/p" })).unwrap();
+        let doc = serde_json::to_vec(&json!({
+            "name": "deed",
+            "scope": "individual",
+            "content_type": "application/pdf",
+            "content_encoding": "tar.gz",
+            "content": { "/": "./capture.tar.gz" }
+        }))
+        .unwrap();
+        let files: [(&str, &[u8]); 9] = [
+            ("property.json", &property),
+            ("address.json", &address),
+            ("rel_pa.json", br#"{"from":{"/":"./property.json"},"to":{"/":"./address.json"}}"#),
+            ("source_req.json", &req),
+            ("source_doc.json", &doc),
+            ("capture.tar.gz", tar_gz),
+            ("rel_ps.json", br#"{"from":{"/":"./property.json"},"to":{"/":"./source_req.json"}}"#),
+            ("rel_sd.json", br#"{"from":{"/":"./source_req.json"},"to":{"/":"./source_doc.json"}}"#),
+            (
+                "county.json",
+                br#"{"label":"County","relationships":{"property_has_address":{"/":"./rel_pa.json"},"property_has_source_http_request":[{"/":"./rel_ps.json"}],"source_http_request_has_source_document":[{"/":"./rel_sd.json"}]}}"#,
+            ),
+        ];
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in files {
+            zip.start_file(name, options).unwrap();
+            std::io::Write::write_all(&mut zip, bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn test_shared() -> Mutex<Shared> {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lexicon");
+        Shared::new(crate::schemas::Schemas::new(Some(cache), true))
+    }
+
+    fn add_loaded(
+        builder: &mut Builder,
+        schema: &str,
+        item: usize,
+        loaded: Loaded,
+        load: impl Fn(usize) -> Result<Loaded, String>,
+    ) -> Result<(), Fail> {
+        for (cid, entry) in loaded.entries {
+            builder.add(schema, cid, &entry.bytes, &entry.archives, item, &loaded.name, &load)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fails_cleanly_when_input_zip_disappears_or_changes_between_passes() {
+        let shared = test_shared();
+        let schema = shared.lock().unwrap().schemas.group("County").unwrap().unwrap();
+        let fields = vec!["parcel_identifier".to_string()];
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let pdf_a = make_tar_gz(b"%PDF-1.4\nalpha\n");
+        let pdf_b = make_tar_gz(b"%PDF-1.4\nbeta\n");
+
+        let run_case = |mutate: &dyn Fn(&Path), expected_err: &str| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let out_dir = dir.path().join("out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let out = out_dir.join("county.car");
+            std::fs::write(&out, b"prior-car-bytes").unwrap();
+            let zip0 = dir.path().join("p0.zip");
+            let zip1 = dir.path().join("p1.zip");
+            write_county_zip(&zip0, "P-1", "LOT 1", &pdf_a);
+            write_county_zip(&zip1, "P-2", "LOT 2", &pdf_a);
+
+            let items = [zip0.clone(), zip1.clone()];
+            let names = ["p0", "p1"];
+            let load = |item: usize| crate::hash::load_property(&items[item], names[item], &shared);
+            let mut builder = Builder::new(&opts, [("--output-car", out.as_path())], &shared, 2).unwrap();
+            for item in 0..items.len() {
+                add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
+            }
+            mutate(&zip0);
+            let err = builder.finish(&out, 2, load).unwrap_err().to_string();
+            assert!(err.contains(expected_err), "expected error containing {expected_err:?}, got: {err}");
+            assert_eq!(std::fs::read(&out).unwrap(), b"prior-car-bytes", "existing output CAR must stay untouched");
+            assert_eq!(std::fs::read_dir(&out_dir).unwrap().flatten().count(), 1, "no temporary CAR file may remain");
+        };
+
+        run_case(&|path| std::fs::remove_file(path).unwrap(), "input changed between passes");
+        run_case(&|path| write_county_zip(path, "P-1", "LOT 1 TAMPERED", &pdf_a), "is no longer present");
+        run_case(&|path| write_county_zip(path, "P-1", "LOT 1", &pdf_b), "is no longer present");
+        run_case(&|path| std::fs::write(path, b"not-a-zip").unwrap(), "input changed between passes");
+    }
+
+    #[test]
+    fn duplicate_pass_one_check_detects_missing_zip_and_caches_last_reloaded_item() {
+        let shared = test_shared();
+        let schema = shared.lock().unwrap().schemas.group("County").unwrap().unwrap();
+        let fields = vec!["parcel_identifier".to_string()];
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = dir.path().join("out.car");
+        let zip0 = dir.path().join("p0.zip");
+        let zip1 = dir.path().join("p1.zip");
+        write_county_zip(&zip0, "P-1", "LOT 1", &make_tar_gz(b"%PDF-1.4\none\n"));
+        write_county_zip(&zip1, "P-1", "LOT 1", &make_tar_gz(b"%PDF-1.4\ntwo\n"));
+
+        let items = [zip0.clone(), zip1.clone()];
+        let names = ["p0", "p1"];
+        let load = |item: usize| crate::hash::load_property(&items[item], names[item], &shared);
+        let mut builder = Builder::new(&opts, [("--output-car", out.as_path())], &shared, 1).unwrap();
+        add_loaded(&mut builder, &schema, 0, load(0).unwrap(), load).unwrap();
+
+        // Delete p0.zip before p1.zip (same identity, different CID) arrives.
+        std::fs::remove_file(&zip0).unwrap();
+        let err = add_loaded(&mut builder, &schema, 1, load(1).unwrap(), load).unwrap_err().to_string();
+        assert!(err.contains("input changed between passes"), "{err}");
+        assert!(!out.exists());
+
+        // One-slot cache: multiple duplicates referencing the same earlier item reload it only once.
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let id_fields = vec!["id".to_string()];
+        let id_opts = IdentityOptions { fields: &id_fields, base: None, priority: None };
+        let mut builder = Builder::new(&id_opts, [], &shared, 1).unwrap();
+        let make = |id: i64, tag: &str| {
+            let doc = json!({"name": "deed", "scope": "individual", "content_type": "application/pdf", "content_encoding": "tar.gz", "content": {"/": unixfs::cid(tag.as_bytes()).unwrap().to_string()}});
+            let prop = json!({"id": id});
+            let (doc_cid, prop_cid) =
+                (cids::of_json(&doc, &canonical(&doc)).to_string(), cids::of_json(&prop, &canonical(&prop)).to_string());
+            let val = json!({
+                "entities": { &prop_cid: prop, &doc_cid: doc },
+                "label": "County",
+                "relationships": { "property_has_source_document": { "from": prop_cid, "to": doc_cid } }
+            });
+            let text = canonical(&val);
+            (cids::of_json(&val, &text), text.into_bytes())
+        };
+        let mut item0 = HashMap::new();
+        for id in 0..5 {
+            let (cid, bytes) = make(id, "first");
+            builder.add(&schema, cid, &bytes, &BTreeMap::new(), 0, "p0", |_| Err("unexpected".into())).unwrap();
+            item0.insert(cid, Materialized { bytes, archives: BTreeMap::new() });
+        }
+        let cached_load = |item: usize| {
+            assert_eq!(item, 0);
+            loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Loaded {
+                name: "p0".to_string(),
+                entries: item0
+                    .iter()
+                    .map(|(cid, m)| (*cid, Materialized { bytes: m.bytes.clone(), archives: BTreeMap::new() }))
+                    .collect(),
+            })
+        };
+        for id in 0..5 {
+            let (cid, bytes) = make(id, "second");
+            builder.add(&schema, cid, &bytes, &BTreeMap::new(), 1, "p1", cached_load).unwrap();
+        }
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn interleaves_base_and_inputs_sharing_multi_chunk_blocks_across_shards() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shared = test_shared();
+        let schema = shared.lock().unwrap().schemas.group("County").unwrap().unwrap();
+        let fields = vec!["parcel_identifier".to_string()];
+        let base_car = dir.path().join("base.car");
+        let merged_car = dir.path().join("merged.car");
+        let fresh_car = dir.path().join("fresh.car");
+
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let mut state = 99u64;
+        while raw.len() < 320_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            raw.push((state >> 33) as u8);
+        }
+        let shared_tar = make_tar_gz(&raw);
+        assert!(shared_tar.len() > unixfs::CHUNK);
+
+        let zips: Vec<std::path::PathBuf> = (1..=5)
+            .map(|n| {
+                let path = dir.path().join(format!("p{n}.zip"));
+                write_county_zip(&path, &format!("P-{n}"), &format!("LOT {n}"), &shared_tar);
+                path
+            })
+            .collect();
+
+        let build = |indices: &[usize], base: Option<(&Path, Cid)>, out: &Path| {
+            let names: Vec<String> = indices.iter().map(|i| format!("p{}", i + 1)).collect();
+            let load = |item: usize| crate::hash::load_property(&zips[indices[item]], &names[item], &shared);
+            let opts = IdentityOptions { fields: &fields, base, priority: None };
+            let mut builder = Builder::new(&opts, [("--output-car", out)], &shared, 2).unwrap();
+            for item in 0..indices.len() {
+                add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
+            }
+            builder.write(out, 2, 2, load).unwrap()
+        };
+
+        let ((_, base_root), _) = build(&[0, 2, 4], None, &base_car);
+        let base_cid = Cid::try_from(base_root.as_str()).unwrap();
+        let ((_, merged_root), counts) = build(&[1, 3], Some((&base_car, base_cid)), &merged_car);
+        assert_eq!((counts.total, counts.added, counts.preserved), (5, 2, 3));
+
+        let ((_, fresh_root), _) = build(&[4, 1, 0, 3, 2], None, &fresh_car);
+        assert_eq!(merged_root, fresh_root);
+        assert_eq!(std::fs::read(&merged_car).unwrap(), std::fs::read(&fresh_car).unwrap());
     }
 }

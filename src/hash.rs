@@ -580,6 +580,27 @@ pub fn run(
     Ok(outcome)
 }
 
+pub(crate) fn load_property(path: &Path, name: &str, shared: &Mutex<Shared>) -> Result<incremental::Loaded, String> {
+    let opened = Property::open(path).map_err(|reason| format!("{name}: input changed between passes: {reason}"))?;
+    let hashed = property(&opened, shared).map_err(|reason| format!("{name}: input changed between passes: {reason}"))?;
+    if let Some((file, reason)) = hashed.errors.first() {
+        return Err(format!("{name}: input changed between passes: {file}: {reason}"));
+    }
+    let mut entries = HashMap::new();
+    for mut entry in hashed.entries {
+        if entry.seed {
+            continue;
+        }
+        let bytes = entry
+            .blocks
+            .remove(&entry.cid)
+            .ok_or_else(|| format!("{name}: missing packed block {} for {}", entry.cid, entry.file))?;
+        let cid = cid::Cid::try_from(entry.cid.as_str()).map_err(|error| format!("{name}: {error}"))?;
+        entries.insert(cid, incremental::Materialized { bytes, archives: entry.archives });
+    }
+    Ok(incremental::Loaded { name: name.to_owned(), entries })
+}
+
 /// Fail-safe identity-keyed CAR build: any invalid input, identity error, identity with different facts,
 /// or schema mismatch aborts before persisting the output CAR or CSV.
 fn run_identity(
@@ -595,16 +616,20 @@ fn run_identity(
     let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
         .into_iter()
         .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
-    let mut builder = incremental::Builder::new(identity, output_car, outputs, shared, threads)?;
+    let mut builder = incremental::Builder::new(identity, outputs, shared, threads)?;
+    // Fail before Pass 1 (and any --output-zip writes) if --output-car's directory is not writable.
+    drop(crate::temporary(output_car).map_err(|error| format!("cannot write {}: {error}", output_car.display()))?);
     let mut csv =
         BufWriter::new(crate::temporary(output_csv).map_err(|error| format!("cannot write {}: {error}", output_csv.display()))?);
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
+    let load_item = |item: usize| load_property(&items[item].0, &names[item], shared);
     let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     for slice in items.chunks(threads) {
         let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, shared));
         for result in results {
-            let name = &names[done];
+            let item = done;
+            let name = &names[item];
             done += 1;
             let hashed = result.map_err(|reason| format!("{name}: {reason}"))?;
             if let Some((file, reason)) = hashed.errors.first() {
@@ -620,7 +645,15 @@ fn run_identity(
                         .get(&entry.cid)
                         .ok_or_else(|| format!("missing packed block {} for {}", entry.cid, entry.file))?;
                     let cid = cid::Cid::try_from(entry.cid.as_str())?;
-                    builder.add(&entry.schema, cid, bytes, &entry.archives, &format!("{name}: {}", entry.file))?;
+                    builder.add(
+                        &entry.schema,
+                        cid,
+                        bytes,
+                        &entry.archives,
+                        item,
+                        &format!("{name}: {}", entry.file),
+                        load_item,
+                    )?;
                 }
                 if single && hashed.property_cid.is_none() {
                     outcome.group_cids.push(entry.cid);
@@ -633,7 +666,7 @@ fn run_identity(
         }
     }
     let csv = csv.into_inner().map_err(|e| e.into_error())?;
-    let (car, counts) = builder.finish(output_car)?;
+    let (car, counts) = builder.finish(output_car, threads, load_item)?;
     csv.persist(output_csv).map_err(|e| format!("cannot write {}: {e}", output_csv.display()))?;
     outcome.car = Some(car);
     outcome.records = Some(counts);
