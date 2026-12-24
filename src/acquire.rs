@@ -596,6 +596,7 @@ impl Workflow {
             network: false,
             ambient: true,
             watch: None,
+            mem: None,
         };
         let ran = js::run(&entry, include_str!("prepare.js"), &sandbox, &mut bridge);
         let outcome = match ran {
