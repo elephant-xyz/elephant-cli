@@ -978,6 +978,9 @@ fn settle(from: &Path, to: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBu
         }
         let exists = target.symlink_metadata().is_ok_and(|meta| !meta.is_dir());
         let earlier = (!dir && exists).then(|| (target.clone(), aside.join(moved.len().to_string())));
+        if let Some(earlier) = earlier.as_ref().and_then(|(target, _)| target.metadata().ok()) {
+            std::fs::set_permissions(entry.path(), earlier.permissions())?;
+        }
         for (from, to) in earlier.into_iter().chain([(entry.path(), target.clone())]) {
             std::fs::rename(&from, &to).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
             moved.push((from, to));
@@ -988,7 +991,8 @@ fn settle(from: &Path, to: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBu
 
 impl Exported {
     /// Put the tables, the Atlas page and the summary in place: all of the tables, or none.
-    pub fn publish(self, output: &Path, summary: Option<Output>) -> Result<(), Fail> {
+    pub fn publish(self, output: &Path, summary: Option<Output>, space: &Space) -> Result<(), Fail> {
+        space.look()?;
         let aside = tempfile::tempdir_in(output)?;
         let mut moved = Vec::new();
         let done = settle(self.staged.path(), output, aside.path(), &mut moved)
@@ -1051,7 +1055,11 @@ pub fn export(
     }
 
     // The Atlas page is checked before anything is written.
-    let page = atlas.and_then(|atlas| std::fs::read(&atlas.page).ok());
+    let read = |atlas: &Atlas| match std::fs::read(&atlas.page) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some).map_err(|error| format!("cannot read {}: {error}", atlas.page.display())),
+    };
+    let page = atlas.map(read).transpose()?.flatten();
     let page: Option<Value> = page.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
     let mut registered = None;
     if let Some(atlas) = atlas {
@@ -1243,7 +1251,6 @@ pub fn export(
         written = Some(space.output(&atlas.page, format!("{}\n", serde_json::to_string_pretty(&page)?).as_bytes())?);
         group = Some(label);
     }
-    space.look()?;
     let tables = export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect();
     let sources = export.sources.len();
     drop(export);

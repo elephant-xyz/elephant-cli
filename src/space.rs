@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use tempfile::TempPath;
 
-/// Bytes written between two looks at the free space.
-const STEP: u64 = 16 << 20;
+/// Bytes written between two looks at the free space, and the most written at once.
+const STEP: u64 = 4 << 20;
 
 /// The run needs more disk space than there is.
 #[derive(Clone, Debug)]
@@ -99,7 +99,6 @@ impl Space {
         let (file, output) = Output::create(path)?;
         let failed = |error| format!("cannot write {}: {error}", path.display());
         self.checked(file).write_all(bytes).map_err(failed)?;
-        self.look()?;
         Ok(output)
     }
 
@@ -147,10 +146,10 @@ pub struct Output {
 impl Output {
     pub fn create(path: &Path) -> Result<(File, Output), String> {
         let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
-        let path = target(path);
-        if path.exists() && !path.is_file() {
-            return Ok((File::create(&path).map_err(failed)?, Output { path, staged: None }));
+        if !replaceable(path) {
+            return Ok((File::create(path).map_err(failed)?, Output { path: path.to_path_buf(), staged: None }));
         }
+        let path = target(path);
         let (file, staged) = crate::temporary(&path).map_err(failed)?.into_parts();
         Ok((file, Output { path, staged: Some(staged) }))
     }
@@ -161,6 +160,11 @@ impl Output {
         };
         staged.persist(&self.path).map_err(|error| format!("cannot write {}: {}", self.path.display(), error.error))
     }
+}
+
+/// Not a device or a pipe.
+pub fn replaceable(path: &Path) -> bool {
+    path.is_file() || !path.exists()
 }
 
 /// Behind a link the path it points to, whether or not there is a file yet.

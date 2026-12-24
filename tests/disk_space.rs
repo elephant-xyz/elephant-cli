@@ -213,6 +213,37 @@ fn export_tables_replaces_all_of_the_earlier_files_or_none() {
     assert_eq!(tree(&scratch.path("tables")), written);
 }
 
+#[test]
+fn a_repeated_export_keeps_the_permissions_and_an_unreadable_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("export-tables", "in");
+    let mode = |name: &str, mode| std::fs::set_permissions(scratch.path(name), PermissionsExt::from_mode(mode)).unwrap();
+    let args = ["export-tables", "in/county.car", "--output", "tables"];
+    assert_eq!(scratch.run(&args).code, 0);
+    mode("tables/tables.json", 0o600);
+    assert_eq!(scratch.run(&args).code, 0);
+    let kept = std::fs::metadata(scratch.path("tables/tables.json")).unwrap().permissions().mode();
+    assert_eq!(kept & 0o777, 0o600);
+
+    std::fs::write(scratch.path("page.json"), r#"{"groups": {"earlier": {}}}"#).unwrap();
+    mode("page.json", 0);
+    scratch.run(&[&args[..], &["--atlas-page", "page.json", "--county", "lee", "--state", "FL", "--fips", "12071"]].concat());
+    mode("page.json", 0o600);
+    assert!(scratch.text("page.json").contains("earlier"), "{}", scratch.text("page.json"));
+}
+
+#[test]
+fn hash_writes_a_csv_to_a_pipe() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    let ran = scratch.run(&["hash", "property", "--output-csv", "/dev/stdout"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stdout.starts_with("propertyCid,"), "{}", ran.stdout);
+}
+
 /// Runs on a small disk of its own, which other builds fill at a chosen moment.
 #[cfg(target_os = "linux")]
 mod filling {
@@ -328,10 +359,10 @@ mod filling {
         }
         // 40 MiB do not fit in the 36 MiB left, and 32 of them already leave less than 10.
         let left = lost(40, 48, 12.0, 10, &["in"]);
-        assert!((1..10 * MIB).contains(&left), "{left}");
+        assert!((2 * MIB..10 * MIB).contains(&left), "{left}");
         // A hashed ZIP of 40 MiB, with 41 left and 24 to keep, stops half way.
         let left = lost(40, 120, 79.0, 24, &["in/deed", "--output-zip", "disk/zips/deed.zip"]);
-        assert!((7 * MIB..24 * MIB).contains(&left), "{left}");
+        assert!((16 * MIB..24 * MIB).contains(&left), "{left}");
     }
 
     #[test]
@@ -370,7 +401,7 @@ mod filling {
         let args = ["--json", "export-tables", "county.car", "--output", "disk/tables", "--decode-source-documents"];
         let ran = run(&scratch, 41 * MIB, 0, &[&args[..], &["--keep-free", &(24 * MIB).to_string()]].concat());
         let left = refused(&ran)["available_bytes"].as_u64().unwrap();
-        assert!((7 * MIB..24 * MIB).contains(&left), "{left}");
+        assert!((16 * MIB..24 * MIB).contains(&left), "{left}");
     }
 
     #[test]

@@ -770,7 +770,7 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     }
     let bytes = serde_json::to_string_pretty(&summary)?;
     let record = args.output_json.as_ref().map(|path| space.output(path, bytes.as_bytes())).transpose();
-    record.map_err(Fail::from).and_then(|record| exported.publish(&args.output, record)).map_err(failed)?;
+    record.map_err(Fail::from).and_then(|record| exported.publish(&args.output, record, &space)).map_err(failed)?;
     Ok(Done { json: document("export-tables", &args.input, &summary), text, passed: true })
 }
 

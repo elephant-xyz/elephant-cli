@@ -14,7 +14,7 @@ use crate::car;
 use crate::cids::{self, RAW};
 use crate::incremental;
 use crate::property::Property;
-use crate::space::{target, Output, Space};
+use crate::space::{replaceable, target, Output, Space};
 use crate::validate::{scan, Shared};
 use crate::Fail;
 use serde_json::{Map, Value};
@@ -559,9 +559,10 @@ pub fn space(
     // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
     let kept = base.and_then(|base| base.metadata().ok()).map_or(0, |meta| meta.len());
     let car = output_car.map(|path| (path.to_path_buf(), total(sizes.iter().copied()).0.saturating_add(kept)));
-    let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| Some((target(to.as_deref()?), *bytes)));
-    // A device or a pipe takes no space.
-    let zips = zips.filter(|(path, _)| path.is_file() || !path.exists());
+    let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| {
+        let to = to.as_deref().filter(|to| replaceable(to))?;
+        Some((target(to), *bytes))
+    });
     Space::new(keep, car.into_iter().chain(zips))
 }
 
