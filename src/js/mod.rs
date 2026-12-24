@@ -145,20 +145,13 @@ fn compile_and_eval_script<'js, T: FromJs<'js>>(
         let mut len = 0;
         let buf = qjs::JS_WriteObject(raw, &mut len, obj, qjs::JS_WRITE_OBJ_BYTECODE as i32);
         let bytecode = if buf.is_null() || qjs::JS_HasException(raw) {
-            if !buf.is_null() {
-                qjs::js_free(raw, buf.cast());
-            }
-            if qjs::JS_HasException(raw) {
-                let exc = qjs::JS_GetException(raw);
-                qjs::JS_FreeValue(raw, exc);
-            }
+            drop(ctx.catch());
             None
         } else {
             let slice = std::slice::from_raw_parts(buf, len as usize);
-            let kept = (slice.len() <= BYTECODE_CACHE_MAX_BYTES && bytecode_readable(slice)).then(|| Arc::<[u8]>::from(slice));
-            qjs::js_free(raw, buf.cast());
-            kept
+            (slice.len() <= BYTECODE_CACHE_MAX_BYTES && bytecode_readable(slice)).then(|| Arc::<[u8]>::from(slice))
         };
+        qjs::js_free(raw, buf.cast());
         let val = qjs::JS_EvalFunction(raw, obj);
         if qjs::JS_IsException(val) {
             return Err(rquickjs::Error::Exception);
@@ -1175,8 +1168,17 @@ export async function handler() {
             let rt = Runtime::new().unwrap();
             let ctx = Context::full(&rt).unwrap();
             rt.set_memory_limit(limit);
-            let res: rquickjs::Result<(Option<Arc<[u8]>>, i32)> =
-                ctx.with(|ctx| compile_and_eval_script(&ctx, &script, "big.js"));
+            let res: rquickjs::Result<(Option<Arc<[u8]>>, i32)> = ctx.with(|ctx| {
+                let out = compile_and_eval_script(&ctx, &script, "big.js");
+                if matches!(out, Ok((None, 258))) {
+                    // SAFETY: `ctx.as_raw()` is valid for the duration of `ctx.with`.
+                    assert!(
+                        unsafe { !qjs::JS_HasException(ctx.as_raw().as_ptr()) },
+                        "serialization fallback must clear pending exception"
+                    );
+                }
+                out
+            });
             if let Ok((None, 258)) = res {
                 observed_fallback = true;
                 break;
