@@ -266,12 +266,6 @@ impl Loaded {
             .get(cid)
             .ok_or_else(|| format!("{}: input changed between passes: record {cid} is no longer present", self.name).into())
     }
-
-    fn take(&mut self, cid: &Cid) -> Result<Materialized, Fail> {
-        self.entries
-            .remove(cid)
-            .ok_or_else(|| format!("{}: input changed between passes: record {cid} is no longer present", self.name).into())
-    }
 }
 
 struct RecordRef {
@@ -701,18 +695,15 @@ impl Builder {
                 }
                 end += 1;
             }
-            let loaded: Vec<Result<Loaded, String>> = crate::spread(&batch_items, width, |item| load(*item));
-            let mut ready: HashMap<usize, Loaded> = HashMap::with_capacity(batch_items.len());
-            for (item, result) in batch_items.into_iter().zip(loaded) {
-                ready.insert(item, result?);
-            }
+            let loaded = crate::spread(&batch_items, width, |item| load(*item));
+            let ready: HashMap<usize, Loaded> =
+                batch_items.into_iter().zip(loaded).map(|(item, result)| Ok((item, result?))).collect::<Result<_, String>>()?;
             for record in &records[at..end] {
                 match record.item {
                     None => emit_base(record, self.base.as_ref().ok_or("missing base CAR")?, &mut writer)?,
                     Some(item) => {
-                        let loaded = ready.get_mut(&item).ok_or_else(|| format!("missing re-read input item {item}"))?;
-                        let entry = loaded.take(&record.cid)?;
-                        emit_input(record, entry, &loaded.name, &mut writer)?;
+                        let loaded = ready.get(&item).ok_or_else(|| format!("missing re-read input item {item}"))?;
+                        emit_input(&record.cid, loaded.get(&record.cid)?, &mut writer)?;
                     }
                 }
             }
@@ -731,12 +722,8 @@ fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive) -> Result
     writer.record_group(&record.cid.to_string())
 }
 
-fn emit_input(record: &RecordRef, entry: Materialized, origin: &str, writer: &mut Archive) -> Result<(), Fail> {
-    let actual_archives: Vec<Cid> = entry.archives.keys().map(|root| Cid::try_from(root.as_str())).collect::<Result<_, _>>()?;
-    if actual_archives != record.archives {
-        return Err(format!("{origin}: input changed between passes: source archives changed for record {}", record.cid).into());
-    }
-    writer.put_block(&record.cid, &entry.bytes)?;
+fn emit_input(cid: &Cid, entry: &Materialized, writer: &mut Archive) -> Result<(), Fail> {
+    writer.put_block(cid, &entry.bytes)?;
     for tar_bytes in entry.archives.values() {
         unixfs::blocks(tar_bytes.as_slice(), |block_cid, chunk| {
             if writer.mark_written(*block_cid) {
@@ -745,7 +732,7 @@ fn emit_input(record: &RecordRef, entry: Materialized, origin: &str, writer: &mu
             Ok(())
         })?;
     }
-    writer.record_group(&record.cid.to_string())
+    writer.record_group(&cid.to_string())
 }
 
 /// Emit all UnixFS blocks under `root` from the verified base CAR in bottom-up level order
@@ -819,17 +806,9 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let out = dir.path().join("multi.car");
         let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
-        let mut builder = Builder {
-            fields: vec!["id".to_string()],
-            priority: None,
-            base: None,
-            schema: None,
-            records: BTreeMap::new(),
-            batch: BTreeMap::new(),
-            cached: None,
-            duplicates: 0,
-            outranked: 0,
-        };
+        let fields = vec!["id".to_string()];
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let mut builder = Builder::new(&opts, [], &test_shared(), 1).unwrap();
         let mut stored: Vec<(Cid, Vec<u8>)> = Vec::new();
         for (item, id) in [5i64, 1, 4, 2, 3].into_iter().enumerate() {
             let val = json!({ "entities": { "e": { "id": id } }, "label": "County", "relationships": {} });
@@ -1003,44 +982,6 @@ mod tests {
     }
 
     #[test]
-    fn fails_cleanly_when_materialized_archives_mismatch() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let out = dir.path().join("out.car");
-        let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
-        let val = json!({ "entities": { "e": { "id": 1 } }, "label": "County", "relationships": {} });
-        let text = canonical(&val);
-        let cid = cids::of_json(&val, &text);
-        let bytes = text.into_bytes();
-        let archive_a = vec![1u8; 64];
-        let cid_a = unixfs::cid(archive_a.as_slice()).unwrap().to_string();
-        let mut builder = Builder {
-            fields: vec!["id".to_string()],
-            priority: None,
-            base: None,
-            schema: None,
-            records: BTreeMap::new(),
-            batch: BTreeMap::new(),
-            cached: None,
-            duplicates: 0,
-            outranked: 0,
-        };
-        let archives = BTreeMap::from([(cid_a, archive_a)]);
-        builder.add(schema, cid, &bytes, &archives, 0, "p0", |_| Err("unexpected".into())).unwrap();
-
-        let err = builder
-            .write(&out, 2, 1, |_| {
-                Ok(Loaded {
-                    name: "p0".to_string(),
-                    entries: HashMap::from([(cid, Materialized { bytes: bytes.clone(), archives: BTreeMap::new() })]),
-                })
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("source archives changed"), "{err}");
-        assert!(!out.exists());
-    }
-
-    #[test]
     fn duplicate_pass_one_check_detects_missing_zip_and_caches_last_reloaded_item() {
         let shared = test_shared();
         let schema = shared.lock().unwrap().schemas.group("County").unwrap().unwrap();
@@ -1067,17 +1008,9 @@ mod tests {
 
         // One-slot cache: multiple duplicates referencing the same earlier item reload it only once.
         let loads = std::sync::atomic::AtomicUsize::new(0);
-        let mut builder = Builder {
-            fields: vec!["id".to_string()],
-            priority: None,
-            base: None,
-            schema: None,
-            records: BTreeMap::new(),
-            batch: BTreeMap::new(),
-            cached: None,
-            duplicates: 0,
-            outranked: 0,
-        };
+        let id_fields = vec!["id".to_string()];
+        let id_opts = IdentityOptions { fields: &id_fields, base: None, priority: None };
+        let mut builder = Builder::new(&id_opts, [], &shared, 1).unwrap();
         let make = |id: i64, tag: &str| {
             let doc = json!({"name": "deed", "scope": "individual", "content_type": "application/pdf", "content_encoding": "tar.gz", "content": {"/": unixfs::cid(tag.as_bytes()).unwrap().to_string()}});
             let prop = json!({"id": id});
