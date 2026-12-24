@@ -93,6 +93,24 @@ impl Scratch {
         csv(&self.text(name))
     }
 
+    /// Structured validation error objects converted from a standalone `validate` CSV report.
+    pub fn validation_errors(&self, csv_name: &str) -> Vec<Value> {
+        self.rows(csv_name)
+            .into_iter()
+            .map(|row| {
+                let file_path = Path::new(&row[2]).file_name().unwrap().to_string_lossy().into_owned();
+                json!({
+                    "property_cid": row[0],
+                    "data_group_cid": row[1],
+                    "file_path": file_path,
+                    "error_path": row[3],
+                    "error_message": row[4],
+                    "current_value": row[5],
+                })
+            })
+            .collect()
+    }
+
     /// Copy a directory of fixtures (relative to `tests/fixtures`) into this scratch directory.
     pub fn copy(&self, fixture: &str, name: &str) {
         fn tree(from: &Path, to: &Path) {

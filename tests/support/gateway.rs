@@ -34,8 +34,18 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(manifest: Vec<u8>, extra: Vec<Block>) -> Gateway {
+        Self::with_dir("lexicon", manifest, extra)
+    }
+
+    pub fn from_dir(dir: &str) -> Gateway {
+        let manifest = std::fs::read(fixtures().join(dir).join("manifest.json")).unwrap();
+        Self::with_dir(dir, manifest, vec![])
+    }
+
+    fn with_dir(dir: &str, manifest: Vec<u8>, extra: Vec<Block>) -> Gateway {
         let down: Arc<Mutex<Vec<String>>> = Arc::default();
         let failing = down.clone();
+        let root = fixtures().join(dir);
         let server = serve(move |request| {
             if request.path == "/manifest" {
                 return ok(manifest.clone());
@@ -47,7 +57,7 @@ impl Gateway {
             if let Some(block) = extra.iter().find(|block| block.cid.to_string() == cid) {
                 return ok(block.bytes.clone());
             }
-            std::fs::read(fixtures().join("lexicon").join(format!("{cid}.json"))).map_or_else(|_| status(404), ok)
+            std::fs::read(root.join(format!("{cid}.json"))).map_or_else(|_| status(404), ok)
         });
         Gateway { down, manifest: format!("{}/manifest", server.url), server }
     }

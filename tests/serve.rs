@@ -174,7 +174,7 @@ fn handshake_and_clean_eof_exit() {
     let client = ServeClient::spawn(&dir.0, &[], &[]);
     assert_eq!(client.handshake["protocol"], 1);
     assert_eq!(client.handshake["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(client.handshake["capabilities"], json!(["prepare.fetch", "transform", "validate", "transform.validate"]));
+    assert_eq!(client.handshake["capabilities"], json!(["prepare.fetch", "transform", "validate"]));
     let (code, stderr) = client.finish();
     assert_eq!(code, 0, "stderr: {stderr}");
 }
@@ -1782,21 +1782,7 @@ publications:
     assert_eq!(t_one.code, 0, "{}", t_one.stderr);
     let v_one = dir.run(&["--json", "validate", "bad.zip", "--output-csv", "bad.csv"]);
     assert_eq!(v_one.code, 1, "{}", v_one.stdout);
-    let expected_errors: Vec<Value> = dir
-        .rows("bad.csv")
-        .into_iter()
-        .map(|row| {
-            let file_name = Path::new(&row[2]).file_name().unwrap().to_string_lossy().into_owned();
-            json!({
-                "property_cid": row[0],
-                "data_group_cid": row[1],
-                "file_path": file_name,
-                "error_path": row[3],
-                "error_message": row[4],
-                "current_value": row[5],
-            })
-        })
-        .collect();
+    let expected_errors = dir.validation_errors("bad.csv");
     std::fs::remove_file(dir.path("bad.zip")).unwrap();
     std::fs::remove_file(dir.path("bad.csv")).unwrap();
 
@@ -1890,33 +1876,17 @@ publications:
     assert!(csvs.is_empty(), "unexpected CSV files created: {csvs:?}");
 
     // 5. Online schema outage during transform --validate -> exit 2 dependency_unavailable, then recovers!
-    let lexicon = support::fixtures().join("lexicon-source-document");
-    let manifest_bytes = std::fs::read(lexicon.join("manifest.json")).unwrap();
-    let manifest_json: Value = serde_json::from_slice(&manifest_bytes).unwrap();
-    let prop_cid = manifest_json["property"]["ipfsCid"].as_str().unwrap().to_string();
-    let fail_prop = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let fail_flag = fail_prop.clone();
-    let prop_cid_srv = prop_cid.clone();
-    let schema_server = http::serve(move |req| {
-        if req.path == "/manifest" {
-            return http::ok(manifest_bytes.clone());
-        }
-        let cid = req.path.trim_start_matches("/ipfs/").trim_end_matches("?format=raw");
-        if cid == prop_cid_srv && fail_flag.load(Ordering::SeqCst) {
-            return http::status(503);
-        }
-        match std::fs::read(lexicon.join(format!("{cid}.json"))) {
-            Ok(bytes) => http::ok(bytes),
-            Err(_) => http::status(404),
-        }
-    });
+    let gateway = support::gateway::Gateway::from_dir("lexicon-source-document");
+    let manifest_json: Value =
+        serde_json::from_slice(&std::fs::read(support::fixtures().join("lexicon-source-document/manifest.json")).unwrap())
+            .unwrap();
+    let prop_cid = manifest_json["property"]["ipfsCid"].as_str().unwrap();
+    gateway.fail(prop_cid);
     let online_cache = dir.path("online-schemas");
-    let online_env = json!({
-        "ELEPHANT_OFFLINE": "0",
-        "ELEPHANT_SCHEMA_CACHE_DIR": online_cache.to_string_lossy(),
-        "ELEPHANT_SCHEMA_MANIFEST_URL": format!("{}/manifest", schema_server.url),
-        "ELEPHANT_IPFS_GATEWAYS": schema_server.url,
-    });
+    let mut online_env: serde_json::Map<String, Value> =
+        gateway.env().into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    online_env.insert("ELEPHANT_SCHEMA_CACHE_DIR".into(), json!(online_cache.to_string_lossy()));
+    let online_env = Value::Object(online_env);
     let r5 = client.call(&json!({
         "id": 5,
         "args": [
@@ -1933,7 +1903,7 @@ publications:
     assert_eq!(r5["report"]["error_kind"], "dependency_unavailable", "{r5}");
     assert!(!dir.path("outage.zip").exists());
 
-    fail_prop.store(false, Ordering::SeqCst);
+    gateway.recover();
     let r6 = client.call(&json!({
         "id": 6,
         "args": [

@@ -566,11 +566,11 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--embed-captures` | Write a [source archive](#embedding-source-captures), an individual `source_document` and a [work ledger](#work-ledgers) for each capture. Link each document to its source request. Requires `--transform-zip` or `--state`. | Off |
 | `--validate` | Validate the staged data groups against the lexicon in memory before writing `--output-zip`, without writing a CSV. On failure, exits `1` without writing `--output-zip` (leaving any existing file intact) and reports structured findings under `--json`. | Off |
 
-**In-memory validation (`--validate`).** When `--validate` is set, the CLI runs the same lexicon, relationship, unused-file, and source-archive checks as [`validate`](#validate) directly on the in-memory transform output before packing `--output-zip`, without writing a CSV file or temporary files:
+**In-memory validation (`--validate`).** When `--validate` is set, the CLI runs the same lexicon, relationship, unused-file, and source-archive checks as [`validate`](#validate) directly on the in-memory transform output before packing `--output-zip`, without writing an intermediate ZIP, an extracted workspace, or a findings CSV:
 
 - **Valid output (exit `0`):** writes `--output-zip` as usual and adds `"validation": { "valid": true, "data_groups": <n>, "error_count": 0, "errors": [] }` to `--json` (and a `Validation:` line in text output).
 - **Validation findings (exit `1`):** does not write `--output-zip` (any existing file at `--output-zip` stays untouched). With `--json`, `output_zip` and `files` are omitted and `validation` contains `valid: false`, `data_groups`, `error_count`, and `errors` — each entry holding `property_cid`, `data_group_cid`, `file_path` (the filename inside `data/`), `error_path`, `error_message`, and `current_value`.
-- **Cannot validate (exit `2`):** missing data-group roots or unavailable schemas (`error_kind: "dependency_unavailable"`) fail closed without writing `--output-zip`.
+- **Cannot validate (exit `2`):** missing data-group roots fail closed with exit `2` without writing `--output-zip`; unavailable schemas or linked blocks fail closed with exit `2` and `error_kind: "dependency_unavailable"`.
 - **Manifest outcomes:** explicit `skip`, `reject`, `block`, and `retry` decisions bypass validation and keep their existing JSON shape without a `validation` field.
 - **Offline:** combine with `--offline` and `--schema-cache` (or `ELEPHANT_OFFLINE=1` / `ELEPHANT_SCHEMA_CACHE_DIR`) to validate strictly from cached schemas.
 
@@ -1239,7 +1239,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 **Outputs**
 
 - First line on `stdout` on startup (protocol handshake):
-  `{"protocol":1,"version":"<version>","capabilities":["prepare.fetch","transform","validate","transform.validate"]}`
+  `{"protocol":1,"version":"<version>","capabilities":["prepare.fetch","transform","validate"]}`
 - One single-line NDJSON response per request on `stdout`:
   `{"id":<id>,"exit_code":<0|1|2>,"report":<json-report>,"stderr":"<captured-stderr>"}`
 - Nothing except protocol JSON lines is ever written to `stdout`. Per-request diagnostics and handler logs are captured in each response's `stderr` field without interleaving across concurrent workers.

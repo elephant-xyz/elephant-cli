@@ -318,7 +318,8 @@ fn check_sources(fs: &MemFs) -> Result<(), Fail> {
 }
 
 fn zip_stem(path: &Path) -> String {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let name = resolved.file_name().unwrap_or_default().to_string_lossy();
     if name.to_ascii_lowercase().ends_with(".zip") {
         name[..name.len() - 4].to_string()
     } else {
@@ -1054,9 +1055,10 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
     };
     check_sources(&fs.borrow())?;
     let validation = if options.validate {
-        let property = Property::in_memory(zip_stem(options.output), PathBuf::new(), Rc::clone(&fs), "data");
-        let checked = crate::validate::property(&property, shared)?;
-        drop(property);
+        let checked = crate::validate::property(
+            &Property::staged_zip(zip_stem(options.output), PathBuf::new(), Rc::clone(&fs), "data"),
+            shared,
+        )?;
         check_interrupted()?;
         if !checked.rows.is_empty() {
             return Ok(Done::Invalid { mode, validation: checked });
