@@ -14,7 +14,7 @@ use rquickjs::promise::PromiseState;
 use rquickjs::{qjs, Context, Ctx, Exception, FromJs, Function, Module, Object, Promise, Runtime, TypedArray, Value};
 use sha2::Digest;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CString;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -26,6 +26,284 @@ const NODE: &str = include_str!("node.js");
 const CHEERIO_WRAPPED: &str = concat!("(function (module, exports) {\n", include_str!("../../assets/cheerio.js"), "\n})");
 /// Source units and their canonical paths (`docs/source-units.md`): one function expression, called with cheerio.
 const UNITS: &str = include_str!("../../assets/units.js");
+
+const MAX_MEMFS_BYTES: usize = 1 << 30;
+const MAX_MEMFS_ENTRIES: usize = 131_072;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_DEPTH: usize = 64;
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+fn check_path(rel: &str) -> std::io::Result<()> {
+    if rel.as_bytes().contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"));
+    }
+    if rel.len() > MAX_PATH_BYTES || (!rel.is_empty() && rel.split('/').count() > MAX_PATH_DEPTH) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "in-memory path exceeds depth or length limit"));
+    }
+    Ok(())
+}
+
+/// Case-sensitive POSIX in-memory sandbox filesystem rooted at `Sandbox::root`,
+/// keyed by normalized relative paths (`""` for root, `"data/property.json"` for files).
+pub struct MemFs {
+    dirs: BTreeMap<String, f64>,
+    files: BTreeMap<String, (Vec<u8>, f64)>,
+    bytes: usize,
+}
+
+impl MemFs {
+    pub fn new() -> Self {
+        Self { dirs: BTreeMap::from([(String::new(), now_ms())]), files: BTreeMap::new(), bytes: 0 }
+    }
+
+    /// Remaining file-byte capacity under `MAX_MEMFS_BYTES`.
+    pub fn remaining_bytes(&self) -> u64 {
+        MAX_MEMFS_BYTES.saturating_sub(self.bytes) as u64
+    }
+
+    fn has_file_ancestor(&self, rel: &str) -> bool {
+        let mut end = rel.len();
+        while let Some(slash) = rel[..end].rfind('/') {
+            if self.files.contains_key(&rel[..slash]) {
+                return true;
+            }
+            end = slash;
+        }
+        false
+    }
+
+    fn require_parent(&self, rel: &str) -> std::io::Result<()> {
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if self.dirs.contains_key(parent) {
+            return Ok(());
+        }
+        Err(self.missing(rel))
+    }
+
+    fn touch_parent(&mut self, rel: &str, now: f64) {
+        if !rel.is_empty() {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if let Some(mtime) = self.dirs.get_mut(parent) {
+                *mtime = now;
+            }
+        }
+    }
+
+    fn missing(&self, rel: &str) -> std::io::Error {
+        let kind = if self.has_file_ancestor(rel) { std::io::ErrorKind::NotADirectory } else { std::io::ErrorKind::NotFound };
+        kind.into()
+    }
+
+    pub fn exists(&self, rel: &str) -> bool {
+        self.files.contains_key(rel) || self.dirs.contains_key(rel)
+    }
+
+    pub fn is_file(&self, rel: &str) -> bool {
+        self.files.contains_key(rel)
+    }
+
+    /// Returns `(is_dir, size, mtime_ms)`. In-memory directories report `size == 0`.
+    pub fn stat(&self, rel: &str) -> std::io::Result<(bool, u64, f64)> {
+        check_path(rel)?;
+        if let Some(&mtime) = self.dirs.get(rel) {
+            return Ok((true, 0, mtime));
+        }
+        self.files.get(rel).map(|(bytes, mtime)| (false, bytes.len() as u64, *mtime)).ok_or_else(|| self.missing(rel))
+    }
+
+    pub fn read(&self, rel: &str) -> std::io::Result<&[u8]> {
+        check_path(rel)?;
+        if let Some((bytes, _)) = self.files.get(rel) {
+            return Ok(bytes.as_slice());
+        }
+        if self.dirs.contains_key(rel) {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        Err(self.missing(rel))
+    }
+
+    pub fn write(&mut self, rel: &str, bytes: Vec<u8>) -> std::io::Result<()> {
+        check_path(rel)?;
+        if rel.is_empty() || self.dirs.contains_key(rel) {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        self.require_parent(rel)?;
+        let prev = self.files.get(rel).map(|(existing, _)| existing.len());
+        let added = usize::from(prev.is_none());
+        let Some(next_bytes) =
+            self.bytes.saturating_sub(prev.unwrap_or(0)).checked_add(bytes.len()).filter(|&n| n <= MAX_MEMFS_BYTES)
+        else {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace byte limit exceeded"));
+        };
+        if self.files.len() + self.dirs.len() + added > MAX_MEMFS_ENTRIES {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+        }
+        let now = now_ms();
+        self.bytes = next_bytes;
+        self.files.insert(rel.to_string(), (bytes, now));
+        if prev.is_none() {
+            self.touch_parent(rel, now);
+        }
+        Ok(())
+    }
+
+    pub fn mkdir(&mut self, rel: &str, recursive: bool) -> std::io::Result<()> {
+        check_path(rel)?;
+        let now = now_ms();
+        if rel.is_empty() {
+            return if recursive {
+                self.dirs.entry(String::new()).or_insert(now);
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::AlreadyExists.into())
+            };
+        }
+        if !recursive {
+            if self.dirs.contains_key(rel) || self.files.contains_key(rel) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            self.require_parent(rel)?;
+            if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
+                return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+            }
+            self.dirs.insert(rel.to_string(), now);
+            self.touch_parent(rel, now);
+            return Ok(());
+        }
+        if !self.dirs.contains_key("") {
+            if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
+                return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+            }
+            self.dirs.insert(String::new(), now);
+        }
+        let mut cur = String::new();
+        for part in rel.split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            if self.files.contains_key(&cur) {
+                let kind = if cur == rel { std::io::ErrorKind::AlreadyExists } else { std::io::ErrorKind::NotADirectory };
+                return Err(kind.into());
+            }
+            if !self.dirs.contains_key(&cur) {
+                if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
+                    return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+                }
+                self.dirs.insert(cur.clone(), now);
+                self.touch_parent(&cur, now);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list(&self, rel: &str) -> std::io::Result<Vec<String>> {
+        check_path(rel)?;
+        if self.files.contains_key(rel) || self.has_file_ancestor(rel) {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        if !self.dirs.contains_key(rel) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+        let mut names = BTreeSet::new();
+        for key in self
+            .dirs
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, _)| k)
+            .chain(self.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k))
+        {
+            let rest = &key[prefix.len()..];
+            if !rest.is_empty() && !rest.contains('/') {
+                names.insert(rest.to_string());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    pub fn remove(&mut self, rel: &str, recursive: bool, force: bool) -> std::io::Result<()> {
+        check_path(rel)?;
+        if let Some((bytes, _)) = self.files.remove(rel) {
+            self.bytes = self.bytes.saturating_sub(bytes.len());
+            self.touch_parent(rel, now_ms());
+            return Ok(());
+        }
+        if self.dirs.contains_key(rel) {
+            if !recursive {
+                let empty = if rel.is_empty() {
+                    self.files.is_empty() && self.dirs.len() <= 1
+                } else {
+                    let prefix = format!("{rel}/");
+                    !self.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+                        && !self.dirs.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+                };
+                if !empty {
+                    return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+                }
+                self.dirs.remove(rel);
+                self.touch_parent(rel, now_ms());
+                return Ok(());
+            }
+            if rel.is_empty() {
+                self.dirs.clear();
+                self.files.clear();
+                self.bytes = 0;
+                return Ok(());
+            }
+            let prefix = format!("{rel}/");
+            self.dirs.remove(rel);
+            self.dirs.retain(|k, _| !k.starts_with(&prefix));
+            let removed_bytes = &mut self.bytes;
+            self.files.retain(|k, (bytes, _)| {
+                if k.starts_with(&prefix) {
+                    *removed_bytes = removed_bytes.saturating_sub(bytes.len());
+                    false
+                } else {
+                    true
+                }
+            });
+            self.touch_parent(rel, now_ms());
+            return Ok(());
+        }
+        if self.has_file_ancestor(rel) {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        if force {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    /// Names of regular files directly in `dir/` (sorted by byte order).
+    pub fn direct_file_names(&self, dir: &str) -> Vec<String> {
+        let prefix = format!("{dir}/");
+        self.files
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(k, _)| {
+                let rest = &k[prefix.len()..];
+                (!rest.contains('/')).then(|| rest.to_string())
+            })
+            .collect()
+    }
+
+    /// Consume this filesystem and return regular files directly in `dir/` (sorted by name).
+    pub fn into_direct_files(self, dir: &str) -> BTreeMap<String, Vec<u8>> {
+        let prefix = format!("{dir}/");
+        self.files
+            .into_iter()
+            .filter_map(|(k, (bytes, _))| {
+                let rest = k.strip_prefix(&prefix)?;
+                (!rest.contains('/')).then(|| (rest.to_string(), bytes))
+            })
+            .collect()
+    }
+}
 
 const BYTECODE_CACHE_LIMIT: usize = 256;
 const BYTECODE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -225,6 +503,8 @@ pub struct Sandbox {
     pub ambient: bool,
     /// Optional directory under `root` whose filesystem mutations are tracked in `Ran::mutated`.
     pub watch: Option<PathBuf>,
+    /// Optional in-memory filesystem backing `root` instead of the host disk.
+    pub mem: Option<Rc<RefCell<MemFs>>>,
 }
 
 /// One HTTP exchange for a script: status, reason, headers and body.
@@ -282,11 +562,102 @@ struct Watch {
 impl Watch {
     fn note(watched: &Option<Self>, target: &Path, removing: bool) {
         let Some(watch) = watched else { return };
-        // the deepest part that exists says where the call really lands
-        let hit = target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
-            real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))
-        });
+        let hit = target.starts_with(&watch.dir) || (removing && watch.dir.starts_with(target));
         watch.out.borrow_mut().mutated |= hit;
+    }
+}
+
+/// Filesystem backend for a sandbox: either the host disk under `root`, or an in-memory `MemFs`.
+#[derive(Clone)]
+struct Fs {
+    root: PathBuf,
+    mem: Option<Rc<RefCell<MemFs>>>,
+}
+
+impl Fs {
+    fn rel(&self, path: &Path) -> std::io::Result<String> {
+        let stripped = path.strip_prefix(&self.root).map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+        Ok(stripped.to_string_lossy().into_owned())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        match &self.mem {
+            Some(mem) => self.rel(path).is_ok_and(|rel| mem.borrow().exists(&rel)),
+            None => path.exists(),
+        }
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        match &self.mem {
+            Some(mem) => self.rel(path).is_ok_and(|rel| mem.borrow().is_file(&rel)),
+            None => path.is_file(),
+        }
+    }
+
+    fn stat(&self, path: &Path) -> std::io::Result<(bool, u64, f64)> {
+        match &self.mem {
+            Some(mem) => mem.borrow().stat(&self.rel(path)?),
+            None => {
+                let found = std::fs::metadata(path)?;
+                let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                Ok((found.is_dir(), found.len(), changed.unwrap_or_default().as_secs_f64() * 1000.0))
+            }
+        }
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match &self.mem {
+            Some(mem) => Ok(mem.borrow().read(&self.rel(path)?)?.to_vec()),
+            None => std::fs::read(path),
+        }
+    }
+
+    fn read_string(&self, path: &Path) -> std::io::Result<String> {
+        String::from_utf8(self.read(path)?).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+
+    fn write(&self, path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
+        match &self.mem {
+            Some(mem) => mem.borrow_mut().write(&self.rel(path)?, bytes),
+            None => std::fs::write(path, bytes),
+        }
+    }
+
+    fn mkdir(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        match &self.mem {
+            Some(mem) => mem.borrow_mut().mkdir(&self.rel(path)?, recursive),
+            None if recursive => std::fs::create_dir_all(path),
+            None => std::fs::create_dir(path),
+        }
+    }
+
+    fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        match &self.mem {
+            Some(mem) => mem.borrow().list(&self.rel(path)?),
+            None => {
+                let mut names: Vec<String> =
+                    std::fs::read_dir(path)?.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                Ok(names)
+            }
+        }
+    }
+
+    fn remove(&self, path: &Path, recursive: bool, force: bool) -> std::io::Result<()> {
+        match &self.mem {
+            Some(mem) => mem.borrow_mut().remove(&self.rel(path)?, recursive, force),
+            None => {
+                let removed = match (path.is_dir(), recursive) {
+                    (true, true) => std::fs::remove_dir_all(path),
+                    (true, false) => std::fs::remove_dir(path),
+                    _ => std::fs::remove_file(path),
+                };
+                match removed {
+                    Err(error) if force && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            }
+        }
     }
 }
 
@@ -326,6 +697,8 @@ fn refuse(ctx: &Ctx<'_>, error: &std::io::Error, call: &str, path: &str) -> rqui
         Kind::NotADirectory => ("ENOTDIR", "not a directory"),
         Kind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
         Kind::DirectoryNotEmpty => ("ENOTEMPTY", "directory not empty"),
+        Kind::InvalidInput => ("EINVAL", "invalid argument"),
+        Kind::OutOfMemory => ("ENOMEM", "cannot allocate memory"),
         _ => ("EIO", "i/o error"),
     };
     Exception::throw_message(ctx, &format!("{code}: {text}, {call} '{path}'"))
@@ -361,14 +734,14 @@ fn module(source: &str) -> bool {
     })
 }
 
-/// ES module names: built-ins by name, sandbox files by their physical path inside `root`.
-/// Cached CJS wrappers compile with `sandbox:/<relative-path>` so relative dynamic `import()` resolves back into `root`.
+/// ES module names: built-ins by name, sandbox files by their path inside `fs.root`.
+/// Cached CJS wrappers compile with `sandbox:/<relative-path>` so relative dynamic `import()` resolves back into `fs.root`.
 struct FilesResolver {
-    root: PathBuf,
+    fs: Fs,
 }
 
 struct FilesLoader {
-    root: PathBuf,
+    fs: Fs,
     entry: Option<(String, String)>,
 }
 
@@ -384,13 +757,13 @@ impl Resolver for FilesResolver {
             return Ok(name.strip_prefix("node:").unwrap_or(name).to_string());
         }
         let real_base = match base.strip_prefix("sandbox:/") {
-            Some(rel) => self.root.join(rel),
+            Some(rel) => self.fs.root.join(rel),
             None => PathBuf::from(base),
         };
-        let from = real_base.parent().unwrap_or(&self.root);
+        let from = real_base.parent().unwrap_or(&self.fs.root);
         let wanted = from.join(name).to_string_lossy().into_owned();
         for candidate in [wanted.clone(), format!("{wanted}.js"), format!("{wanted}.mjs"), format!("{wanted}/index.js")] {
-            if let Some(file) = inside(&self.root, &candidate).filter(|file| file.is_file()) {
+            if let Some(file) = inside(&self.fs.root, &candidate).filter(|file| self.fs.is_file(file)) {
                 return Ok(file.to_string_lossy().into_owned());
             }
         }
@@ -414,8 +787,8 @@ impl Loader for FilesLoader {
                     return Module::declare(ctx.clone(), name, source.as_str());
                 }
             }
-            let path = reach(ctx, &self.root, "open", name)?;
-            let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
+            let path = reach(ctx, &self.fs.root, "open", name)?;
+            let source = self.fs.read_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
         // A built-in: its CommonJS exports, re-exported by name.
@@ -489,8 +862,9 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         Failed { code, timed_out, log_bytes, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
     let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
+    let fs = Fs { root: sandbox.root.clone(), mem: sandbox.mem.clone() };
     let name = file.to_string_lossy().into_owned();
-    let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
+    let source = fs.read_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
     let esm = module(&source);
     let (loader_entry, cjs_source) = if esm { (Some((name.clone(), source)), None) } else { (None, Some(source)) };
     let runtime = Runtime::new().map_err(broken)?;
@@ -498,10 +872,7 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
     runtime.set_max_stack_size(8 << 20);
     let stop = limit.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || crate::signal::interrupted() || Instant::now() > stop.get())));
-    runtime.set_loader(
-        FilesResolver { root: sandbox.root.clone() },
-        FilesLoader { root: sandbox.root.clone(), entry: loader_entry },
-    );
+    runtime.set_loader(FilesResolver { fs: fs.clone() }, FilesLoader { fs: fs.clone(), entry: loader_entry });
     let rejections = unhandled.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
         let mut waiting = rejections.borrow_mut();
@@ -541,7 +912,8 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
                 None => failed(1, false, described),
             }
         };
-        let host = build(&ctx, sandbox, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
+        let host =
+            build(&ctx, sandbox, &fs, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
         let entry_fn: Function = eval_cached(&ctx, entry, "entry.js").map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
         let started = host
             .get::<_, Function>("invoke")
@@ -609,9 +981,11 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
 }
 
 /// Install the host functions and the Node built-ins; returns the host object.
+#[allow(clippy::too_many_arguments)]
 fn build<'js>(
     ctx: &Ctx<'js>,
     sandbox: &Sandbox,
+    fs: &Fs,
     out: &Rc<RefCell<Ran>>,
     exit: &Rc<Cell<Option<i32>>>,
     limit: &Rc<Cell<Instant>>,
@@ -776,111 +1150,92 @@ fn build<'js>(
         )?;
 
         // The file system, confined to the sandbox root.
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "exists",
-            Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.exists()))?,
+            Function::new(ctx.clone(), move |path: String| inside(&store.root, &path).is_some_and(|path| store.exists(&path)))?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "isFile",
-            Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.is_file()))?,
+            Function::new(ctx.clone(), move |path: String| inside(&store.root, &path).is_some_and(|path| store.is_file(&path)))?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "stat",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Object<'js>> {
-                let found =
-                    std::fs::metadata(reach(&ctx, &root, "stat", &path)?).map_err(|error| refuse(&ctx, &error, "stat", &path))?;
+                let target = reach(&ctx, &store.root, "stat", &path)?;
+                let (is_dir, size, mtime) = store.stat(&target).map_err(|error| refuse(&ctx, &error, "stat", &path))?;
                 let info = Object::new(ctx.clone())?;
-                info.set("kind", if found.is_dir() { "dir" } else { "file" })?;
-                info.set("size", found.len() as f64)?;
-                let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-                info.set("mtime", changed.unwrap_or_default().as_secs_f64() * 1000.0)?;
+                info.set("kind", if is_dir { "dir" } else { "file" })?;
+                info.set("size", size as f64)?;
+                info.set("mtime", mtime)?;
                 Ok(info)
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "readText",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<String> {
-                let bytes =
-                    std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                let target = reach(&ctx, &store.root, "open", &path)?;
+                let bytes = store.read(&target).map_err(|error| refuse(&ctx, &error, "open", &path))?;
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "readBytes",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<TypedArray<'js, u8>> {
-                let bytes =
-                    std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                let target = reach(&ctx, &store.root, "open", &path)?;
+                let bytes = store.read(&target).map_err(|error| refuse(&ctx, &error, "open", &path))?;
                 TypedArray::<u8>::new(ctx, bytes)
             })?,
         )?;
-        let watch = sandbox
-            .watch
-            .as_deref()
-            .map(|dir| Watch { dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()), out: out.clone() });
-        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        let watch = sandbox.watch.as_deref().map(|dir| Watch { dir: dir.to_path_buf(), out: out.clone() });
+        let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "writeText",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, text: String| -> rquickjs::Result<()> {
-                let file = reach(&ctx, &root, "open", &path)?;
+                let file = reach(&ctx, &store.root, "open", &path)?;
                 Watch::note(&watched, &file, false);
-                std::fs::write(file, text).map_err(|error| refuse(&ctx, &error, "open", &path))
+                store.write(&file, text.into_bytes()).map_err(|error| refuse(&ctx, &error, "open", &path))
             })?,
         )?;
-        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "writeBytes",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
-                let file = reach(&ctx, &root, "open", &path)?;
+                let file = reach(&ctx, &store.root, "open", &path)?;
                 Watch::note(&watched, &file, false);
-                std::fs::write(file, bytes_of(&bytes)).map_err(|error| refuse(&ctx, &error, "open", &path))
+                store.write(&file, bytes_of(&bytes).to_vec()).map_err(|error| refuse(&ctx, &error, "open", &path))
             })?,
         )?;
-        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "mkdir",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, recursive: bool| -> rquickjs::Result<()> {
-                let dir = reach(&ctx, &root, "mkdir", &path)?;
+                let dir = reach(&ctx, &store.root, "mkdir", &path)?;
                 Watch::note(&watched, &dir, false);
-                let made = if recursive { std::fs::create_dir_all(dir) } else { std::fs::create_dir(dir) };
-                made.map_err(|error| refuse(&ctx, &error, "mkdir", &path))
+                store.mkdir(&dir, recursive).map_err(|error| refuse(&ctx, &error, "mkdir", &path))
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "list",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Vec<String>> {
-                let entries = std::fs::read_dir(reach(&ctx, &root, "scandir", &path)?)
-                    .map_err(|error| refuse(&ctx, &error, "scandir", &path))?;
-                let mut names: Vec<String> =
-                    entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-                names.sort();
-                Ok(names)
+                let dir = reach(&ctx, &store.root, "scandir", &path)?;
+                store.list(&dir).map_err(|error| refuse(&ctx, &error, "scandir", &path))
             })?,
         )?;
-        let (root, watched) = (sandbox.root.clone(), watch);
+        let (store, watched) = (fs.clone(), watch);
         host.set(
             "remove",
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String, recursive: bool, force: bool| -> rquickjs::Result<()> {
-                    let target = reach(&ctx, &root, "unlink", &path)?;
+                    let target = reach(&ctx, &store.root, "unlink", &path)?;
                     Watch::note(&watched, &target, true);
-                    let removed = match (target.is_dir(), recursive) {
-                        (true, true) => std::fs::remove_dir_all(&target),
-                        (true, false) => std::fs::remove_dir(&target),
-                        _ => std::fs::remove_file(&target),
-                    };
-                    match removed {
-                        Err(error) if !(force && error.kind() == std::io::ErrorKind::NotFound) => {
-                            Err(refuse(&ctx, &error, "unlink", &path))
-                        }
-                        _ => Ok(()),
-                    }
+                    store.remove(&target, recursive, force).map_err(|error| refuse(&ctx, &error, "unlink", &path))
                 },
             )?,
         )?;
@@ -932,6 +1287,45 @@ thread_local! {
 mod tests {
     use super::*;
 
+    #[test]
+    fn memfs_tracks_bytes_across_overwrites_removals_and_enforces_path_boundaries() {
+        let mut fs = MemFs::new();
+        assert_eq!(fs.remaining_bytes(), MAX_MEMFS_BYTES as u64);
+
+        fs.mkdir("d", false).unwrap();
+        fs.write("d/a", vec![1; 100]).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 100) as u64);
+
+        // Overwrite shrinks/grows byte accounting accurately
+        fs.write("d/a", vec![2; 40]).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 40) as u64);
+        fs.write("d/b", vec![3; 60]).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 100) as u64);
+
+        // Single-file remove and recursive directory remove both reclaim bytes
+        fs.remove("d/a", false, false).unwrap();
+        assert_eq!(fs.remaining_bytes(), (MAX_MEMFS_BYTES - 60) as u64);
+        fs.remove("d", true, false).unwrap();
+        assert_eq!(fs.remaining_bytes(), MAX_MEMFS_BYTES as u64);
+
+        // Exact 4,096-byte path passes; 4,097-byte path fails with InvalidInput
+        let exact_len = "a".repeat(MAX_PATH_BYTES);
+        fs.write(&exact_len, vec![1]).unwrap();
+        let too_long = "a".repeat(MAX_PATH_BYTES + 1);
+        assert_eq!(fs.write(&too_long, vec![1]).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        // Exact 64-component path passes; 65-component path fails with InvalidInput
+        let exact_depth = (0..MAX_PATH_DEPTH).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+        fs.mkdir(&exact_depth, true).unwrap();
+        let too_deep = (0..=MAX_PATH_DEPTH).map(|i| format!("e{i}")).collect::<Vec<_>>().join("/");
+        assert_eq!(fs.mkdir(&too_deep, true).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        // Removing workspace root then recursively recreating a descendant succeeds (matches create_dir_all)
+        fs.remove("", true, true).unwrap();
+        fs.mkdir("data", true).unwrap();
+        fs.write("data/ok.json", b"{}".to_vec()).unwrap();
+    }
+
     fn run_files(files: &[(&str, &str)], entry: &str) -> Result<serde_json::Value, Failed> {
         let dir = tempfile::tempdir().unwrap();
         let hdir = dir.path().join("handler");
@@ -946,6 +1340,7 @@ mod tests {
             network: false,
             ambient: true,
             watch: None,
+            mem: None,
         };
         let mut got = serde_json::Value::Null;
         let mut bridge = |_name: &str, args: serde_json::Value| {

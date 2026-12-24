@@ -1,9 +1,9 @@
 //! Stage one tar.gz per capture and link its `source_document` to the source request.
 
 use crate::canonical::stringify;
+use crate::js::MemFs;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 
 const MAX_STEM_LEN: usize = 128;
 /// The MIME type carried as raw bytes rather than text.
@@ -97,39 +97,30 @@ pub struct Staged {
     requests: BTreeMap<Option<String>, Vec<usize>>,
 }
 
+fn resolve(path: &str) -> Option<String> {
+    let invalid = path.is_empty()
+        || path.len() > 4096
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.ends_with("/.")
+        || path == "."
+        || path.split(['/', '\\']).any(|part| part == "..");
+    if invalid {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    (!parts.is_empty()).then(|| format!("input/{}", parts.join("/")))
+}
+
 /// Read a capture at its relative path in the prepared input.
-pub fn read(input: &Path, path: &str) -> Result<Vec<u8>, String> {
-    let inside = !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == "..");
-    let bytes = inside.then_some(path).and_then(|path| std::fs::read(input.join(path)).ok());
-    bytes.ok_or_else(|| format!("Invalid capture path: {path}"))
+pub fn read(fs: &MemFs, path: &str) -> Result<Vec<u8>, String> {
+    resolve(path)
+        .and_then(|rel| fs.read(&rel).ok().map(|bytes| bytes.to_vec()))
+        .ok_or_else(|| format!("Invalid capture path: {path}"))
 }
 
-/// Keep local links relative to the entity, with a unique stem for each archive.
-pub fn stage(data: &Path, used: &mut HashSet<String>, name: &str, mime: &str, bytes: &[u8]) -> Result<String, String> {
-    if name.trim().is_empty() {
-        return Err("Capture name must not be empty".to_string());
-    }
-    if bytes.is_empty() {
-        return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
-    }
-    let stem = entity_stem(name, used);
-    let file = format!("{stem}.tar.gz");
-    let archive = crate::archive::encode(name, mime, bytes)?;
-    std::fs::write(data.join(&file), archive).map_err(|error| format!("Failed writing {file}: {error}"))?;
-    let doc = json!({
-        "name": name,
-        "scope": "individual",
-        "content_type": mime,
-        "content_encoding": "tar.gz",
-        "content": {"/": format!("./{file}")},
-    });
-    std::fs::write(data.join(format!("{stem}.json")), stringify(&doc))
-        .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
-    Ok(stem)
-}
-
-/// Stage every capture listed in `captures.json` beside its source document.
-pub fn stage_manifest(captures: &Value, input: &Path, data: &Path, used: &mut HashSet<String>) -> Result<Staged, String> {
+/// Stage every capture listed in `captures.json` beside its source document without cloning capture bytes.
+pub fn stage_manifest(captures: &Value, fs: &mut MemFs, used: &mut HashSet<String>) -> Result<Staged, String> {
     let listed = captures["captures"].as_array().ok_or_else(|| "captures.json must contain a \"captures\" array".to_string())?;
     if listed.is_empty() {
         return Err("captures.json has no captures to embed".to_string());
@@ -141,8 +132,27 @@ pub fn stage_manifest(captures: &Value, input: &Path, data: &Path, used: &mut Ha
         let name = entry["name"].as_str().ok_or_else(|| "captures.json entry is missing a string \"name\"".to_string())?;
         let path = entry["path"].as_str().ok_or_else(|| format!("Capture \"{name}\" is missing a string \"path\""))?;
         let mime = content_type(entry["type"].as_str(), path);
-        let bytes = read(input, path)?;
-        let stem = stage(data, used, name, mime, &bytes)?;
+        let rel = resolve(path).ok_or_else(|| format!("Invalid capture path: {path}"))?;
+        let bytes = fs.read(&rel).map_err(|_| format!("Invalid capture path: {path}"))?;
+        if name.trim().is_empty() {
+            return Err("Capture name must not be empty".to_string());
+        }
+        if bytes.is_empty() {
+            return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
+        }
+        let stem = entity_stem(name, used);
+        let file = format!("{stem}.tar.gz");
+        let archive = crate::archive::encode(name, mime, bytes)?;
+        let doc = json!({
+            "name": name,
+            "scope": "individual",
+            "content_type": mime,
+            "content_encoding": "tar.gz",
+            "content": {"/": format!("./{file}")},
+        });
+        fs.write(&format!("data/{file}"), archive).map_err(|error| format!("Failed writing {file}: {error}"))?;
+        fs.write(&format!("data/{stem}.json"), stringify(&doc).into_bytes())
+            .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;
         by_name.entry(name.to_string()).or_insert_with(|| stem.clone());
         requests.entry(entry.get("request").map(stringify)).or_insert_with(Vec::new).push(stems.len());
         stems.push(stem);
@@ -150,9 +160,9 @@ pub fn stage_manifest(captures: &Value, input: &Path, data: &Path, used: &mut Ha
     Ok(Staged { by_name, stems, requests })
 }
 
-fn target_stem(data: &Path, rel_file: &str, end: &str) -> Option<String> {
-    let bytes = std::fs::read(data.join(rel_file)).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
+fn target_stem(fs: &MemFs, rel_file: &str, end: &str) -> Option<String> {
+    let bytes = fs.read(&format!("data/{rel_file}")).ok()?;
+    let value: Value = serde_json::from_slice(bytes).ok()?;
     let pointer = value[end]["/"].as_str()?;
     pointer.strip_prefix("./").and_then(|name| name.strip_suffix(".json")).map(str::to_string)
 }
@@ -177,7 +187,7 @@ const SOURCE_LINK: &str = "source_http_request_has_source_document";
 #[allow(clippy::too_many_arguments)]
 pub fn autolink(
     staged: &Staged,
-    data: &Path,
+    fs: &mut MemFs,
     data_group_label: &str,
     group_schema: &Value,
     captures: &Value,
@@ -193,14 +203,14 @@ pub fn autolink(
     for (kind, files) in relations.iter() {
         if kind == SOURCE_LINK {
             for file in files {
-                if let Some(stem) = target_stem(data, file, "to") {
+                if let Some(stem) = target_stem(fs, file, "to") {
                     linked_docs.insert(stem);
                 }
             }
         }
         if kind.ends_with("_has_source_http_request") {
             for file in files {
-                if let Some(stem) = target_stem(data, file, "to") {
+                if let Some(stem) = target_stem(fs, file, "to") {
                     if seen_requests.insert(stem.clone()) {
                         request_stems.push(stem);
                     }
@@ -244,7 +254,7 @@ pub fn autolink(
             };
             let base = if request.is_none() { "source_http_request".to_string() } else { format!("source_http_request_{i}") };
             let req_stem = unique_rel_stem(&base, &mut used);
-            std::fs::write(data.join(format!("{req_stem}.json")), body)
+            fs.write(&format!("data/{req_stem}.json"), body.into_bytes())
                 .map_err(|error| format!("Failed writing staged {req_stem}.json: {error}"))?;
             written.insert(req_stem.clone());
             entities.insert(req_stem.clone());
@@ -258,7 +268,7 @@ pub fn autolink(
                     "from": { "/": format!("./{req_stem}.json") },
                     "to": { "/": format!("./{doc_stem}.json") },
                 });
-                std::fs::write(data.join(&rel_file), stringify(&body))
+                fs.write(&format!("data/{rel_file}"), stringify(&body).into_bytes())
                     .map_err(|error| format!("Failed writing staged relationship {rel_file}: {error}"))?;
                 written.insert(rel_stem);
                 match relations.iter_mut().find(|(known, _)| known == rel_key) {

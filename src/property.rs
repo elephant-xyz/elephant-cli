@@ -1,16 +1,20 @@
 //! Property inputs: one property's files, from a directory or a ZIP, the
 //! children of a batch directory, and the scratch directory a ZIP is unpacked into.
 
+use crate::js::MemFs;
 use crate::Fail;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 enum Files {
     Dir(PathBuf),
     Zip(BTreeMap<String, Vec<u8>>),
+    Mem { fs: Rc<RefCell<MemFs>>, dir: String },
 }
 
 /// The files of one property. Names are relative to the property, with `/` separators.
@@ -69,6 +73,11 @@ pub fn stems(children: &[PathBuf], input: &Path) -> Result<Vec<String>, String> 
 }
 
 impl Property {
+    /// A live view of files stored under `dir/` inside an in-memory workspace.
+    pub fn in_memory(name: impl Into<String>, base: PathBuf, fs: Rc<RefCell<MemFs>>, dir: impl Into<String>) -> Property {
+        Property { name: name.into(), base, files: Files::Mem { fs, dir: dir.into() } }
+    }
+
     pub fn open(path: &Path) -> Result<Property, String> {
         let base = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let base = base.canonicalize().unwrap_or(base);
@@ -107,6 +116,7 @@ impl Property {
         match &self.files {
             Files::Zip(entries) => entries.keys().filter(|name| !name.contains('/')).cloned().collect(),
             Files::Dir(dir) => names(dir),
+            Files::Mem { fs, dir } => fs.borrow().direct_file_names(dir),
         }
     }
 
@@ -119,6 +129,7 @@ impl Property {
         match &self.files {
             Files::Zip(entries) => entries.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice())),
             Files::Dir(dir) => std::fs::read(dir.join(name)).ok().map(Cow::Owned),
+            Files::Mem { fs, dir } => fs.borrow().read(&format!("{dir}/{name}")).ok().map(|bytes| Cow::Owned(bytes.to_vec())),
         }
     }
 
