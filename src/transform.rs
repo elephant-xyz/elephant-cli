@@ -1012,7 +1012,18 @@ fn handled(
         let links: Vec<Value> = files.iter().map(|file| link(file)).collect();
         relationships.insert(kind, if many { Value::Array(links) } else { links[0].clone() });
     }
-    let root = json!({ "label": label, "relationships": relationships });
+    // Write the label as the group schema spells it, stray spaces included ("HOA " for publication HOA).
+    let names: Vec<&str> = schema["properties"]["label"]["enum"]
+        .as_array()
+        .map(|all| all.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let spelled = names
+        .iter()
+        .find(|name| **name == label)
+        .or_else(|| names.iter().find(|name| name.replace('_', " ").trim() == label.replace('_', " ").trim()))
+        .copied()
+        .unwrap_or(label);
+    let root = json!({ "label": spelled, "relationships": relationships });
     fs.borrow_mut().write(&format!("data/{cid}.json"), serde_json::to_string_pretty(&root)?.into_bytes())?;
     Ok(None)
 }

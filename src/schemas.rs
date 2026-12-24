@@ -200,7 +200,17 @@ impl Schemas {
                 Trouble::unavailable(format!("Failed to load schema manifest from Elephant Network ({reason})"))
             })?;
         let spellings = [label.to_string(), label.replace(' ', "_"), label.replace('_', " ")];
-        let Some(entry) = spellings.iter().find_map(|name| manifest.get(name)) else {
+        // A lexicon label can carry stray spaces ("HOA ", key "HOA_") that a county publication cannot name.
+        let bare = |name: &str| name.replace('_', " ").trim().to_string();
+        let found = spellings.iter().find_map(|name| manifest.get(name)).or_else(|| {
+            manifest.as_object().and_then(|all| {
+                all.iter()
+                    .filter(|(_, entry)| entry.get("type").and_then(Value::as_str) == Some("dataGroup"))
+                    .find(|(name, _)| bare(name) == bare(label))
+                    .map(|(_, entry)| entry)
+            })
+        });
+        let Some(entry) = found else {
             return Ok(None);
         };
         if entry.get("type").and_then(Value::as_str) != Some("dataGroup") {

@@ -195,7 +195,7 @@ The run removes its own unfinished files. The inputs, `--base-car` and earlier o
 
 ### Schema cache
 
-`transform`, `validate`, `hash` and `export-tables` share the schemas in `--schema-cache`. When a command needs to look up a data-group label, it uses the Lexicon manifest in `manifest.json`. CAR validation and table export already have the schema CIDs in the CAR and skip this lookup.
+`transform`, `validate`, `hash` and `export-tables` share the schemas in `--schema-cache`. When a command needs to look up a data-group label, it uses the Lexicon manifest in `manifest.json`. A label matches its manifest key with spaces or `_`, ignoring stray leading or trailing spaces in the lexicon label: publication `HOA` finds the lexicon's `"HOA "` (key `HOA_`), and `transform` writes the root `label` exactly as the group schema spells it. CAR validation and table export already have the schema CIDs in the CAR and skip this lookup.
 
 Processes using the same directory and manifest URL share one check every **15 minutes** by default. To change the interval, set `ELEPHANT_SCHEMA_REFRESH_MINUTES` to a whole number of minutes. Use `0` to check on every run. For example, these commands share a five-minute interval.
 
