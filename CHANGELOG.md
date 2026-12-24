@@ -1,3 +1,9 @@
+# [2.18.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.3...v2.18.0) (2026-12-24)
+
+### Features
+
+* `transform --validate` validates staged outputs directly in memory (via `Property::staged_zip`) without re-unzipping `output.zip` or writing `validate.csv`, returning structured validation results in JSON/`serve` responses and skipping `--output-zip` writes on invalid outputs (#370).
+
 # [2.17.3](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.2...v2.17.3) (2026-12-24)
 
 ### Performance
