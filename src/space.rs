@@ -4,11 +4,13 @@
 use crate::Fail;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use tempfile::TempPath;
 
 /// Bytes written between two looks at the free space.
 const STEP: u64 = 16 << 20;
@@ -54,6 +56,10 @@ impl Space {
     pub fn new(keep: u64, outputs: &[(&Path, u64)]) -> Result<Space, Fail> {
         let mut disks: BTreeMap<u64, (PathBuf, u64)> = BTreeMap::new();
         for (path, most) in outputs {
+            // A device or a pipe takes no space.
+            if path.exists() && !path.is_file() && !path.is_dir() {
+                continue;
+            }
             let path = std::path::absolute(path)?;
             let dir = path.ancestors().find(|dir| dir.is_dir()).unwrap_or(Path::new("/"));
             let disk = disks.entry(dir.metadata()?.dev()).or_insert_with(|| (dir.to_path_buf(), 0));
@@ -87,17 +93,21 @@ impl Space {
         Ok(())
     }
 
-    /// Write a whole file in one step: what `path` held before stays until every byte is written.
-    pub fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), Fail> {
-        let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
-        let Some(target) = replaceable(path) else {
-            return Ok(std::fs::write(path, bytes).map_err(failed)?);
-        };
-        let mut staged = crate::temporary(&target).map_err(failed)?;
-        staged.write_all(bytes).map_err(failed)?;
-        self.wrote(bytes.len() as u64)?;
-        staged.persist(&target).map_err(|error| failed(error.error))?;
+    /// Write a file whose bytes are at hand, looking at the free space on the way.
+    pub fn fill(&self, out: &mut impl Write, bytes: &[u8]) -> Result<(), Fail> {
+        for part in bytes.chunks(STEP as usize) {
+            out.write_all(part)?;
+            self.wrote(part.len() as u64)?;
+        }
         Ok(())
+    }
+
+    /// Write an output that only has to be put in place.
+    pub fn output(&self, path: &Path, bytes: &[u8]) -> Result<Output, String> {
+        let mut out = Output::create(path)?;
+        self.fill(&mut out, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        self.look()?;
+        Ok(out)
     }
 
     /// Whether an error means the run is out of space, so that it cannot go on with the next input.
@@ -116,11 +126,53 @@ impl Space {
     }
 }
 
-/// The file to replace when `path` is written: behind a link, the file it points to. `None` for a device
-/// or a pipe, which can only be written as it is.
-pub fn replaceable(path: &Path) -> Option<PathBuf> {
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    (target.is_file() || !target.exists()).then_some(target)
+/// A file on its way to replace the one at its path, which stays as it is until `commit`. Dropped before
+/// that, it leaves nothing behind. A device or a pipe has nothing to keep and is written directly.
+pub struct Output {
+    path: PathBuf,
+    file: File,
+    staged: Option<TempPath>,
+}
+
+impl Output {
+    pub fn create(path: &Path) -> Result<Output, String> {
+        let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
+        let path = target(path);
+        if path.exists() && !path.is_file() {
+            return Ok(Output { file: File::create(&path).map_err(failed)?, path, staged: None });
+        }
+        let (file, staged) = crate::temporary(&path).map_err(failed)?.into_parts();
+        Ok(Output { path, file, staged: Some(staged) })
+    }
+
+    pub fn commit(self) -> Result<(), String> {
+        let Some(staged) = self.staged else {
+            return Ok(());
+        };
+        staged.persist(&self.path).map_err(|error| format!("cannot write {}: {}", self.path.display(), error.error))
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Behind a link the path it points to, whether or not there is a file yet.
+pub fn target(path: &Path) -> PathBuf {
+    match (path.canonicalize(), path.read_link()) {
+        (Ok(path), _) => path,
+        // Links in a circle fail with another error, so this ends.
+        (Err(error), Ok(next)) if error.kind() == ErrorKind::NotFound => {
+            target(&path.parent().unwrap_or(Path::new("")).join(next))
+        }
+        _ => path.to_path_buf(),
+    }
 }
 
 /// What `most` more bytes lack on the filesystem of `dir` when `keep` have to stay free. 0 is no estimate.

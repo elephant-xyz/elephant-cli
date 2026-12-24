@@ -732,9 +732,10 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         fips: args.fips.clone(),
     });
     let space = space::Space::new(args.keep_free, &[(&args.output, 0)])?;
+    let failed = |error: Fail| space.explain(format!("Failed to export tables: {error}").into());
     let exported =
         tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &space, &mut schemas)
-            .map_err(|error| space.explain(format!("Failed to export tables: {error}").into()))?;
+            .map_err(failed)?;
     let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let listed: serde_json::Map<String, Value> =
         exported.tables.iter().map(|(name, rows, parts)| (name.clone(), json!({ "rows": rows, "parts": parts }))).collect();
@@ -767,10 +768,9 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         summary["atlas"] = json!({ "page": whole(page), "group": group });
         text += &format!("Atlas page written: {} group {group}\n", page.display());
     }
-    if let Some(path) = &args.output_json {
-        let bytes = serde_json::to_string_pretty(&summary)?;
-        space.write(path, bytes.as_bytes()).map_err(|error| space.explain(error))?;
-    }
+    let bytes = serde_json::to_string_pretty(&summary)?;
+    let record = args.output_json.as_ref().map(|path| space.output(path, bytes.as_bytes())).transpose();
+    record.map_err(Fail::from).and_then(|record| exported.publish(&args.output, record)).map_err(failed)?;
     Ok(Done { json: document("export-tables", &args.input, &summary), text, passed: true })
 }
 

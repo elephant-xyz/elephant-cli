@@ -122,12 +122,78 @@ fn export_tables_refuses_before_writing_when_less_is_free_than_to_keep() {
     assert_eq!(tree(&scratch.0), before);
 }
 
+#[test]
+fn the_estimate_leaves_out_files_that_no_output_holds() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/batch/county", "county");
+    zip_dir(&scratch.path("county/prop-a"), &scratch.path("county/zipped.zip"));
+    let estimate = || {
+        refused(&scratch.run(&[
+            "--json",
+            "hash",
+            "county",
+            "--output-car",
+            "a.car",
+            "--output-zip",
+            "zips",
+            "--keep-free",
+            &HUGE.to_string(),
+        ]))["needed_bytes"]
+            .clone()
+    };
+    let before = estimate();
+    std::fs::File::create(scratch.path("county/prop-a/old.car")).unwrap().set_len(1 << 30).unwrap();
+    std::fs::remove_file(scratch.path("county/zipped.zip")).unwrap();
+    zip_dir(&scratch.path("county/prop-a"), &scratch.path("county/zipped.zip"));
+    assert_eq!(estimate(), before);
+}
+
+#[test]
+fn a_hashed_zip_goes_to_the_file_behind_a_link_even_before_it_exists() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    std::fs::create_dir(scratch.path("real")).unwrap();
+    std::os::unix::fs::symlink("real/hashed.zip", scratch.path("link.zip")).unwrap();
+    let ran = scratch.run(&["hash", "property", "--output-zip", "link.zip"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(scratch.path("link.zip").is_symlink());
+    assert!(scratch.path("real/hashed.zip").is_file());
+}
+
+#[test]
+fn export_tables_replaces_all_of_the_earlier_files_or_none() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("export-tables", "in");
+    let args = ["export-tables", "in/county.car", "--output", "tables", "--output-json", "summary.json"];
+    assert_eq!(scratch.run(&args).code, 0);
+    let written = tree(&scratch.path("tables"));
+    for name in written.iter().filter(|(_, bytes)| bytes.is_some()).map(|(name, _)| name) {
+        std::fs::write(scratch.path("tables").join(name), "earlier").unwrap();
+    }
+    // A directory where the last of the parts belongs.
+    let part = written.keys().rfind(|name| name.ends_with(".parquet")).unwrap();
+    std::fs::remove_file(scratch.path("tables").join(part)).unwrap();
+    std::fs::create_dir(scratch.path("tables").join(part)).unwrap();
+    std::fs::write(scratch.path("summary.json"), "earlier").unwrap();
+    let before = tree(&scratch.0);
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert_eq!(tree(&scratch.0), before);
+
+    std::fs::remove_dir(scratch.path("tables").join(part)).unwrap();
+    assert_eq!(scratch.run(&args).code, 0);
+    assert_eq!(tree(&scratch.path("tables")), written);
+}
+
 /// Runs on a small disk of its own, which other builds fill at a chosen moment.
 #[cfg(target_os = "linux")]
 mod filling {
     use super::*;
     use std::process::Command;
-    use support::entries;
+    use support::{incompressible_pdf, make_pdf_tar_gz, write_record_with_source};
 
     const MIB: u64 = 1 << 20;
 
@@ -138,32 +204,17 @@ mod filling {
         made
     }
 
-    /// A record in `in/deed` whose source holds `len` bytes that do not compress.
+    /// A record in `in/deed`, and its CAR. The source holds `len` bytes that do not compress and comes
+    /// through a pipe.
     fn record(scratch: &Scratch, len: usize) {
         scratch.lexicon_source_document();
-        scratch.copy("transform/v2/input", "prepared");
-        let mut state = 7u64;
-        let noise = std::iter::repeat_with(|| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) as u8
-        });
-        let pdf: Vec<u8> = b"%PDF-1.7\n".iter().copied().chain(noise.take(len)).collect();
-        std::fs::write(scratch.path("prepared/captures/deed.pdf"), pdf).unwrap();
-        let captures =
-            r#"{"version": 2, "sourceUrl": "https://example.com", "captures": [{"name": "deed", "path": "captures/deed.pdf"}]}"#;
-        std::fs::write(scratch.path("prepared/captures.json"), captures).unwrap();
-        scratch.embed_captures();
-        std::fs::create_dir_all(scratch.path("in/deed")).unwrap();
-        for (name, bytes) in entries(&scratch.path("transformed.zip")) {
-            let name = name.strip_prefix("data/").unwrap();
-            let folder = if name.ends_with(".tar.gz") { "source.tar.gz" } else { "in/deed" };
-            let target = scratch.path(folder);
-            std::fs::write(if target.is_dir() { target.join(name) } else { target }, bytes).unwrap();
-            if name.ends_with(".tar.gz") {
-                let made = Command::new("mkfifo").arg(scratch.path("in/deed").join(name)).status().unwrap();
-                assert!(made.success());
-            }
-        }
+        let source = make_pdf_tar_gz(&incompressible_pdf(7, len));
+        write_record_with_source(scratch, "in/deed", "P-1", "LOT 1", &source);
+        let hashed = scratch.run(&["hash", "in/deed", "--output-csv", "county.csv", "--output-car", "county.car"]);
+        assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+        let pipe = scratch.path("in/deed/capture.tar.gz");
+        std::fs::rename(&pipe, scratch.path("source.tar.gz")).unwrap();
+        assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
         std::fs::create_dir(scratch.path("before")).unwrap();
     }
 
@@ -173,7 +224,7 @@ mod filling {
     fn run(scratch: &Scratch, size: u64, other: u64, args: &[&str]) -> Ran {
         let script = r#"
             mount -t tmpfs -o "size=$1" tmpfs disk && cp -r before/. disk/ || exit 99
-            pipe=$(echo in/deed/*.tar.gz) other=$2; shift 2
+            pipe=in/deed/capture.tar.gz other=$2; shift 2
             "$@" & cli=$!
             if [ "$other" != 0 ]; then
                 exec 3> "$pipe"
@@ -238,6 +289,8 @@ mod filling {
             assert!((MIB..2 * MIB).contains(&left), "{left}");
             assert_eq!(lost(1, 8, 7.5, 0, extra), 0);
         }
+        // The ZIP of a single record fits, and its CAR does not.
+        assert_eq!(lost(1, 8, 6.5, 0, &["in/deed", "--output-zip", "disk/zips/deed.zip"]), 0);
         // A hashed ZIP that does not fit ends the run of a batch too, and an earlier ZIP stays.
         assert_eq!(lost(1, 8, 7.5, 0, &["in/deed", "--output-zip", "disk/zips/deed.zip"]), 0);
         assert_eq!(lost(1, 8, 7.5, 0, &["in", "--output-zip", "disk/zips"]), 0);
@@ -251,6 +304,46 @@ mod filling {
         // 40 MiB do not fit in the 36 MiB left, and 32 of them already leave less than 10.
         let left = lost(40, 48, 12.0, 10, &["in"]);
         assert!((1..10 * MIB).contains(&left), "{left}");
+        // A hashed ZIP of 40 MiB, with 41 left and 24 to keep, stops half way.
+        let left = lost(40, 120, 79.0, 24, &["in/deed", "--output-zip", "disk/zips/deed.zip"]);
+        assert!((7 * MIB..24 * MIB).contains(&left), "{left}");
+    }
+
+    #[test]
+    fn hash_checks_the_disk_of_a_small_hashed_zip() {
+        if !isolated() {
+            return;
+        }
+        for zip in ["disk/hashed.zip", "link.zip"] {
+            // More than the disk has, and then as much as only the estimate leaves: a file takes a whole page.
+            for keep in ["1000000", "58000"] {
+                let scratch = Scratch::new();
+                scratch.lexicon();
+                scratch.copy("hash/single/property", "property");
+                support::write_file(&scratch.path("before"), "hashed.zip", "earlier");
+                std::os::unix::fs::symlink("disk/hashed.zip", scratch.path("link.zip")).unwrap();
+                let args = ["--json", "hash", "property", "--output-zip", zip, "--keep-free", keep];
+                refused(&run(&scratch, 64 << 10, 0, &args));
+                assert_eq!(tree(&scratch.path("after")), tree(&scratch.path("before")));
+            }
+        }
+    }
+
+    #[test]
+    fn export_tables_writes_the_summary_before_it_replaces_the_tables() {
+        if !isolated() {
+            return;
+        }
+        let scratch = Scratch::new();
+        scratch.lexicon();
+        scratch.copy("export-tables", "in");
+        support::write_file(&scratch.path("before"), "summary.json", "earlier");
+        support::write_file(&scratch.0, "tables/tables.json", "earlier");
+        let args = ["--json", "export-tables", "in/county.car", "--output", "tables", "--output-json", "disk/summary.json"];
+        refused(&run(&scratch, 4096, 0, &args));
+        assert_eq!(tree(&scratch.path("after")), tree(&scratch.path("before")));
+        assert_eq!(tree(&scratch.path("tables")).len(), 1);
+        assert_eq!(scratch.text("tables/tables.json"), "earlier");
     }
 
     #[test]

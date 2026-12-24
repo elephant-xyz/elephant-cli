@@ -15,7 +15,7 @@ use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
 use crate::schemas::{manifest_url, Schemas};
-use crate::space::{replaceable, Space};
+use crate::space::{Output, Space};
 use crate::split;
 use crate::unixfs;
 use crate::Fail;
@@ -30,7 +30,6 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -304,6 +303,9 @@ pub struct Atlas {
 }
 
 pub struct Exported {
+    /// The finished files, until `publish`.
+    staged: tempfile::TempDir,
+    page: Option<Output>,
     /// The `CountyTables` root.
     pub root: String,
     pub county_root: String,
@@ -454,8 +456,7 @@ fn extract_source(
         file = format!("{stem}-{suffix}{extension}");
         suffix += 1;
     }
-    std::fs::write(dir.join(file), &raw)?;
-    Ok(space.wrote(raw.len() as u64)?)
+    space.fill(&mut File::create(dir.join(file))?, &raw)
 }
 
 /// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
@@ -964,18 +965,38 @@ fn identity(atlas: &Atlas, page: Option<&Value>) -> Result<[String; 3], Fail> {
     Ok([county, state, fips])
 }
 
-/// Move finished files into a directory. They replace those of the same name, and all others stay.
-fn settle(from: &Path, to: &Path) -> Result<(), Fail> {
+/// Move finished files into a directory. The files they replace go to `aside`, and all others stay.
+fn settle(from: &Path, to: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), Fail> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() && target.is_dir() {
-            settle(&entry.path(), &target)?;
+        let dir = entry.file_type()?.is_dir();
+        if dir && target.is_dir() {
+            settle(&entry.path(), &target, aside, moved)?;
             continue;
         }
-        std::fs::rename(entry.path(), &target).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+        let earlier = (!dir && target.is_file()).then(|| (target.clone(), aside.join(moved.len().to_string())));
+        for (from, to) in earlier.into_iter().chain([(entry.path(), target.clone())]) {
+            std::fs::rename(&from, &to).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+            moved.push((from, to));
+        }
     }
     Ok(())
+}
+
+impl Exported {
+    /// Put the tables, the Atlas page and the summary in place: all of the tables, or none.
+    pub fn publish(self, output: &Path, summary: Option<Output>) -> Result<(), Fail> {
+        let aside = tempfile::tempdir_in(output)?;
+        let mut moved = Vec::new();
+        settle(self.staged.path(), output, aside.path(), &mut moved)
+            .and_then(|()| Ok(summary.into_iter().chain(self.page).try_for_each(Output::commit)?))
+            .inspect_err(|_| {
+                for (from, to) in moved.iter().rev() {
+                    let _ = std::fs::rename(to, from);
+                }
+            })
+    }
 }
 
 pub fn export(
@@ -1215,23 +1236,18 @@ pub fn export(
         groups.insert(label.clone(), json!({ "cid": root.to_string(), "schema": schema, "tables": tables_root.to_string() }));
         // ponytail: byte order of group keys; 1.x used locale collation, the same for snake_case labels
         page.insert("groups".to_string(), Value::Object(groups.into_iter().collect()));
-        let target = replaceable(&atlas.page).ok_or_else(|| format!("{} is not a file", atlas.page.display()))?;
-        let mut file = crate::temporary(&target)?;
-        file.write_all(format!("{}\n", serde_json::to_string_pretty(&page)?).as_bytes())?;
-        written = Some((file, target));
+        written = Some(space.output(&atlas.page, format!("{}\n", serde_json::to_string_pretty(&page)?).as_bytes())?);
         group = Some(label);
     }
     space.look()?;
-    settle(staged.path(), output)?;
-    if let Some((file, target)) = written {
-        file.persist(&target).map_err(|error| format!("cannot write {}: {}", target.display(), error.error))?;
-    }
     Ok(Exported {
         root: tables_root.to_string(),
         county_root: root.to_string(),
         tables: export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect(),
         group,
         sources: export.sources.len(),
+        staged,
+        page: written,
     })
 }
 

@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::{json, Value};
-use support::{read_car, read_car_blocks, Ran, Scratch};
+use support::{incompressible_pdf, make_pdf_tar_gz, read_car, read_car_blocks, write_record_with_source, Ran, Scratch};
 
 /// Run `elephant-cli --json hash <input> --no-output-zip --output-csv <out>.csv --output-car <out>.car <extra...>`.
 fn id_hash(scratch: &Scratch, input: &str, out: &str, extra: &[&str]) -> Ran {
@@ -530,76 +530,6 @@ fn rejects_corrupt_incomplete_wrong_cid_wrong_schema_and_duplicate_base_cars() {
     let checked = validate_car(&scratch, "cleaned.car", &cleaned_root, "cval.csv");
     assert_eq!(checked.code, 0, "{}", scratch.text("cval.csv"));
     assert_eq!(checked.json()["errors"]["orphans"], json!(0));
-}
-
-/// Build a deterministic tar.gz holding a single member `document.pdf` with `bytes`.
-fn make_pdf_tar_gz(bytes: &[u8]) -> Vec<u8> {
-    let mut header = tar::Header::new_ustar();
-    header.set_size(bytes.len() as u64);
-    header.set_mode(0o644);
-    header.set_mtime(0);
-    header.set_uid(0);
-    header.set_gid(0);
-    let gzip = flate2::GzBuilder::new().mtime(0).operating_system(255).write(Vec::new(), flate2::Compression::new(6));
-    let mut archive = tar::Builder::new(gzip);
-    archive.append_data(&mut header, "document.pdf", bytes).unwrap();
-    archive.into_inner().unwrap().finish().unwrap()
-}
-
-/// Generate pseudo-random incompressible bytes of length `len` so gzip output exceeds 256 KiB (multi-chunk UnixFS).
-fn incompressible_pdf(seed: u64, len: usize) -> Vec<u8> {
-    let mut state = seed | 1;
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(b"%PDF-1.4\n");
-    while out.len() < len {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        out.push((state >> 33) as u8);
-    }
-    out
-}
-
-/// Write a valid standalone County record with an embedded individual PDF source_document (.tar.gz).
-fn write_record_with_source(scratch: &Scratch, dir: &str, parcel_id: &str, legal_desc: &str, tar_gz: &[u8]) {
-    let base = scratch.path(dir);
-    std::fs::create_dir_all(&base).unwrap();
-    let address_json = std::fs::read_to_string(support::fixtures().join("transform/v2/input/address.json")).unwrap();
-    std::fs::write(base.join("address.json"), &address_json).unwrap();
-    std::fs::write(
-        base.join("property.json"),
-        serde_json::to_vec(&json!({
-            "parcel_identifier": parcel_id,
-            "property_legal_description_text": legal_desc,
-            "property_type": "SingleFamily"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        base.join("source_req.json"),
-        serde_json::to_vec(&json!({ "method": "GET", "url": format!("https://county.example.com/p/{parcel_id}") })).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(base.join("capture.tar.gz"), tar_gz).unwrap();
-    std::fs::write(
-        base.join("source_doc.json"),
-        serde_json::to_vec(&json!({
-            "name": "deed",
-            "scope": "individual",
-            "content_type": "application/pdf",
-            "content_encoding": "tar.gz",
-            "content": { "/": "./capture.tar.gz" }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(base.join("rel_pa.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./address.json"}}"#).unwrap();
-    std::fs::write(base.join("rel_ps.json"), r#"{"from":{"/":"./property.json"},"to":{"/":"./source_req.json"}}"#).unwrap();
-    std::fs::write(base.join("rel_sd.json"), r#"{"from":{"/":"./source_req.json"},"to":{"/":"./source_doc.json"}}"#).unwrap();
-    std::fs::write(
-        base.join("county.json"),
-        r#"{"label":"County","relationships":{"property_has_address":{"/":"./rel_pa.json"},"property_has_source_http_request":[{"/":"./rel_ps.json"}],"source_http_request_has_source_document":[{"/":"./rel_sd.json"}]}}"#,
-    )
-    .unwrap();
 }
 
 #[test]
