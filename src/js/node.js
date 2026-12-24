@@ -511,15 +511,14 @@
           }
           return loaded;
         };
-        packages.cheerio = Object.defineProperty(
-          {
-            contains: (...args) => real().contains(...args),
-            load: (...args) => real().load(...args),
-            merge: (...args) => real().merge(...args),
-          },
-          '__esModule',
-          { value: true }
-        );
+        const exports = Object.defineProperty({}, '__esModule', { value: true });
+        for (const key of ['contains', 'load', 'merge']) {
+          const fn = function (a, b) {
+            return real()[key](...arguments);
+          };
+          Object.defineProperty(exports, key, { get: () => fn, enumerable: true });
+        }
+        packages.cheerio = exports;
       }
       return packages.cheerio;
     }

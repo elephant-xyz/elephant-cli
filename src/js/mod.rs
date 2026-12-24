@@ -7,6 +7,7 @@
 //! only through HTTP requests the sandbox allows, and is stopped at its
 //! deadline.
 
+use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
@@ -18,7 +19,7 @@ use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const NODE: &str = include_str!("node.js");
@@ -78,12 +79,15 @@ fn source_hash(source: &str) -> [u8; 32] {
     sha2::Sha256::digest(source.as_bytes()).into()
 }
 
-fn cache_get(key: &CacheKey) -> Option<Arc<[u8]>> {
-    BYTECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+fn cache() -> MutexGuard<'static, BytecodeCache> {
+    BYTECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn cache_insert(key: CacheKey, bytes: Arc<[u8]>) {
-    BYTECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, bytes);
+fn eval_direct<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, source: &str, filename: &str) -> rquickjs::Result<T> {
+    let mut options = EvalOptions::default();
+    options.strict = false;
+    options.filename = Some(filename.to_string());
+    ctx.eval_with_options(source, options)
 }
 
 fn eval_script_bytecode<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, bytes: &[u8]) -> rquickjs::Result<T> {
@@ -109,22 +113,10 @@ fn compile_and_eval_script<'js, T: FromJs<'js>>(
     ctx: &Ctx<'js>,
     source: &str,
     filename: &str,
-    serialize: bool,
 ) -> rquickjs::Result<(Option<Arc<[u8]>>, T)> {
     let c_src = CString::new(source).map_err(|_| Exception::throw_message(ctx, "Script contains interior NUL byte"))?;
     let c_file = CString::new(filename).map_err(|_| Exception::throw_message(ctx, "Filename contains interior NUL byte"))?;
     let raw = ctx.as_raw().as_ptr();
-    if !serialize {
-        // SAFETY: `c_src` and `c_file` are valid NUL-terminated C strings across `JS_Eval`.
-        let val = unsafe {
-            let val = qjs::JS_Eval(raw, c_src.as_ptr(), source.len() as _, c_file.as_ptr(), qjs::JS_EVAL_TYPE_GLOBAL as i32);
-            if qjs::JS_IsException(val) {
-                return Err(rquickjs::Error::Exception);
-            }
-            Value::from_raw(ctx.clone(), val)
-        };
-        return Ok((None, T::from_js(ctx, val)?));
-    }
     let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
     // SAFETY: `c_src` and `c_file` are NUL-terminated C strings valid across `JS_Eval`; `obj` is owned
     // by this frame until freed on write error or consumed by `JS_EvalFunction`; `buf` is copied before `js_free`.
@@ -165,7 +157,7 @@ fn eval_static<'js, T: FromJs<'js>>(
         BYTECODE_HITS.with(|hits| hits.borrow_mut().push(filename.to_string()));
         return eval_script_bytecode(ctx, bytes);
     }
-    let (bytes, value) = compile_and_eval_script(ctx, source, filename, true)?;
+    let (bytes, value) = compile_and_eval_script(ctx, source, filename)?;
     if let Some(bytes) = bytes {
         let _ = slot.set(bytes);
     }
@@ -180,17 +172,18 @@ fn eval_cheerio<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
 
 fn eval_cached<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, source: &str, name: &str) -> rquickjs::Result<T> {
     if source.len() > BYTECODE_CACHE_MAX_BYTES {
-        return compile_and_eval_script(ctx, source, name, false).map(|(_, value)| value);
+        return eval_direct(ctx, source, name);
     }
     let key = CacheKey { name: name.to_string(), hash: source_hash(source) };
-    if let Some(bytes) = cache_get(&key) {
+    let cached = cache().get(&key);
+    if let Some(bytes) = cached {
         #[cfg(test)]
         BYTECODE_HITS.with(|hits| hits.borrow_mut().push(name.to_string()));
         return eval_script_bytecode(ctx, &bytes);
     }
-    let (bytes, value) = compile_and_eval_script(ctx, source, name, true)?;
+    let (bytes, value) = compile_and_eval_script(ctx, source, name)?;
     if let Some(bytes) = bytes {
-        cache_insert(key, bytes);
+        cache().insert(key, bytes);
     }
     Ok(value)
 }
@@ -353,8 +346,8 @@ fn module(source: &str) -> bool {
     })
 }
 
-/// ES module names: built-ins by name, sandbox files by `sandbox:/<relative-path>` so compiled module bytecode
-/// is reusable across per-request temporary workspaces.
+/// ES module names: built-ins by name, sandbox files by `sandbox:/<relative-path>` so logical filenames
+/// compiled into cached CJS wrappers still resolve relative dynamic `import()` paths back into `root`.
 struct FilesResolver {
     root: PathBuf,
 }
@@ -409,19 +402,17 @@ impl Loader for FilesLoader {
         // ESM modules use `Module::declare` directly rather than `Module::load`: pinned QuickJS-ng
         // (`rquickjs-sys 0.14`) has a null-dereference on OOM in `JS_ReadModule` -> `js_free_module_def`
         // and resolves imported modules mid-deserialization, which breaks mixed circular graphs.
-        if let Some(rel) = name.strip_prefix("sandbox:/") {
-            if let Some((entry_id, source)) = &self.entry {
-                if entry_id == name {
-                    return Module::declare(ctx.clone(), name, source.as_str());
-                }
+        if let Some((entry_id, source)) = &self.entry {
+            if entry_id == name {
+                return Module::declare(ctx.clone(), name, source.as_str());
             }
-            let joined = self.root.join(rel).to_string_lossy().into_owned();
-            let path = reach(ctx, &self.root, "open", &joined)?;
-            let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
-            return Module::declare(ctx.clone(), name, source);
         }
-        if name.starts_with('/') {
-            let path = reach(ctx, &self.root, "open", name)?;
+        let fs_path = name
+            .strip_prefix("sandbox:/")
+            .map(|rel| self.root.join(rel).to_string_lossy().into_owned())
+            .or_else(|| name.starts_with('/').then(|| name.to_string()));
+        if let Some(target) = fs_path {
+            let path = reach(ctx, &self.root, "open", &target)?;
             let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
@@ -649,7 +640,7 @@ fn build<'js>(
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
-            let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes_of(&bytes));
+            let digest = sha2::Sha256::digest(bytes_of(&bytes));
             TypedArray::<u8>::new_copy(ctx, digest.as_slice())
         })?,
     )?;
@@ -658,6 +649,11 @@ fn build<'js>(
         "compile",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, body: String, file: String| -> rquickjs::Result<Function<'js>> {
             let logical = sandbox_module_id(&compile_root, Path::new(&file)).unwrap_or(file);
+            // Pinned QuickJS-ng `JS_WriteArray`/`JS_ReadArray` reads `Array.prototype.raw` on tagged-template
+            // arrays and omits non-writable `length` on reload. Skip caching user CJS scripts containing backticks.
+            if body.contains('`') {
+                return eval_direct(&ctx, &body, &logical);
+            }
             eval_cached(&ctx, &body, &logical)
         })?,
     )?;
@@ -977,7 +973,22 @@ export async function handler() {
   if (page.kind !== 'json' || page.units.length !== 2) throw new Error('bad json units');
   const paths = units.withinJson({ zoning: 'R-1' }, ['zoning']);
   if (paths[0] !== '$.zoning') throw new Error('bad withinJson');
-  if (typeof cheerio.load !== 'function') throw new Error('missing cheerio.load');
+  const esm = Object.getOwnPropertyDescriptor(cheerio.default, '__esModule');
+  if (!esm || esm.value !== true || esm.enumerable || esm.writable || esm.configurable) {
+    throw new Error('bad __esModule descriptor');
+  }
+  for (const key of ['contains', 'load', 'merge']) {
+    const desc = Object.getOwnPropertyDescriptor(cheerio.default, key);
+    if (!desc || !desc.get || desc.set || !desc.enumerable || desc.configurable) {
+      throw new Error(`bad cheerio.${key} descriptor`);
+    }
+    if (typeof cheerio[key] !== 'function' || cheerio[key].length !== 2) {
+      throw new Error(`bad cheerio.${key} arity`);
+    }
+  }
+  let threw = false;
+  try { cheerio.default.load = () => 'hijacked'; } catch { threw = true; }
+  if (!threw) throw new Error('cheerio.load must not be writable');
 }
 "#;
         run_files(&[("handler.js", json_source)], entry).unwrap();

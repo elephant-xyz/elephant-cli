@@ -1584,6 +1584,42 @@ fn serve_transform_isolates_global_prototype_and_module_state_across_invocations
         &dir.path("esm_mutate.zip"),
     );
 
+    // CJS handler mutating Array.prototype.raw BEFORE requiring a helper with a tagged template literal.
+    // Proves neither prototype state nor non-frozen template arrays leak into a subsequent clean run.
+    zip_of(
+        &[
+            (
+                "tagged_helper.js",
+                r#"
+                const tag = (strings, v) => ({
+                    text: strings[0] + v + strings[1],
+                    frozen: Object.isFrozen(strings),
+                    lenWritable: Object.getOwnPropertyDescriptor(strings, 'length').writable,
+                    rawLeak: Object.prototype.hasOwnProperty.call(strings.raw, 'raw') ? strings.raw.raw : null,
+                });
+                exports.run = (v) => tag`pre:${v}:post`;
+                "#,
+            ),
+            (
+                "handler.js",
+                r#"
+                exports.handler = async ({ input, writeJson }) => {
+                    if (input.parcel && input.parcel.parcel_identifier === 'POISON') {
+                        Array.prototype.raw = ['LEAKED'];
+                    }
+                    const helper = require('./tagged_helper');
+                    await writeJson('probe', { tagged: helper.run('ok') });
+                };
+                "#,
+            ),
+        ],
+        &dir.path("cjs_tagged.zip"),
+    );
+    zip_of(
+        &[("captures.json", r#"{"captures":[]}"#), ("parcel.json", r#"{"parcel_identifier":"POISON"}"#)],
+        &dir.path("poison_in.zip"),
+    );
+
     // Single worker thread guarantees sequential invocations run on the exact same thread.
     let mut client = ServeClient::spawn(&dir.0, &["--threads", "1"], &[]);
     let want_cjs = json!({ "global": null, "objProto": null, "arrProto": null, "dateProto": null, "env": null, "reqCache": 0, "modCount": 0 });
@@ -1605,6 +1641,21 @@ fn serve_transform_isolates_global_prototype_and_module_state_across_invocations
         assert_eq!(&probe["leaked"], expected, "state leaked on run {id}");
     }
 
+    for (id, input) in [(6u64, "poison_in.zip"), (7u64, "empty_in.zip")] {
+        let out = format!("tagged_{id}.zip");
+        let resp = client.call(&json!({
+            "id": id,
+            "args": ["transform", "--input-zip", input, "--transform-zip", "cjs_tagged.zip", "--output-zip", &out]
+        }));
+        assert_eq!(resp["exit_code"], 0, "tagged run {id}: {resp}");
+        let probe: Value = serde_json::from_slice(&support::entries(&dir.path(&out))["data/probe.json"]).unwrap();
+        assert_eq!(
+            probe["tagged"],
+            json!({ "text": "pre:ok:post", "frozen": true, "lenWritable": false, "rawLeak": null }),
+            "tagged template regression on run {id}"
+        );
+    }
+
     let (code, _) = client.finish();
     assert_eq!(code, 0);
 }
@@ -1616,6 +1667,7 @@ fn serve_transform_enforces_timeout_and_memory_limit_across_repeated_invocations
     zip_of(&[("captures.json", r#"{"captures":[]}"#)], &dir.path("empty_in.zip"));
     zip_of(&[("handler.js", "export async function handler() { for (;;) {} }\n")], &dir.path("hang.zip"));
     zip_of(&[("handler.js", "export async function handler() { return new Uint8Array(0x7fffffff); }\n")], &dir.path("oom.zip"));
+    zip_of(&[("handler.js", "exports.handler = async () => new Uint8Array(0x7fffffff);\n")], &dir.path("cjs_oom.zip"));
     zip_of(
         &[("handler.js", "export async function handler({ writeJson }) { await writeJson('probe', { ok: true }); }\n")],
         &dir.path("ok.zip"),
@@ -1626,6 +1678,8 @@ fn serve_transform_enforces_timeout_and_memory_limit_across_repeated_invocations
         ("hang.zip", Some(200u64), Some("timed out")),
         ("ok.zip", None, None),
         ("oom.zip", None, Some("out of memory")),
+        ("cjs_oom.zip", None, Some("out of memory")),
+        ("cjs_oom.zip", None, Some("out of memory")),
         ("ok.zip", None, None),
         ("hang.zip", Some(200u64), Some("timed out")),
         ("ok.zip", None, None),
