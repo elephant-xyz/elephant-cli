@@ -564,7 +564,8 @@ pub fn space(
     let car = output_car.map(|path| (path.to_path_buf(), total(sizes.iter().copied()).0.saturating_add(kept)));
     let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| {
         let to = to.as_deref().filter(|to| replaceable(to))?;
-        Some((target(to), *bytes))
+        // A link that cannot be followed fails when the ZIP is written.
+        Some((target(to).ok()?, *bytes))
     });
     Space::new(keep, car.into_iter().chain(zips))
 }
@@ -586,6 +587,14 @@ pub fn run(
     shared: &Mutex<Shared>,
     threads: usize,
 ) -> Result<Outcome, Fail> {
+    let zips = inputs.2.iter().filter_map(|(_, to)| to.as_deref());
+    let mut seen = HashSet::new();
+    for path in output_car.into_iter().chain([output_csv]).chain(zips).filter(|path| replaceable(path)) {
+        let resolved = target(path).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        if !seen.insert(std::path::absolute(resolved)?) {
+            return Err(format!("{} is given for two outputs", path.display()).into());
+        }
+    }
     if let Some(identity) = identity {
         let output_car = output_car.ok_or("--identity-field requires --output-car")?;
         return run_identity(inputs, output_csv, output_car, identity, space, shared, threads);

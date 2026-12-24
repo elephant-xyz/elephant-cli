@@ -30,7 +30,6 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -457,7 +456,7 @@ fn extract_source(
         file = format!("{stem}-{suffix}{extension}");
         suffix += 1;
     }
-    Ok(space.checked(File::create(dir.join(file))?).write_all(&raw)?)
+    Ok(space.write(&dir.join(file), &raw)?)
 }
 
 /// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
@@ -966,11 +965,17 @@ fn identity(atlas: &Atlas, page: Option<&Value>) -> Result<[String; 3], Fail> {
     Ok([county, state, fips])
 }
 
+/// A temporary directory that hides its files from other users: they may be meant for one only.
+fn private(dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir_in(dir)
+}
+
 /// Move finished files into a directory. The files they replace go to `aside`, and all others stay.
 fn settle(from: &Path, to: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), Fail> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let target = space::target(&to.join(entry.file_name()));
+        let target = to.join(entry.file_name());
+        let target = space::target(&target).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
         let dir = entry.file_type()?.is_dir();
         if dir && target.is_dir() {
             settle(&entry.path(), &target, aside, moved)?;
@@ -994,7 +999,7 @@ impl Exported {
     /// Put the tables, the Atlas page and the summary in place: all of the tables, or none.
     pub fn publish(self, output: &Path, summary: Option<Output>, space: &Space) -> Result<(), Fail> {
         space.look()?;
-        let aside = tempfile::tempdir_in(output)?;
+        let aside = private(output)?;
         let mut moved = Vec::new();
         let done = settle(self.staged.path(), output, aside.path(), &mut moved)
             .and_then(|()| Ok(summary.into_iter().chain(self.page).try_for_each(Output::commit)?));
@@ -1080,8 +1085,7 @@ pub fn export(
 
     std::fs::create_dir_all(output)?;
     // Earlier tables stay until all of these are written.
-    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-    let staged = tempfile::Builder::new().permissions(private).tempdir_in(output)?;
+    let staged = private(output)?;
     let mut meta = vec![
         ("elephant.county_root".to_string(), root.to_string()),
         ("elephant.manifest_url".to_string(), manifest_url()),
@@ -1227,11 +1231,11 @@ pub fn export(
     })
     .to_string();
     let tables_root = cids::of(cids::RAW, document.as_bytes());
-    std::fs::write(staged.path().join("tables.json"), &document)?;
+    space.write(&staged.path().join("tables.json"), document.as_bytes())?;
     // Keep the one-block CAR for RPC import and consumers of the car field.
     let mut bytes = car::header(&[tables_root]);
     car::put(&mut bytes, &tables_root, document.as_bytes())?;
-    std::fs::write(staged.path().join("tables.car"), &bytes)?;
+    space.write(&staged.path().join("tables.car"), &bytes)?;
 
     let mut group = None;
     let mut written = None;

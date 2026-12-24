@@ -258,6 +258,28 @@ fn hash_writes_a_csv_to_a_pipe() {
 }
 
 #[test]
+fn hash_refuses_one_path_for_two_outputs_and_a_link_it_cannot_follow() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/single/property", "property");
+    std::fs::write(scratch.path("same.car"), "earlier").unwrap();
+    for (car, zip) in [("./same.car", "a.zip"), ("a.car", "same.car")] {
+        let ran = scratch.run(&["hash", "property", "--output-csv", "same.car", "--output-car", car, "--output-zip", zip]);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert_eq!(scratch.text("same.car"), "earlier");
+    }
+
+    support::write_file(&scratch.path("locked"), "a.csv", "earlier");
+    std::os::unix::fs::symlink("locked/a.csv", scratch.path("a.csv")).unwrap();
+    let mode = |mode| std::fs::set_permissions(scratch.path("locked"), PermissionsExt::from_mode(mode)).unwrap();
+    mode(0);
+    scratch.run(&["hash", "property", "--output-csv", "a.csv"]);
+    mode(0o700);
+    assert!(scratch.path("a.csv").is_symlink());
+}
+
+#[test]
 fn hash_does_not_replace_a_read_only_zip() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = Scratch::new();

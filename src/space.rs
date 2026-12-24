@@ -70,8 +70,12 @@ impl Space {
         Ok(Space { keep, dirs, written: AtomicU64::new(0), short: OnceLock::new() })
     }
 
-    /// Count bytes just written, and look at the free space every `STEP` of them.
+    /// Count bytes just written, and look at the free space every `STEP` of them. Fails for every writer
+    /// once one of them has met a shortage.
     pub fn wrote(&self, bytes: u64) -> Result<(), String> {
+        if let Some(shortage) = self.short.get() {
+            return Err(shortage.to_string());
+        }
         let before = self.written.fetch_add(bytes, Ordering::Relaxed);
         match before / STEP == (before + bytes) / STEP {
             true => Ok(()),
@@ -92,6 +96,10 @@ impl Space {
     /// A file that counts what is written to it.
     pub fn checked(&self, file: File) -> Checked<'_> {
         Checked { space: self, file }
+    }
+
+    pub fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.checked(File::create(path)?).write_all(bytes)
     }
 
     /// Write an output that only has to be put in place.
@@ -126,6 +134,7 @@ pub struct Checked<'a> {
 impl Write for Checked<'_> {
     /// Writes at most `STEP` bytes, so that no buffer is too large for the check.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.space.wrote(0).map_err(std::io::Error::other)?;
         let written = self.file.write(&bytes[..bytes.len().min(STEP as usize)])?;
         self.space.wrote(written as u64).map_err(std::io::Error::other)?;
         Ok(written)
@@ -149,7 +158,7 @@ impl Output {
         if !replaceable(path) {
             return Ok((File::create(path).map_err(failed)?, Output { path: path.to_path_buf(), staged: None }));
         }
-        let path = target(path);
+        let path = target(path).map_err(failed)?;
         writable(&path).map_err(failed)?;
         let (file, staged) = crate::temporary(&path).map_err(failed)?.into_parts();
         Ok((file, Output { path, staged: Some(staged) }))
@@ -177,14 +186,14 @@ pub fn writable(path: &Path) -> std::io::Result<()> {
 }
 
 /// Behind a link the path it points to, whether or not there is a file yet.
-pub fn target(path: &Path) -> PathBuf {
-    match (path.canonicalize(), path.read_link()) {
-        (Ok(path), _) => path,
+pub fn target(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
         // Links in a circle fail with another error, so this ends.
-        (Err(error), Ok(next)) if error.kind() == ErrorKind::NotFound => {
-            target(&path.parent().unwrap_or(Path::new("")).join(next))
-        }
-        _ => path.to_path_buf(),
+        Err(error) if error.kind() == ErrorKind::NotFound => match path.read_link() {
+            Ok(next) => target(&path.parent().unwrap_or(Path::new("")).join(next)),
+            Err(_) => Ok(path.to_path_buf()),
+        },
+        found => found,
     }
 }
 
