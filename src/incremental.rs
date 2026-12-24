@@ -496,8 +496,10 @@ fn load_base(
                         }
                         Err(reason) => {
                             let key = &held.key().0;
-                            let requests =
-                                recaptured(key, one, other)?.filter(|_| !mixed.contains(held.key())).ok_or_else(|| {
+                            // Records with the same sources come from one response, not from two captures.
+                            let requests = recaptured(key, one, other)?
+                                .filter(|_| held.get().archives != copy.archives && !mixed.contains(held.key()))
+                                .ok_or_else(|| {
                                     format!(
                                         "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
                                         held.get().cid,

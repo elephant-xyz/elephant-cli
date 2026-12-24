@@ -1093,6 +1093,15 @@ fn refuses_different_facts_under_one_identity_and_names_what_differs_without_val
         assert!(ran.code == 2 && ran.stderr.contains("in base CAR"), "{}{}", ran.stdout, ran.stderr);
     }
 
+    // Two records taken from one response are not two captures.
+    for (name, legal) in [("a", "LOT 1"), ("b", "SECRET LOT")] {
+        write_record_with_source(&scratch, &format!("response/{name}"), "P-1", legal, &make_pdf_tar_gz(&[1]));
+    }
+    let root = publish(&scratch, "response");
+    let args = ["--identity-field", "parcel_identifier", "--base-car", "response.car", "--base-cid", &root];
+    let ran = id_hash(&scratch, "new", "refused", &args);
+    assert!(ran.code == 2 && ran.stderr.contains("in base CAR"), "{}{}", ran.stdout, ran.stderr);
+
     // Nor do captures of one record in the input tell which is newer.
     download(&scratch, "captures", "a", "P-1", "LOT 1", 1);
     download(&scratch, "captures", "b", "P-1", "LOT 2", 2);
