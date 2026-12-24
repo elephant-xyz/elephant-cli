@@ -1043,11 +1043,16 @@ fn refuses_different_facts_under_one_identity_and_names_what_differs_without_val
     let other = json!({"method": "GET", "url": url, "multiValueQueryString": {"parcel": ["P-1"], "permit": ["2"]}});
     let file = json!({"method": "GET", "url": "https://county.example.com/roll.csv"});
     let similar = json!({"method": "GET", "url": "https://county.example.com/P-12.csv"});
+    let spot = json!({"method": "GET", "url": "https://county.example.com/spot", "multiValueQueryString": {"x": ["26.P-1"]}});
     let encoded = json!({"method": "GET", "url": "https://county.example.com/P-1%32.csv"});
     // Neither records of two requests nor two of a file that holds many are captures of one record.
-    for (copies, one, two) in
-        [("pages", &page, &other), ("files", &file, &file), ("similar", &similar, &similar), ("encoded", &encoded, &encoded)]
-    {
+    for (copies, one, two) in [
+        ("pages", &page, &other),
+        ("files", &file, &file),
+        ("similar", &similar, &similar),
+        ("encoded", &encoded, &encoded),
+        ("spot", &spot, &spot),
+    ] {
         download_from(&scratch, copies, "a", "P-1", "LOT 1", 1, one);
         download_from(&scratch, copies, "b", "P-1", "LOT 1", 2, one);
         download_from(&scratch, copies, "c", "P-1", "SECRET LOT", 1, two);

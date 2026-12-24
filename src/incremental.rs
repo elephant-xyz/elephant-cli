@@ -266,8 +266,8 @@ fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTre
             IdentityAtom::Int(number) => number.to_string(),
             IdentityAtom::Str(text) => text.clone(),
         };
-        // The parcel 20 is not in roll-2012.csv or roll%20.csv.
-        let inside = |next: char| next.is_alphanumeric() || next == '%';
+        // The parcel 20 is not in roll-2012.csv, roll%20.csv or the latitude 26.20.
+        let inside = |next: char| next.is_alphanumeric() || matches!(next, '%' | '.');
         let whole = |(before, after): (&str, &str)| !before.ends_with(inside) && !after.starts_with(inside);
         requests
             .iter()
