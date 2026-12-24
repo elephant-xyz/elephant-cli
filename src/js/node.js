@@ -9,7 +9,6 @@
   'use strict';
   const toJson = JSON.stringify;
   const fromJson = JSON.parse;
-  const globalEval = eval;
 
   // ---- path (POSIX) ----
   const normalize = (parts, absolute) => {
@@ -503,9 +502,31 @@
     if (Object.prototype.hasOwnProperty.call(builtins, plain)) return builtins[plain];
     if (plain === 'cheerio') {
       if (!packages.cheerio) {
-        const module = { exports: {} };
-        new Function('module', 'exports', host.cheerio())(module, module.exports);
-        packages.cheerio = module.exports;
+        let loaded;
+        const real = () => {
+          if (!loaded) {
+            const module = { exports: {} };
+            host.cheerio()(module, module.exports);
+            loaded = module.exports;
+          }
+          return loaded;
+        };
+        const fns = {
+          contains: function contains(a, b) {
+            return real().contains(...arguments);
+          },
+          load: function load(a, b) {
+            return Object.assign(real().load(...arguments), fns);
+          },
+          merge: function merge(a, b) {
+            return real().merge(...arguments);
+          },
+        };
+        const exports = Object.defineProperty({}, '__esModule', { value: true });
+        for (const key of Object.keys(fns)) {
+          Object.defineProperty(exports, key, { get: () => fns[key], enumerable: true });
+        }
+        packages.cheerio = exports;
       }
       return packages.cheerio;
     }
@@ -526,7 +547,7 @@
       return packages.ocr;
     }
     if (host.ambient && plain === 'units') {
-      if (!packages.units) packages.units = new Function(`return (${host.units()})`)()(builtin('cheerio'));
+      if (!packages.units) packages.units = host.units()(() => builtin('cheerio'));
       return packages.units;
     }
     return undefined;
@@ -547,8 +568,7 @@
   };
   const run = (file) => {
     if (loaded.has(file)) return loaded.get(file).exports;
-    const reader = host.ambient ? host.readText : host.readEntry;
-    return runSource(file, call(reader, file).replace(/^#!.*/, ''));
+    return runSource(file, call(host.readText, file).replace(/^#!.*/, ''));
   };
   const requirer = (from) => {
     const require = (name) => {
@@ -569,12 +589,12 @@
   Object.assign(globalThis, { global: globalThis, console, process, Buffer, URL: URL_, setTimeout: schedule, clearTimeout: cancel });
 
   host.builtin = builtin;
-  // Load a module (ES or CommonJS) and hand its exports to `entry`, a function
-  // the host supplies as source text, together with `call(name, ...args)`, `limit(ms)` and `builtin(name)`.
-  host.invoke = async (file, entry, esm) => {
-    const loaded = esm ? await import(file) : run(file);
+  // Load a module (ES or CommonJS) and hand its exports to `entry`, a precompiled
+  // function supplied by the host, together with `call(name, ...args)`, `limit(ms)` and `builtin(name)`.
+  host.invoke = async (file, entry, esm, source) => {
+    const loaded = esm ? await import(file) : runSource(file, source.replace(/^#!.*/, ''));
     const call = (name, ...args) => fromJson(host.call(name, toJson(args)));
-    return globalEval(entry)(loaded, call, (ms) => host.limit(ms), builtin);
+    return entry(loaded, call, (ms) => host.limit(ms), builtin);
   };
   // an error as Node prints it: name and message, the stack, and what caused it
   host.describe = (error) => {

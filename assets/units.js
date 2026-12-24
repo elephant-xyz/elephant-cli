@@ -3,8 +3,9 @@
 // county scripts get it as `require('units')`, so the paths a script maps and
 // the paths a page holds come from the same code.
 //
-// One function expression, called with cheerio; it returns the API.
-(function (cheerio) {
+// One function expression, called with a zero-arg cheerio loader; it returns the API.
+(function (loadCheerio) {
+  let cheerio;
   // Text that holds no value: script and style bodies, template contents.
   const SILENT = new Set(['script', 'style', 'noscript', 'template']);
   // Attributes whose value is content rather than layout.
@@ -96,7 +97,7 @@
   // The units of a page given as text: `{ kind, units: [{ path, value }] }`.
   const page = (text) => {
     if (kind(text) === 'json') return { kind: 'json', units: leaves(JSON.parse(text), [], []) };
-    return { kind: 'html', units: collect(cheerio.load(text).root()[0], []) };
+    return { kind: 'html', units: collect((cheerio ??= loadCheerio()).load(text).root()[0], []) };
   };
 
   // The units under what a script selected: a cheerio selection, an element or a text node.

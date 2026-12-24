@@ -7,6 +7,29 @@
 - Ten commands: six in workflow order, `prepare`, `transform`, `validate`, `hash`, `export-tables`, `upload`, then `units` and `learn-selectors` for captured pages, `update` for the CLI itself, and `serve` for long-lived NDJSON multiplexed execution of `prepare fetch`, `transform`, and single-property `validate`. `README.md` documents them in that order; keep it that way.
 - `CONTEXT.md` defines the domain terms. Use them in code, tests and docs.
 
+## What belongs where
+
+The CLI does one job correctly. The node decides when jobs run. The
+configuration describes the county.
+
+- **`elephant-cli`** owns everything inside one operation: fetching, transforming,
+  validating, deduplicating, building files and uploading. That includes the
+  output format, the disk space and child processes it needs, cleaning up its own
+  unfinished files, and a clear error when it cannot finish.
+- **`mining-node`** owns everything between operations: which county and group
+  runs, when, how many in parallel, the pace per site, retries, limits such as
+  the free space to keep, stored downloads and their cleanup, and Atlas proposals.
+- **`cli-configurations`** owns what is specific to a county: sources, scripts,
+  record identities and source priority.
+
+The node passes settings to the CLI and acts on its result or error. It never
+predicts, repeats or corrects what the CLI does. If the CLI gives a wrong or
+incomplete result, fix the CLI. The CLI never schedules work and does not know
+about other counties or earlier runs. It uses only what it is given.
+
+To decide, ask: would someone who runs the CLI by hand, without a node, need
+this? Then it belongs in the CLI.
+
 ## Commands
 
 - Build: `cargo build` (`--release` for measurements).
