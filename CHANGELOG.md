@@ -1,3 +1,9 @@
+# [2.19.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.19.1...v2.19.2) (2026-12-25)
+
+### Bug Fixes
+
+* `hash` no longer refuses an incremental build because its base holds two captures of one record. The later capture in the CAR is kept, with a warning and the counts `superseded` and `superseded_first` in the report, but only when both captures answer the same requests and those requests name the full identity. Records that differ only in their linked requests count as copies (#374).
+
 # [2.19.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.19.0...v2.19.1) (2026-12-25)
 
 ### Bug Fixes
