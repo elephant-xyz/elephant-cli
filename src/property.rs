@@ -69,6 +69,11 @@ pub fn stems(children: &[PathBuf], input: &Path) -> Result<Vec<String>, String> 
 }
 
 impl Property {
+    /// A property whose files already live in memory.
+    pub fn in_memory(name: impl Into<String>, base: PathBuf, files: BTreeMap<String, Vec<u8>>) -> Property {
+        Property { name: name.into(), base, files: Files::Zip(files) }
+    }
+
     pub fn open(path: &Path) -> Result<Property, String> {
         let base = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let base = base.canonicalize().unwrap_or(base);

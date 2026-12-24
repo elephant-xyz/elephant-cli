@@ -171,18 +171,24 @@ fn caps_a_handler_time_limit_with_timeout_ms_flag() {
 
 #[cfg(unix)]
 #[test]
-fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
+fn exits_promptly_on_sigterm_without_temp_dir_leaks() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    for (label, source) in [
-        ("busy loop", "export async function handler() { for (;;) {} }\n"),
-        ("timer sleep", "export async function handler() { await new Promise((r) => setTimeout(r, 60000)); }\n"),
-    ] {
+    for (label, tail) in [("busy loop", "for (;;) {}"), ("timer sleep", "await new Promise((r) => setTimeout(r, 60000));")] {
         let scratch = Scratch::new();
         scratch.lexicon_v2();
         pack("transform/v2/input", &scratch.path("prepared.zip"));
-        zip_of(&[("handler.js", source)], &scratch.path("handler.zip"));
+        let ready = support::http::serve(|_| support::http::ok("ready"));
+        let source = format!(
+            "import http from 'node:http';\n\
+             export async function handler() {{\n\
+               await new Promise((r) => http.get('{}/ready', (res) => {{ res.on('data', () => {{}}); res.on('end', r); }}));\n\
+               {tail}\n\
+             }}\n",
+            ready.url
+        );
+        zip_of(&[("handler.js", &source)], &scratch.path("handler.zip"));
         let tmp = scratch.path("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -190,7 +196,7 @@ fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
         let child = scratch
             .command(
                 &["transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", "out.zip"],
-                &[("TMPDIR", tmp_str)],
+                &[("TMPDIR", tmp_str), ("ELEPHANT_OFFLINE", "0")],
             )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -198,16 +204,13 @@ fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
             .unwrap();
         let pid = child.id();
 
-        // Wait until the transform workspace appears so we signal while the handler is running.
-        let workspace = || {
-            std::fs::read_dir(&tmp).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("elephant-transform-"))
-        };
+        // Wait until the handler signals it is running so we send SIGTERM mid-execution.
         let wait_start = Instant::now();
-        while !workspace() {
-            assert!(wait_start.elapsed() < Duration::from_secs(5), "{label}: transform workspace never appeared");
+        while ready.requests().is_empty() {
+            assert!(wait_start.elapsed() < Duration::from_secs(5), "{label}: handler never started");
             std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
 
         let signaled = Instant::now();
         let sent = Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap();
@@ -220,7 +223,7 @@ fn cleans_up_temp_dir_and_exits_promptly_on_sigterm() {
         assert_eq!(output.status.code(), Some(143), "{label}: expected 128 + SIGTERM (143): {stderr}");
         assert!(!stderr.contains("timed out"), "{label}: SIGTERM must not be reported as timeout: {stderr}");
         assert!(!scratch.path("out.zip").exists(), "{label}: output zip should not be written");
-        assert!(!workspace(), "{label}: leaked temp dirs after SIGTERM");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{label}: created or leaked temp dirs");
     }
 }
 
@@ -485,4 +488,227 @@ fn rejects_inline_sources_written_directly_by_a_handler() {
     assert_eq!(ran.code, 2, "{}", ran.stdout);
     assert!(ran.stderr.contains("tar.gz"), "{}", ran.stderr);
     assert!(!scratch.path("out.zip").exists());
+}
+
+#[test]
+fn runs_seed_and_handler_transforms_without_creating_temp_files() {
+    let scratch = Scratch::new();
+    let empty_tmp = scratch.path("empty-tmp");
+    std::fs::create_dir_all(&empty_tmp).unwrap();
+    let env_empty = [("TMPDIR", empty_tmp.to_str().unwrap())];
+    let env_missing = [("TMPDIR", "/nonexistent-elephant-tmpdir")];
+
+    // 1. Seed mode writes exact expected entries with zero temp files
+    scratch.lexicon_v2();
+    pack("transform/seed/input", &scratch.path("seed.zip"));
+    for (out, env) in [("seed-empty.zip", env_empty), ("seed-missing.zip", env_missing)] {
+        let ran = scratch.run_with(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", out], &env);
+        assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("seed")), "{}", ran.stderr);
+        assert_eq!(text(&entries(&scratch.path(out))), text(&expected("seed")));
+    }
+
+    // 2. Handler mode (plain) writes exact expected entries with zero temp files
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+    pack("transform/v2/handler", &scratch.path("handler.zip"));
+    for (out, env) in [("v2-empty.zip", env_empty), ("v2-missing.zip", env_missing)] {
+        let ran = scratch.run_with(
+            &["--json", "transform", "--input-zip", "prepared.zip", "--transform-zip", "handler.zip", "--output-zip", out],
+            &env,
+        );
+        assert_eq!((ran.code, &ran.json()["mode"]), (0, &json!("handler")), "{}", ran.stderr);
+        assert_eq!(text(&entries(&scratch.path(out))), text(&expected("v2")));
+    }
+
+    // 3. Handler mode with --embed-captures + work ledger runs cleanly with zero temp files
+    scratch.lexicon_source_document();
+    let ran = scratch.run_with(
+        &[
+            "--json",
+            "transform",
+            "--input-zip",
+            "prepared.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--output-zip",
+            "embed.zip",
+        ],
+        &env_missing,
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let embed_files = entries(&scratch.path("embed.zip"));
+    assert!(embed_files.contains_key("data/source_document_property_detail.json"));
+    assert!(embed_files.contains_key("data/source_document_property_detail.tar.gz"));
+    assert!(embed_files.contains_key("data/work_ledger_1.json"));
+    let validated = scratch.run(&["--json", "validate", "embed.zip", "--output-csv", "errors.csv"]);
+    assert_eq!(validated.code, 0, "{}", scratch.text("errors.csv"));
+
+    // Confirm empty_tmp stayed completely untouched
+    assert_eq!(std::fs::read_dir(&empty_tmp).unwrap().count(), 0);
+}
+
+#[test]
+fn guards_in_memory_zip_unpacking_against_traversal_conflicts_and_entry_floods() {
+    use std::io::Write;
+
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
+
+    // 1. Traversal entries in input and handler ZIPs are ignored and invisible in VFS
+    let manifest = r#"{"version":2,"captures":[{"name":"doc","path":"captures/doc.txt"}]}"#;
+    zip_of(
+        &[("../escape.txt", "bad"), ("/abs.txt", "bad"), ("captures.json", manifest), ("captures/doc.txt", "safe")],
+        &scratch.path("traversal-input.zip"),
+    );
+    let handler = r#"
+import fs from 'node:fs';
+export async function handler({ readCapture, writeJson }) {
+  const value = await readCapture('doc');
+  await writeJson('property', {
+    value,
+    escape_in_root: fs.existsSync('../escape.txt'),
+    escape_in_input: fs.existsSync('../input/escape.txt'),
+    outside_in_root: fs.existsSync('../outside.js'),
+    abs_in_root: fs.existsSync('../abs.txt'),
+  });
+}
+"#;
+    zip_of(&[("../outside.js", "bad"), ("handler.js", handler)], &scratch.path("traversal-handler.zip"));
+    let ran = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "traversal-input.zip",
+        "--transform-zip",
+        "traversal-handler.zip",
+        "--output-zip",
+        "safe.zip",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let prop: serde_json::Value = serde_json::from_slice(&entries(&scratch.path("safe.zip"))["data/property.json"]).unwrap();
+    assert_eq!(
+        prop,
+        json!({ "value": "safe", "escape_in_root": false, "escape_in_input": false, "outside_in_root": false, "abs_in_root": false })
+    );
+
+    // 2. Conflicting file and directory entry fails cleanly without producing output
+    zip_of(
+        &[("captures.json", manifest), ("captures/doc.txt", "a"), ("captures/doc.txt/nested", "b")],
+        &scratch.path("conflict.zip"),
+    );
+    let conflict = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "conflict.zip",
+        "--transform-zip",
+        "traversal-handler.zip",
+        "--output-zip",
+        "conflict-out.zip",
+    ]);
+    assert_eq!(conflict.code, 2, "{}", conflict.stdout);
+    assert!(!scratch.path("conflict-out.zip").exists());
+
+    // 3. Archive exceeding entry limit fails cleanly without producing output
+    let flood = scratch.path("flood.zip");
+    {
+        let file = std::fs::File::create(&flood).unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for i in 0..65_537u32 {
+            writer.start_file(format!("e{i}"), opts).unwrap();
+            writer.write_all(&[]).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let flooded = scratch.run(&[
+        "transform",
+        "--input-zip",
+        "flood.zip",
+        "--transform-zip",
+        "traversal-handler.zip",
+        "--output-zip",
+        "flood-out.zip",
+    ]);
+    assert_eq!(flooded.code, 2, "{}", flooded.stdout);
+    assert!(flooded.stderr.contains("exceeds"), "{}", flooded.stderr);
+    assert!(!scratch.path("flood-out.zip").exists());
+}
+
+#[test]
+fn supports_multifile_cjs_and_esm_handlers_and_direct_vfs_operations_without_temp_files() {
+    let scratch = Scratch::new();
+    scratch.lexicon_v2();
+    pack("transform/v2/input", &scratch.path("prepared.zip"));
+    let env_missing = [("TMPDIR", "/nonexistent-elephant-tmpdir")];
+
+    // Multi-file CommonJS handler package (require relative module, folder index, JSON, and direct fs reads/writes)
+    zip_of(
+        &[
+            ("config.json", r#"{"tag":"cjs-ok"}"#),
+            ("lib/index.js", "exports.suffix = () => '-idx';\n"),
+            ("lib/helper.js", "exports.label = (s) => s.trim().toUpperCase();\n"),
+            (
+                "handler.js",
+                r#"
+const fs = require('fs');
+const cfg = require('./config.json');
+const lib = require('./lib');
+const { label } = require('./lib/helper');
+exports.handler = async ({ readCapture, writeJson }) => {
+  const manifest = JSON.parse(fs.readFileSync('../input/captures.json', 'utf8'));
+  fs.mkdirSync('scratch/nested', { recursive: true });
+  fs.writeFileSync('scratch/nested/note.txt', 'hello');
+  const note = fs.readFileSync('scratch/nested/note.txt', 'utf8');
+  fs.rmSync('scratch', { recursive: true });
+  const raw = await readCapture('property-detail');
+  await writeJson('property', {
+    tag: cfg.tag + lib.suffix(),
+    note,
+    captures: manifest.captures.length,
+    len: label(raw).length,
+  });
+};
+"#,
+            ),
+        ],
+        &scratch.path("cjs-handler.zip"),
+    );
+    let cjs = scratch.run_with(
+        &["transform", "--input-zip", "prepared.zip", "--transform-zip", "cjs-handler.zip", "--output-zip", "cjs-out.zip"],
+        &env_missing,
+    );
+    assert_eq!(cjs.code, 0, "{}", cjs.stderr);
+    let cjs_prop: serde_json::Value =
+        serde_json::from_slice(&entries(&scratch.path("cjs-out.zip"))["data/property.json"]).unwrap();
+    assert_eq!(cjs_prop["tag"], "cjs-ok-idx");
+    assert_eq!(cjs_prop["note"], "hello");
+    assert_eq!(cjs_prop["captures"], 1);
+
+    // Multi-file ESM handler package (import relative .js and folder index)
+    zip_of(
+        &[
+            ("lib/index.js", "export const part = 'esm';\n"),
+            ("lib/fmt.js", "export const join = (a, b) => `${a}:${b}`;\n"),
+            (
+                "handler.js",
+                r#"
+import { part } from './lib';
+import { join } from './lib/fmt';
+export async function handler({ writeJson }) {
+  await writeJson('property', { mode: join(part, 'ok') });
+}
+"#,
+            ),
+        ],
+        &scratch.path("esm-handler.zip"),
+    );
+    let esm = scratch.run_with(
+        &["transform", "--input-zip", "prepared.zip", "--transform-zip", "esm-handler.zip", "--output-zip", "esm-out.zip"],
+        &env_missing,
+    );
+    assert_eq!(esm.code, 0, "{}", esm.stderr);
+    let esm_prop: serde_json::Value =
+        serde_json::from_slice(&entries(&scratch.path("esm-out.zip"))["data/property.json"]).unwrap();
+    assert_eq!(esm_prop, json!({ "mode": "esm:ok" }));
 }

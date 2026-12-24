@@ -13,6 +13,7 @@ use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Promise, Runtime, TypedArray, Value};
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -22,6 +23,187 @@ const NODE: &str = include_str!("node.js");
 const CHEERIO: &str = include_str!("../../assets/cheerio.js");
 /// Source units and their canonical paths (`docs/source-units.md`): one function expression, called with cheerio.
 const UNITS: &str = include_str!("../../assets/units.js");
+
+/// In-memory sandbox filesystem rooted at `Sandbox::root`, keyed by normalized
+/// relative paths (`""` for root, `"data/property.json"` for files).
+pub struct MemFs {
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl MemFs {
+    pub fn new() -> Self {
+        Self { dirs: BTreeSet::from([String::new()]), files: BTreeMap::new() }
+    }
+
+    pub fn exists(&self, rel: &str) -> bool {
+        self.files.contains_key(rel) || self.dirs.contains(rel)
+    }
+
+    pub fn is_file(&self, rel: &str) -> bool {
+        self.files.contains_key(rel)
+    }
+
+    pub fn stat(&self, rel: &str) -> std::io::Result<(bool, u64)> {
+        if self.dirs.contains(rel) {
+            return Ok((true, 0));
+        }
+        self.files.get(rel).map(|bytes| (false, bytes.len() as u64)).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+
+    pub fn read(&self, rel: &str) -> std::io::Result<&[u8]> {
+        if let Some(bytes) = self.files.get(rel) {
+            return Ok(bytes.as_slice());
+        }
+        let kind = if self.dirs.contains(rel) { std::io::ErrorKind::IsADirectory } else { std::io::ErrorKind::NotFound };
+        Err(kind.into())
+    }
+
+    pub fn write(&mut self, rel: &str, bytes: Vec<u8>) -> std::io::Result<()> {
+        if rel.is_empty() || self.dirs.contains(rel) {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if self.files.contains_key(parent) {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        if !self.dirs.contains(parent) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        self.files.insert(rel.to_string(), bytes);
+        Ok(())
+    }
+
+    pub fn mkdir(&mut self, rel: &str, recursive: bool) -> std::io::Result<()> {
+        if rel.is_empty() {
+            return if recursive {
+                self.dirs.insert(String::new());
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::AlreadyExists.into())
+            };
+        }
+        if !recursive {
+            if self.dirs.contains(rel) || self.files.contains_key(rel) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if self.files.contains_key(parent) {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            if !self.dirs.contains(parent) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            self.dirs.insert(rel.to_string());
+            return Ok(());
+        }
+        if !self.dirs.contains("") {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let mut cur = String::new();
+        for part in rel.split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            if self.files.contains_key(&cur) {
+                let kind = if cur == rel { std::io::ErrorKind::AlreadyExists } else { std::io::ErrorKind::NotADirectory };
+                return Err(kind.into());
+            }
+        }
+        cur.clear();
+        for part in rel.split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            self.dirs.insert(cur.clone());
+        }
+        Ok(())
+    }
+
+    pub fn list(&self, rel: &str) -> std::io::Result<Vec<String>> {
+        if self.files.contains_key(rel) {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        if !self.dirs.contains(rel) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+        let mut names = BTreeSet::new();
+        for key in self
+            .dirs
+            .range(prefix.clone()..)
+            .take_while(|k| k.starts_with(&prefix))
+            .chain(self.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k))
+        {
+            let rest = &key[prefix.len()..];
+            if !rest.is_empty() && !rest.contains('/') {
+                names.insert(rest.to_string());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    pub fn remove(&mut self, rel: &str, recursive: bool, force: bool) -> std::io::Result<()> {
+        if self.files.remove(rel).is_some() {
+            return Ok(());
+        }
+        if self.dirs.contains(rel) {
+            if !recursive {
+                let empty = if rel.is_empty() {
+                    self.files.is_empty() && self.dirs.len() <= 1
+                } else {
+                    let prefix = format!("{rel}/");
+                    !self.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+                        && !self.dirs.range(prefix.clone()..).next().is_some_and(|k| k.starts_with(&prefix))
+                };
+                if !empty {
+                    return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+                }
+                self.dirs.remove(rel);
+                return Ok(());
+            }
+            if rel.is_empty() {
+                self.dirs.clear();
+                self.files.clear();
+                return Ok(());
+            }
+            let prefix = format!("{rel}/");
+            self.dirs.remove(rel);
+            self.dirs.retain(|k| !k.starts_with(&prefix));
+            self.files.retain(|k, _| !k.starts_with(&prefix));
+            return Ok(());
+        }
+        if force {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    /// Snapshot every file under `dir/` with `dir/` stripped (for in-memory `Property`).
+    pub fn files_under(&self, dir: &str) -> BTreeMap<String, Vec<u8>> {
+        let prefix = format!("{dir}/");
+        self.files
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (k[prefix.len()..].to_string(), v.clone()))
+            .collect()
+    }
+
+    /// Consume this filesystem and return regular files directly in `dir/` (sorted by name).
+    pub fn into_direct_files(self, dir: &str) -> BTreeMap<String, Vec<u8>> {
+        let prefix = format!("{dir}/");
+        self.files
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let rest = k.strip_prefix(&prefix)?;
+                (!rest.contains('/')).then(|| (rest.to_string(), v))
+            })
+            .collect()
+    }
+}
 
 /// Where a script may read and write, and for how long it may run.
 pub struct Sandbox {
@@ -37,6 +219,8 @@ pub struct Sandbox {
     pub ambient: bool,
     /// Optional directory under `root` whose filesystem mutations are tracked in `Ran::mutated`.
     pub watch: Option<PathBuf>,
+    /// Optional in-memory filesystem backing `root` instead of the host disk.
+    pub mem: Option<Rc<RefCell<MemFs>>>,
 }
 
 /// One HTTP exchange for a script: status, reason, headers and body.
@@ -88,17 +272,132 @@ pub struct Ran {
 #[derive(Clone)]
 struct Watch {
     dir: PathBuf,
+    in_memory: bool,
     out: Rc<RefCell<Ran>>,
 }
 
 impl Watch {
     fn note(watched: &Option<Self>, target: &Path, removing: bool) {
         let Some(watch) = watched else { return };
-        // the deepest part that exists says where the call really lands
-        let hit = target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
-            real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))
-        });
+        let hit = if watch.in_memory {
+            target.starts_with(&watch.dir) || (removing && watch.dir.starts_with(target))
+        } else {
+            // the deepest part that exists says where the call really lands
+            target.ancestors().find_map(|part| Some((part, part.canonicalize().ok()?))).is_some_and(|(part, real)| {
+                real.starts_with(&watch.dir) || (removing && part == target && watch.dir.starts_with(&real))
+            })
+        };
         watch.out.borrow_mut().mutated |= hit;
+    }
+}
+
+/// Filesystem backend for a sandbox: either the host disk under `root`, or an in-memory `MemFs`.
+#[derive(Clone)]
+struct Fs {
+    root: PathBuf,
+    mem: Option<Rc<RefCell<MemFs>>>,
+}
+
+impl Fs {
+    fn rel(&self, path: &Path) -> std::io::Result<String> {
+        let stripped = path.strip_prefix(&self.root).map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+        Ok(stripped
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/"))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        match &self.mem {
+            Some(mem) => self.rel(path).is_ok_and(|rel| mem.borrow().exists(&rel)),
+            None => path.exists(),
+        }
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        match &self.mem {
+            Some(mem) => self.rel(path).is_ok_and(|rel| mem.borrow().is_file(&rel)),
+            None => path.is_file(),
+        }
+    }
+
+    fn stat(&self, path: &Path) -> std::io::Result<(bool, u64, f64)> {
+        match &self.mem {
+            Some(mem) => {
+                let (is_dir, size) = mem.borrow().stat(&self.rel(path)?)?;
+                Ok((is_dir, size, 0.0))
+            }
+            None => {
+                let found = std::fs::metadata(path)?;
+                let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                Ok((found.is_dir(), found.len(), changed.unwrap_or_default().as_secs_f64() * 1000.0))
+            }
+        }
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match &self.mem {
+            Some(mem) => Ok(mem.borrow().read(&self.rel(path)?)?.to_vec()),
+            None => std::fs::read(path),
+        }
+    }
+
+    fn read_string(&self, path: &Path) -> std::io::Result<String> {
+        match &self.mem {
+            Some(mem) => {
+                let bytes = mem.borrow().read(&self.rel(path)?)?.to_vec();
+                String::from_utf8(bytes).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            }
+            None => std::fs::read_to_string(path),
+        }
+    }
+
+    fn write(&self, path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
+        match &self.mem {
+            Some(mem) => mem.borrow_mut().write(&self.rel(path)?, bytes),
+            None => std::fs::write(path, bytes),
+        }
+    }
+
+    fn mkdir(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+        match &self.mem {
+            Some(mem) => mem.borrow_mut().mkdir(&self.rel(path)?, recursive),
+            None if recursive => std::fs::create_dir_all(path),
+            None => std::fs::create_dir(path),
+        }
+    }
+
+    fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        match &self.mem {
+            Some(mem) => mem.borrow().list(&self.rel(path)?),
+            None => {
+                let mut names: Vec<String> =
+                    std::fs::read_dir(path)?.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                Ok(names)
+            }
+        }
+    }
+
+    fn remove(&self, path: &Path, recursive: bool, force: bool) -> std::io::Result<()> {
+        match &self.mem {
+            Some(mem) => mem.borrow_mut().remove(&self.rel(path)?, recursive, force),
+            None => {
+                let removed = match (path.is_dir(), recursive) {
+                    (true, true) => std::fs::remove_dir_all(path),
+                    (true, false) => std::fs::remove_dir(path),
+                    _ => std::fs::remove_file(path),
+                };
+                match removed {
+                    Err(error) if force && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            }
+        }
     }
 }
 
@@ -175,7 +474,7 @@ fn module(source: &str) -> bool {
 
 /// ES module names: built-ins by name, files by their path inside the sandbox.
 struct Files {
-    root: PathBuf,
+    fs: Fs,
 }
 
 impl Resolver for Files {
@@ -192,8 +491,8 @@ impl Resolver for Files {
         let from = Path::new(base).parent().unwrap_or(Path::new("/"));
         let wanted = from.join(name).to_string_lossy().into_owned();
         for candidate in [wanted.clone(), format!("{wanted}.js"), format!("{wanted}.mjs"), format!("{wanted}/index.js")] {
-            if inside(&self.root, &candidate).is_some_and(|file| file.is_file()) {
-                return Ok(inside(&self.root, &candidate).expect("just checked").to_string_lossy().into_owned());
+            if let Some(file) = inside(&self.fs.root, &candidate).filter(|file| self.fs.is_file(file)) {
+                return Ok(file.to_string_lossy().into_owned());
             }
         }
         Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}' imported from {base}")))
@@ -208,8 +507,8 @@ impl Loader for Files {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
         if name.starts_with('/') {
-            let path = reach(ctx, &self.root, "open", name)?;
-            let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
+            let path = reach(ctx, &self.fs.root, "open", name)?;
+            let source = self.fs.read_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
             return Module::declare(ctx.clone(), name, source);
         }
         // A built-in: its CommonJS exports, re-exported by name.
@@ -290,7 +589,8 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
     runtime.set_max_stack_size(8 << 20);
     let stop = limit.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || crate::signal::interrupted() || Instant::now() > stop.get())));
-    runtime.set_loader(Files { root: sandbox.root.clone() }, Files { root: sandbox.root.clone() });
+    let fs = Fs { root: sandbox.root.clone(), mem: sandbox.mem.clone() };
+    runtime.set_loader(Files { fs: fs.clone() }, Files { fs: fs.clone() });
     let rejections = unhandled.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
         let mut waiting = rejections.borrow_mut();
@@ -331,8 +631,9 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
             }
         };
         let name = file.to_string_lossy();
-        let host = build(&ctx, sandbox, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
-        let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
+        let host =
+            build(&ctx, sandbox, &fs, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
+        let source = fs.read_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
         let started = host
             .get::<_, Function>("invoke")
             .and_then(|invoke| invoke.call::<_, Promise>((name.as_ref(), entry, module(&source))));
@@ -399,9 +700,11 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
 }
 
 /// Install the host functions and the Node built-ins; returns the host object.
+#[allow(clippy::too_many_arguments)]
 fn build<'js>(
     ctx: &Ctx<'js>,
     sandbox: &Sandbox,
+    fs: &Fs,
     out: &Rc<RefCell<Ran>>,
     exit: &Rc<Cell<Option<i32>>>,
     limit: &Rc<Cell<Instant>>,
@@ -557,124 +860,110 @@ fn build<'js>(
         )?;
 
         // The file system, confined to the sandbox root.
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "exists",
-            Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.exists()))?,
+            Function::new(ctx.clone(), move |path: String| inside(&store.root, &path).is_some_and(|path| store.exists(&path)))?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "isFile",
-            Function::new(ctx.clone(), move |path: String| inside(&root, &path).is_some_and(|path| path.is_file()))?,
+            Function::new(ctx.clone(), move |path: String| inside(&store.root, &path).is_some_and(|path| store.is_file(&path)))?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "stat",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Object<'js>> {
-                let found =
-                    std::fs::metadata(reach(&ctx, &root, "stat", &path)?).map_err(|error| refuse(&ctx, &error, "stat", &path))?;
+                let target = reach(&ctx, &store.root, "stat", &path)?;
+                let (is_dir, size, mtime) = store.stat(&target).map_err(|error| refuse(&ctx, &error, "stat", &path))?;
                 let info = Object::new(ctx.clone())?;
-                info.set("kind", if found.is_dir() { "dir" } else { "file" })?;
-                info.set("size", found.len() as f64)?;
-                let changed = found.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-                info.set("mtime", changed.unwrap_or_default().as_secs_f64() * 1000.0)?;
+                info.set("kind", if is_dir { "dir" } else { "file" })?;
+                info.set("size", size as f64)?;
+                info.set("mtime", mtime)?;
                 Ok(info)
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "readText",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<String> {
-                let bytes =
-                    std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                let target = reach(&ctx, &store.root, "open", &path)?;
+                let bytes = store.read(&target).map_err(|error| refuse(&ctx, &error, "open", &path))?;
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "readBytes",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<TypedArray<'js, u8>> {
-                let bytes =
-                    std::fs::read(reach(&ctx, &root, "open", &path)?).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                let target = reach(&ctx, &store.root, "open", &path)?;
+                let bytes = store.read(&target).map_err(|error| refuse(&ctx, &error, "open", &path))?;
                 TypedArray::<u8>::new(ctx, bytes)
             })?,
         )?;
-        let watch = sandbox
-            .watch
-            .as_deref()
-            .map(|dir| Watch { dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()), out: out.clone() });
-        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        let in_memory = fs.mem.is_some();
+        let watch = sandbox.watch.as_deref().map(|dir| Watch {
+            dir: if in_memory { dir.to_path_buf() } else { dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()) },
+            in_memory,
+            out: out.clone(),
+        });
+        let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "writeText",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, text: String| -> rquickjs::Result<()> {
-                let file = reach(&ctx, &root, "open", &path)?;
+                let file = reach(&ctx, &store.root, "open", &path)?;
                 Watch::note(&watched, &file, false);
-                std::fs::write(file, text).map_err(|error| refuse(&ctx, &error, "open", &path))
+                store.write(&file, text.into_bytes()).map_err(|error| refuse(&ctx, &error, "open", &path))
             })?,
         )?;
-        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "writeBytes",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
-                let file = reach(&ctx, &root, "open", &path)?;
+                let file = reach(&ctx, &store.root, "open", &path)?;
                 Watch::note(&watched, &file, false);
-                std::fs::write(file, bytes_of(&bytes)).map_err(|error| refuse(&ctx, &error, "open", &path))
+                store.write(&file, bytes_of(&bytes).to_vec()).map_err(|error| refuse(&ctx, &error, "open", &path))
             })?,
         )?;
-        let (root, watched) = (sandbox.root.clone(), watch.clone());
+        let (store, watched) = (fs.clone(), watch.clone());
         host.set(
             "mkdir",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, recursive: bool| -> rquickjs::Result<()> {
-                let dir = reach(&ctx, &root, "mkdir", &path)?;
+                let dir = reach(&ctx, &store.root, "mkdir", &path)?;
                 Watch::note(&watched, &dir, false);
-                let made = if recursive { std::fs::create_dir_all(dir) } else { std::fs::create_dir(dir) };
-                made.map_err(|error| refuse(&ctx, &error, "mkdir", &path))
+                store.mkdir(&dir, recursive).map_err(|error| refuse(&ctx, &error, "mkdir", &path))
             })?,
         )?;
-        let root = sandbox.root.clone();
+        let store = fs.clone();
         host.set(
             "list",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Vec<String>> {
-                let entries = std::fs::read_dir(reach(&ctx, &root, "scandir", &path)?)
-                    .map_err(|error| refuse(&ctx, &error, "scandir", &path))?;
-                let mut names: Vec<String> =
-                    entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-                names.sort();
-                Ok(names)
+                let dir = reach(&ctx, &store.root, "scandir", &path)?;
+                store.list(&dir).map_err(|error| refuse(&ctx, &error, "scandir", &path))
             })?,
         )?;
-        let (root, watched) = (sandbox.root.clone(), watch);
+        let (store, watched) = (fs.clone(), watch);
         host.set(
             "remove",
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String, recursive: bool, force: bool| -> rquickjs::Result<()> {
-                    let target = reach(&ctx, &root, "unlink", &path)?;
+                    let target = reach(&ctx, &store.root, "unlink", &path)?;
                     Watch::note(&watched, &target, true);
-                    let removed = match (target.is_dir(), recursive) {
-                        (true, true) => std::fs::remove_dir_all(&target),
-                        (true, false) => std::fs::remove_dir(&target),
-                        _ => std::fs::remove_file(&target),
-                    };
-                    match removed {
-                        Err(error) if !(force && error.kind() == std::io::ErrorKind::NotFound) => {
-                            Err(refuse(&ctx, &error, "unlink", &path))
-                        }
-                        _ => Ok(()),
-                    }
+                    store.remove(&target, recursive, force).map_err(|error| refuse(&ctx, &error, "unlink", &path))
                 },
             )?,
         )?;
     } else {
         // Non-ambient mode (offline dataset assemblers): only the entry script itself may be read for CJS loading.
-        let allowed = PathBuf::from(entry);
+        let (store, allowed) = (fs.clone(), PathBuf::from(entry));
         host.set(
             "readEntry",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<String> {
                 if Path::new(&path) != allowed {
                     return Err(Exception::throw_message(&ctx, &format!("EACCES: permission denied, open '{path}'")));
                 }
-                let bytes = std::fs::read(&allowed).map_err(|error| refuse(&ctx, &error, "open", &path))?;
+                let bytes = store.read(&allowed).map_err(|error| refuse(&ctx, &error, "open", &path))?;
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             })?,
         )?;

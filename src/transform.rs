@@ -9,21 +9,27 @@
 
 use crate::canonical::stringify;
 use crate::capture;
-use crate::js::{self, Sandbox};
+use crate::js::{self, MemFs, Sandbox};
 use crate::ledger;
-use crate::property::{load, names, unzip, Property, Work};
+use crate::property::Property;
 use crate::validate::Shared;
 use crate::Fail;
 use elephant_cli::diag;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Write;
-use std::path::Path;
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 static REASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,63}$").expect("static regex"));
+
+const WORK_ROOT: &str = "/work";
+const MAX_ZIP_ENTRIES: usize = 65_536;
+const MAX_ZIP_BYTES: u64 = 1 << 30;
 
 pub enum Package<'a> {
     Bytes(&'a [u8]),
@@ -55,40 +61,91 @@ pub enum Done {
 }
 
 /// Write a value the way 1.x did: compact, as `JSON.stringify` prints it.
-fn save(file: &Path, value: &Value) -> Result<(), Fail> {
-    Ok(std::fs::write(file, stringify(value))?)
+fn save(fs: &mut MemFs, rel: &str, value: &Value) -> Result<(), Fail> {
+    Ok(fs.write(rel, stringify(value).into_bytes())?)
+}
+
+fn parse_json(name: &str, bytes: &[u8]) -> Result<Value, Fail> {
+    Ok(serde_json::from_slice(bytes).map_err(|error| format!("{name}: {error}"))?)
 }
 
 fn link(name: &str) -> Value {
     json!({ "/": format!("./{name}") })
 }
 
-/// Pack the files of `data/` as the output ZIP, each under `data/`.
-fn pack(data: &Path, output: &Path) -> Result<Vec<String>, Fail> {
-    let listed = names(data);
-    for name in listed.iter().filter(|name| name.ends_with(".json")) {
-        for doc in crate::archive::documents(&load(&data.join(name))?) {
+/// Unpack a ZIP archive into `prefix/` inside `fs` without touching the host filesystem.
+/// Entries escaping the archive root are ignored; total entries and bytes are bounded.
+fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
+    let opened = std::fs::File::open(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    let mut archive = zip::ZipArchive::new(opened).map_err(|error| format!("{} is not a ZIP file: {error}", file.display()))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("{}: archive exceeds {MAX_ZIP_ENTRIES} entries", file.display()).into());
+    }
+    fs.mkdir(prefix, true)?;
+    let mut remaining = MAX_ZIP_BYTES;
+    for at in 0..archive.len() {
+        let entry = archive.by_index(at)?;
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let parts: Vec<String> = name
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let rel = format!("{prefix}/{}", parts.join("/"));
+        if entry.is_dir() {
+            fs.mkdir(&rel, true)?;
+            continue;
+        }
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            fs.mkdir(parent, true)?;
+        }
+        if entry.size() > remaining {
+            return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
+        }
+        let mut bytes = Vec::with_capacity((entry.size() as usize).min(1 << 20));
+        entry.take(remaining + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > remaining {
+            return Err(format!("{}: unpacked size exceeds {MAX_ZIP_BYTES} bytes", file.display()).into());
+        }
+        remaining -= bytes.len() as u64;
+        fs.write(&rel, bytes)?;
+    }
+    Ok(())
+}
+
+/// Pack staged `data/` files in memory as the output ZIP and flush once to `output`.
+fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
+    for (name, bytes) in data.iter().filter(|(name, _)| name.ends_with(".json")) {
+        let parsed = parse_json(name, bytes)?;
+        for doc in crate::archive::documents(&parsed) {
             crate::archive::pointer(doc).map_err(|error| format!("{name}: {error}"))?;
         }
     }
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in &data {
+        writer.start_file(format!("data/{name}"), options)?;
+        writer.write_all(bytes)?;
+    }
+    let archive = writer.finish()?.into_inner();
     if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(output).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
-    let mut writer = zip::ZipWriter::new(file);
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for name in &listed {
-        writer.start_file(format!("data/{name}"), options)?;
-        writer.write_all(&std::fs::read(data.join(name))?)?;
-    }
-    writer.finish()?;
-    Ok(listed)
+    std::fs::write(output, archive).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    Ok(data.into_keys().collect())
 }
 
 /// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
-fn seed(input: &Path, data: &Path, shared: &Mutex<Shared>) -> Result<(), Fail> {
-    let text = std::fs::read(input.join("seed.csv"))
-        .map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?;
+fn seed(fs: &mut MemFs, shared: &Mutex<Shared>) -> Result<(), Fail> {
+    let text =
+        fs.read("input/seed.csv").map_err(|_| "seed.csv is required in the input ZIP when --transform-zip is omitted")?.to_vec();
     let mut reader = csv::Reader::from_reader(text.as_slice());
     let headers = reader.headers()?.clone();
     let row = reader.records().next().ok_or("seed.csv has no data row")??;
@@ -152,21 +209,22 @@ fn seed(input: &Path, data: &Path, shared: &Mutex<Shared>) -> Result<(), Fail> {
     };
     let coordinate = |at: usize| place.map_or(Value::Null, |place| json!([place.0, place.1][at]));
     save(
-        &data.join("address.json"),
+        fs,
+        "data/address.json",
         &json!({
             "county_name": county,
             "unnormalized_address": address, "longitude": coordinate(0), "latitude": coordinate(1),
         }),
     )?;
-    save(&data.join("parcel.json"), &json!({ "parcel_identifier": field("parcel_id") }))?;
+    save(fs, "data/parcel.json", &json!({ "parcel_identifier": field("parcel_id") }))?;
     let mut unnormalized = json!({ "full_address": address, "county_jurisdiction": county });
     if place.is_some() {
         unnormalized["longitude"] = coordinate(0);
         unnormalized["latitude"] = coordinate(1);
     }
-    save(&data.join("unnormalized_address.json"), &unnormalized)?;
-    save(&data.join("property_seed.json"), &json!({ "parcel_id": field("parcel_id") }))?;
-    save(&data.join("source_http_request.json"), &request)?;
+    save(fs, "data/unnormalized_address.json", &unnormalized)?;
+    save(fs, "data/property_seed.json", &json!({ "parcel_id": field("parcel_id") }))?;
+    save(fs, "data/source_http_request.json", &request)?;
     let cid = shared
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -174,8 +232,8 @@ fn seed(input: &Path, data: &Path, shared: &Mutex<Shared>) -> Result<(), Fail> {
         .group("Seed")?
         .ok_or("Schema not found for data group type: Seed")?;
     let root = json!({ "label": "Seed", "relationships": { "address_has_parcel": link("address_has_parcel.json") } });
-    save(&data.join(format!("{cid}.json")), &root)?;
-    save(&data.join("address_has_parcel.json"), &json!({ "from": link("address.json"), "to": link("parcel.json") }))
+    save(fs, &format!("data/{cid}.json"), &root)?;
+    save(fs, "data/address_has_parcel.json", &json!({ "from": link("address.json"), "to": link("parcel.json") }))
 }
 
 /// What a Transform v2 handler is given, built around `call` into the CLI.
@@ -310,7 +368,7 @@ fn stem(name: &str) -> bool {
 }
 
 fn relationship(
-    data: &Path,
+    fs: &mut MemFs,
     relations: &mut Vec<(String, Vec<String>)>,
     name: &str,
     kind: String,
@@ -319,7 +377,8 @@ fn relationship(
 ) -> Result<(), String> {
     let file = format!("{name}.json");
     let body = json!({ "from": link(&format!("{from}.json")), "to": link(&format!("{to}.json")) });
-    std::fs::write(data.join(&file), crate::canonical::pretty(&body)).map_err(|error| format!("{file}: {error}"))?;
+    fs.write(&format!("data/{file}"), crate::canonical::pretty(&body).into_bytes())
+        .map_err(|error| format!("{file}: {error}"))?;
     match relations.iter_mut().find(|(known, _)| *known == kind) {
         Some((_, files)) => files.push(file),
         None => relations.push((kind, vec![file])),
@@ -327,7 +386,7 @@ fn relationship(
     Ok(())
 }
 
-/// What the handler read from one capture. Output names become CIDs once all entities are on disk.
+/// What the handler read from one capture. Output names become CIDs once all entities are staged.
 #[derive(Default)]
 struct Coverage {
     units: BTreeSet<String>,
@@ -337,13 +396,13 @@ struct Coverage {
 }
 
 fn write_ledgers(
-    data: &Path,
+    fs: &mut MemFs,
     ledgers: BTreeMap<String, Coverage>,
     entities: &HashSet<String>,
     written: &mut HashSet<String>,
     relations: &mut Vec<(String, Vec<String>)>,
 ) -> Result<(), Fail> {
-    let property = Property::open(data)?;
+    let property = Property::in_memory("data", PathBuf::from(WORK_ROOT).join("data"), fs.files_under("data"));
     let mut targets = BTreeMap::new();
     for (at, (document, Coverage { units, error, mut strip, reads })) in ledgers.into_iter().enumerate() {
         let automatic = strip.is_empty() && reads.is_empty();
@@ -364,7 +423,9 @@ fn write_ledgers(
                 return Err(format!("Invalid map target {class}: {entity}.{field}").into());
             }
             if !targets.contains_key(&entity) {
-                let value = load(&data.join(format!("{entity}.json")))?;
+                let rel = format!("data/{entity}.json");
+                let bytes = fs.read(&rel).map_err(|error| format!("cannot read {rel}: {error}"))?;
+                let value = parse_json(&rel, bytes)?;
                 targets.insert(entity.clone(), (crate::hash::entity_cid(&property, &entity)?, value));
             }
             let (cid, value) = &targets[&entity];
@@ -391,12 +452,12 @@ fn write_ledgers(
             Ok(name)
         };
         let work = claim(format!("work_ledger_{}", at + 1))?;
-        save(&data.join(format!("{work}.json")), &value)?;
+        save(fs, &format!("data/{work}.json"), &value)?;
         let edge = claim(format!("{work}_has_source_document"))?;
-        relationship(data, relations, &edge, "work_has_source_document".into(), &work, &document)?;
+        relationship(fs, relations, &edge, "work_has_source_document".into(), &work, &document)?;
         for (index, ((class, _), entity)) in owners.into_iter().enumerate() {
             let name = claim(format!("{class}_has_{work}_{}", index + 1))?;
-            relationship(data, relations, &name, format!("{class}_has_work"), &entity, &work)?;
+            relationship(fs, relations, &name, format!("{class}_has_work"), &entity, &work)?;
         }
     }
     Ok(())
@@ -404,36 +465,42 @@ fn write_ledgers(
 
 /// Handler mode: run the package's handler and build the data-group root from the relationships it wrote.
 fn handled(
-    work: &Path,
+    fs: &Rc<RefCell<MemFs>>,
     label: &str,
     embed_captures: bool,
     allow_outcomes: bool,
     timeout_override_ms: Option<u64>,
     shared: &Mutex<Shared>,
 ) -> Result<Option<Decision>, Fail> {
-    let (input, data) = (work.join("input"), work.join("data"));
-    let entry = work.join("handler").join("handler.js");
-    if !entry.is_file() {
-        return Err("The transform package has no handler.js at its root".into());
-    }
-    let captures = std::fs::read(input.join("captures.json")).map_err(|_| "captures.json is required for transform v2")?;
-    let captures: Value = serde_json::from_slice(&captures).map_err(|_| "captures.json is invalid JSON")?;
-    // Handlers can use either record when available, independently of the group label.
-    let seed = |name: &str| -> Result<Value, Fail> {
-        let path = input.join(name);
-        if !path.try_exists().map_err(|error| format!("{}: {error}", path.display()))? {
-            return Ok(Value::Null);
+    let (captures, address, parcel, source_http_request) = {
+        let store = fs.borrow();
+        if !store.is_file("handler/handler.js") {
+            return Err("The transform package has no handler.js at its root".into());
         }
-        load(&path)
+        let captures = store.read("input/captures.json").map_err(|_| "captures.json is required for transform v2")?;
+        let captures: Value = serde_json::from_slice(captures).map_err(|_| "captures.json is invalid JSON")?;
+        // Handlers can use either record when available, independently of the group label.
+        let seed = |name: &str| -> Result<Value, Fail> {
+            let rel = format!("input/{name}");
+            match store.read(&rel) {
+                Ok(bytes) => parse_json(&rel, bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+                Err(error) => Err(format!("cannot read {rel}: {error}").into()),
+            }
+        };
+        let address = seed("address.json")?;
+        let parcel = seed("parcel.json")?;
+        let source_http_request = match store.read("input/source_http_request.json") {
+            Ok(bytes) => Some(parse_json("input/source_http_request.json", bytes)?),
+            Err(_) => None,
+        };
+        (captures, address, parcel, source_http_request)
     };
-    let address = seed("address.json")?;
-    let parcel = seed("parcel.json")?;
-    let source_path = input.join("source_http_request.json");
-    let source_http_request = if source_path.is_file() { Some(load(&source_path)?) } else { None };
-    std::fs::create_dir_all(&data)?;
+    fs.borrow_mut().mkdir("data", true)?;
     let mut reserved: HashSet<String> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
-    let staged_captures = embed_captures.then(|| capture::stage_manifest(&captures, &input, &data, &mut reserved)).transpose()?;
+    let staged_captures =
+        embed_captures.then(|| capture::stage_manifest(&captures, &mut fs.borrow_mut(), &mut reserved)).transpose()?;
     let mut entities = reserved.clone();
     let mut ledgers: BTreeMap<String, Coverage> = BTreeMap::new();
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
@@ -538,7 +605,7 @@ fn handled(
                 if !matches!(mime, "text/html" | "application/json" | "text/plain") {
                     return Ok(Value::Null);
                 }
-                let bytes = capture::read(&input, path)?;
+                let bytes = capture::read(&fs.borrow(), path)?;
                 let text = String::from_utf8_lossy(&bytes);
                 // JavaScript's whitespace check also skips the byte order mark.
                 let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -569,7 +636,7 @@ fn handled(
                 let listed = captures["captures"].as_array().into_iter().flatten();
                 let found = listed.clone().find(|capture| capture["name"] == wanted.as_str());
                 let path = found.and_then(|capture| capture["path"].as_str()).ok_or(format!("Unknown capture: {wanted}"))?;
-                let bytes = capture::read(&input, path)?;
+                let bytes = capture::read(&fs.borrow(), path)?;
                 if name == "readCaptureBytes" {
                     return Ok(json!(cid::multibase::Base::Base64Pad.encode(&bytes)));
                 }
@@ -595,7 +662,7 @@ fn handled(
                     return Ok(Value::Null);
                 }
                 let pretty = crate::canonical::pretty(&arguments[1]);
-                std::fs::write(data.join(format!("{name}.json")), pretty).map_err(|error| error.to_string())?;
+                fs.borrow_mut().write(&format!("data/{name}.json"), pretty.into_bytes()).map_err(|error| error.to_string())?;
                 entities.insert(name);
                 Ok(Value::Null)
             }
@@ -615,7 +682,7 @@ fn handled(
                 if !entities.contains(&to) {
                     return Err(format!("Unknown relationship target: {to}"));
                 }
-                relationship(&data, &mut relations, &name, kind, &from, &to)?;
+                relationship(&mut fs.borrow_mut(), &mut relations, &name, kind, &from, &to)?;
                 Ok(Value::Null)
             }
             other => Err(format!("{other} is not part of the transform v2 API")),
@@ -624,14 +691,17 @@ fn handled(
     let offline = shared.lock().unwrap_or_else(|e| e.into_inner()).schemas.offline();
     let sandbox_timeout =
         timeout_override_ms.map_or(Duration::from_secs(600), |ms| Duration::from_millis(ms).min(Duration::from_secs(600)));
+    let work = PathBuf::from(WORK_ROOT);
     let sandbox = Sandbox {
-        root: work.to_path_buf(),
+        root: work.clone(),
         cwd: work.join("handler"),
         timeout: sandbox_timeout,
         network: !offline,
         ambient: true,
-        watch: allow_outcomes.then(|| data.clone()),
+        watch: allow_outcomes.then(|| work.join("data")),
+        mem: Some(Rc::clone(fs)),
     };
+    let entry = work.join("handler/handler.js");
     let ran = js::run(&entry, HANDLER, &sandbox, &mut bridge);
     // what the handler logged is not the result: it goes to stderr, as the CLI rules ask
     if let Ok(done) = &ran {
@@ -676,10 +746,10 @@ fn handled(
         if let Some(name) = strips.keys().next() {
             return Err(format!("{name} links to no embedded source_document by work_has_source_document").into());
         }
-        write_ledgers(&data, ledgers, &entities, &mut written, &mut relations)?;
+        write_ledgers(&mut fs.borrow_mut(), ledgers, &entities, &mut written, &mut relations)?;
         capture::autolink(
             staged,
-            &data,
+            &mut fs.borrow_mut(),
             label,
             &schema,
             &captures,
@@ -707,7 +777,7 @@ fn handled(
         relationships.insert(kind, if many { Value::Array(links) } else { links[0].clone() });
     }
     let root = json!({ "label": label, "relationships": relationships });
-    std::fs::write(data.join(format!("{cid}.json")), serde_json::to_string_pretty(&root)?)?;
+    fs.borrow_mut().write(&format!("data/{cid}.json"), serde_json::to_string_pretty(&root)?.into_bytes())?;
     Ok(None)
 }
 
@@ -715,20 +785,19 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
     if !options.input.is_file() {
         return Err(format!("input-zip not found: {}", options.input.display()).into());
     }
-    let work = Work::new("transform")?;
-    let (input, data) = (work.0.join("input"), work.0.join("data"));
-    unzip(options.input, &input)?;
+    let fs = Rc::new(RefCell::new(MemFs::new()));
+    unzip_into(options.input, &mut fs.borrow_mut(), "input")?;
     let mode = if let Some(package) = &options.package {
-        let handler_dir = work.0.join("handler");
         match package {
             Package::Bytes(bytes) => {
-                std::fs::create_dir_all(&handler_dir)?;
-                std::fs::write(handler_dir.join("handler.js"), bytes)?;
+                let mut store = fs.borrow_mut();
+                store.mkdir("handler", true)?;
+                store.write("handler/handler.js", bytes.to_vec())?;
             }
-            Package::Zip(path) => unzip(path, &handler_dir)?,
+            Package::Zip(path) => unzip_into(path, &mut fs.borrow_mut(), "handler")?,
         }
         if let Some(decided) = handled(
-            &work.0,
+            &fs,
             options.group.unwrap_or("County"),
             options.embed_captures,
             options.allow_outcomes,
@@ -739,9 +808,14 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
         }
         "handler"
     } else {
-        std::fs::create_dir_all(&data)?;
-        seed(&input, &data, shared)?;
+        let mut store = fs.borrow_mut();
+        store.mkdir("data", true)?;
+        seed(&mut store, shared)?;
         "seed"
     };
-    Ok(Done::Produced { mode, files: pack(&data, options.output)? })
+    let data = Rc::try_unwrap(fs)
+        .map_err(|_| "internal error: transform filesystem still referenced")?
+        .into_inner()
+        .into_direct_files("data");
+    Ok(Done::Produced { mode, files: pack(data, options.output)? })
 }

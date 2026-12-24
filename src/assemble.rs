@@ -1581,6 +1581,7 @@ pub fn run(args: &Args) -> Result<Done, Fail> {
         network: false,
         ambient: false,
         watch: None,
+        mem: None,
     };
     let ran = js::run(&entry, include_str!("assemble.js"), &sandbox, &mut bridge);
     match ran {
