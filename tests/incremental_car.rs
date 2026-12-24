@@ -1154,3 +1154,93 @@ fn treats_what_it_cannot_recognise_as_a_source_or_its_ledger_as_a_fact() {
     support::write_file(&scratch.path("packed/b"), "county.json", &packed.to_string());
     refused("packed", &extra.cid.to_string());
 }
+
+#[test]
+fn hashes_multi_group_property_zips_and_shared_sources_identically_to_single_group_inputs() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let shared_tar = make_pdf_tar_gz(&incompressible_pdf(555, 320_000));
+
+    // Single-group ZIPs for P-1, P-2, P-3, P-4.
+    for (name, parcel, legal) in [("p1", "P-1", "LOT 1"), ("p2", "P-2", "LOT 2"), ("p3", "P-3", "LOT 3"), ("p4", "P-4", "LOT 4")]
+    {
+        write_record_with_source(&scratch, &format!("single_dirs/{name}"), parcel, legal, &shared_tar);
+        std::fs::create_dir_all(scratch.path("single_zips")).unwrap();
+        support::zip_dir(&scratch.path(&format!("single_dirs/{name}")), &scratch.path(&format!("single_zips/{name}.zip")));
+    }
+    let expected = merge(&scratch, "single_zips", None, "expected");
+    let expected_bytes = std::fs::read(scratch.path("expected.car")).unwrap();
+
+    // Base with P-1 and P-3 as ZIPs.
+    std::fs::create_dir_all(scratch.path("base_zips")).unwrap();
+    std::fs::copy(scratch.path("single_zips/p1.zip"), scratch.path("base_zips/p1.zip")).unwrap();
+    std::fs::copy(scratch.path("single_zips/p3.zip"), scratch.path("base_zips/p3.zip")).unwrap();
+    let base = merge(&scratch, "base_zips", None, "base");
+    let base_root = base["car"]["root"].as_str().unwrap().to_owned();
+
+    // Multi-group ZIP combining P-2 and P-4 inside one ZIP, plus an identical-CID duplicate of P-2 in another ZIP.
+    let multi_dir = scratch.path("multi_stage");
+    std::fs::create_dir_all(&multi_dir).unwrap();
+    let address_json = std::fs::read_to_string(support::fixtures().join("transform/v2/input/address.json")).unwrap();
+    std::fs::write(multi_dir.join("address.json"), &address_json).unwrap();
+    std::fs::write(multi_dir.join("capture.tar.gz"), &shared_tar).unwrap();
+    std::fs::write(
+        multi_dir.join("source_doc.json"),
+        serde_json::to_vec(&json!({
+            "name": "deed",
+            "scope": "individual",
+            "content_type": "application/pdf",
+            "content_encoding": "tar.gz",
+            "content": { "/": "./capture.tar.gz" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for (tag, parcel, legal) in [("2", "P-2", "LOT 2"), ("4", "P-4", "LOT 4")] {
+        std::fs::write(
+            multi_dir.join(format!("property_{tag}.json")),
+            serde_json::to_vec(&json!({
+                "parcel_identifier": parcel,
+                "property_legal_description_text": legal,
+                "property_type": "SingleFamily"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join(format!("source_req_{tag}.json")),
+            serde_json::to_vec(&json!({ "method": "GET", "url": format!("https://county.example.com/p/{parcel}") })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join(format!("rel_pa_{tag}.json")),
+            format!(r#"{{"from":{{"/":"./property_{tag}.json"}},"to":{{"/":"./address.json"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join(format!("rel_ps_{tag}.json")),
+            format!(r#"{{"from":{{"/":"./property_{tag}.json"}},"to":{{"/":"./source_req_{tag}.json"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join(format!("rel_sd_{tag}.json")),
+            format!(r#"{{"from":{{"/":"./source_req_{tag}.json"}},"to":{{"/":"./source_doc.json"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join(format!("county_{tag}.json")),
+            format!(
+                r#"{{"label":"County","relationships":{{"property_has_address":{{"/":"./rel_pa_{tag}.json"}},"property_has_source_http_request":[{{"/":"./rel_ps_{tag}.json"}}],"source_http_request_has_source_document":[{{"/":"./rel_sd_{tag}.json"}}]}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(scratch.path("delta_zips")).unwrap();
+    support::zip_dir(&multi_dir, &scratch.path("delta_zips/multi.zip"));
+    std::fs::copy(scratch.path("single_zips/p2.zip"), scratch.path("delta_zips/p2_dup.zip")).unwrap();
+
+    let merged = merge(&scratch, "delta_zips", Some(("base", &base_root)), "merged");
+    assert_eq!(merged["records"], json!({"total": 4, "added": 2, "updated": 0, "unchanged": 0, "preserved": 2, "duplicates": 1}));
+    assert_eq!(merged["car"]["root"], expected["car"]["root"]);
+    assert_eq!(std::fs::read(scratch.path("merged.car")).unwrap(), expected_bytes);
+}
