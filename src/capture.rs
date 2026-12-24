@@ -133,26 +133,23 @@ pub fn stage_manifest(captures: &Value, fs: &mut MemFs, used: &mut HashSet<Strin
         let path = entry["path"].as_str().ok_or_else(|| format!("Capture \"{name}\" is missing a string \"path\""))?;
         let mime = content_type(entry["type"].as_str(), path);
         let rel = resolve(path).ok_or_else(|| format!("Invalid capture path: {path}"))?;
-        let (stem, file, archive, doc) = {
-            let bytes = fs.read(&rel).map_err(|_| format!("Invalid capture path: {path}"))?;
-            if name.trim().is_empty() {
-                return Err("Capture name must not be empty".to_string());
-            }
-            if bytes.is_empty() {
-                return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
-            }
-            let stem = entity_stem(name, used);
-            let file = format!("{stem}.tar.gz");
-            let archive = crate::archive::encode(name, mime, bytes)?;
-            let doc = json!({
-                "name": name,
-                "scope": "individual",
-                "content_type": mime,
-                "content_encoding": "tar.gz",
-                "content": {"/": format!("./{file}")},
-            });
-            (stem, file, archive, doc)
-        };
+        let bytes = fs.read(&rel).map_err(|_| format!("Invalid capture path: {path}"))?;
+        if name.trim().is_empty() {
+            return Err("Capture name must not be empty".to_string());
+        }
+        if bytes.is_empty() {
+            return Err(format!("Capture \"{name}\" is empty and cannot be embedded as a source_document"));
+        }
+        let stem = entity_stem(name, used);
+        let file = format!("{stem}.tar.gz");
+        let archive = crate::archive::encode(name, mime, bytes)?;
+        let doc = json!({
+            "name": name,
+            "scope": "individual",
+            "content_type": mime,
+            "content_encoding": "tar.gz",
+            "content": {"/": format!("./{file}")},
+        });
         fs.write(&format!("data/{file}"), archive).map_err(|error| format!("Failed writing {file}: {error}"))?;
         fs.write(&format!("data/{stem}.json"), stringify(&doc).into_bytes())
             .map_err(|error| format!("Failed writing staged capture {stem}.json: {error}"))?;

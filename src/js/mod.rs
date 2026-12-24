@@ -171,7 +171,10 @@ impl MemFs {
             return Ok(());
         }
         if !self.dirs.contains_key("") {
-            return Err(std::io::ErrorKind::NotFound.into());
+            if self.files.len() + self.dirs.len() + 1 > MAX_MEMFS_ENTRIES {
+                return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "in-memory workspace entry limit exceeded"));
+            }
+            self.dirs.insert(String::new(), now);
         }
         let mut cur = String::new();
         for part in rel.split('/') {
@@ -1104,5 +1107,10 @@ mod tests {
         fs.mkdir(&exact_depth, true).unwrap();
         let too_deep = (0..=MAX_PATH_DEPTH).map(|i| format!("e{i}")).collect::<Vec<_>>().join("/");
         assert_eq!(fs.mkdir(&too_deep, true).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        // Removing workspace root then recursively recreating a descendant succeeds (matches create_dir_all)
+        fs.remove("", true, true).unwrap();
+        fs.mkdir("data", true).unwrap();
+        fs.write("data/ok.json", b"{}".to_vec()).unwrap();
     }
 }

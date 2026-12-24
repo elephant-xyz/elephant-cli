@@ -101,11 +101,12 @@ fn le_u64(bytes: &[u8], at: usize) -> u64 {
 }
 
 fn absolute_zip_name(raw: &str) -> bool {
-    raw.starts_with(['/', '\\']) || (raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes()[0].is_ascii_alphabetic())
+    raw.starts_with(['/', '\\'])
+        || raw.split(['/', '\\']).any(|part| part.as_bytes().get(1) == Some(&b':') && part.as_bytes()[0].is_ascii_alphabetic())
 }
 
-/// Fail closed on ZIP EOCD/ZIP64 entry-count and central-directory bounds before
-/// `ZipArchive::new` allocates the central-directory index.
+/// Fail closed on ZIP EOCD/ZIP64 entry-count, disk metadata, and central-directory bounds
+/// before `ZipArchive::new` allocates the central-directory index.
 fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Result<(), Fail> {
     let invalid = |why: &str| Fail::from(format!("{} is not a ZIP file: {why}", file.display()));
     if len < 22 {
@@ -125,6 +126,9 @@ fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Res
         return Err(invalid("missing end of central directory"));
     };
     let eocd_abs = tail_start + pos as u64;
+    let disk_num = u16::from_le_bytes([tail[pos + 4], tail[pos + 5]]);
+    let cd_disk = u16::from_le_bytes([tail[pos + 6], tail[pos + 7]]);
+    let disk_entries = u64::from(u16::from_le_bytes([tail[pos + 8], tail[pos + 9]]));
     let mut entries = u64::from(u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]));
     let mut cd_size = u64::from(le_u32(&tail, pos + 12));
     let mut cd_offset = u64::from(le_u32(&tail, pos + 16));
@@ -135,8 +139,13 @@ fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Res
     }
     if has_z64_locator {
         let loc_pos = pos - 20;
+        let z64_disk = le_u32(&tail, loc_pos + 4);
         let z64_off = le_u64(&tail, loc_pos + 8);
+        let total_disks = le_u32(&tail, loc_pos + 16);
         let loc_abs = tail_start + loc_pos as u64;
+        if z64_disk != 0 || total_disks > 1 {
+            return Err(invalid("multi-disk ZIP64 archives are not supported"));
+        }
         if z64_off.checked_add(56).is_none_or(|end| end > loc_abs) {
             return Err(invalid("invalid ZIP64 end of central directory offset"));
         }
@@ -153,10 +162,19 @@ fn check_zip_directory(opened: &mut std::fs::File, file: &Path, len: u64) -> Res
         {
             return Err(invalid("invalid ZIP64 end of central directory record size"));
         }
+        if le_u32(&z64, 16) != 0 || le_u32(&z64, 20) != 0 {
+            return Err(invalid("multi-disk ZIP64 archives are not supported"));
+        }
+        let z64_disk_entries = le_u64(&z64, 24);
         entries = le_u64(&z64, 32);
+        if z64_disk_entries != entries {
+            return Err(invalid("inconsistent ZIP64 disk entry count"));
+        }
         cd_size = le_u64(&z64, 40);
         cd_offset = le_u64(&z64, 48);
         cd_limit = z64_off;
+    } else if disk_num != 0 || cd_disk != 0 || disk_entries != entries {
+        return Err(invalid("multi-disk or inconsistent ZIP end of central directory"));
     }
     if entries > MAX_ZIP_ENTRIES as u64 {
         return Err(format!("{}: archive exceeds {MAX_ZIP_ENTRIES} entries", file.display()).into());
@@ -287,23 +305,35 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
         }
     }
     check_interrupted()?;
-    let dest = match output.symlink_metadata() {
+    let (dest, existing_perms) = match output.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => {
             let resolved =
                 std::fs::canonicalize(output).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
-            if !resolved.is_file() {
+            let target_meta =
+                std::fs::metadata(&resolved).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+            if !target_meta.is_file() {
                 return Err(format!("cannot write {}: destination is not a regular file", output.display()).into());
             }
-            resolved
+            (resolved, Some(target_meta.permissions()))
         }
         Ok(meta) if !meta.file_type().is_file() => {
             return Err(format!("cannot write {}: destination is not a regular file", output.display()).into());
         }
-        Ok(_) => output.to_path_buf(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => output.to_path_buf(),
+        Ok(meta) => (output.to_path_buf(), Some(meta.permissions())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (output.to_path_buf(), None),
         Err(error) => return Err(format!("cannot write {}: {error}", output.display()).into()),
     };
+    if existing_perms.is_some() {
+        // Verify write access without truncating an existing destination before staging.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    }
     let temp = crate::temporary(&dest).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    if let Some(perms) = existing_perms {
+        temp.as_file().set_permissions(perms).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    }
     let mut writer = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, temp));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut listed = Vec::with_capacity(data.len());

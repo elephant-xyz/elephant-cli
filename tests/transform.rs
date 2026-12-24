@@ -41,9 +41,7 @@ fn assert_sorted_deflated(path: &std::path::Path) {
         assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
         names.push(entry.name().unwrap().to_string());
     }
-    let mut sorted = names.clone();
-    sorted.sort();
-    assert_eq!(names, sorted, "ZIP entries must be sorted");
+    assert!(names.is_sorted(), "ZIP entries must be sorted");
 }
 
 #[test]
@@ -541,6 +539,7 @@ fn guards_in_memory_zip_unpacking_against_traversal_conflicts_and_entry_floods()
             ("\\win.txt", "bad"),
             ("C:/drive.txt", "bad"),
             ("C:\\drive2.txt", "bad"),
+            ("./C:nested.txt", "bad"),
             ("captures.json", manifest),
             ("captures/doc.txt", "safe"),
         ],
@@ -560,6 +559,7 @@ export async function handler({ readCapture, writeJson }) {
     win_in_input: fs.existsSync('../input/win.txt'),
     drive_in_input: fs.existsSync('../input/drive.txt'),
     drive2_in_input: fs.existsSync('../input/drive2.txt'),
+    nested_drive_in_input: fs.existsSync('../input/nested.txt'),
   });
 }
 "#;
@@ -591,6 +591,7 @@ export async function handler({ readCapture, writeJson }) {
             "win_in_input": false,
             "drive_in_input": false,
             "drive2_in_input": false,
+            "nested_drive_in_input": false,
         })
     );
 
@@ -663,7 +664,6 @@ export async function handler({ readCapture, writeJson }) {
         writer.write_all(b"safe").unwrap();
         for i in 0..total - 2 {
             writer.start_file(format!("e{i}"), opts).unwrap();
-            writer.write_all(&[]).unwrap();
         }
         writer.finish().unwrap();
     };
@@ -693,6 +693,16 @@ export async function handler({ readCapture, writeJson }) {
     let bad_eocd = run("conflicting-eocd.zip", "bad-eocd-out.zip");
     assert_eq!(bad_eocd.code, 2, "{}", bad_eocd.stdout);
     assert!(!scratch.path("bad-eocd-out.zip").exists());
+
+    // Multi-disk EOCD metadata on an otherwise valid ZIP must fail closed (never fall back to an earlier EOCD)
+    let mut bad_disk = std::fs::read(scratch.path("traversal-input.zip")).unwrap();
+    let eocd_at = bad_disk.windows(4).rposition(|w| w == [0x50, 0x4b, 0x05, 0x06]).unwrap();
+    bad_disk[eocd_at + 4..eocd_at + 6].copy_from_slice(&1u16.to_le_bytes());
+    std::fs::write(scratch.path("bad-disk.zip"), bad_disk).unwrap();
+    let bad_disk_run = run("bad-disk.zip", "bad-disk-out.zip");
+    assert_eq!(bad_disk_run.code, 2, "{}", bad_disk_run.stdout);
+    assert!(bad_disk_run.stderr.contains("multi-disk"), "{}", bad_disk_run.stderr);
+    assert!(!scratch.path("bad-disk-out.zip").exists());
 
     // ZIP64 oversized extensible data sector (> 64 KiB) rejected before ZipArchive::new
     let mut z64_ext = Vec::new();
@@ -903,7 +913,7 @@ export async function handler({ writeJson }) {
 
 #[cfg(unix)]
 #[test]
-fn output_symlink_stays_intact_and_preserves_target_permissions() {
+fn output_symlink_stays_intact_preserves_target_permissions_and_rejects_readonly_target() {
     use std::os::unix::fs::PermissionsExt;
 
     let scratch = Scratch::new();
@@ -911,13 +921,25 @@ fn output_symlink_stays_intact_and_preserves_target_permissions() {
     pack("transform/seed/input", &scratch.path("seed.zip"));
     let target = scratch.path("target.zip");
     std::fs::write(&target, b"old").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // 0o664 tests preserving group-write bits even under a 0022 umask.
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o664)).unwrap();
     let link = scratch.path("link.zip");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let ran = scratch.run(&["transform", "--input-zip", "seed.zip", "--output-zip", "link.zip"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "output symlink was replaced");
-    assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o664);
     assert_eq!(text(&entries(&target)), text(&expected("seed")));
+
+    // Read-only existing output must fail cleanly without overwriting (for non-root users).
+    let ro = scratch.path("readonly.zip");
+    std::fs::write(&ro, b"protected").unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&ro).is_err() {
+        let refused = scratch.run(&["transform", "--input-zip", "seed.zip", "--output-zip", "readonly.zip"]);
+        assert_eq!(refused.code, 2, "{}", refused.stdout);
+        assert_eq!(std::fs::read(&ro).unwrap(), b"protected");
+    }
+    let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644));
 }
