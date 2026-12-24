@@ -134,6 +134,22 @@ fn all_four_manifest_outcomes_work_with_leading_trailing_json_and_text() {
         assert_eq!(trailing.json(), doc, "{js_fn}: leading and trailing --json must match");
         assert!(!scratch.path(&fresh).exists(), "{js_fn} must not create output zip");
 
+        // Trailing --json with --validate and an empty schema cache: outcomes must bypass validation completely.
+        let empty_schemas = scratch.path("empty-schemas");
+        std::fs::create_dir_all(&empty_schemas).unwrap();
+        let validated = scratch.run_with(
+            &args(&format!(
+                "transform --state FL --county Example --transform sales --input-zip prepared.zip --output-zip {fresh} --validate --offline --json"
+            )),
+            &[
+                ("ELEPHANT_CLI_CONFIGURATIONS", conf.to_str().unwrap()),
+                ("ELEPHANT_SCHEMA_CACHE_DIR", empty_schemas.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(validated.code, 1, "{js_fn} --validate: {}\n{}", validated.stdout, validated.stderr);
+        assert_eq!(validated.json(), doc, "{js_fn}: --validate on an outcome must not add validation or alter report");
+        assert!(!scratch.path(&fresh).exists(), "{js_fn} --validate must not create output zip");
+
         // Text mode
         let text = scratch.run_with(
             &args(&format!(

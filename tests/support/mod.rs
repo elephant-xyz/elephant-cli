@@ -93,6 +93,34 @@ impl Scratch {
         csv(&self.text(name))
     }
 
+    /// Assert that no CSV files were created in this scratch directory.
+    pub fn assert_no_csv(&self) {
+        let csvs: Vec<_> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "csv"))
+            .collect();
+        assert!(csvs.is_empty(), "unexpected CSV files created: {csvs:?}");
+    }
+
+    /// Structured validation error objects converted from a standalone `validate` CSV report.
+    pub fn validation_errors(&self, csv_name: &str) -> Vec<Value> {
+        self.rows(csv_name)
+            .into_iter()
+            .map(|row| {
+                let file_path = Path::new(&row[2]).file_name().unwrap().to_string_lossy().into_owned();
+                json!({
+                    "property_cid": row[0],
+                    "data_group_cid": row[1],
+                    "file_path": file_path,
+                    "error_path": row[3],
+                    "error_message": row[4],
+                    "current_value": row[5],
+                })
+            })
+            .collect()
+    }
+
     /// Copy a directory of fixtures (relative to `tests/fixtures`) into this scratch directory.
     pub fn copy(&self, fixture: &str, name: &str) {
         fn tree(from: &Path, to: &Path) {

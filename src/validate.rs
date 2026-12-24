@@ -15,7 +15,7 @@ use crate::schemas::{Schemas, Trouble};
 use crate::split;
 use crate::{archive, canonical};
 use cid::Cid;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -33,6 +33,17 @@ pub struct Checked {
     pub groups: usize,
     /// Findings, after the same filter every `validate` path applies.
     pub rows: Vec<Row>,
+}
+
+impl Checked {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "valid": self.rows.is_empty(),
+            "data_groups": self.groups,
+            "error_count": self.rows.len(),
+            "errors": self.rows,
+        })
+    }
 }
 
 /// The files of a property a data group may link to that are exempt from the unused check.

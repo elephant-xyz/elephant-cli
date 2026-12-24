@@ -154,7 +154,7 @@ struct Prepare {
 
 #[derive(Args)]
 #[command(
-    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the case-sensitive in-memory workspace (up to 65,536 entries and 1 GiB per input or handler ZIP, 1 GiB of logical file contents / 131,072 entries in memory, and 4,096-byte / 64-component paths).\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
+    after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nIn-memory validation (--validate):\n  Validates staged data groups against the lexicon in memory before writing --output-zip, without writing a CSV.\n  When validation passes (exit 0), --output-zip is written and --json includes validation {valid, data_groups, error_count, errors}.\n  When validation fails (exit 1), --output-zip is not written (existing output is preserved) and --json omits output_zip and files\n  while returning structured validation errors. Missing data-group roots or `.car` destinations fail with exit 2; unavailable schemas or linked blocks fail with exit 2 (error_kind: dependency_unavailable).\n  Explicit manifest outcomes (skip/reject/block/retry) bypass validation.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the case-sensitive in-memory workspace (up to 65,536 entries and 1 GiB per input or handler ZIP, 1 GiB of logical file contents / 131,072 entries in memory, and 4,096-byte / 64-component paths).\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --validate --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
 )]
 struct Transform {
     /// Prepared ZIP with optional address.json and parcel.json, or a ZIP holding seed.csv
@@ -189,6 +189,10 @@ struct Transform {
     /// map() reads to output fields. Direct reads record no mappings. Requires --transform-zip or --state
     #[arg(long)]
     embed_captures: bool,
+    /// Validate the transformed data groups against the lexicon in memory before writing --output-zip;
+    /// on validation failure, exits 1 without writing --output-zip and includes structured findings under --json
+    #[arg(long)]
+    validate: bool,
     /// Maximum time a transform handler may run, in milliseconds (capped at 600000)
     #[arg(long, value_name = "MS")]
     timeout_ms: Option<NonZeroU64>,
@@ -367,7 +371,7 @@ struct Update {
 
 #[derive(Args)]
 #[command(
-    after_help = "Reads single-line NDJSON requests on stdin and writes single-line NDJSON responses on stdout.\nSupports `prepare fetch` (HTTP/manifest/legacy without browser attachment), `transform`, and single-property `validate`.\nReuses warm HTTP connection pools, pinned configuration snapshots, and compiled lexicon schemas across requests.\nExits 0 cleanly after stdin reaches EOF and all in-flight worker threads finish.\n\nExample:\n  elephant-cli serve --threads 16"
+    after_help = "Reads single-line NDJSON requests on stdin and writes single-line NDJSON responses on stdout.\nSupports `prepare fetch` (HTTP/manifest/legacy without browser attachment), `transform` (including `--validate`), and single-property `validate`.\nReuses warm HTTP connection pools, pinned configuration snapshots, and compiled lexicon schemas across requests.\nExits 0 cleanly after stdin reaches EOF and all in-flight worker threads finish.\n\nExample:\n  elephant-cli serve --threads 16"
 )]
 struct Serve {
     /// Worker thread pool size [default: clamp(available_parallelism, 8, 32)]
@@ -950,25 +954,64 @@ fn transform_with(
         group: label.as_deref().or(args.data_group.as_deref()),
         embed_captures: args.embed_captures,
         allow_outcomes: matches!(selected, Some(ConfigScript::Manifest(_))),
+        validate: args.validate,
         timeout_ms,
     };
     let done = transform::run(&options, shared).map_err(|error| match error.downcast::<schemas::Trouble>() {
         Ok(trouble) => Fail::from(trouble.within("Transform failed")),
         Err(error) => format!("Transform failed: {error}").into(),
     })?;
+    let input_zip = args.input_zip.to_string_lossy();
     match done {
-        transform::Done::Produced { mode, files } => {
-            let text = format!(
-                "Transform finished ({mode} mode)\n  Files written:  {}\n  Output ZIP:     {}\n{}",
+        transform::Done::Produced { mode, files, validation } => {
+            let mut text = format!(
+                "Transform finished ({mode} mode)\n  Files written:  {}\n  Output ZIP:     {}\n",
                 files.len(),
                 args.output_zip.display(),
-                selected.as_ref().map(ConfigScript::line).unwrap_or_default(),
             );
-            let mut json = json!({ "command": "transform", "mode": mode, "input_zip": args.input_zip, "output_zip": args.output_zip, "files": files });
+            let mut json = json!({
+                "command": "transform",
+                "mode": mode,
+                "input_zip": input_zip,
+                "output_zip": args.output_zip.to_string_lossy(),
+                "files": files,
+            });
+            if let Some(checked) = &validation {
+                let noun = if checked.groups == 1 { "data group" } else { "data groups" };
+                text += &format!("  Validation:     passed ({} {noun})\n", checked.groups);
+                json["input"] = json!(input_zip);
+                json["validation"] = checked.to_json();
+            }
             if let Some(selected) = &selected {
+                text += &selected.line();
                 json["script"] = selected.describe();
             }
             Ok(Done { json, text, passed: true })
+        }
+        transform::Done::Invalid { mode, validation } => {
+            let mut text = format!(
+                "Transform failed validation ({mode} mode)\n  Data groups:    {}\n  Errors:         {}\n",
+                validation.groups,
+                validation.rows.len(),
+            );
+            let mut json = json!({
+                "command": "transform",
+                "mode": mode,
+                "input": input_zip,
+                "input_zip": input_zip,
+                "validation": validation.to_json(),
+            });
+            if let Some(selected) = &selected {
+                text += &selected.line();
+                json["script"] = selected.describe();
+            }
+            for row in validation.rows.iter().take(20) {
+                text += &format!("  {} ({}): {}\n", row.file, row.path, row.message);
+            }
+            if validation.rows.len() > 20 {
+                text += &format!("  ... and {} more errors\n", validation.rows.len() - 20);
+            }
+            Ok(Done { json, text, passed: false })
         }
         transform::Done::Decided(transform::Decision { outcome, reason }) => {
             let Some(selected @ ConfigScript::Manifest(_)) = &selected else {
@@ -981,7 +1024,7 @@ fn transform_with(
             let json = json!({
                 "command": "transform",
                 "mode": "handler",
-                "input_zip": args.input_zip,
+                "input_zip": input_zip,
                 "script": selected.describe(),
                 "outcome": outcome,
                 "reason": reason,

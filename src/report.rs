@@ -1,19 +1,26 @@
 //! The CSV of findings every `validate` path writes.
 
 use crate::Fail;
+use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One finding. `path` is a check name or the JSON path of a schema error.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct Row {
+    #[serde(rename = "property_cid")]
     pub property: String,
+    #[serde(rename = "data_group_cid")]
     pub group: String,
+    #[serde(rename = "file_path")]
     pub file: String,
+    #[serde(rename = "error_path")]
     pub path: String,
+    #[serde(rename = "error_message")]
     pub message: String,
+    #[serde(rename = "current_value")]
     pub value: String,
 }
 

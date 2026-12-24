@@ -581,6 +581,15 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 | `--transform-version <VERSION>` | Accepted for compatibility: `2`, with `--transform-zip`. | None |
 | `--data-group <LABEL>` | Label of the data group a handler package or legacy 4-flag script builds; refused with `--transform` or without `--transform-zip`/`--state`. | `County` |
 | `--embed-captures` | Write a [source archive](#embedding-source-captures), an individual `source_document` and a [work ledger](#work-ledgers) for each capture. Link each document to its source request. Requires `--transform-zip` or `--state`. | Off |
+| `--validate` | Validate the staged data groups against the lexicon in memory before writing `--output-zip`, without writing a CSV. On failure, exits `1` without writing `--output-zip` (leaving any existing file intact) and reports structured findings under `--json`. | Off |
+
+**In-memory validation (`--validate`).** When `--validate` is set, the CLI runs the same lexicon, relationship, unused-file, and source-archive checks as [`validate`](#validate) directly on the in-memory transform output before packing `--output-zip`, without writing an intermediate ZIP, an extracted workspace, or a findings CSV:
+
+- **Valid output (exit `0`):** writes `--output-zip` as usual and adds `"input"` and `"validation": { "valid": true, "data_groups": <n>, "error_count": 0, "errors": [] }` to `--json` (and a `Validation:` line in text output).
+- **Validation findings (exit `1`):** does not write `--output-zip` (any existing file at `--output-zip` stays untouched). With `--json`, `output_zip` and `files` are omitted, `input` and `input_zip` name the input ZIP, and `validation` contains `valid: false`, `data_groups`, `error_count`, and `errors` — each entry holding `property_cid`, `data_group_cid`, `file_path` (the filename inside `data/`), `error_path`, `error_message`, and `current_value`.
+- **Cannot validate (exit `2`):** missing data-group roots or `.car` destinations fail closed with exit `2` without writing `--output-zip`; unavailable schemas or linked blocks fail closed with exit `2` and `error_kind: "dependency_unavailable"`.
+- **Manifest outcomes:** explicit `skip`, `reject`, `block`, and `retry` decisions bypass validation and keep their existing JSON shape without a `validation` field.
+- **Offline:** combine with `--offline` and `--schema-cache` (or `ELEPHANT_OFFLINE=1` / `ELEPHANT_SCHEMA_CACHE_DIR`) to validate strictly from cached schemas.
 
 **Examples**
 
@@ -591,9 +600,9 @@ elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip
 # A handler package with source archives and work ledgers
 elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip
 
-# A county manifest v1 transform handler (uses its bound publication label automatically)
+# A county manifest v1 transform handler with in-memory offline validation
 elephant-cli transform --state AZ --county Pinal --transform property \
-  --input-zip prepared.zip --embed-captures --offline --output-zip county.zip
+  --input-zip prepared.zip --embed-captures --offline --validate --output-zip county.zip
 
 # A legacy 4-flag cli-configurations handler
 elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \
@@ -1259,7 +1268,7 @@ With `--json`, `input` is the executable path. The report includes `current_vers
 
 **Supported vs rejected commands**
 
-- Supported: `prepare fetch` (without `--cdp-url` or `--bidi-url`), `transform`, and single-property/ZIP `validate` (not `.car` files and not `--output-csv -`).
+- Supported: `prepare fetch` (without `--cdp-url` or `--bidi-url`), `transform` (including `--validate`, which validates in memory against the warm schema cache without writing a CSV), and single-property/ZIP `validate` (not `.car` files and not `--output-csv -`).
 - Unsupported commands return `exit_code: 2` with `report.error_kind == "unsupported_in_serve"`.
 - Pooled HTTP agents isolate cookies per request (preserving cookies across multiple HTTP calls within a single `prepare fetch`) and isolate direct vs `--source-proxy` pools. Only exact 40-hex pinned `ELEPHANT_CLI_CONFIGURATIONS_REF` commits are cached in memory; unpinned refs and local checkouts always load fresh.
 
