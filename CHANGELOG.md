@@ -1,3 +1,9 @@
+# [2.19.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.19.0...v2.19.1) (2026-12-25)
+
+### Bug Fixes
+
+* `transform` finds a data group whose lexicon label has stray spaces, so a publication can name `HOA` for the label `"HOA "`. The root file is written with the label exactly as the group schema spells it, and `validate` accepts it (#373).
+
 # [2.19.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.18.0...v2.19.0) (2026-12-24)
 
 ### Features
