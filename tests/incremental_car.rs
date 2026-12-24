@@ -806,12 +806,17 @@ fn guards_baseline_from_all_outputs_hostile_count_and_bad_tmpdir() {
 /// Transform one downloaded parcel into `<batch>/<name>.zip`: the page and the PDF are individual sources with work
 /// ledgers, `legal` is the fact read from the page, and `download` changes both files but none of the facts.
 fn download(scratch: &Scratch, batch: &str, name: &str, parcel: &str, legal: &str, download: u8) {
+    let request = json!({"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":[parcel]}});
+    download_from(scratch, batch, name, parcel, legal, download, &request);
+}
+
+/// As `download`, but from another request.
+fn download_from(scratch: &Scratch, batch: &str, name: &str, parcel: &str, legal: &str, download: u8, request: &Value) {
     let input = scratch.path("prepared");
     let _ = std::fs::remove_dir_all(&input);
     scratch.copy("transform/v2/input", "prepared");
     let write = |file: &str, bytes: &[u8]| std::fs::write(input.join(file), bytes).unwrap();
     write("parcel.json", json!({ "parcel_identifier": parcel }).to_string().as_bytes());
-    let request = json!({"url":"https://county.example.com/detail","method":"GET","multiValueQueryString":{"parcel":[parcel]}});
     write("source_http_request.json", request.to_string().as_bytes());
     let printed = "<p>printed again</p>".repeat(download.into());
     write(
@@ -994,25 +999,100 @@ fn replaces_every_copy_in_the_base_with_the_one_the_batch_keeps() {
 }
 
 #[test]
+fn keeps_the_later_capture_of_one_record_in_the_base_and_warns() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    download(&scratch, "base", "a", "P-1", "OLD LOT", 1);
+    download(&scratch, "base", "b", "P-1", "NEW LOT", 2);
+    download(&scratch, "base", "c", "P-2", "LOT 2", 1);
+    let root = publish(&scratch, "base");
+    download(&scratch, "new", "d", "P-3", "LOT 3", 1);
+    let merged = merge(&scratch, "new", Some(("base", &root)), "merged");
+    assert_eq!(
+        merged["records"],
+        json!({"total": 3, "added": 1, "updated": 0, "unchanged": 0, "preserved": 2, "duplicates": 1, "superseded": 1})
+    );
+    let expected = clean(&scratch, &["base/b.zip", "base/c.zip", "new/d.zip"], "expected");
+    assert!(std::fs::read(scratch.path("merged.car")).unwrap() == expected);
+
+    // The warning names the identity and both records, and no other value.
+    let args = ["--identity-field", "parcel_identifier", "--base-car", "base.car", "--base-cid", &root];
+    let ran = id_hash(&scratch, "new", "again", &args);
+    let cids: Vec<String> = scratch.rows("base.csv").iter().map(|row| row[2].clone()).collect();
+    let line = format!("(\"P-1\"): {} replaced by {}", cids[0], cids[1]);
+    assert!(ran.stderr.contains("warning: ") && ran.stderr.contains(&line), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("LOT"), "{}", ran.stderr);
+    assert_eq!(ran.json()["superseded_first"], json!([line]));
+
+    // Only the place in the base tells which is later, not the content.
+    download(&scratch, "turned", "a", "P-1", "NEW LOT", 2);
+    download(&scratch, "turned", "b", "P-1", "OLD LOT", 1);
+    let root = publish(&scratch, "turned");
+    merge(&scratch, "new", Some(("turned", &root)), "turned-out");
+    let expected = clean(&scratch, &["turned/b.zip", "new/d.zip"], "expected-turned");
+    assert!(std::fs::read(scratch.path("turned-out.car")).unwrap() == expected);
+}
+
+#[test]
 fn refuses_different_facts_under_one_identity_and_names_what_differs_without_values() {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
-    download(&scratch, "copies", "a", "P-1", "LOT 1", 1);
-    download(&scratch, "copies", "b", "P-1", "LOT 1", 2);
-    download(&scratch, "copies", "c", "P-1", "SECRET LOT", 1);
-    let root = publish(&scratch, "copies");
     download(&scratch, "new", "d", "P-1", "LOT 1", 3);
-    let base = ["--identity-field", "parcel_identifier", "--base-car", "copies.car", "--base-cid", &root];
-    let records: Vec<String> = scratch.rows("copies.csv").iter().map(|row| row[2].clone()).collect();
-    for (batch, extra, wher) in [("copies", &base[..2], "in input batch"), ("new", &base[..], "in base CAR")] {
-        let ran = id_hash(&scratch, batch, "refused", extra);
-        assert_eq!(ran.code, 2, "{}", ran.stdout);
-        assert!(ran.stderr.contains(r#"duplicate identity ("P-1")"#) && ran.stderr.contains(wher), "{}", ran.stderr);
-        assert!(ran.stderr.contains("different facts in property, property_has_source_http_request\n"), "{}", ran.stderr);
-        assert_eq!(records.iter().filter(|cid| ran.stderr.contains(*cid)).count(), 2, "{}", ran.stderr);
-        assert!(!ran.stderr.contains("LOT"), "{}", ran.stderr);
-        assert!(!scratch.path("refused.car").exists() && !scratch.path("refused.csv").exists());
+    let url = "https://county.example.com/detail";
+    let page = json!({"method": "GET", "url": url, "multiValueQueryString": {"parcel": ["P-1"]}});
+    let other = json!({"method": "GET", "url": url, "multiValueQueryString": {"parcel": ["P-1"], "permit": ["2"]}});
+    let file = json!({"method": "GET", "url": "https://county.example.com/roll.csv"});
+    let similar = json!({"method": "GET", "url": "https://county.example.com/P-12.csv"});
+    // Neither records of two requests nor two of a file that holds many are captures of one record.
+    for (copies, one, two) in [("pages", &page, &other), ("files", &file, &file), ("similar", &similar, &similar)] {
+        download_from(&scratch, copies, "a", "P-1", "LOT 1", 1, one);
+        download_from(&scratch, copies, "b", "P-1", "LOT 1", 2, one);
+        download_from(&scratch, copies, "c", "P-1", "SECRET LOT", 1, two);
+        let root = publish(&scratch, copies);
+        let car = format!("{copies}.car");
+        let base = ["--identity-field", "parcel_identifier", "--base-car", &car, "--base-cid", &root];
+        let records: Vec<String> = scratch.rows(&format!("{copies}.csv")).iter().map(|row| row[2].clone()).collect();
+        for (batch, extra, wher) in [(copies, &base[..2], "in input batch"), ("new", &base[..], "in base CAR")] {
+            let ran = id_hash(&scratch, batch, "refused", extra);
+            assert_eq!(ran.code, 2, "{}", ran.stdout);
+            assert!(ran.stderr.contains(r#"duplicate identity ("P-1")"#) && ran.stderr.contains(wher), "{}", ran.stderr);
+            assert!(ran.stderr.contains("different facts in property\n"), "{}", ran.stderr);
+            assert_eq!(records.iter().filter(|cid| ran.stderr.contains(*cid)).count(), 2, "{}", ran.stderr);
+            assert!(!ran.stderr.contains("LOT"), "{}", ran.stderr);
+            assert!(!scratch.path("refused.car").exists() && !scratch.path("refused.csv").exists());
+        }
     }
+    // Nor do captures of one record in the input tell which is newer.
+    download(&scratch, "captures", "a", "P-1", "LOT 1", 1);
+    download(&scratch, "captures", "b", "P-1", "LOT 2", 2);
+    let ran = id_hash(&scratch, "captures", "refused", &["--identity-field", "parcel_identifier"]);
+    assert!(ran.code == 2 && ran.stderr.contains("in input batch"), "{}", ran.stderr);
+}
+
+#[test]
+fn keeps_one_of_the_records_that_differ_only_in_their_request() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    // A site that names a document by a new token in every search.
+    for (name, token) in [("a", "x1"), ("b", "x2")] {
+        let request = json!({
+            "method": "POST", "url": "https://county.example.com/pdf",
+            "headers": {"content-type": "application/json"}, "json": {"ID": token}
+        });
+        download_from(&scratch, "base", name, "P-1", "LOT 1", 1, &request);
+        let turned = if name == "a" { "b" } else { "a" };
+        std::fs::create_dir_all(scratch.path("turned")).unwrap();
+        std::fs::copy(scratch.path(&format!("base/{name}.zip")), scratch.path(&format!("turned/{turned}.zip"))).unwrap();
+    }
+    let batch = merge(&scratch, "base", None, "batch");
+    assert_eq!((&batch["records"]["total"], &batch["records"]["duplicates"]), (&json!(1), &json!(1)));
+    merge(&scratch, "turned", None, "turned");
+    assert!(std::fs::read(scratch.path("batch.car")).unwrap() == std::fs::read(scratch.path("turned.car")).unwrap());
+
+    let root = publish(&scratch, "base");
+    download(&scratch, "new", "c", "P-2", "LOT 2", 1);
+    let merged = merge(&scratch, "new", Some(("base", &root)), "merged");
+    assert_eq!(merged["records"], json!({"total": 2, "added": 1, "updated": 0, "unchanged": 0, "preserved": 1, "duplicates": 1}));
 }
 
 #[test]
