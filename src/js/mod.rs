@@ -7,14 +7,20 @@
 //! only through HTTP requests the sandbox allows, and is stopped at its
 //! deadline.
 
-use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
-use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Promise, Runtime, TypedArray, Value};
+use rquickjs::{
+    qjs, Context, Ctx, Exception, FromJs, Function, Module, Object, Promise, Runtime, TypedArray, Value, WriteOptions,
+};
+use sha2::Digest;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::mem::MaybeUninit;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const NODE: &str = include_str!("node.js");
@@ -22,6 +28,201 @@ const NODE: &str = include_str!("node.js");
 const CHEERIO: &str = include_str!("../../assets/cheerio.js");
 /// Source units and their canonical paths (`docs/source-units.md`): one function expression, called with cheerio.
 const UNITS: &str = include_str!("../../assets/units.js");
+
+const BYTECODE_CACHE_LIMIT: usize = 256;
+const BYTECODE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+static NODE_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
+static CHEERIO_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
+static UNITS_BYTECODE: OnceLock<Arc<[u8]>> = OnceLock::new();
+static BYTECODE_CACHE: LazyLock<Mutex<BytecodeCache>> = LazyLock::new(|| Mutex::new(BytecodeCache::default()));
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CodeKind {
+    Script { strict: bool },
+    Module,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    kind: CodeKind,
+    name: String,
+    hash: [u8; 32],
+}
+
+#[derive(Default)]
+struct BytecodeCache {
+    entries: HashMap<CacheKey, (Arc<[u8]>, u64)>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl BytecodeCache {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<[u8]>> {
+        let (bytes, seen) = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        *seen = self.tick;
+        Some(Arc::clone(bytes))
+    }
+
+    fn insert(&mut self, key: CacheKey, bytes: Arc<[u8]>) {
+        if bytes.len() > BYTECODE_CACHE_MAX_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= BYTECODE_CACHE_LIMIT || self.total_bytes + bytes.len() > BYTECODE_CACHE_MAX_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, seen))| *seen).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some((removed, _)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes += bytes.len();
+        self.entries.insert(key, (bytes, self.tick));
+    }
+}
+
+fn source_hash(source: &str) -> [u8; 32] {
+    sha2::Sha256::digest(source.as_bytes()).into()
+}
+
+fn cache_get(key: &CacheKey) -> Option<Arc<[u8]>> {
+    BYTECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+}
+
+fn cache_insert(key: CacheKey, bytes: Arc<[u8]>) {
+    BYTECODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, bytes);
+}
+
+fn eval_script_bytecode<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, bytes: &[u8]) -> rquickjs::Result<T> {
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `bytes` was produced by `JS_WriteObject` with `JS_WRITE_OBJ_BYTECODE` in this process
+    // and is valid for the duration of `JS_ReadObject`, which copies its contents (JS_READ_OBJ_ROM_DATA is 0).
+    // `JS_EvalFunction` always consumes `obj` on both success and error.
+    let val = unsafe {
+        let obj = qjs::JS_ReadObject(raw, bytes.as_ptr(), bytes.len() as _, qjs::JS_READ_OBJ_BYTECODE as i32);
+        if qjs::JS_IsException(obj) {
+            return Err(rquickjs::Error::Exception);
+        }
+        let val = qjs::JS_EvalFunction(raw, obj);
+        if qjs::JS_IsException(val) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Value::from_raw(ctx.clone(), val)
+    };
+    T::from_js(ctx, val)
+}
+
+fn compile_and_eval_script<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    source: &str,
+    filename: &str,
+    strict: bool,
+) -> rquickjs::Result<(Arc<[u8]>, T)> {
+    let c_src = CString::new(source).map_err(|_| Exception::throw_message(ctx, "Script contains interior NUL byte"))?;
+    let c_file = CString::new(filename).map_err(|_| Exception::throw_message(ctx, "Filename contains interior NUL byte"))?;
+    let mut flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
+    if strict {
+        flags |= qjs::JS_EVAL_FLAG_STRICT as i32;
+    }
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `c_src` and `c_file` are NUL-terminated C strings valid across `JS_Eval`; `obj` is owned
+    // by this frame until freed on write error or consumed by `JS_EvalFunction`; `buf` is copied before `js_free`.
+    let (bytecode, val) = unsafe {
+        let obj = qjs::JS_Eval(raw, c_src.as_ptr(), source.len() as _, c_file.as_ptr(), flags);
+        if qjs::JS_IsException(obj) {
+            return Err(rquickjs::Error::Exception);
+        }
+        let mut len = MaybeUninit::uninit();
+        let buf = qjs::JS_WriteObject(raw, len.as_mut_ptr(), obj, qjs::JS_WRITE_OBJ_BYTECODE as i32);
+        if buf.is_null() {
+            qjs::JS_FreeValue(raw, obj);
+            return Err(rquickjs::Error::Exception);
+        }
+        let len = len.assume_init();
+        let bytecode: Arc<[u8]> = std::slice::from_raw_parts(buf, len as _).into();
+        qjs::js_free(raw, buf.cast());
+        let val = qjs::JS_EvalFunction(raw, obj);
+        if qjs::JS_IsException(val) {
+            return Err(rquickjs::Error::Exception);
+        }
+        (bytecode, Value::from_raw(ctx.clone(), val))
+    };
+    Ok((bytecode, T::from_js(ctx, val)?))
+}
+
+fn eval_static<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    slot: &OnceLock<Arc<[u8]>>,
+    source: impl FnOnce() -> std::borrow::Cow<'static, str>,
+    filename: &str,
+) -> rquickjs::Result<T> {
+    if let Some(bytes) = slot.get() {
+        #[cfg(test)]
+        BYTECODE_HITS.with(|n| n.set(n.get() + 1));
+        return eval_script_bytecode(ctx, bytes);
+    }
+    let text = source();
+    let (bytes, value) = compile_and_eval_script(ctx, &text, filename, false)?;
+    let _ = slot.set(bytes);
+    Ok(value)
+}
+
+fn eval_cheerio<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    #[cfg(test)]
+    CHEERIO_LOADS.with(|n| n.set(n.get() + 1));
+    eval_static(
+        ctx,
+        &CHEERIO_BYTECODE,
+        || std::borrow::Cow::Owned(format!("(function (module, exports) {{\n{CHEERIO}\n}})")),
+        "cheerio.js",
+    )
+}
+
+fn eval_cached<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, source: &str, name: &str, strict: bool) -> rquickjs::Result<T> {
+    let key = CacheKey { kind: CodeKind::Script { strict }, name: name.to_string(), hash: source_hash(source) };
+    if let Some(bytes) = cache_get(&key) {
+        #[cfg(test)]
+        BYTECODE_HITS.with(|n| n.set(n.get() + 1));
+        return eval_script_bytecode(ctx, &bytes);
+    }
+    let (bytes, value) = compile_and_eval_script(ctx, source, name, strict)?;
+    cache_insert(key, bytes);
+    Ok(value)
+}
+
+fn declare_cached_module<'js>(ctx: Ctx<'js>, name: &str, source: &str) -> rquickjs::Result<Module<'js, Declared>> {
+    let key = CacheKey { kind: CodeKind::Module, name: name.to_string(), hash: source_hash(source) };
+    if let Some(bytes) = cache_get(&key) {
+        #[cfg(test)]
+        BYTECODE_HITS.with(|n| n.set(n.get() + 1));
+        // SAFETY: `bytes` was serialized by `Module::write` in this process.
+        return unsafe { Module::load(ctx, &bytes) };
+    }
+    let module = Module::declare(ctx, name, source)?;
+    if let Ok(bytes) = module.write(WriteOptions::default()) {
+        cache_insert(key, Arc::from(bytes));
+    }
+    Ok(module)
+}
+
+/// Relative POSIX-style path inside `root` for cache keys that stay stable across temporary workspaces.
+fn sandbox_rel(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let parts: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn sandbox_module_id(root: &Path, path: &Path) -> Option<String> {
+    sandbox_rel(root, path).map(|rel| format!("sandbox:/{rel}"))
+}
 
 /// Where a script may read and write, and for how long it may run.
 pub struct Sandbox {
@@ -173,12 +374,18 @@ fn module(source: &str) -> bool {
     })
 }
 
-/// ES module names: built-ins by name, files by their path inside the sandbox.
-struct Files {
+/// ES module names: built-ins by name, sandbox files by `sandbox:/<relative-path>` so compiled module bytecode
+/// is reusable across per-request temporary workspaces.
+struct FilesResolver {
     root: PathBuf,
 }
 
-impl Resolver for Files {
+struct FilesLoader {
+    root: PathBuf,
+    entry: Option<(String, String)>,
+}
+
+impl Resolver for FilesResolver {
     fn resolve<'js>(
         &mut self,
         ctx: &Ctx<'js>,
@@ -186,31 +393,55 @@ impl Resolver for Files {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
+        if let Some(rel) = name.strip_prefix("sandbox:/") {
+            let candidate = self.root.join(rel).to_string_lossy().into_owned();
+            if let Some(file) = inside(&self.root, &candidate).filter(|file| file.is_file()) {
+                if let Some(id) = sandbox_module_id(&self.root, &file) {
+                    return Ok(id);
+                }
+            }
+            return Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}' imported from {base}")));
+        }
         if !name.starts_with('.') && !name.starts_with('/') {
             return Ok(name.strip_prefix("node:").unwrap_or(name).to_string());
         }
-        let from = Path::new(base).parent().unwrap_or(Path::new("/"));
+        let real_base = match base.strip_prefix("sandbox:/") {
+            Some(rel) => self.root.join(rel),
+            None => PathBuf::from(base),
+        };
+        let from = real_base.parent().unwrap_or(&self.root);
         let wanted = from.join(name).to_string_lossy().into_owned();
         for candidate in [wanted.clone(), format!("{wanted}.js"), format!("{wanted}.mjs"), format!("{wanted}/index.js")] {
-            if inside(&self.root, &candidate).is_some_and(|file| file.is_file()) {
-                return Ok(inside(&self.root, &candidate).expect("just checked").to_string_lossy().into_owned());
+            if let Some(file) = inside(&self.root, &candidate).filter(|file| file.is_file()) {
+                return Ok(sandbox_module_id(&self.root, &file).unwrap_or_else(|| file.to_string_lossy().into_owned()));
             }
         }
         Err(Exception::throw_message(ctx, &format!("Cannot find module '{name}' imported from {base}")))
     }
 }
 
-impl Loader for Files {
+impl Loader for FilesLoader {
     fn load<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
+        if let Some(rel) = name.strip_prefix("sandbox:/") {
+            if let Some((entry_id, source)) = &self.entry {
+                if entry_id == name {
+                    return declare_cached_module(ctx.clone(), name, source);
+                }
+            }
+            let joined = self.root.join(rel).to_string_lossy().into_owned();
+            let path = reach(ctx, &self.root, "open", &joined)?;
+            let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
+            return declare_cached_module(ctx.clone(), name, &source);
+        }
         if name.starts_with('/') {
             let path = reach(ctx, &self.root, "open", name)?;
             let source = std::fs::read_to_string(&path).map_err(|error| refuse(ctx, &error, "open", name))?;
-            return Module::declare(ctx.clone(), name, source);
+            return declare_cached_module(ctx.clone(), name, &source);
         }
         // A built-in: its CommonJS exports, re-exported by name.
         let host: Object = ctx.globals().get("__host")?;
@@ -229,13 +460,13 @@ impl Loader for Files {
             serde_json::Value::String(name.to_string()),
             listed.join("\n")
         );
-        Module::declare(ctx.clone(), name, source)
+        declare_cached_module(ctx.clone(), name, &source)
     }
 }
 
-/// Call a JavaScript function, given as source text, with one JSON argument; returns its JSON result.
-/// The function sees no host: no files, no network, only the language and `prelude`.
-fn compute(prelude: &str, function: &str, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+/// Call one function of the source-unit API (`assets/units.js`) with these arguments.
+/// The same code is what transform handlers get as `require('units')`.
+pub fn units(name: &str, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(1 << 30);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -247,23 +478,28 @@ fn compute(prelude: &str, function: &str, input: &serde_json::Value) -> Result<s
             let message = thrown.as_exception().and_then(|error| error.message());
             message.unwrap_or_else(|| format!("{error}: {thrown:?}"))
         };
-        let source = format!("(function (input) {{ {prelude}\n return JSON.stringify(({function})(JSON.parse(input))); }})");
-        let call: Function = ctx.eval(source).map_err(explain)?;
-        let answer: String = call.call((input.to_string(),)).map_err(explain)?;
+        fn load_cheerio<'js>(ctx: Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+            let runner = eval_cheerio(&ctx)?;
+            let module = Object::new(ctx.clone())?;
+            let exports = Object::new(ctx.clone())?;
+            module.set("exports", exports.clone())?;
+            runner.call::<_, ()>((module.clone(), exports))?;
+            module.get("exports")
+        }
+        let load_cheerio = Function::new(ctx.clone(), load_cheerio).map_err(explain)?;
+        let factory: Function =
+            eval_static(&ctx, &UNITS_BYTECODE, || std::borrow::Cow::Borrowed(UNITS), "units.js").map_err(explain)?;
+        let api: Object = factory.call((load_cheerio,)).map_err(explain)?;
+        let invoke: Function = eval_cached(
+            &ctx,
+            "(function (api, name, raw) { return JSON.stringify(api[name](...JSON.parse(raw))); })",
+            "units_call.js",
+            false,
+        )
+        .map_err(explain)?;
+        let answer: String = invoke.call((api, name, arguments.to_string())).map_err(explain)?;
         serde_json::from_str(&answer).map_err(|error| error.to_string())
     })
-}
-
-/// The prelude that defines `cheerio` for `compute`.
-fn with_cheerio() -> String {
-    format!("const module = {{ exports: {{}} }}; (function (module, exports) {{ {CHEERIO}\n }})(module, module.exports); const cheerio = module.exports;")
-}
-
-/// Call one function of the source-unit API (`assets/units.js`) with these arguments.
-/// The same code is what transform handlers get as `require('units')`.
-pub fn units(name: &str, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let prelude = format!("{} const units = ({UNITS})(cheerio);", with_cheerio());
-    compute(&prelude, &format!("(args) => units.{name}(...args)"), arguments)
 }
 
 /// Functions a caller offers to JavaScript: called with a name and JSON arguments, answering with JSON.
@@ -285,12 +521,19 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
         Failed { code, timed_out, log_bytes, stdout: std::mem::take(&mut out.stdout), stderr: std::mem::take(&mut out.stderr) }
     };
     let broken = |error: rquickjs::Error| failed(1, false, format!("JavaScript engine error: {error}"));
+    let name = file.to_string_lossy().into_owned();
+    let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
+    let esm = module(&source);
+    let esm_target = sandbox_module_id(&sandbox.root, file).unwrap_or_else(|| name.clone());
     let runtime = Runtime::new().map_err(broken)?;
     runtime.set_memory_limit(2 << 30);
     runtime.set_max_stack_size(8 << 20);
     let stop = limit.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || crate::signal::interrupted() || Instant::now() > stop.get())));
-    runtime.set_loader(Files { root: sandbox.root.clone() }, Files { root: sandbox.root.clone() });
+    runtime.set_loader(
+        FilesResolver { root: sandbox.root.clone() },
+        FilesLoader { root: sandbox.root.clone(), entry: esm.then(|| (esm_target.clone(), source.clone())) },
+    );
     let rejections = unhandled.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _promise, reason, handled| {
         let mut waiting = rejections.borrow_mut();
@@ -330,12 +573,13 @@ pub fn run(file: &Path, entry: &str, sandbox: &Sandbox, bridge: Bridge<'_>) -> R
                 None => failed(1, false, described),
             }
         };
-        let name = file.to_string_lossy();
         let host = build(&ctx, sandbox, &out, &exit, &limit, &bridge, &name).map_err(|error| fail(thrown(&ctx, None, &error)))?;
-        let source = std::fs::read_to_string(file).map_err(|error| failed(1, false, format!("{name}: {error}")))?;
+        let entry_fn: Function =
+            eval_cached(&ctx, entry, "entry.js", false).map_err(|error| fail(thrown(&ctx, Some(&host), &error)))?;
+        let target = if esm { esm_target.as_str() } else { name.as_str() };
         let started = host
             .get::<_, Function>("invoke")
-            .and_then(|invoke| invoke.call::<_, Promise>((name.as_ref(), entry, module(&source))));
+            .and_then(|invoke| invoke.call::<_, Promise>((target, entry_fn, esm, source.as_str())));
         let promise = match started {
             Ok(promise) => promise,
             Err(_) if exit.get() == Some(0) => return Ok(()),
@@ -415,8 +659,13 @@ fn build<'js>(
     let started = Instant::now();
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     host.set("now", Function::new(ctx.clone(), move || clock + started.elapsed().as_secs_f64() * 1000.0)?)?;
-    host.set("cheerio", Function::new(ctx.clone(), || CHEERIO)?)?;
-    host.set("units", Function::new(ctx.clone(), || UNITS)?)?;
+    host.set("cheerio", Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Function<'js>> { eval_cheerio(&ctx) })?)?;
+    host.set(
+        "units",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Function<'js>> {
+            eval_static(&ctx, &UNITS_BYTECODE, || std::borrow::Cow::Borrowed(UNITS), "units.js")
+        })?,
+    )?;
     host.set(
         "sha256",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| {
@@ -424,13 +673,12 @@ fn build<'js>(
             TypedArray::<u8>::new_copy(ctx, digest.as_slice())
         })?,
     )?;
+    let compile_root = sandbox.root.clone();
     host.set(
         "compile",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, body: String, file: String| -> rquickjs::Result<Function<'js>> {
-            let mut options = EvalOptions::default();
-            options.strict = false;
-            options.filename = Some(file);
-            ctx.eval_with_options(body, options)
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, body: String, file: String| -> rquickjs::Result<Function<'js>> {
+            let logical = sandbox_rel(&compile_root, Path::new(&file)).unwrap_or(file);
+            eval_cached(&ctx, &body, &logical, false)
         })?,
     )?;
     host.set(
@@ -690,7 +938,7 @@ fn build<'js>(
         })?,
     )?;
     ctx.globals().set("__host", host.clone())?;
-    let install: Function = ctx.eval(NODE)?;
+    let install: Function = eval_static(ctx, &NODE_BYTECODE, || std::borrow::Cow::Borrowed(NODE), "node.js")?;
     install.call::<_, ()>((host.clone(),))?;
     Ok(host)
 }
@@ -714,4 +962,162 @@ fn describe_rejection_value(value: &Value<'_>) -> String {
         return num.to_string();
     }
     "[object]".to_string()
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHEERIO_LOADS: Cell<usize> = const { Cell::new(0) };
+    static BYTECODE_HITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_script(source: &str, entry: &str) -> Result<Ran, Failed> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("handler.js");
+        std::fs::write(&file, source).unwrap();
+        let sandbox = Sandbox {
+            root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(10),
+            network: false,
+            ambient: true,
+            watch: None,
+        };
+        let mut bridge = |_name: &str, _args: serde_json::Value| Ok(serde_json::Value::Null);
+        run(&file, entry, &sandbox, &mut bridge)
+    }
+
+    #[test]
+    fn pure_json_handler_and_units_never_load_cheerio() {
+        let before = CHEERIO_LOADS.with(Cell::get);
+        let source = r#"
+import * as cheerio from 'cheerio';
+import units from 'units';
+export async function handler() {
+  const page = units.page('{"zoning":"R-1","lot":{"sqft":5000}}');
+  if (page.kind !== 'json' || page.units.length !== 2) throw new Error('bad json units');
+  const paths = units.withinJson({ zoning: 'R-1' }, ['zoning']);
+  if (paths[0] !== '$.zoning') throw new Error('bad withinJson');
+  if (typeof cheerio.load !== 'function') throw new Error('missing cheerio.load');
+}
+"#;
+        let entry = "(async (mod) => mod.handler())";
+        let ran = run_script(source, entry);
+        assert!(ran.is_ok(), "{ran:?}");
+        // Also verify standalone js::units() on JSON never loads cheerio.
+        let stripped = units("strip", &serde_json::json!([r#"{"zoning":"R-1"}"#, []])).unwrap();
+        assert_eq!(stripped["kind"], "json");
+        assert_eq!(CHEERIO_LOADS.with(Cell::get) - before, 0, "pure JSON handler and units must never load cheerio.js");
+
+        // Now verify HTML actually loads cheerio on demand and works.
+        let html_source = r#"
+import * as cheerio from 'cheerio';
+import units from 'units';
+export async function handler() {
+  const page = units.page('<div id="x">hello</div>');
+  if (page.kind !== 'html' || page.units[0].value !== 'hello') throw new Error('bad html units');
+  const $ = cheerio.load('<p id="a">ok</p>');
+  if ($('#a').text() !== 'ok') throw new Error('bad cheerio.load');
+}
+"#;
+        let ran_html = run_script(html_source, entry);
+        assert!(ran_html.is_ok(), "{ran_html:?}");
+        assert_eq!(CHEERIO_LOADS.with(Cell::get) - before, 1, "HTML handler should load cheerio.js once");
+    }
+
+    #[test]
+    fn repeated_runs_in_different_workspaces_reuse_bytecode_and_pick_up_edits() {
+        let entry =
+            "(async (mod, call) => { const fn = mod.handler || (mod.default && mod.default.handler); call('out', await fn()); })";
+        let run_pair = |files: &[(&str, &str)]| -> serde_json::Value {
+            let dir = tempfile::tempdir().unwrap();
+            let hdir = dir.path().join("handler");
+            std::fs::create_dir_all(&hdir).unwrap();
+            for (name, body) in files {
+                std::fs::write(hdir.join(name), body).unwrap();
+            }
+            let sandbox = Sandbox {
+                root: dir.path().to_path_buf(),
+                cwd: hdir.clone(),
+                timeout: Duration::from_secs(10),
+                network: false,
+                ambient: true,
+                watch: None,
+            };
+            let mut got = serde_json::Value::Null;
+            let mut bridge = |_name: &str, args: serde_json::Value| {
+                got = args[0].clone();
+                Ok(serde_json::Value::Null)
+            };
+            let ran = run(&hdir.join("handler.js"), entry, &sandbox, &mut bridge);
+            assert!(ran.is_ok(), "{ran:?}");
+            got
+        };
+
+        // ESM handler with relative helper import + cheerio
+        let esm_v1 = &[
+            ("helper.js", "export const tag = (v) => 'esm:' + v;"),
+            (
+                "handler.js",
+                "import * as cheerio from 'cheerio';\nimport { tag } from './helper.js';\nexport async function handler() { const $ = cheerio.load('<b>hi</b>'); return tag($('b').text()); }",
+            ),
+        ];
+        assert_eq!(run_pair(esm_v1), serde_json::json!("esm:hi"));
+        let hits_before = BYTECODE_HITS.with(Cell::get);
+        assert_eq!(run_pair(esm_v1), serde_json::json!("esm:hi"));
+        let hits_after = BYTECODE_HITS.with(Cell::get);
+        // Second run must hit cached bytecode for node.js, entry, handler.js, helper.js, cheerio wrapper, and cheerio.js
+        assert!(hits_after >= hits_before + 5, "expected >=5 bytecode cache hits, got {}", hits_after - hits_before);
+
+        // Edited ESM content in a fresh workspace must NOT serve stale bytecode
+        let esm_v2 = &[
+            ("helper.js", "export const tag = (v) => 'esm-v2:' + v;"),
+            (
+                "handler.js",
+                "import * as cheerio from 'cheerio';\nimport { tag } from './helper.js';\nexport async function handler() { const $ = cheerio.load('<b>yo</b>'); return tag($('b').text()); }",
+            ),
+        ];
+        assert_eq!(run_pair(esm_v2), serde_json::json!("esm-v2:yo"));
+
+        // CJS handler with relative helper require
+        let cjs_v1 = &[
+            ("helper.js", "exports.tag = (v) => 'cjs:' + v;"),
+            ("handler.js", "const { tag } = require('./helper'); exports.handler = async () => tag('ok');"),
+        ];
+        assert_eq!(run_pair(cjs_v1), serde_json::json!("cjs:ok"));
+        let cjs_before = BYTECODE_HITS.with(Cell::get);
+        assert_eq!(run_pair(cjs_v1), serde_json::json!("cjs:ok"));
+        let cjs_after = BYTECODE_HITS.with(Cell::get);
+        assert!(cjs_after >= cjs_before + 4, "expected >=4 CJS bytecode cache hits, got {}", cjs_after - cjs_before);
+    }
+
+    #[test]
+    fn bytecode_cache_bounds_entries_and_bytes_with_lru_eviction() {
+        let mut cache = BytecodeCache::default();
+        let make_key = |i: usize| CacheKey {
+            kind: CodeKind::Script { strict: false },
+            name: format!("s{i}.js"),
+            hash: source_hash(&format!("src-{i}")),
+        };
+        let hot = make_key(0);
+        cache.insert(hot.clone(), Arc::from(vec![1u8; 64]));
+        for i in 1..BYTECODE_CACHE_LIMIT {
+            cache.insert(make_key(i), Arc::from(vec![1u8; 64]));
+        }
+        // Touch `hot` so key 1 becomes the least recently used.
+        assert!(cache.get(&hot).is_some());
+        cache.insert(make_key(BYTECODE_CACHE_LIMIT), Arc::from(vec![1u8; 64]));
+        assert_eq!(cache.entries.len(), BYTECODE_CACHE_LIMIT);
+        assert!(cache.get(&hot).is_some(), "hot entry should survive LRU eviction");
+        assert!(cache.get(&make_key(1)).is_none(), "coldest entry should be evicted");
+
+        // Oversized entry is never cached and does not wipe existing entries.
+        let before = cache.entries.len();
+        cache.insert(make_key(9999), Arc::from(vec![0u8; BYTECODE_CACHE_MAX_BYTES + 1]));
+        assert_eq!(cache.entries.len(), before);
+        assert!(cache.total_bytes <= BYTECODE_CACHE_MAX_BYTES);
+    }
 }
