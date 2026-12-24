@@ -822,7 +822,7 @@ mod tests {
             stored.push((cid, bytes));
         }
         let ((_, root), counts) = builder
-            .write(&out, 2, &Space::new(0, &[]).unwrap(), 2, |item| {
+            .write(&out, 2, &Space::new(0, []).unwrap(), 2, |item| {
                 let (cid, bytes) = &stored[item];
                 Ok(Loaded {
                     name: format!("item-{item}"),
@@ -972,7 +972,7 @@ mod tests {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
             }
             mutate(&zip0);
-            let err = builder.finish(&out, &Space::new(0, &[]).unwrap(), 2, load).unwrap_err().to_string();
+            let err = builder.finish(&out, &Space::new(0, []).unwrap(), 2, load).unwrap_err().to_string();
             assert!(err.contains(expected_err), "expected error containing {expected_err:?}, got: {err}");
             assert_eq!(std::fs::read(&out).unwrap(), b"prior-car-bytes", "existing output CAR must stay untouched");
             assert_eq!(std::fs::read_dir(&out_dir).unwrap().flatten().count(), 1, "no temporary CAR file may remain");
@@ -1086,7 +1086,7 @@ mod tests {
             for item in 0..indices.len() {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
             }
-            builder.write(out, 2, &Space::new(0, &[]).unwrap(), 2, load).unwrap()
+            builder.write(out, 2, &Space::new(0, []).unwrap(), 2, load).unwrap()
         };
 
         let ((_, base_root), _) = build(&[0, 2, 4], None, &base_car);

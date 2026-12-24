@@ -26,6 +26,11 @@ fn hidden(name: &str) -> bool {
     name.starts_with('.') || name.starts_with("__")
 }
 
+/// Whether a ZIP entry is in a hidden folder or hidden itself, and left out of the property.
+pub fn ignored(entry: &str) -> bool {
+    entry.split(['/', '\\']).any(hidden)
+}
+
 /// The properties of a batch directory: its visible subdirectories and ZIPs,
 /// sorted by name. Empty when `dir` is a single property or not a directory.
 pub fn children(dir: &Path) -> Vec<PathBuf> {
@@ -86,7 +91,7 @@ impl Property {
         for at in 0..archive.len() {
             let mut entry = archive.by_index(at).map_err(|error| format!("{}: {error}", path.display()))?;
             let name = entry.name().map_err(|error| format!("{}: {error}", path.display()))?.replace('\\', "/");
-            if entry.is_dir() || name.split('/').any(hidden) {
+            if entry.is_dir() || ignored(&name) {
                 continue;
             }
             let mut content = Vec::new();

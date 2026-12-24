@@ -59,7 +59,7 @@ struct Hashed {
     packed: usize,
     /// Roots that could not be packed, by file name; a Seed is not one of them.
     left: Vec<String>,
-    /// The hashed ZIP of a single input, put in place after the CAR.
+    /// The hashed ZIP, put in place after the CAR.
     zip: Option<Output>,
 }
 
@@ -500,81 +500,76 @@ pub fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fai
     Ok((single, names, items))
 }
 
-/// The name and bytes of every file below a directory.
-fn held(dir: &Path) -> Vec<(String, u64)> {
-    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    entries
-        .flat_map(|entry| match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            true => held(&entry.path()),
-            false => {
-                let bytes = std::fs::metadata(entry.path()).map_or(0, |meta| meta.len());
-                vec![(entry.file_name().to_string_lossy().into_owned(), bytes)]
-            }
-        })
-        .collect()
+/// Bytes added to the CAR and taken as a hashed ZIP.
+type Sizes = (u64, u64);
+
+fn total(sizes: impl Iterator<Item = Sizes>) -> Sizes {
+    sizes.fold((0, 0), |sum, one| (sum.0.saturating_add(one.0), sum.1.saturating_add(one.1)))
 }
 
-/// The most bytes one input adds to the CAR and takes as a hashed ZIP, from file sizes and the ZIP's
-/// directory alone. An input that cannot be read counts as empty: reading it later names the reason.
-fn most(input: &Path) -> (u64, u64) {
+/// The most bytes a file adds, by its name, its size and its size in a ZIP. The blocks of a packed record
+/// and of a chunked source, and the entries of a ZIP, add something to it: its CID wherever it is named,
+/// and the chunk CIDs or DEFLATE headers of a large one.
+fn adds(name: &str, unpacked: u64, stored: u64) -> Sizes {
+    let lower = name.to_lowercase();
+    let car = unpacked.saturating_add(unpacked / 2048 + 128);
+    let zip = stored.saturating_add(stored / 2048 + 256);
+    match lower.ends_with(".json") || lower.ends_with(".tar.gz") {
+        true => (car, zip),
+        false if image(name) => (0, zip),
+        false => (0, 0),
+    }
+}
+
+fn held(dir: &Path) -> Sizes {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    total(entries.map(|entry| {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return held(&entry.path());
+        }
+        let bytes = std::fs::metadata(entry.path()).map_or(0, |meta| meta.len());
+        adds(&entry.file_name().to_string_lossy(), bytes, bytes)
+    }))
+}
+
+/// The most bytes one input adds, from file sizes and the ZIP's directory alone. An input that cannot be
+/// read counts as empty: reading it later names the reason.
+fn most(input: &Path) -> Sizes {
     // Opening a pipe would take its bytes away from the run.
     let opened = input.is_file().then(|| zip::ZipArchive::new(File::open(input).ok()?).ok()).flatten();
-    let files: Vec<(String, u64, u64)> = match opened {
-        Some(archive) => (0..archive.len())
-            .filter_map(|at| {
-                let entry = archive.by_index_data(at).ok()?;
-                Some((entry.name().ok()?.into_owned(), entry.size(), entry.compressed_size()))
-            })
-            .collect(),
-        None => held(input).into_iter().map(|(name, bytes)| (name, bytes, bytes)).collect(),
+    let Some(archive) = opened else {
+        return held(input);
     };
-    // What the blocks of a packed record and of a chunked source, or the entries of a ZIP, add to a file:
-    // its CID wherever it is named, and the chunk CIDs or DEFLATE headers of a large one.
-    let around = |bytes: u64, each: u64| bytes.saturating_add(bytes / 2048).saturating_add(each);
-    files.iter().fold((0u64, 0u64), |(car, zip), (name, unpacked, stored)| {
-        let lower = name.to_lowercase();
-        match lower.ends_with(".json") || lower.ends_with(".tar.gz") {
-            true => (car.saturating_add(around(*unpacked, 128)), zip.saturating_add(around(*stored, 256))),
-            false if image(name) => (car, zip.saturating_add(around(*stored, 256))),
-            false => (car, zip),
-        }
-    })
+    total((0..archive.len()).filter_map(|at| {
+        let entry = archive.by_index_data(at).ok()?;
+        let name = entry.name().ok().filter(|name| !crate::property::ignored(name))?;
+        Some(adds(&name, entry.size(), entry.compressed_size()))
+    }))
 }
 
 /// Check that the CAR and the hashed ZIPs of the inputs fit next to what is there.
 pub fn space(
     keep: u64,
     (_, _, items): &HashInputs,
-    output_zip: Option<&Path>,
     output_car: Option<&Path>,
     base: Option<&Path>,
     threads: usize,
 ) -> Result<Space, Fail> {
     let sizes = crate::spread(items, threads, |(from, _)| most(from));
-    let (blocks, zips) =
-        sizes.into_iter().fold((0u64, 0u64), |sum, one| (sum.0.saturating_add(one.0), sum.1.saturating_add(one.1)));
     // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
     let kept = base.and_then(|base| base.metadata().ok()).map_or(0, |meta| meta.len());
-    let car = output_car.map(|path| (path, blocks.saturating_add(kept)));
-    let zip = output_zip.map(target);
-    Space::new(keep, &car.into_iter().chain(zip.as_deref().map(|path| (path, zips))).collect::<Vec<_>>())
+    let car = output_car.map(|path| (path.to_path_buf(), total(sizes.iter().copied()).0.saturating_add(kept)));
+    let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| Some((target(to.as_deref()?), *bytes)));
+    // A device or a pipe takes no space.
+    let zips = zips.filter(|(path, _)| path.is_file() || !path.exists());
+    Space::new(keep, car.into_iter().chain(zips))
 }
 
-/// The ZIP of a batch member is put in place right away.
-fn hash_one(
-    (from, to): &(PathBuf, Option<PathBuf>),
-    single: bool,
-    space: &Space,
-    shared: &Mutex<Shared>,
-) -> Result<Hashed, String> {
+fn hash_one((from, to): &(PathBuf, Option<PathBuf>), space: &Space, shared: &Mutex<Shared>) -> Result<Hashed, String> {
     let opened = Property::open(from)?;
     let hashed = property(&opened, shared)?;
     let zip = to.as_ref().map(|to| zip(to, &opened, &hashed, space)).transpose()?;
-    if single {
-        return Ok(Hashed { zip, ..hashed });
-    }
-    zip.map(Output::commit).transpose()?;
-    Ok(hashed)
+    Ok(Hashed { zip, ..hashed })
 }
 
 /// Hash a single property or every property of a batch directory.
@@ -592,8 +587,9 @@ pub fn run(
         return run_identity(inputs, output_csv, output_car, identity, space, shared, threads);
     }
     let &(single, ref names, ref items) = inputs;
-    let mut csv = BufWriter::new(Output::create(output_csv)?);
-    let mut zip = None;
+    let (file, output) = Output::create(output_csv)?;
+    let mut csv = BufWriter::new(file);
+    let mut zips = Vec::new();
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
     let mut archive = output_car.map(|path| Archive::create(path, space)).transpose()?;
     let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
@@ -601,7 +597,7 @@ pub fn run(
     // Each result holds its source archives until written. Keep only one
     // property per worker in memory, preserving the order of the inputs.
     for slice in items.chunks(threads) {
-        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, single, space, shared));
+        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, space, shared));
         for result in results {
             let name = &names[done];
             done += 1;
@@ -614,7 +610,7 @@ pub fn run(
                     continue;
                 }
             };
-            zip = hashed.zip;
+            zips.extend(hashed.zip);
             let owner = hashed.property_cid.as_deref().unwrap_or_default();
             outcome.groups += hashed.entries.len();
             for entry in hashed.entries {
@@ -639,12 +635,12 @@ pub fn run(
             }
         }
     }
-    let csv = csv.into_inner().map_err(|e| e.into_error())?;
+    csv.flush()?;
+    space.look()?;
     if let Some(archive) = archive.filter(|a| a.count > 0 || outcome.failed.is_empty()) {
         outcome.car = Some(archive.close()?);
     }
-    zip.map(Output::commit).transpose()?;
-    csv.commit()?;
+    zips.into_iter().chain([output]).try_for_each(Output::commit)?;
     Ok(outcome)
 }
 
@@ -686,14 +682,15 @@ fn run_identity(
     let mut builder = incremental::Builder::new(identity, outputs, shared, threads)?;
     // Fail before Pass 1 (and any --output-zip writes) if --output-car's directory is not writable.
     drop(crate::temporary(output_car).map_err(|error| format!("cannot write {}: {error}", output_car.display()))?);
-    let mut csv = BufWriter::new(Output::create(output_csv)?);
-    let mut zip = None;
+    let (file, output) = Output::create(output_csv)?;
+    let mut csv = BufWriter::new(file);
+    let mut zips = Vec::new();
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
     let load_item = |item: usize| load_property(&items[item].0, &names[item], shared);
     let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     for slice in items.chunks(threads) {
-        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, single, space, shared));
+        let results: Vec<Result<Hashed, String>> = crate::spread(slice, threads, |item| hash_one(item, space, shared));
         for result in results {
             let item = done;
             let name = &names[item];
@@ -702,7 +699,7 @@ fn run_identity(
             if let Some((file, reason)) = hashed.errors.first() {
                 return Err(format!("{name}: {file}: {reason}").into());
             }
-            zip = hashed.zip;
+            zips.extend(hashed.zip);
             let owner = hashed.property_cid.as_deref().unwrap_or_default();
             outcome.groups += hashed.entries.len();
             for entry in hashed.entries {
@@ -733,10 +730,9 @@ fn run_identity(
             outcome.packed += hashed.packed;
         }
     }
-    let csv = csv.into_inner().map_err(|e| e.into_error())?;
+    csv.flush()?;
     let (car, counts) = builder.finish(output_car, space, threads, load_item)?;
-    zip.map(Output::commit).transpose()?;
-    csv.commit()?;
+    zips.into_iter().chain([output]).try_for_each(Output::commit)?;
     outcome.car = Some(car);
     outcome.records = Some(counts);
     Ok(outcome)

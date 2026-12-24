@@ -617,7 +617,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         .or_else(|| (!args.no_output_zip && args.output_car.is_none()).then_some(Path::new("hashed-data.zip")));
     let inputs = hash::inputs(&args.input, output_zip)?;
     let output_car = args.output_car.as_deref();
-    let space = hash::space(args.keep_free, &inputs, output_zip, output_car, args.base_car.as_deref(), threads())?;
+    let space = hash::space(args.keep_free, &inputs, output_car, args.base_car.as_deref(), threads())?;
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let outcome = hash::run(&inputs, &args.output_csv, output_car, identity.as_ref(), &space, &shared, threads())
         .map_err(|error| space.explain(error))?;
@@ -731,7 +731,7 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         state: args.state.clone(),
         fips: args.fips.clone(),
     });
-    let space = space::Space::new(args.keep_free, &[(&args.output, 0)])?;
+    let space = space::Space::new(args.keep_free, [(args.output.clone(), 0)])?;
     let failed = |error: Fail| space.explain(format!("Failed to export tables: {error}").into());
     let exported =
         tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &space, &mut schemas)

@@ -53,17 +53,13 @@ pub struct Space {
 impl Space {
     /// Refuse to start when an output does not fit. `outputs` pairs each path with the most bytes it
     /// can take, 0 where there is no estimate. Outputs on one filesystem add up.
-    pub fn new(keep: u64, outputs: &[(&Path, u64)]) -> Result<Space, Fail> {
+    pub fn new(keep: u64, outputs: impl IntoIterator<Item = (PathBuf, u64)>) -> Result<Space, Fail> {
         let mut disks: BTreeMap<u64, (PathBuf, u64)> = BTreeMap::new();
         for (path, most) in outputs {
-            // A device or a pipe takes no space.
-            if path.exists() && !path.is_file() && !path.is_dir() {
-                continue;
-            }
             let path = std::path::absolute(path)?;
             let dir = path.ancestors().find(|dir| dir.is_dir()).unwrap_or(Path::new("/"));
             let disk = disks.entry(dir.metadata()?.dev()).or_insert_with(|| (dir.to_path_buf(), 0));
-            disk.1 = disk.1.saturating_add(*most);
+            disk.1 = disk.1.saturating_add(most);
         }
         for (dir, most) in disks.values() {
             if let Some(shortage) = shortage(dir, *most, keep)? {
@@ -93,21 +89,18 @@ impl Space {
         Ok(())
     }
 
-    /// Write a file whose bytes are at hand, looking at the free space on the way.
-    pub fn fill(&self, out: &mut impl Write, bytes: &[u8]) -> Result<(), Fail> {
-        for part in bytes.chunks(STEP as usize) {
-            out.write_all(part)?;
-            self.wrote(part.len() as u64)?;
-        }
-        Ok(())
+    /// A file that counts what is written to it.
+    pub fn checked(&self, file: File) -> Checked<'_> {
+        Checked { space: self, file }
     }
 
     /// Write an output that only has to be put in place.
     pub fn output(&self, path: &Path, bytes: &[u8]) -> Result<Output, String> {
-        let mut out = Output::create(path)?;
-        self.fill(&mut out, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let (file, output) = Output::create(path)?;
+        let failed = |error| format!("cannot write {}: {error}", path.display());
+        self.checked(file).write_all(bytes).map_err(failed)?;
         self.look()?;
-        Ok(out)
+        Ok(output)
     }
 
     /// Whether an error means the run is out of space, so that it cannot go on with the next input.
@@ -126,23 +119,40 @@ impl Space {
     }
 }
 
+pub struct Checked<'a> {
+    space: &'a Space,
+    file: File,
+}
+
+impl Write for Checked<'_> {
+    /// Writes at most `STEP` bytes, so that no buffer is too large for the check.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(&bytes[..bytes.len().min(STEP as usize)])?;
+        self.space.wrote(written as u64).map_err(std::io::Error::other)?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// A file on its way to replace the one at its path, which stays as it is until `commit`. Dropped before
 /// that, it leaves nothing behind. A device or a pipe has nothing to keep and is written directly.
 pub struct Output {
     path: PathBuf,
-    file: File,
     staged: Option<TempPath>,
 }
 
 impl Output {
-    pub fn create(path: &Path) -> Result<Output, String> {
+    pub fn create(path: &Path) -> Result<(File, Output), String> {
         let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
         let path = target(path);
         if path.exists() && !path.is_file() {
-            return Ok(Output { file: File::create(&path).map_err(failed)?, path, staged: None });
+            return Ok((File::create(&path).map_err(failed)?, Output { path, staged: None }));
         }
         let (file, staged) = crate::temporary(&path).map_err(failed)?.into_parts();
-        Ok(Output { path, file, staged: Some(staged) })
+        Ok((file, Output { path, staged: Some(staged) }))
     }
 
     pub fn commit(self) -> Result<(), String> {
@@ -150,16 +160,6 @@ impl Output {
             return Ok(());
         };
         staged.persist(&self.path).map_err(|error| format!("cannot write {}: {}", self.path.display(), error.error))
-    }
-}
-
-impl Write for Output {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.file.write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
     }
 }
 

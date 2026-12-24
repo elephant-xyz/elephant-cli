@@ -183,7 +183,7 @@ elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 
 - **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
 - **`export-tables` has no estimate.** Tables take from under 1% to about a quarter of the CAR in published groups, and more with `--decode-source-documents`. It only checks that `--keep-free` is available before it starts.
-- **While writing**, both commands check again every 16 MiB and before they put the CAR or tables in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
+- **While writing**, both commands check again every 16 MiB and before they put the finished files in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
 
 With `--json`, stdout then holds the numbers in bytes. `needed_bytes` is the estimate plus `--keep-free`. It is left out when there is no estimate: for `export-tables`, and for a run that had already started. `available_bytes` is `0` when the system reports a full disk or a used-up quota.
 
@@ -191,7 +191,7 @@ With `--json`, stdout then holds the numbers in bytes. `needed_bytes` is the est
 {"error":"insufficient disk space in /data: 104.9 GB needed (89.9 GB estimated, 15.0 GB to keep free), 60.2 GB available","error_kind":"insufficient_disk_space","needed_bytes":104900000000,"available_bytes":60200000000}
 ```
 
-The run removes its own unfinished files. The inputs, `--base-car` and earlier outputs stay as they were. For a directory of properties, hashed ZIPs are put in place one by one, so those already complete stay as well.
+The run removes its own unfinished files. The inputs, `--base-car` and earlier outputs stay as they were. Hashed ZIPs, also those of a directory of properties, are put in place together after the CAR.
 
 ### Schema cache
 

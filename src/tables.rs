@@ -15,7 +15,7 @@ use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::packed;
 use crate::schemas::{manifest_url, Schemas};
-use crate::space::{Output, Space};
+use crate::space::{Checked, Output, Space};
 use crate::split;
 use crate::unixfs;
 use crate::Fail;
@@ -30,6 +30,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -83,9 +84,9 @@ struct Part {
     bytes: u64,
 }
 
-struct Open {
+struct Open<'a> {
     file: PathBuf,
-    writer: SerializedFileWriter<File>,
+    writer: SerializedFileWriter<Checked<'a>>,
     rows: u64,
     /// Row groups written so far; each adds metadata to the footer.
     groups: u64,
@@ -105,7 +106,7 @@ struct Writer<'a> {
     meta: Vec<(String, String)>,
     rows: Vec<Vec<Cell>>,
     pending: u64,
-    open: Option<Open>,
+    open: Option<Open<'a>>,
     parts: Vec<Part>,
     total: u64,
 }
@@ -181,11 +182,11 @@ impl Writer<'_> {
                 .set_created_by(format!("elephant-cli {}", env!("CARGO_PKG_VERSION")))
                 .set_key_value_metadata(Some(meta))
                 .build();
-            let writer = SerializedFileWriter::new(File::create(&file)?, Arc::new(schema), Arc::new(properties))?;
+            let writer =
+                SerializedFileWriter::new(self.space.checked(File::create(&file)?), Arc::new(schema), Arc::new(properties))?;
             self.open = Some(Open { file, writer, rows: 0, groups: 0 });
         }
         let open = self.open.as_mut().expect("just opened");
-        let before = open.writer.bytes_written();
         let mut group = open.writer.next_row_group()?;
         let mut at = 0;
         while let Some(mut column) = group.next_column()? {
@@ -237,7 +238,7 @@ impl Writer<'_> {
         open.groups += 1;
         self.rows.clear();
         self.pending = 0;
-        Ok(self.space.wrote((open.writer.bytes_written() - before) as u64)?)
+        Ok(())
     }
 
     /// Finish the open part and record its CID.
@@ -456,7 +457,7 @@ fn extract_source(
         file = format!("{stem}-{suffix}{extension}");
         suffix += 1;
     }
-    space.fill(&mut File::create(dir.join(file))?, &raw)
+    Ok(space.checked(File::create(dir.join(file))?).write_all(&raw)?)
 }
 
 /// Flush any single writer over `WRITER_DRAIN`, then flush the largest writer until total pending
@@ -975,7 +976,8 @@ fn settle(from: &Path, to: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBu
             settle(&entry.path(), &target, aside, moved)?;
             continue;
         }
-        let earlier = (!dir && target.is_file()).then(|| (target.clone(), aside.join(moved.len().to_string())));
+        let exists = target.symlink_metadata().is_ok_and(|meta| !meta.is_dir());
+        let earlier = (!dir && exists).then(|| (target.clone(), aside.join(moved.len().to_string())));
         for (from, to) in earlier.into_iter().chain([(entry.path(), target.clone())]) {
             std::fs::rename(&from, &to).map_err(|error| format!("cannot write {}: {error}", target.display()))?;
             moved.push((from, to));
@@ -989,13 +991,15 @@ impl Exported {
     pub fn publish(self, output: &Path, summary: Option<Output>) -> Result<(), Fail> {
         let aside = tempfile::tempdir_in(output)?;
         let mut moved = Vec::new();
-        settle(self.staged.path(), output, aside.path(), &mut moved)
-            .and_then(|()| Ok(summary.into_iter().chain(self.page).try_for_each(Output::commit)?))
-            .inspect_err(|_| {
-                for (from, to) in moved.iter().rev() {
-                    let _ = std::fs::rename(to, from);
-                }
-            })
+        let done = settle(self.staged.path(), output, aside.path(), &mut moved)
+            .and_then(|()| Ok(summary.into_iter().chain(self.page).try_for_each(Output::commit)?));
+        let Err(error) = done else {
+            return Ok(());
+        };
+        if moved.iter().rev().filter(|(from, to)| std::fs::rename(to, from).is_err()).count() > 0 {
+            return Err(format!("{error}; the earlier tables are in {}", aside.keep().display()).into());
+        }
+        Err(error)
     }
 }
 
@@ -1240,15 +1244,10 @@ pub fn export(
         group = Some(label);
     }
     space.look()?;
-    Ok(Exported {
-        root: tables_root.to_string(),
-        county_root: root.to_string(),
-        tables: export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect(),
-        group,
-        sources: export.sources.len(),
-        staged,
-        page: written,
-    })
+    let tables = export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect();
+    let sources = export.sources.len();
+    drop(export);
+    Ok(Exported { root: tables_root.to_string(), county_root: root.to_string(), tables, group, sources, staged, page: written })
 }
 
 #[cfg(test)]
@@ -1397,7 +1396,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cap: u64 = 4 << 20;
         let columns = ["cid", "name", "content", "url"];
-        let space = Space::new(0, &[]).unwrap();
+        let space = Space::new(0, []).unwrap();
         let mut writer = Writer {
             space: &space,
             table: Table {
@@ -1455,7 +1454,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let space = Space::new(0, &[]).unwrap();
+        let space = Space::new(0, []).unwrap();
         let make = |name: &str| Writer {
             space: &space,
             table: Table { name: name.to_string(), columns: vec![("v".to_string(), Kind::Text)], source: "test".to_string() },

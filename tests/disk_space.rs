@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use support::{zip_dir, Ran, Scratch};
 
-/// Every file below a directory with its bytes, and every directory with none.
+/// Every file below a directory with its bytes, and every directory and broken link with none.
 fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut found = BTreeMap::new();
     let mut open = vec![dir.to_path_buf()];
@@ -21,7 +21,7 @@ fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
                 open.push(path);
                 continue;
             }
-            found.insert(name, Some(std::fs::read(&path).unwrap()));
+            found.insert(name, std::fs::read(&path).ok());
         }
     }
     found
@@ -70,6 +70,11 @@ fn hash_refuses_before_writing_and_names_both_numbers() {
     // The base CAR is copied into the new one, so it counts in full.
     let car = std::fs::metadata(scratch.path("base.car")).unwrap().len();
     assert_eq!(estimates[1], estimates[0] + car);
+
+    // The CAR replaces a link to a device, so it takes space next to it.
+    std::os::unix::fs::symlink("/dev/null", scratch.path("null.car")).unwrap();
+    refused(&scratch.run(&["--json", "hash", "county", "--output-car", "null.car", "--keep-free", &huge]));
+    assert!(scratch.path("null.car").is_symlink());
 
     let text = scratch.run(&[&["hash"][..], &plain].concat());
     assert_eq!((text.code, text.stdout.as_str()), (2, ""));
@@ -127,26 +132,37 @@ fn the_estimate_leaves_out_files_that_no_output_holds() {
     let scratch = Scratch::new();
     scratch.lexicon();
     scratch.copy("hash/batch/county", "county");
-    zip_dir(&scratch.path("county/prop-a"), &scratch.path("county/zipped.zip"));
-    let estimate = || {
-        refused(&scratch.run(&[
-            "--json",
-            "hash",
-            "county",
-            "--output-car",
-            "a.car",
-            "--output-zip",
-            "zips",
-            "--keep-free",
-            &HUGE.to_string(),
-        ]))["needed_bytes"]
-            .clone()
-    };
-    let before = estimate();
-    std::fs::File::create(scratch.path("county/prop-a/old.car")).unwrap().set_len(1 << 30).unwrap();
-    std::fs::remove_file(scratch.path("county/zipped.zip")).unwrap();
-    zip_dir(&scratch.path("county/prop-a"), &scratch.path("county/zipped.zip"));
-    assert_eq!(estimate(), before);
+    scratch.copy("hash/batch/county/prop-a", "zipped");
+    zip_dir(&scratch.path("zipped"), &scratch.path("county/zipped.zip"));
+    let huge = HUGE.to_string();
+    let args = ["--json", "hash", "county", "--output-car", "a.car", "--output-zip", "zips", "--keep-free", &huge];
+    let before = refused(&scratch.run(&args))["needed_bytes"].clone();
+    // A file of another kind, and what macOS puts next to a source in a ZIP.
+    let megabyte = "x".repeat(1 << 20);
+    support::write_file(&scratch.path("county/prop-a"), "old.car", &megabyte);
+    support::write_file(&scratch.path("zipped"), "old.car", &megabyte);
+    support::write_file(&scratch.path("zipped"), "__MACOSX/._capture.tar.gz", &megabyte);
+    zip_dir(&scratch.path("zipped"), &scratch.path("county/zipped.zip"));
+    assert_eq!(refused(&scratch.run(&args))["needed_bytes"], before);
+}
+
+#[test]
+fn hashed_zips_replace_the_inputs_of_a_batch_only_when_the_run_succeeds() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.copy("hash/batch/county/prop-a", "one");
+    std::fs::create_dir(scratch.path("zips")).unwrap();
+    zip_dir(&scratch.path("one"), &scratch.path("zips/one.zip"));
+    std::fs::write(scratch.path("zips/two.zip"), "not a ZIP").unwrap();
+    let before = tree(&scratch.path("zips"));
+    let args = ["hash", "zips", "--output-zip", "zips", "--output-car", "a.car", "--identity-field", "parcel_identifier"];
+    assert_eq!(scratch.run(&args).code, 2);
+    assert_eq!(tree(&scratch.path("zips")), before);
+
+    std::fs::remove_file(scratch.path("zips/two.zip")).unwrap();
+    let ran = scratch.run(&args);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_ne!(tree(&scratch.path("zips"))["one.zip"], before["one.zip"]);
 }
 
 #[test]
@@ -170,20 +186,29 @@ fn export_tables_replaces_all_of_the_earlier_files_or_none() {
     let args = ["export-tables", "in/county.car", "--output", "tables", "--output-json", "summary.json"];
     assert_eq!(scratch.run(&args).code, 0);
     let written = tree(&scratch.path("tables"));
-    for name in written.iter().filter(|(_, bytes)| bytes.is_some()).map(|(name, _)| name) {
-        std::fs::write(scratch.path("tables").join(name), "earlier").unwrap();
-    }
-    // A directory where the last of the parts belongs.
-    let part = written.keys().rfind(|name| name.ends_with(".parquet")).unwrap();
-    std::fs::remove_file(scratch.path("tables").join(part)).unwrap();
-    std::fs::create_dir(scratch.path("tables").join(part)).unwrap();
+    let files: Vec<_> =
+        written.iter().filter(|(_, bytes)| bytes.is_some()).map(|(name, _)| scratch.path("tables").join(name)).collect();
     std::fs::write(scratch.path("summary.json"), "earlier").unwrap();
-    let before = tree(&scratch.0);
-    let ran = scratch.run(&args);
-    assert_eq!(ran.code, 2, "{}", ran.stdout);
-    assert_eq!(tree(&scratch.0), before);
+    // A directory where the last of the parts belongs.
+    let part = files.iter().rfind(|file| file.extension().is_some_and(|kind| kind == "parquet")).unwrap();
+    std::fs::remove_file(part).unwrap();
+    std::fs::create_dir(part).unwrap();
+    // The rest are files, and then links to nothing.
+    for linked in [false, true] {
+        for file in files.iter().filter(|file| *file != part) {
+            std::fs::remove_file(file).unwrap();
+            match linked {
+                true => std::os::unix::fs::symlink("nowhere", file).unwrap(),
+                false => std::fs::write(file, "earlier").unwrap(),
+            }
+        }
+        let before = tree(&scratch.0);
+        let ran = scratch.run(&args);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert_eq!(tree(&scratch.0), before);
+    }
 
-    std::fs::remove_dir(scratch.path("tables").join(part)).unwrap();
+    std::fs::remove_dir(part).unwrap();
     assert_eq!(scratch.run(&args).code, 0);
     assert_eq!(tree(&scratch.path("tables")), written);
 }
@@ -289,9 +314,9 @@ mod filling {
             assert!((MIB..2 * MIB).contains(&left), "{left}");
             assert_eq!(lost(1, 8, 7.5, 0, extra), 0);
         }
-        // The ZIP of a single record fits, and its CAR does not.
+        // The hashed ZIP fits and the CAR does not, and then the ZIP does not fit either. An earlier ZIP stays.
         assert_eq!(lost(1, 8, 6.5, 0, &["in/deed", "--output-zip", "disk/zips/deed.zip"]), 0);
-        // A hashed ZIP that does not fit ends the run of a batch too, and an earlier ZIP stays.
+        assert_eq!(lost(1, 8, 6.5, 0, &["in", "--output-zip", "disk/zips"]), 0);
         assert_eq!(lost(1, 8, 7.5, 0, &["in/deed", "--output-zip", "disk/zips/deed.zip"]), 0);
         assert_eq!(lost(1, 8, 7.5, 0, &["in", "--output-zip", "disk/zips"]), 0);
     }
@@ -314,19 +339,38 @@ mod filling {
         if !isolated() {
             return;
         }
-        for zip in ["disk/hashed.zip", "link.zip"] {
-            // More than the disk has, and then as much as only the estimate leaves: a file takes a whole page.
-            for keep in ["1000000", "58000"] {
-                let scratch = Scratch::new();
-                scratch.lexicon();
-                scratch.copy("hash/single/property", "property");
-                support::write_file(&scratch.path("before"), "hashed.zip", "earlier");
-                std::os::unix::fs::symlink("disk/hashed.zip", scratch.path("link.zip")).unwrap();
-                let args = ["--json", "hash", "property", "--output-zip", zip, "--keep-free", keep];
-                refused(&run(&scratch, 64 << 10, 0, &args));
-                assert_eq!(tree(&scratch.path("after")), tree(&scratch.path("before")));
-            }
+        // More than the disk has, and then as much as the estimate leaves and the files, which take whole
+        // pages, do not: the ZIP alone, or the ZIP and the CSV.
+        for (keep, args) in [
+            ("1000000", ["property", "--output-zip", "link.zip", "--output-csv", "a.csv"]),
+            ("1000000", ["county", "--output-zip", "zips", "--output-csv", "a.csv"]),
+            ("58000", ["property", "--output-zip", "disk/hashed.zip", "--output-csv", "a.csv"]),
+            ("54000", ["property", "--output-zip", "disk/hashed.zip", "--output-csv", "disk/a.csv"]),
+        ] {
+            let scratch = Scratch::new();
+            scratch.lexicon();
+            scratch.copy("hash/single/property", "property");
+            scratch.copy("hash/batch/county", "county");
+            support::write_file(&scratch.path("before"), "hashed.zip", "earlier");
+            std::fs::create_dir(scratch.path("zips")).unwrap();
+            std::os::unix::fs::symlink("disk/hashed.zip", scratch.path("link.zip")).unwrap();
+            std::os::unix::fs::symlink("../disk/hashed.zip", scratch.path("zips/prop-a.zip")).unwrap();
+            refused(&run(&scratch, 64 << 10, 0, &[&["--json", "hash", "--keep-free", keep][..], &args].concat()));
+            assert_eq!(tree(&scratch.path("after")), tree(&scratch.path("before")));
         }
+    }
+
+    #[test]
+    fn export_tables_checks_the_space_within_a_large_file() {
+        if !isolated() {
+            return;
+        }
+        let scratch = Scratch::new();
+        record(&scratch, 40 * MIB as usize);
+        let args = ["--json", "export-tables", "county.car", "--output", "disk/tables", "--decode-source-documents"];
+        let ran = run(&scratch, 41 * MIB, 0, &[&args[..], &["--keep-free", &(24 * MIB).to_string()]].concat());
+        let left = refused(&ran)["available_bytes"].as_u64().unwrap();
+        assert!((7 * MIB..24 * MIB).contains(&left), "{left}");
     }
 
     #[test]
