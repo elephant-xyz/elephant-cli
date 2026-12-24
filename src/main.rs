@@ -949,6 +949,7 @@ fn transform_with(
         Ok(trouble) => Fail::from(trouble.within("Transform failed")),
         Err(error) => format!("Transform failed: {error}").into(),
     })?;
+    let input_zip = args.input_zip.to_string_lossy();
     match done {
         transform::Done::Produced { mode, files, validation } => {
             let mut text = format!(
@@ -956,25 +957,21 @@ fn transform_with(
                 files.len(),
                 args.output_zip.display(),
             );
-            if let Some(checked) = &validation {
-                let noun = if checked.groups == 1 { "data group" } else { "data groups" };
-                text += &format!("  Validation:     passed ({} {noun})\n", checked.groups);
-            }
-            if let Some(selected) = &selected {
-                text += &selected.line();
-            }
             let mut json = json!({
                 "command": "transform",
                 "mode": mode,
-                "input_zip": args.input_zip,
-                "output_zip": args.output_zip,
+                "input_zip": input_zip,
+                "output_zip": args.output_zip.to_string_lossy(),
                 "files": files,
             });
-            if let Some(selected) = &selected {
-                json["script"] = selected.describe();
-            }
             if let Some(checked) = &validation {
+                let noun = if checked.groups == 1 { "data group" } else { "data groups" };
+                text += &format!("  Validation:     passed ({} {noun})\n", checked.groups);
                 json["validation"] = checked.to_json();
+            }
+            if let Some(selected) = &selected {
+                text += &selected.line();
+                json["script"] = selected.describe();
             }
             Ok(Done { json, text, passed: true })
         }
@@ -984,23 +981,21 @@ fn transform_with(
                 validation.groups,
                 validation.rows.len(),
             );
+            let mut json = json!({
+                "command": "transform",
+                "mode": mode,
+                "input_zip": input_zip,
+                "validation": validation.to_json(),
+            });
             if let Some(selected) = &selected {
                 text += &selected.line();
+                json["script"] = selected.describe();
             }
             for row in validation.rows.iter().take(20) {
                 text += &format!("  {} ({}): {}\n", row.file, row.path, row.message);
             }
             if validation.rows.len() > 20 {
                 text += &format!("  ... and {} more errors\n", validation.rows.len() - 20);
-            }
-            let mut json = json!({
-                "command": "transform",
-                "mode": mode,
-                "input_zip": args.input_zip,
-                "validation": validation.to_json(),
-            });
-            if let Some(selected) = &selected {
-                json["script"] = selected.describe();
             }
             Ok(Done { json, text, passed: false })
         }
@@ -1015,7 +1010,7 @@ fn transform_with(
             let json = json!({
                 "command": "transform",
                 "mode": "handler",
-                "input_zip": args.input_zip,
+                "input_zip": input_zip,
                 "script": selected.describe(),
                 "outcome": outcome,
                 "reason": reason,

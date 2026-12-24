@@ -944,52 +944,39 @@ fn output_symlink_stays_intact_preserves_target_permissions_and_rejects_readonly
     let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644));
 }
 
+fn county_args<'a>(handler: &'a str, out: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        handler,
+        "--data-group",
+        "County",
+        "--embed-captures",
+        "--output-zip",
+        out,
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
 #[test]
 fn validates_transformed_output_in_memory_without_temp_files_or_csv() {
     let scratch = Scratch::new();
     let blocked = blocked_tmp(&scratch);
+    let env = [("TMPDIR", blocked.as_str())];
     scratch.lexicon_source_document();
     pack("transform/v2/input", &scratch.path("input.zip"));
     pack("transform/v2/handler", &scratch.path("handler.zip"));
 
     // Baseline without --validate: no "validation" field in JSON.
-    let baseline = scratch.run_with(
-        &[
-            "--json",
-            "transform",
-            "--input-zip",
-            "input.zip",
-            "--transform-zip",
-            "handler.zip",
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--output-zip",
-            "baseline.zip",
-        ],
-        &[("TMPDIR", blocked.as_str())],
-    );
+    let baseline = scratch.run_with(&county_args("handler.zip", "baseline.zip", &["--json"]), &env);
     assert_eq!(baseline.code, 0, "{}", baseline.stderr);
     assert!(baseline.json().get("validation").is_none(), "baseline should omit validation: {}", baseline.stdout);
 
     // Combined transform --validate with --json: validates in memory with blocked TMPDIR, writes no CSV.
-    let combined = scratch.run_with(
-        &[
-            "--json",
-            "transform",
-            "--input-zip",
-            "input.zip",
-            "--transform-zip",
-            "handler.zip",
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--validate",
-            "--output-zip",
-            "combined.zip",
-        ],
-        &[("TMPDIR", blocked.as_str())],
-    );
+    let combined = scratch.run_with(&county_args("handler.zip", "combined.zip", &["--json", "--validate"]), &env);
     assert_eq!(combined.code, 0, "stderr: {}\nstdout: {}", combined.stderr, combined.stdout);
     let report = combined.json();
     assert_eq!(report["command"], "transform");
@@ -1009,22 +996,7 @@ fn validates_transformed_output_in_memory_without_temp_files_or_csv() {
     assert_sorted_deflated(&scratch.path("combined.zip"));
 
     // Text mode also reports validation passed.
-    let text_run = scratch.run_with(
-        &[
-            "transform",
-            "--input-zip",
-            "input.zip",
-            "--transform-zip",
-            "handler.zip",
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--validate",
-            "--output-zip",
-            "combined-text.zip",
-        ],
-        &[("TMPDIR", blocked.as_str())],
-    );
+    let text_run = scratch.run_with(&county_args("handler.zip", "combined-text.zip", &["--validate"]), &env);
     assert_eq!(text_run.code, 0, "{}", text_run.stderr);
     assert!(text_run.stdout.contains("Validation:     passed (1 data group)"), "{}", text_run.stdout);
 
@@ -1127,6 +1099,7 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
         ),
     ];
 
+    let env = [("TMPDIR", blocked.as_str())];
     for (name, source) in cases {
         let handler_zip = format!("{name}-handler.zip");
         zip_of(&[("handler.js", source)], &scratch.path(&handler_zip));
@@ -1134,19 +1107,7 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
         // 1. Standalone transform -> validate
         let standalone_zip = format!("{name}.zip");
         let standalone_csv = format!("{name}.csv");
-        let t = scratch.run(&[
-            "--json",
-            "transform",
-            "--input-zip",
-            "input.zip",
-            "--transform-zip",
-            &handler_zip,
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--output-zip",
-            &standalone_zip,
-        ]);
+        let t = scratch.run(&county_args(&handler_zip, &standalone_zip, &["--json"]));
         assert_eq!(t.code, 0, "{name} standalone transform failed: {}", t.stderr);
         let v = scratch.run(&["--json", "validate", &standalone_zip, "--output-csv", &standalone_csv]);
         assert_eq!(v.code, 1, "{name} standalone validate expected exit 1: {} {}", v.stdout, v.stderr);
@@ -1156,23 +1117,7 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
         // 2. Combined transform --validate with existing sentinel output (same stem name for exact property_cid parity!)
         let sentinel = b"keep-existing-output";
         std::fs::write(scratch.path(&standalone_zip), sentinel).unwrap();
-        let combined = scratch.run_with(
-            &[
-                "--json",
-                "transform",
-                "--input-zip",
-                "input.zip",
-                "--transform-zip",
-                &handler_zip,
-                "--data-group",
-                "County",
-                "--embed-captures",
-                "--validate",
-                "--output-zip",
-                &standalone_zip,
-            ],
-            &[("TMPDIR", blocked.as_str())],
-        );
+        let combined = scratch.run_with(&county_args(&handler_zip, &standalone_zip, &["--json", "--validate"]), &env);
         assert_eq!(combined.code, 1, "{name}: stderr={} stdout={}", combined.stderr, combined.stdout);
         assert_eq!(
             std::fs::read(scratch.path(&standalone_zip)).unwrap(),
@@ -1191,22 +1136,7 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
 
         // 3. Text mode with nonexistent destination: writes no output ZIP and reports findings on stdout.
         let fresh_zip = format!("{name}-fresh.zip");
-        let text_run = scratch.run_with(
-            &[
-                "transform",
-                "--input-zip",
-                "input.zip",
-                "--transform-zip",
-                &handler_zip,
-                "--data-group",
-                "County",
-                "--embed-captures",
-                "--validate",
-                "--output-zip",
-                &fresh_zip,
-            ],
-            &[("TMPDIR", blocked.as_str())],
-        );
+        let text_run = scratch.run_with(&county_args(&handler_zip, &fresh_zip, &["--validate"]), &env);
         assert_eq!(text_run.code, 1, "{name} text: {}", text_run.stderr);
         assert!(!scratch.path(&fresh_zip).exists(), "{name}: fresh output ZIP should not be created");
         assert!(text_run.stdout.contains("Transform failed validation (handler mode)"), "{name}: {}", text_run.stdout);
@@ -1220,19 +1150,7 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
         std::fs::write(&target, b"initial-target").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        let t = scratch.run(&[
-            "--json",
-            "transform",
-            "--input-zip",
-            "input.zip",
-            "--transform-zip",
-            "bad-enum-handler.zip",
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--output-zip",
-            "alias-link.zip",
-        ]);
+        let t = scratch.run(&county_args("bad-enum-handler.zip", "alias-link.zip", &["--json"]));
         assert_eq!(t.code, 0, "{}", t.stderr);
         let v = scratch.run(&["--json", "validate", "alias-link.zip", "--output-csv", "symlink.csv"]);
         assert_eq!(v.code, 1, "{}", v.stdout);
@@ -1240,23 +1158,7 @@ fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preser
         assert_eq!(standalone_errors[0]["property_cid"], "canonical-target");
 
         std::fs::write(&target, b"protected-target").unwrap();
-        let combined = scratch.run_with(
-            &[
-                "--json",
-                "transform",
-                "--input-zip",
-                "input.zip",
-                "--transform-zip",
-                "bad-enum-handler.zip",
-                "--data-group",
-                "County",
-                "--embed-captures",
-                "--validate",
-                "--output-zip",
-                "alias-link.zip",
-            ],
-            &[("TMPDIR", blocked.as_str())],
-        );
+        let combined = scratch.run_with(&county_args("bad-enum-handler.zip", "alias-link.zip", &["--json", "--validate"]), &env);
         assert_eq!(combined.code, 1, "{}", combined.stdout);
         assert_eq!(combined.json()["validation"]["errors"], json!(standalone_errors));
         assert_eq!(std::fs::read(&target).unwrap(), b"protected-target");
@@ -1327,20 +1229,7 @@ fn transform_validate_fails_closed_on_missing_schema_or_roots_and_matches_seed()
     std::fs::remove_file(partial_schemas.join(format!("{prop_cid}.json"))).unwrap();
     pack("transform/v2/handler", &scratch.path("handler.zip"));
     let missing_schema = scratch.run_with(
-        &[
-            "--json",
-            "transform",
-            "--input-zip",
-            "input.zip",
-            "--transform-zip",
-            "handler.zip",
-            "--data-group",
-            "County",
-            "--embed-captures",
-            "--validate",
-            "--output-zip",
-            "missing-schema-out.zip",
-        ],
+        &county_args("handler.zip", "missing-schema-out.zip", &["--json", "--validate"]),
         &[("ELEPHANT_SCHEMA_CACHE_DIR", &partial_schemas.to_string_lossy())],
     );
     assert_eq!(missing_schema.code, 2, "stderr={} stdout={}", missing_schema.stderr, missing_schema.stdout);

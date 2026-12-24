@@ -1793,37 +1793,30 @@ publications:
     let mut client = ServeClient::spawn(&dir.0, &["--threads", "2"], &[("TMPDIR", &tmp_blocker.to_string_lossy())]);
     let env_conf = json!({ "ELEPHANT_CLI_CONFIGURATIONS": conf.to_string_lossy() });
 
+    let ok_req = |id: u64, out: &str| {
+        json!({
+            "id": id,
+            "args": [
+                "--offline", "transform",
+                "--input-zip", "input.zip",
+                "--transform-zip", "ok_handler.zip",
+                "--data-group", "County",
+                "--embed-captures",
+                "--validate",
+                "--output-zip", out
+            ]
+        })
+    };
+
     // 1. Valid transform --validate offline -> exit 0, writes output zip, structured validation ok.
-    let r1 = client.call(&json!({
-        "id": 1,
-        "args": [
-            "--offline", "transform",
-            "--input-zip", "input.zip",
-            "--transform-zip", "ok_handler.zip",
-            "--data-group", "County",
-            "--embed-captures",
-            "--validate",
-            "--output-zip", "ok1.zip"
-        ]
-    }));
+    let r1 = client.call(&ok_req(1, "ok1.zip"));
     assert_eq!(r1["exit_code"], 0, "{r1}");
     assert_eq!(r1["report"]["validation"], json!({ "valid": true, "data_groups": 1, "error_count": 0, "errors": [] }));
     assert!(dir.path("ok1.zip").is_file());
 
     // 2. Remove the on-disk schema cache completely; second request MUST still pass using warm in-memory Schemas!
     std::fs::remove_dir_all(dir.path("schemas")).unwrap();
-    let r2 = client.call(&json!({
-        "id": 2,
-        "args": [
-            "--offline", "transform",
-            "--input-zip", "input.zip",
-            "--transform-zip", "ok_handler.zip",
-            "--data-group", "County",
-            "--embed-captures",
-            "--validate",
-            "--output-zip", "ok2.zip"
-        ]
-    }));
+    let r2 = client.call(&ok_req(2, "ok2.zip"));
     assert_eq!(r2["exit_code"], 0, "warm cached Schemas should serve offline without disk reload: {r2}");
     assert_eq!(r2["report"]["validation"]["valid"], true);
     assert!(dir.path("ok2.zip").is_file());
@@ -1887,35 +1880,27 @@ publications:
         gateway.env().into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
     online_env.insert("ELEPHANT_SCHEMA_CACHE_DIR".into(), json!(online_cache.to_string_lossy()));
     let online_env = Value::Object(online_env);
-    let r5 = client.call(&json!({
-        "id": 5,
-        "args": [
-            "transform",
-            "--input-zip", "input.zip",
-            "--transform-zip", "ok_handler.zip",
-            "--data-group", "County",
-            "--validate",
-            "--output-zip", "outage.zip"
-        ],
-        "env": online_env
-    }));
+    let online_req = |id: u64, out: &str| {
+        json!({
+            "id": id,
+            "args": [
+                "transform",
+                "--input-zip", "input.zip",
+                "--transform-zip", "ok_handler.zip",
+                "--data-group", "County",
+                "--validate",
+                "--output-zip", out
+            ],
+            "env": online_env
+        })
+    };
+    let r5 = client.call(&online_req(5, "outage.zip"));
     assert_eq!(r5["exit_code"], 2, "{r5}");
     assert_eq!(r5["report"]["error_kind"], "dependency_unavailable", "{r5}");
     assert!(!dir.path("outage.zip").exists());
 
     gateway.recover();
-    let r6 = client.call(&json!({
-        "id": 6,
-        "args": [
-            "transform",
-            "--input-zip", "input.zip",
-            "--transform-zip", "ok_handler.zip",
-            "--data-group", "County",
-            "--validate",
-            "--output-zip", "recovered.zip"
-        ],
-        "env": online_env
-    }));
+    let r6 = client.call(&online_req(6, "recovered.zip"));
     assert_eq!(r6["exit_code"], 0, "{r6}");
     assert_eq!(r6["report"]["validation"]["valid"], true);
     assert!(dir.path("recovered.zip").is_file());
