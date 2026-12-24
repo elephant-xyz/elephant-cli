@@ -1,3 +1,9 @@
+# [2.17.3](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.2...v2.17.3) (2026-12-24)
+
+### Performance
+
+* `transform` now unpacks inputs, runs handlers/captures/ledgers in an in-memory workspace (`MemFs`), and streams ZIP output through a 256 KiB `BufWriter` with zero temp-directory scratch files on disk (#367).
+
 # [2.17.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.17.1...v2.17.2) (2026-12-24)
 
 ### Performance
