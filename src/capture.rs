@@ -100,6 +100,7 @@ pub struct Staged {
 /// Read a capture at its relative path in the prepared input.
 pub fn read(fs: &MemFs, path: &str) -> Result<Vec<u8>, String> {
     let invalid = path.is_empty()
+        || path.len() > 4096
         || path.starts_with('/')
         || path.ends_with('/')
         || path.ends_with("/.")

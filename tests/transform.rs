@@ -559,10 +559,18 @@ fn guards_in_memory_zip_unpacking_against_traversal_conflicts_and_entry_floods()
     let scratch = Scratch::new();
     scratch.lexicon_v2();
 
-    // 1. Traversal and absolute entries in input and handler ZIPs are ignored and invisible in VFS
+    // 1. Traversal, POSIX/Windows absolute, and drive-qualified entries are ignored and invisible in VFS
     let manifest = r#"{"version":2,"captures":[{"name":"doc","path":"captures/doc.txt"}]}"#;
     zip_of(
-        &[("../escape.txt", "bad"), ("/abs.txt", "bad"), ("captures.json", manifest), ("captures/doc.txt", "safe")],
+        &[
+            ("../escape.txt", "bad"),
+            ("/abs.txt", "bad"),
+            ("\\win.txt", "bad"),
+            ("C:/drive.txt", "bad"),
+            ("C:\\drive2.txt", "bad"),
+            ("captures.json", manifest),
+            ("captures/doc.txt", "safe"),
+        ],
         &scratch.path("traversal-input.zip"),
     );
     let handler = r#"
@@ -576,19 +584,26 @@ export async function handler({ readCapture, writeJson }) {
     outside_in_root: fs.existsSync('../outside.js'),
     abs_in_root: fs.existsSync('../abs.txt'),
     abs_in_input: fs.existsSync('../input/abs.txt'),
+    win_in_input: fs.existsSync('../input/win.txt'),
+    drive_in_input: fs.existsSync('../input/drive.txt'),
+    drive2_in_input: fs.existsSync('../input/drive2.txt'),
   });
 }
 "#;
     zip_of(&[("../outside.js", "bad"), ("handler.js", handler)], &scratch.path("traversal-handler.zip"));
-    let ran = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "traversal-input.zip",
-        "--transform-zip",
-        "traversal-handler.zip",
-        "--output-zip",
-        "safe.zip",
-    ]);
+    let run = |input: &str, output: &str| {
+        scratch.run(&[
+            "--json",
+            "transform",
+            "--input-zip",
+            input,
+            "--transform-zip",
+            "traversal-handler.zip",
+            "--output-zip",
+            output,
+        ])
+    };
+    let ran = run("traversal-input.zip", "safe.zip");
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let prop: serde_json::Value = serde_json::from_slice(&entries(&scratch.path("safe.zip"))["data/property.json"]).unwrap();
     assert_eq!(
@@ -600,27 +615,69 @@ export async function handler({ readCapture, writeJson }) {
             "outside_in_root": false,
             "abs_in_root": false,
             "abs_in_input": false,
+            "win_in_input": false,
+            "drive_in_input": false,
+            "drive2_in_input": false,
         })
     );
 
-    // 2. Conflicting file and directory entry fails cleanly without producing output
+    // 2. Empty, truncated, and trailing-garbage ZIPs exit 2 with valid JSON and preserve existing output
+    let sentinel = b"keep-sentinel";
+    std::fs::write(scratch.path("sentinel.zip"), sentinel).unwrap();
+    for (name, bytes) in [("empty.zip", &b""[..]), ("truncated.zip", &b"PK\x03\x04short"[..])] {
+        std::fs::write(scratch.path(name), bytes).unwrap();
+        let bad = run(name, "sentinel.zip");
+        assert_eq!(bad.code, 2, "{name}: {}\n{}", bad.stdout, bad.stderr);
+        assert!(bad.json()["error"].is_string(), "{name}: {}", bad.stdout);
+        assert_eq!(std::fs::read(scratch.path("sentinel.zip")).unwrap(), sentinel);
+    }
+    let mut trailing = std::fs::read(scratch.path("traversal-input.zip")).unwrap();
+    trailing.extend_from_slice(b"trailing-garbage");
+    std::fs::write(scratch.path("trailing.zip"), trailing).unwrap();
+    let bad_trailing = run("trailing.zip", "sentinel.zip");
+    assert_eq!(bad_trailing.code, 2, "{}", bad_trailing.stdout);
+    assert!(bad_trailing.json()["error"].is_string());
+    assert_eq!(std::fs::read(scratch.path("sentinel.zip")).unwrap(), sentinel);
+
+    // 3. Conflicting file and directory entry fails cleanly without producing output
     zip_of(
         &[("captures.json", manifest), ("captures/doc.txt", "a"), ("captures/doc.txt/nested", "b")],
         &scratch.path("conflict.zip"),
     );
-    let conflict = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "conflict.zip",
-        "--transform-zip",
-        "traversal-handler.zip",
-        "--output-zip",
-        "conflict-out.zip",
-    ]);
+    let conflict = run("conflict.zip", "conflict-out.zip");
     assert_eq!(conflict.code, 2, "{}", conflict.stdout);
     assert!(!scratch.path("conflict-out.zip").exists());
 
-    // 3. Archive exceeding entry limit fails cleanly (pre-index EOCD/ZIP64 guard) without producing output
+    // 4. Pre-index ZIP64 guard rejects entry floods BEFORE ZipArchive::new decodes directory headers
+    // (no actual central-directory records exist; if ZipArchive::new ran first it would report invalid ZIP)
+    let mut z64_flood = Vec::new();
+    let z64_off = 0u64;
+    z64_flood.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]); // ZIP64 EOCD signature
+    z64_flood.extend_from_slice(&44u64.to_le_bytes()); // size of remaining record
+    z64_flood.extend_from_slice(&[0u8; 12]); // versions + disk numbers
+    z64_flood.extend_from_slice(&65_537u64.to_le_bytes()); // entries on disk
+    z64_flood.extend_from_slice(&65_537u64.to_le_bytes()); // total entries (> MAX_ZIP_ENTRIES)
+    z64_flood.extend_from_slice(&(65_537u64 * 46).to_le_bytes()); // cd_size
+    z64_flood.extend_from_slice(&0u64.to_le_bytes()); // cd_offset
+    assert_eq!(z64_flood.len(), 56);
+    z64_flood.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]); // ZIP64 EOCD locator
+    z64_flood.extend_from_slice(&0u32.to_le_bytes());
+    z64_flood.extend_from_slice(&z64_off.to_le_bytes());
+    z64_flood.extend_from_slice(&1u32.to_le_bytes());
+    z64_flood.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]); // EOCD with ZIP64 sentinels
+    z64_flood.extend_from_slice(&[0u8; 4]);
+    z64_flood.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    z64_flood.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    z64_flood.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    z64_flood.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    z64_flood.extend_from_slice(&0u16.to_le_bytes());
+    std::fs::write(scratch.path("z64-flood.zip"), z64_flood).unwrap();
+    let pre_flooded = run("z64-flood.zip", "z64-flood-out.zip");
+    assert_eq!(pre_flooded.code, 2, "{}", pre_flooded.stdout);
+    assert!(pre_flooded.stderr.contains("exceeds 65536 entries"), "{}", pre_flooded.stderr);
+    assert!(!scratch.path("z64-flood-out.zip").exists());
+
+    // 5. Real archive exceeding entry limit fails cleanly without producing output
     let flood = scratch.path("flood.zip");
     {
         let file = std::fs::File::create(&flood).unwrap();
@@ -632,20 +689,12 @@ export async function handler({ readCapture, writeJson }) {
         }
         writer.finish().unwrap();
     }
-    let flooded = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "flood.zip",
-        "--transform-zip",
-        "traversal-handler.zip",
-        "--output-zip",
-        "flood-out.zip",
-    ]);
+    let flooded = run("flood.zip", "flood-out.zip");
     assert_eq!(flooded.code, 2, "{}", flooded.stdout);
     assert!(flooded.stderr.contains("exceeds"), "{}", flooded.stderr);
     assert!(!scratch.path("flood-out.zip").exists());
 
-    // 4. Duplicate raw and duplicate normalized ZIP entry names are rejected cleanly
+    // 6. Duplicate raw and duplicate normalized ZIP entry names are rejected cleanly
     let dup_path = scratch.path("dup.zip");
     zip_of(&[("captures.json", manifest), ("captures/doc1.txt", "one"), ("captures/doc2.txt", "two")], &dup_path);
     let mut raw = std::fs::read(&dup_path).unwrap();
@@ -655,15 +704,7 @@ export async function handler({ readCapture, writeJson }) {
         }
     }
     std::fs::write(&dup_path, raw).unwrap();
-    let dup = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "dup.zip",
-        "--transform-zip",
-        "traversal-handler.zip",
-        "--output-zip",
-        "dup-out.zip",
-    ]);
+    let dup = run("dup.zip", "dup-out.zip");
     assert_eq!(dup.code, 2, "{}", dup.stdout);
     assert!(dup.stderr.contains("duplicate"), "{}", dup.stderr);
     assert!(!scratch.path("dup-out.zip").exists());
@@ -672,32 +713,16 @@ export async function handler({ readCapture, writeJson }) {
         &[("captures.json", manifest), ("captures/doc.txt", "one"), ("./captures/doc.txt", "two")],
         &scratch.path("dup-norm.zip"),
     );
-    let dup_norm = scratch.run(&[
-        "transform",
-        "--input-zip",
-        "dup-norm.zip",
-        "--transform-zip",
-        "traversal-handler.zip",
-        "--output-zip",
-        "dup-norm-out.zip",
-    ]);
+    let dup_norm = run("dup-norm.zip", "dup-norm-out.zip");
     assert_eq!(dup_norm.code, 2, "{}", dup_norm.stdout);
     assert!(dup_norm.stderr.contains("duplicate"), "{}", dup_norm.stderr);
     assert!(!scratch.path("dup-norm-out.zip").exists());
 
-    // 5. Capture paths ending with '/' or '/.' are rejected cleanly
+    // 7. Capture paths ending with '/' or '/.' are rejected cleanly
     for bad_path in ["captures/doc.txt/", "captures/doc.txt/."] {
         let bad_manifest = json!({"version":2,"captures":[{"name":"doc","path":bad_path}]}).to_string();
         zip_of(&[("captures.json", &bad_manifest), ("captures/doc.txt", "safe")], &scratch.path("bad-cap.zip"));
-        let bad = scratch.run(&[
-            "transform",
-            "--input-zip",
-            "bad-cap.zip",
-            "--transform-zip",
-            "traversal-handler.zip",
-            "--output-zip",
-            "bad-cap-out.zip",
-        ]);
+        let bad = run("bad-cap.zip", "bad-cap-out.zip");
         assert_eq!(bad.code, 2, "{bad_path}: {}", bad.stdout);
         assert!(bad.stderr.contains("Invalid capture path"), "{bad_path}: {}", bad.stderr);
         assert!(!scratch.path("bad-cap-out.zip").exists());

@@ -78,14 +78,11 @@ impl MemFs {
     }
 
     fn require_parent(&self, rel: &str) -> std::io::Result<()> {
-        if self.has_file_ancestor(rel) {
-            return Err(std::io::ErrorKind::NotADirectory.into());
-        }
         let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if !self.dirs.contains_key(parent) {
-            return Err(std::io::ErrorKind::NotFound.into());
+        if self.dirs.contains_key(parent) {
+            return Ok(());
         }
-        Ok(())
+        Err(self.missing(rel))
     }
 
     fn touch_parent(&mut self, rel: &str, now: f64) {
