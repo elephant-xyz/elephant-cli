@@ -1043,8 +1043,11 @@ fn refuses_different_facts_under_one_identity_and_names_what_differs_without_val
     let other = json!({"method": "GET", "url": url, "multiValueQueryString": {"parcel": ["P-1"], "permit": ["2"]}});
     let file = json!({"method": "GET", "url": "https://county.example.com/roll.csv"});
     let similar = json!({"method": "GET", "url": "https://county.example.com/P-12.csv"});
+    let encoded = json!({"method": "GET", "url": "https://county.example.com/P-1%32.csv"});
     // Neither records of two requests nor two of a file that holds many are captures of one record.
-    for (copies, one, two) in [("pages", &page, &other), ("files", &file, &file), ("similar", &similar, &similar)] {
+    for (copies, one, two) in
+        [("pages", &page, &other), ("files", &file, &file), ("similar", &similar, &similar), ("encoded", &encoded, &encoded)]
+    {
         download_from(&scratch, copies, "a", "P-1", "LOT 1", 1, one);
         download_from(&scratch, copies, "b", "P-1", "LOT 1", 2, one);
         download_from(&scratch, copies, "c", "P-1", "SECRET LOT", 1, two);
@@ -1071,6 +1074,19 @@ fn refuses_different_facts_under_one_identity_and_names_what_differs_without_val
     let args = ["--identity-field", "parcel_identifier", "--base-car", "dated.car", "--base-cid", &root];
     let ran = id_hash(&scratch, "new", "refused", &args);
     assert!(ran.code == 2 && ran.stderr.contains("comes from the same requests"), "{}{}", ran.stdout, ran.stderr);
+
+    // Two copies from different requests can be two records that look the same, so a later change belongs to one of them.
+    for (at, [one, two]) in [[&page, &other], [&other, &page]].into_iter().enumerate() {
+        let copies = format!("mixed{at}");
+        download_from(&scratch, &copies, "a", "P-1", "LOT 1", 1, one);
+        download_from(&scratch, &copies, "b", "P-1", "LOT 1", 1, two);
+        download_from(&scratch, &copies, "c", "P-1", "SECRET LOT", 1, two);
+        let root = publish(&scratch, &copies);
+        let car = format!("{copies}.car");
+        let args = ["--identity-field", "parcel_identifier", "--base-car", &car, "--base-cid", &root];
+        let ran = id_hash(&scratch, "new", "refused", &args);
+        assert!(ran.code == 2 && ran.stderr.contains("in base CAR"), "{}{}", ran.stdout, ran.stderr);
+    }
 
     // Nor do captures of one record in the input tell which is newer.
     download(&scratch, "captures", "a", "P-1", "LOT 1", 1);

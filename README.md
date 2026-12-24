@@ -982,7 +982,7 @@ Two records can also share an identity within the baseline or within the input, 
 
 A baseline that was built without identities can hold two captures of one record, for example of a permit that was completed in between. Their facts differ, but they come from the same requests, and those name every value of the identity and gave no record of another identity. `hash` keeps the one that is later in the baseline and prints a warning. A record does not tell when it was captured. A build without identities adds its inputs in name order, so name them by capture time or build with `--identity-field`.
 
-In all other cases different facts are an error. The request of a bulk file does not name one record, and the order of the input says nothing about its age. `hash` exits `2` and names the identity, both record CIDs and the kinds of entities and relationships that differ. Check that the identity fields really identify one record.
+In all other cases different facts are an error. Copies from different requests can be different records that look the same, the request of a bulk file does not name one record, and the order of the input says nothing about its age. `hash` exits `2` and names the identity, both record CIDs and the kinds of entities and relationships that differ. Check that the identity fields really identify one record.
 
 Each packed block holds the relationships and their entities together. For example, a County group can contain both an address and a tax record.
 

@@ -266,9 +266,9 @@ fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTre
             IdentityAtom::Int(number) => number.to_string(),
             IdentityAtom::Str(text) => text.clone(),
         };
-        // The parcel 12 is not in roll-2012.csv.
-        let whole =
-            |(before, after): (&str, &str)| !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric);
+        // The parcel 20 is not in roll-2012.csv or roll%20.csv.
+        let inside = |next: char| next.is_alphanumeric() || next == '%';
+        let whole = |(before, after): (&str, &str)| !before.ends_with(inside) && !after.starts_with(inside);
         requests
             .iter()
             .any(|request| request.match_indices(&text).any(|(at, _)| whole((&request[..at], &request[at + text.len()..]))))
@@ -427,6 +427,8 @@ fn load_base(
     let mut copies: Vec<RecordRef> = Vec::new();
     let mut superseded: Vec<String> = Vec::new();
     let mut captures: HashMap<BTreeSet<String>, IdentityKey> = HashMap::new();
+    // Identities with copies from different requests. Which of those a later capture replaces cannot be told.
+    let mut mixed: HashSet<(IdentityKey, Tier)> = HashSet::new();
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
@@ -486,16 +488,22 @@ fn load_base(
                 Entry::Occupied(mut held) => {
                     let (one, other) = (car.bytes(verified[&held.get().cid]), car.bytes(record.place));
                     let replaces = match same_facts(one, other) {
-                        Ok(()) => copy.rank() < held.get().rank(),
+                        Ok(()) => {
+                            if asked(one)? != asked(other)? {
+                                mixed.insert(held.key().clone());
+                            }
+                            copy.rank() < held.get().rank()
+                        }
                         Err(reason) => {
                             let key = &held.key().0;
-                            let requests = recaptured(key, one, other)?.ok_or_else(|| {
-                                format!(
-                                    "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
-                                    held.get().cid,
-                                    copy.cid
-                                )
-                            })?;
+                            let requests =
+                                recaptured(key, one, other)?.filter(|_| !mixed.contains(held.key())).ok_or_else(|| {
+                                    format!(
+                                        "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
+                                        held.get().cid,
+                                        copy.cid
+                                    )
+                                })?;
                             captures.insert(requests, key.clone());
                             // A record does not tell when it was captured. A build without identities adds its inputs in
                             // order, so the later place in the CAR is the only sign of the newer capture.
