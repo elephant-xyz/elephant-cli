@@ -5,7 +5,8 @@
 //
 // One function expression, called with cheerio (or a zero-arg loader for it); it returns the API.
 (function (cheerio) {
-  const getCheerio = () => (typeof cheerio === 'function' ? cheerio() : cheerio);
+  let resolvedCheerio = typeof cheerio === 'function' ? null : cheerio;
+  const getCheerio = () => resolvedCheerio || (resolvedCheerio = cheerio());
   // Text that holds no value: script and style bodies, template contents.
   const SILENT = new Set(['script', 'style', 'noscript', 'template']);
   // Attributes whose value is content rather than layout.

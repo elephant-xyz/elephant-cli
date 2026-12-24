@@ -1586,24 +1586,14 @@ fn serve_transform_isolates_global_prototype_and_module_state_across_invocations
 
     // Single worker thread guarantees sequential invocations run on the exact same thread.
     let mut client = ServeClient::spawn(&dir.0, &["--threads", "1"], &[]);
+    let want_cjs = json!({ "global": null, "objProto": null, "arrProto": null, "dateProto": null, "env": null, "reqCache": 0, "modCount": 0 });
+    let want_esm = json!({ "global": null, "objProto": null, "env": null, "modRuns": 0 });
     for (id, handler, expected) in [
-        (
-            1u64,
-            "cjs_mutate.zip",
-            json!({ "global": null, "objProto": null, "arrProto": null, "dateProto": null, "env": null, "reqCache": 0, "modCount": 0 }),
-        ),
-        (
-            2u64,
-            "cjs_mutate.zip",
-            json!({ "global": null, "objProto": null, "arrProto": null, "dateProto": null, "env": null, "reqCache": 0, "modCount": 0 }),
-        ),
-        (3u64, "esm_mutate.zip", json!({ "global": null, "objProto": null, "env": null, "modRuns": 0 })),
-        (4u64, "esm_mutate.zip", json!({ "global": null, "objProto": null, "env": null, "modRuns": 0 })),
-        (
-            5u64,
-            "cjs_mutate.zip",
-            json!({ "global": null, "objProto": null, "arrProto": null, "dateProto": null, "env": null, "reqCache": 0, "modCount": 0 }),
-        ),
+        (1u64, "cjs_mutate.zip", &want_cjs),
+        (2u64, "cjs_mutate.zip", &want_cjs),
+        (3u64, "esm_mutate.zip", &want_esm),
+        (4u64, "esm_mutate.zip", &want_esm),
+        (5u64, "cjs_mutate.zip", &want_cjs),
     ] {
         let out = format!("iso_{id}.zip");
         let resp = client.call(&json!({
@@ -1612,7 +1602,7 @@ fn serve_transform_isolates_global_prototype_and_module_state_across_invocations
         }));
         assert_eq!(resp["exit_code"], 0, "run {id}: {resp}");
         let probe: Value = serde_json::from_slice(&support::entries(&dir.path(&out))["data/probe.json"]).unwrap();
-        assert_eq!(probe["leaked"], expected, "state leaked on run {id}");
+        assert_eq!(&probe["leaked"], expected, "state leaked on run {id}");
     }
 
     let (code, _) = client.finish();
@@ -1625,66 +1615,44 @@ fn serve_transform_enforces_timeout_and_memory_limit_across_repeated_invocations
     dir.lexicon_v2();
     zip_of(&[("captures.json", r#"{"captures":[]}"#)], &dir.path("empty_in.zip"));
     zip_of(&[("handler.js", "export async function handler() { for (;;) {} }\n")], &dir.path("hang.zip"));
-    zip_of(
-        &[(
-            "handler.js",
-            "export async function handler() { const a = new Uint8Array(1500 * 1024 * 1024); const b = new Uint8Array(1500 * 1024 * 1024); return a.length + b.length; }\n",
-        )],
-        &dir.path("oom.zip"),
-    );
+    zip_of(&[("handler.js", "export async function handler() { return new Uint8Array(0x7fffffff); }\n")], &dir.path("oom.zip"));
     zip_of(
         &[("handler.js", "export async function handler({ writeJson }) { await writeJson('probe', { ok: true }); }\n")],
         &dir.path("ok.zip"),
     );
 
     let mut client = ServeClient::spawn(&dir.0, &["--threads", "1"], &[]);
-
-    // 1. Timeout enforced
-    let r1 = client.call(&json!({
-        "id": 1,
-        "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", "hang.zip", "--output-zip", "r1.zip"],
-        "timeout_ms": 200
-    }));
-    assert_eq!(r1["exit_code"], 2, "{r1}");
-    assert!(r1["report"]["error"].as_str().unwrap_or("").contains("timed out"), "{r1}");
-
-    // 2. Worker recovers cleanly on next request
-    let r2 = client.call(&json!({
-        "id": 2,
-        "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", "ok.zip", "--output-zip", "r2.zip"]
-    }));
-    assert_eq!(r2["exit_code"], 0, "{r2}");
-
-    // 3. Memory limit enforced without crashing serve
-    let r3 = client.call(&json!({
-        "id": 3,
-        "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", "oom.zip", "--output-zip", "r3.zip"]
-    }));
-    assert_eq!(r3["exit_code"], 2, "{r3}");
-    assert!(r3["report"]["error"].as_str().unwrap_or("").to_ascii_lowercase().contains("out of memory"), "{r3}");
-
-    // 4. Worker recovers cleanly after OOM
-    let r4 = client.call(&json!({
-        "id": 4,
-        "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", "ok.zip", "--output-zip", "r4.zip"]
-    }));
-    assert_eq!(r4["exit_code"], 0, "{r4}");
-
-    // 5. Timeout still works on repeated invocation of cached hanging bytecode
-    let r5 = client.call(&json!({
-        "id": 5,
-        "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", "hang.zip", "--output-zip", "r5.zip"],
-        "timeout_ms": 200
-    }));
-    assert_eq!(r5["exit_code"], 2, "{r5}");
-    assert!(r5["report"]["error"].as_str().unwrap_or("").contains("timed out"), "{r5}");
-
-    // 6. Final clean run
-    let r6 = client.call(&json!({
-        "id": 6,
-        "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", "ok.zip", "--output-zip", "r6.zip"]
-    }));
-    assert_eq!(r6["exit_code"], 0, "{r6}");
+    for (idx, (handler, timeout_ms, want_err)) in [
+        ("hang.zip", Some(200u64), Some("timed out")),
+        ("ok.zip", None, None),
+        ("oom.zip", None, Some("out of memory")),
+        ("ok.zip", None, None),
+        ("hang.zip", Some(200u64), Some("timed out")),
+        ("ok.zip", None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = (idx + 1) as u64;
+        let mut req = json!({
+            "id": id,
+            "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", handler, "--output-zip", format!("r{id}.zip")]
+        });
+        if let Some(ms) = timeout_ms {
+            req["timeout_ms"] = json!(ms);
+        }
+        let resp = client.call(&req);
+        match want_err {
+            Some(expected) => {
+                assert_eq!(resp["exit_code"], 2, "step {id}: {resp}");
+                assert!(
+                    resp["report"]["error"].as_str().unwrap_or("").to_ascii_lowercase().contains(expected),
+                    "step {id}: expected {expected:?} in {resp}"
+                );
+            }
+            None => assert_eq!(resp["exit_code"], 0, "step {id}: {resp}"),
+        }
+    }
 
     let (code, _) = client.finish();
     assert_eq!(code, 0);

@@ -561,8 +561,7 @@
   };
   const run = (file) => {
     if (loaded.has(file)) return loaded.get(file).exports;
-    const reader = host.ambient ? host.readText : host.readEntry;
-    return runSource(file, call(reader, file).replace(/^#!.*/, ''));
+    return runSource(file, call(host.readText, file).replace(/^#!.*/, ''));
   };
   const requirer = (from) => {
     const require = (name) => {
