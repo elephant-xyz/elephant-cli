@@ -1,0 +1,26 @@
+{
+  "county_reference": {
+    "ipfsCid": "bafkreibig4kxoqusyg5c4h6t2cstq62koduswmwxu7ewepcw5ue6vdrgyi",
+    "type": "class"
+  },
+  "county_configuration": {
+    "ipfsCid": "bafkreiawhhz77bfo74ptymynrwuhqqvgwtucuzu7orl2wdo6jh7ygsfnwu",
+    "type": "class"
+  },
+  "script": {
+    "ipfsCid": "bafkreidikd4tegsuj7ig66p6xjhahoaeyqhbr72yvcxu6xhqg5u5a6u2ie",
+    "type": "class"
+  },
+  "county_reference_to_county_configuration": {
+    "ipfsCid": "bafkreig5hfd64ywrs6x4evs64jski2tkeuvyks7pe2hxygqynpucaxvuwq",
+    "type": "relationship"
+  },
+  "county_configuration_to_script": {
+    "ipfsCid": "bafkreie2k66vcdlrnvbyywj3pynfaecifpbi5sbgventzvgflthuzb7l4u",
+    "type": "relationship"
+  },
+  "Configuration": {
+    "ipfsCid": "bafkreic2yrsrch2wp5j7rnxgunrwuacduwvjuzpjkvmnckm3yigeuc76ei",
+    "type": "dataGroup"
+  }
+}

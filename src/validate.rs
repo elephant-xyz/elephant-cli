@@ -108,6 +108,16 @@ pub fn property(property: &Property, shared: &Mutex<Shared>) -> Result<Checked, 
         if let Some(cid) = resolved {
             value["content"]["/"] = Value::String(cid);
         }
+        // A script's `block_cid` points to its file until hash stores it: check the link it will be.
+        if let Some(pointer) = canonical::link(&value["block_cid"]).filter(|pointer| !crate::cids::parses(pointer)) {
+            let folder = name.rfind('/').map_or("", |at| &name[..=at]);
+            match crate::configuration::local(property, pointer, folder) {
+                Ok((cid, _)) => value["block_cid"]["/"] = Value::String(cid),
+                Err(message) => {
+                    rows.push(Row { file: property.path(name), path: "/block_cid".into(), message, ..Row::default() })
+                }
+            }
+        }
         rows
     };
     let mut rows: Vec<_> = parsed.iter_mut().flat_map(|(name, value)| archives(name, value)).collect();

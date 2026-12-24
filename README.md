@@ -37,6 +37,7 @@
   - [update](#update)
   - [serve](#serve)
 - [County scripts](#county-scripts)
+  - [Configurations](#configurations)
 - [Publish a County](#publish-a-county)
 - [Environment Variables](#environment-variables)
 - [Migrating from 1.x](#migrating-from-1x)
@@ -526,12 +527,14 @@ Turn prepared captures into lexicon data-group files, or build a Seed data group
 
 - For a handler, pass the prepared ZIP as `--input-zip`. Select a [county script](#county-scripts) or pass a ZIP with `handler.js` at its root as `--transform-zip`. The prepared ZIP must contain `captures.json` and the files the handler reads. Missing `address.json` or `parcel.json` gives the handler `null` for `input.address` or `input.parcel` respectively. A particular handler or schema may still need these records.
 - For Seed records, pass a ZIP containing `seed.csv` as `--input-zip` and omit `--transform-zip`.
+- For a county's [configuration](#configurations), pass `--export-configuration` with `--state`, `--county` and `--fips`, and no `--input-zip`.
 
 **Modes**
 
 | Mode | Options | What happens |
 | --- | --- | --- |
 | Seed | `--input-zip` only | The first row of `seed.csv` becomes `address.json`, `parcel.json`, `unnormalized_address.json`, `property_seed.json`, `source_http_request.json`, `address_has_parcel.json` and the Seed data-group root. |
+| Configuration | `--export-configuration --state --county --fips` | Every `manifest.yaml` and `handler.js` of the county folder becomes the [Configuration data group](#configurations): a `county_reference`, a `county_configuration` and one `script` per file, each linking its file. |
 | Handler | `--transform-zip` or the [county script flags](#county-scripts) | `handler.js` reads captures with `readCapture(name)` (text) or `readCaptureBytes(name)` (raw bytes) and writes through `writeJson(name, value)` and `writeRelationship({ type, name, from, to })`. The CLI builds the data-group root from the relationships written. `map(capture, selector, { entity, field })` reads one value of a capture (see [Reading values with map](#reading-values-with-map)). |
 
 **Where the JavaScript runs.** Handlers run on embedded QuickJS. The CLI provides a subset of Node's APIs.
@@ -554,7 +557,11 @@ Other npm packages are not available. `tests/fixtures/transform/engine` holds th
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required. | None |
+| `--input-zip <PATH>` | The prepared ZIP or a ZIP containing `seed.csv`. Required, except with `--export-configuration`. | None |
+| `--export-configuration` | Write the [Configuration data group](#configurations) of `--state` `--county` to `--output-zip`. Needs `--fips`; refuses `--input-zip`, `--transform-zip`, `--transform`, `--source`, `--data-group`, `--embed-captures` and `--timeout-ms`. | Off |
+| `--fips <FIPS>` | With `--export-configuration`: the county's 5-digit FIPS code. | None |
+| `--configuration-date <DATE>` | With `--export-configuration`: when the county folder last changed, as RFC 3339. | The date of the last commit that touched the folder (GitHub, or `git log` for a local checkout) |
+| `--description <TEXT>` | With `--export-configuration`: a description of the configuration. | None |
 | `--output-zip <PATH>` | ZIP to write. | `transformed-data.zip` |
 | `--transform-zip <PATH>` | Transform v2 handler package. | None |
 | `--state <STATE>` | Run a cli-configurations [county handler](#county-scripts) in place of `--transform-zip`: either a county manifest v1 handler at `states/<STATE>/<County>/transforms/<id>/handler.js` (with `--county` and `--transform <ID>`, no `--data-group` or `--source`), or a legacy 4-flag handler at `states/<STATE>/<County>/<Data_group>/<source>/transform` (with `--county`, `--data-group` and `--source`). | None |
@@ -1313,6 +1320,33 @@ elephant-cli hash sales.zip --output-car sales.car
 - **Updating.** Merge the script in cli-configurations. The next run on every machine uses it, so test a cli-configurations pull request end to end before merging it.
 - **Trying a script before it is merged.** Set `ELEPHANT_CLI_CONFIGURATIONS=/path/to/cli-configurations` (a local checkout, any branch) to run its scripts instead; nothing is downloaded. Setting both `ELEPHANT_CLI_CONFIGURATIONS` and `ELEPHANT_CLI_CONFIGURATIONS_REF` exits `2`.
 
+### Configurations
+
+A configuration is the set of files a county runs, recorded as lexicon data: the **Configuration** data group. Upload it once, then run `prepare` and `transform` from its CID, so every published record can name the exact scripts that made it.
+
+```text
+county_reference {county_identifier}  ->  county_configuration {merkle_cid, configuration_identifier, configuration_date, description}
+                                            ->  script {block_cid: link to the file, path}   (one per file)
+```
+
+```bash
+# Write, pack and upload Lee County's configuration: the files of states/FL/Lee in cli-configurations.
+elephant-cli transform --export-configuration --state FL --county Lee --fips 12071 --output-zip ./lee-configuration/lee.zip
+elephant-cli validate ./lee-configuration
+elephant-cli hash ./lee-configuration --output-csv lee-configuration.csv --output-car lee-configuration.car
+elephant-cli upload lee-configuration.car
+
+# The configuration's CID is the dataCid in lee-configuration.csv. Run from it:
+elephant-cli prepare --configuration <CID> --plan --state FL --county Lee --data-group County
+elephant-cli transform --configuration <CID> --state FL --county Lee --transform property \
+  --input-zip prepared.zip --embed-captures --output-zip county.zip
+```
+
+- **What it holds.** Every `manifest.yaml` and `handler.js` of `states/<ST>/<County>/`, by path inside that folder. `merkle_cid` covers the configuration's properties and its scripts (CID and path, ordered by path), so a changed script gives a new configuration. The date is when the folder last changed, not when the command ran, so the same files always give the same CID.
+- **Hashing.** `hash` stores each file as UnixFS and links it from its `script` (`block_cid`), packs the group, and writes the files into the CAR with it. The packed group's CID (the `dataCid` of the hash CSV) is the configuration's CID. A hashed ZIP keeps each file as `<cid>.file`, so it can be hashed again.
+- **Running from it.** `--configuration <CID>` (or `ELEPHANT_CONFIGURATION`) makes `prepare` and `transform` read the group from `ELEPHANT_CAR_GATEWAY` (default `http://127.0.0.1:8080`), check its `merkle_cid` and every file against its CID, keep it in `~/.elephant-cli/configurations/<CID>/`, and run those files instead of cli-configurations. Later runs, offline ones included, read the kept copy. A configuration holds one county; asking for another exits `2`. It cannot be combined with `ELEPHANT_CLI_CONFIGURATIONS` or `ELEPHANT_CLI_CONFIGURATIONS_REF`, and other commands refuse it.
+- **What ran.** `transform` writes `configuration: <CID>` into every [work ledger](#work-ledgers), so each record reaches its configuration through its `work`. With `--json`, `script` reports `configuration`, `repository: ipfs://<CID>` and `commit: null`; `prepare --plan` reports `configuration`.
+
 ## Publish a County
 
 Publishing requires an Atlas deployment that reads raw `CountyTables` manifests and retains each Parquet CID independently.
@@ -1353,6 +1387,8 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
+| `ELEPHANT_CONFIGURATION` | `prepare`, `transform` | The CID of an uploaded [configuration](#configurations) to run (`--configuration`). |
+| `ELEPHANT_CAR_GATEWAY` | `prepare`, `transform` | With `--configuration`, the gateway to read it from. Defaults to `http://127.0.0.1:8080`. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
 | `ELEPHANT_CAMOUCAT_PYTHON` | `prepare list`, `prepare fetch` | Absolute path of the Python interpreter for sources that [require Camoucat](#sources-that-require-a-browser). |
 | `ELEPHANT_ORANGE_API` | `prepare` | Base URL of the Orange County API, for testing. |

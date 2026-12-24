@@ -335,9 +335,16 @@ pub fn checked(held: &Decoded, document: &str) -> Result<Value, String> {
 }
 
 /// The CID of the source document an entity is the ledger of. `None` for anything else, also for a ledger with a
-/// member this version does not write: it could say more than how the document was mapped.
+/// member this version does not write: it could say more than how the document was mapped. The one optional
+/// member is `configuration`, the CID of the uploaded Configuration data group that ran.
 pub fn document(entity: &Value) -> Option<&str> {
-    let fields = entity.as_object().filter(|fields| fields.len() == 6 && fields.get("version") == Some(&json!(VERSION)))?;
+    let optional = match entity.get("configuration") {
+        None => 0,
+        Some(Value::String(_)) => 1,
+        Some(_) => return None,
+    };
+    let fields =
+        entity.as_object().filter(|fields| fields.len() == 6 + optional && fields.get("version") == Some(&json!(VERSION)))?;
     ["counts", "labels", "paths", "shapes"]
         .iter()
         .all(|key| fields.contains_key(*key))
