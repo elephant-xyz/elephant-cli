@@ -1384,3 +1384,330 @@ fn idle_serve_exits_on_a_single_sigterm() {
     assert!(signaled.elapsed() < std::time::Duration::from_secs(2), "idle serve lingered after SIGTERM");
     assert!(!status.success());
 }
+
+#[test]
+fn serve_transform_reuses_bytecode_across_json_html_cjs_and_esm_with_parity() {
+    let dir = Scratch::new();
+    dir.lexicon_source_document();
+
+    zip_of(
+        &[
+            (
+                "captures.json",
+                r#"{"version":2,"sourceUrl":"https://example.com/p","captures":[{"name":"account","path":"captures/account.json","type":"json"}]}"#,
+            ),
+            ("captures/account.json", r#"{"zoning":"R-1","lot":{"sqft":5000}}"#),
+            ("parcel.json", r#"{"parcel_identifier":"P-JSON"}"#),
+        ],
+        &dir.path("json_in.zip"),
+    );
+    zip_of(
+        &[
+            (
+                "captures.json",
+                r#"{"version":2,"sourceUrl":"https://example.com/p","captures":[{"name":"detail","path":"captures/detail.html","type":"html"}]}"#,
+            ),
+            ("captures/detail.html", r#"<div id="wrap"><span id="legal">LOT 9</span><b id="x">OK</b></div>"#),
+            ("parcel.json", r#"{"parcel_identifier":"P-HTML"}"#),
+        ],
+        &dir.path("html_in.zip"),
+    );
+
+    // ESM JSON handler with an unused top-level cheerio import + relative helper import.
+    zip_of(
+        &[
+            ("helper.js", "export const fmt = (z) => 'Z:' + z;\n"),
+            (
+                "handler.js",
+                r#"
+                import * as cheerio from 'cheerio';
+                import { fmt } from './helper.js';
+                export async function handler({ input, map, writeJson }) {
+                    if (typeof cheerio.load !== 'function') throw new Error('missing cheerio');
+                    const zoning = map('account', ['zoning'], { entity: 'property', field: 'zoning' });
+                    await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, zoning: fmt(zoning) });
+                }
+                "#,
+            ),
+        ],
+        &dir.path("json_esm.zip"),
+    );
+    // ESM HTML handler exercising cheerio.load, cheerio.contains, cheerio.merge, and map.
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            import * as cheerio from 'cheerio';
+            export async function handler({ input, readCapture, map, writeJson }) {
+                const legal = map('detail', '#legal', { entity: 'property', field: 'property_legal_description_text' });
+                const $ = cheerio.load(await readCapture('detail'));
+                const inside = cheerio.contains($('#wrap')[0], $('#legal')[0]);
+                const merged = cheerio.merge([$('#legal')[0]], [$('#x')[0]]).length;
+                if (!inside || merged !== 2) throw new Error(`bad cheerio helpers: ${inside}/${merged}`);
+                await writeJson('property', {
+                    parcel_identifier: input.parcel.parcel_identifier,
+                    property_legal_description_text: legal,
+                });
+            }
+            "#,
+        )],
+        &dir.path("html_esm.zip"),
+    );
+    // CJS handler with relative helper require.
+    zip_of(
+        &[
+            ("helper.js", "exports.tag = (v) => 'CJS:' + v;\n"),
+            (
+                "handler.js",
+                r#"
+                const { tag } = require('./helper');
+                exports.handler = async ({ input, map, writeJson }) => {
+                    const zoning = map('account', ['zoning'], { entity: 'property', field: 'zoning' });
+                    await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, zoning: tag(zoning) });
+                };
+                "#,
+            ),
+        ],
+        &dir.path("json_cjs.zip"),
+    );
+
+    // One-shot baselines
+    let baseline = |input: &str, handler: &str, out: &str| {
+        let ran = dir.run(&[
+            "--json",
+            "transform",
+            "--input-zip",
+            input,
+            "--transform-zip",
+            handler,
+            "--embed-captures",
+            "--output-zip",
+            out,
+        ]);
+        assert_eq!(ran.code, 0, "{handler}: {}", ran.stderr);
+        support::entries(&dir.path(out))
+    };
+    let want_json_esm = baseline("json_in.zip", "json_esm.zip", "one_json_esm.zip");
+    let want_html_esm = baseline("html_in.zip", "html_esm.zip", "one_html_esm.zip");
+    let want_json_cjs = baseline("json_in.zip", "json_cjs.zip", "one_json_cjs.zip");
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "4"], &[]);
+    // Send 12 concurrent requests (4 repeats of each handler) to exercise multi-threaded cache population & hits.
+    for round in 0..4u64 {
+        for (offset, (input, handler, tag)) in [
+            (1u64, ("json_in.zip", "json_esm.zip", "je")),
+            (2u64, ("html_in.zip", "html_esm.zip", "he")),
+            (3u64, ("json_in.zip", "json_cjs.zip", "jc")),
+        ] {
+            let id = round * 10 + offset;
+            client.send(&json!({
+                "id": id,
+                "args": [
+                    "transform", "--input-zip", input, "--transform-zip", handler,
+                    "--embed-captures", "--output-zip", format!("srv_{tag}_{round}.zip")
+                ]
+            }));
+        }
+    }
+    for _ in 0..12 {
+        let resp = client.recv();
+        assert_eq!(resp["exit_code"], 0, "{resp}");
+    }
+    for round in 0..4u64 {
+        assert_eq!(support::entries(&dir.path(&format!("srv_je_{round}.zip"))), want_json_esm);
+        assert_eq!(support::entries(&dir.path(&format!("srv_he_{round}.zip"))), want_html_esm);
+        assert_eq!(support::entries(&dir.path(&format!("srv_jc_{round}.zip"))), want_json_cjs);
+    }
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn serve_transform_isolates_global_prototype_and_module_state_across_invocations() {
+    let dir = Scratch::new();
+    dir.lexicon_v2();
+    zip_of(&[("captures.json", r#"{"captures":[]}"#)], &dir.path("empty_in.zip"));
+
+    // CJS handler that aggressively mutates globals, prototypes, process.env, require.cache, and module-scope state,
+    // and asserts none of its mutations were visible when it started.
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            let count = 0;
+            exports.handler = async ({ writeJson }) => {
+                const leaked = {
+                    global: globalThis.K3_LEAK ?? null,
+                    objProto: ({}).K3_POLLUTED ?? null,
+                    arrProto: ([]).K3_POLLUTED ?? null,
+                    dateProto: (new Date(0)).K3_POLLUTED ?? null,
+                    env: process.env.K3_LEAK ?? null,
+                    reqCache: Object.keys(require.cache).length,
+                    modCount: count,
+                };
+                globalThis.K3_LEAK = 'contaminated';
+                Object.prototype.K3_POLLUTED = 'contaminated';
+                Array.prototype.K3_POLLUTED = 'contaminated';
+                Date.prototype.K3_POLLUTED = 'contaminated';
+                process.env.K3_LEAK = 'contaminated';
+                require.cache['leaked'] = { exports: 1 };
+                count += 1;
+                await writeJson('probe', { leaked });
+            };
+            "#,
+        )],
+        &dir.path("cjs_mutate.zip"),
+    );
+
+    // ESM handler with module-level mutable state + global/prototype checks.
+    zip_of(
+        &[(
+            "handler.js",
+            r#"
+            let runs = 0;
+            export async function handler({ writeJson }) {
+                const leaked = {
+                    global: globalThis.K3_LEAK ?? null,
+                    objProto: ({}).K3_POLLUTED ?? null,
+                    env: process.env.K3_LEAK ?? null,
+                    modRuns: runs,
+                };
+                globalThis.K3_LEAK = 'esm-contaminated';
+                Object.prototype.K3_POLLUTED = 'esm-contaminated';
+                process.env.K3_LEAK = 'esm-contaminated';
+                runs += 1;
+                await writeJson('probe', { leaked });
+            }
+            "#,
+        )],
+        &dir.path("esm_mutate.zip"),
+    );
+
+    // CJS handler mutating Array.prototype.raw BEFORE requiring a helper with a tagged template literal.
+    // Proves neither prototype state nor non-frozen template arrays leak into a subsequent clean run.
+    zip_of(
+        &[
+            (
+                "tagged_helper.js",
+                r#"
+                const tag = (strings, v) => ({
+                    text: strings[0] + v + strings[1],
+                    frozen: Object.isFrozen(strings),
+                    lenWritable: Object.getOwnPropertyDescriptor(strings, 'length').writable,
+                    rawLeak: Object.prototype.hasOwnProperty.call(strings.raw, 'raw') ? strings.raw.raw : null,
+                });
+                exports.run = (v) => tag`pre:${v}:post`;
+                "#,
+            ),
+            (
+                "handler.js",
+                r#"
+                exports.handler = async ({ input, writeJson }) => {
+                    if (input.parcel && input.parcel.parcel_identifier === 'POISON') {
+                        Array.prototype.raw = ['LEAKED'];
+                    }
+                    const helper = require('./tagged_helper');
+                    await writeJson('probe', { tagged: helper.run('ok') });
+                };
+                "#,
+            ),
+        ],
+        &dir.path("cjs_tagged.zip"),
+    );
+    zip_of(
+        &[("captures.json", r#"{"captures":[]}"#), ("parcel.json", r#"{"parcel_identifier":"POISON"}"#)],
+        &dir.path("poison_in.zip"),
+    );
+
+    // Single worker thread guarantees sequential invocations run on the exact same thread.
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "1"], &[]);
+    let want_cjs = json!({ "global": null, "objProto": null, "arrProto": null, "dateProto": null, "env": null, "reqCache": 0, "modCount": 0 });
+    let want_esm = json!({ "global": null, "objProto": null, "env": null, "modRuns": 0 });
+    for (id, handler, expected) in [
+        (1u64, "cjs_mutate.zip", &want_cjs),
+        (2u64, "cjs_mutate.zip", &want_cjs),
+        (3u64, "esm_mutate.zip", &want_esm),
+        (4u64, "esm_mutate.zip", &want_esm),
+        (5u64, "cjs_mutate.zip", &want_cjs),
+    ] {
+        let out = format!("iso_{id}.zip");
+        let resp = client.call(&json!({
+            "id": id,
+            "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", handler, "--output-zip", &out]
+        }));
+        assert_eq!(resp["exit_code"], 0, "run {id}: {resp}");
+        let probe: Value = serde_json::from_slice(&support::entries(&dir.path(&out))["data/probe.json"]).unwrap();
+        assert_eq!(&probe["leaked"], expected, "state leaked on run {id}");
+    }
+
+    for (id, input) in [(6u64, "poison_in.zip"), (7u64, "empty_in.zip")] {
+        let out = format!("tagged_{id}.zip");
+        let resp = client.call(&json!({
+            "id": id,
+            "args": ["transform", "--input-zip", input, "--transform-zip", "cjs_tagged.zip", "--output-zip", &out]
+        }));
+        assert_eq!(resp["exit_code"], 0, "tagged run {id}: {resp}");
+        let probe: Value = serde_json::from_slice(&support::entries(&dir.path(&out))["data/probe.json"]).unwrap();
+        assert_eq!(
+            probe["tagged"],
+            json!({ "text": "pre:ok:post", "frozen": true, "lenWritable": false, "rawLeak": null }),
+            "tagged template regression on run {id}"
+        );
+    }
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn serve_transform_enforces_timeout_and_memory_limit_across_repeated_invocations() {
+    let dir = Scratch::new();
+    dir.lexicon_v2();
+    zip_of(&[("captures.json", r#"{"captures":[]}"#)], &dir.path("empty_in.zip"));
+    zip_of(&[("handler.js", "export async function handler() { for (;;) {} }\n")], &dir.path("hang.zip"));
+    zip_of(&[("handler.js", "export async function handler() { return new Uint8Array(0x7fffffff); }\n")], &dir.path("oom.zip"));
+    zip_of(&[("handler.js", "exports.handler = async () => new Uint8Array(0x7fffffff);\n")], &dir.path("cjs_oom.zip"));
+    zip_of(
+        &[("handler.js", "export async function handler({ writeJson }) { await writeJson('probe', { ok: true }); }\n")],
+        &dir.path("ok.zip"),
+    );
+
+    let mut client = ServeClient::spawn(&dir.0, &["--threads", "1"], &[]);
+    for (idx, (handler, timeout_ms, want_err)) in [
+        ("hang.zip", Some(200u64), Some("timed out")),
+        ("ok.zip", None, None),
+        ("oom.zip", None, Some("out of memory")),
+        ("cjs_oom.zip", None, Some("out of memory")),
+        ("cjs_oom.zip", None, Some("out of memory")),
+        ("ok.zip", None, None),
+        ("hang.zip", Some(200u64), Some("timed out")),
+        ("ok.zip", None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = (idx + 1) as u64;
+        let mut req = json!({
+            "id": id,
+            "args": ["transform", "--input-zip", "empty_in.zip", "--transform-zip", handler, "--output-zip", format!("r{id}.zip")]
+        });
+        if let Some(ms) = timeout_ms {
+            req["timeout_ms"] = json!(ms);
+        }
+        let resp = client.call(&req);
+        match want_err {
+            Some(expected) => {
+                assert_eq!(resp["exit_code"], 2, "step {id}: {resp}");
+                assert!(
+                    resp["report"]["error"].as_str().unwrap_or("").to_ascii_lowercase().contains(expected),
+                    "step {id}: expected {expected:?} in {resp}"
+                );
+            }
+            None => assert_eq!(resp["exit_code"], 0, "step {id}: {resp}"),
+        }
+    }
+
+    let (code, _) = client.finish();
+    assert_eq!(code, 0);
+}
