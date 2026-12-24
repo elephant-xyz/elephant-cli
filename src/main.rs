@@ -24,6 +24,7 @@ mod county;
 mod frames;
 mod hash;
 mod incremental;
+mod index;
 mod js;
 mod ledger;
 mod lexicon;
@@ -284,7 +285,7 @@ struct ExportTables {
 
 #[derive(Args)]
 #[command(
-    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Records with one identity that are all in the baseline, or all in the input, must state the same facts: they may\n  differ only in their individual sources and the work ledgers of those. One is kept, the one with the most sources\n  and then the lowest CID. Different facts under one identity fail.\n  With --state, --county and --data-group, the publication_priority of the county manifest ranks the sources of the\n  group. For each identity, the preferred record wins in any order. The CLI checks the host, and the path\n  if the manifest declares one, of all requests linked or embedded in the packed record.\n  Unknown or mixed sources fail on input and stay protected in the baseline.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car --identity-field parcel_identifier \\\n    --base-car base.car --base-cid <BASE_ROOT_CID> --state FL --county Lee --data-group County\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
+    after_help = "Each CAR holds independent packed groups of one schema. The DataGroupIndex v2 root names the schema once.\n--format-version 3 writes the index as the lexicon's Upload data group instead (DataGroupIndex v3): the index and\nits shards in the root, each shard's references to its records in a part block. --configuration <CID> records the\nconfiguration that made the records on the v3 index.\nA Seed is optional and stays out of the CAR. Its CID identifies the input in the ZIP and CSV.\nWithout a Seed, the propertyCid CSV column stays empty. For a single input, --json reports property_cid for a property\nor group_cid for one standalone group. group_cids lists all standalone roots in filename order and is empty\nfor a property or batch. Multiple standalone groups share a ZIP without a wrapping folder.\n\nA data group is written packed, as one block {entities, label, relationships}: each relationship holds the CIDs of its\ntwo entities as strings, and entities holds them by CID. An optional Seed keeps its original property CID.\nOther groups must pack into 2,097,152 bytes (2 MiB) or less. An individual source links to its tar.gz archive by\nUnixFS CID. The archive bytes travel in separate CAR blocks outside this limit. Groups that exceed the limit\nor contain other links fail and are omitted. validate and export-tables also read older group layouts.\n\nIncremental CAR building (--identity-field, optional --base-car and --base-cid):\n  Repeat --identity-field for composite identities (such as parcel_identifier). Each configured field must resolve to\n  exactly one distinct nonblank string or integer value across a packed record's entities (case sensitive).\n  Without --base-car, identity mode bootstraps a deterministic identity-sorted CAR.\n  With --base-car and --base-cid, the baseline is verified for exact root CID, referenced block integrity/completeness,\n  DataGroupIndex v2 schema consistency and identities; untouched records are preserved, matching identities are\n  replaced or skipped when identical, unreachable blocks are dropped, and shards are compacted to 5000 records.\n  Records with one identity that are all in the baseline, or all in the input, must state the same facts: they may\n  differ only in their individual sources and the work ledgers of those. One is kept, the one with the most sources\n  and then the lowest CID. Different facts under one identity fail.\n  With --state, --county and --data-group, the publication_priority of the county manifest ranks the sources of the\n  group. For each identity, the preferred record wins in any order. The CLI checks the host, and the path\n  if the manifest declares one, of all requests linked or embedded in the packed record.\n  Unknown or mixed sources fail on input and stay protected in the baseline.\n  Any invalid input or baseline error fails safe (exit 2) without writing --output-car or modifying --base-car.\n\nExamples:\n  elephant-cli hash ./county-outputs --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./county-outputs --output-zip ./hashed --output-csv hash.csv --output-car county.car\n  elephant-cli hash ./batch --output-csv hash.csv --output-car county.car --identity-field parcel_identifier\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car \\\n    --identity-field parcel_identifier --base-car base.car --base-cid <BASE_ROOT_CID>\n  elephant-cli hash ./delta --output-csv hash.csv --output-car next.car --identity-field parcel_identifier \\\n    --base-car base.car --base-cid <BASE_ROOT_CID> --state FL --county Lee --data-group County\n  elephant-cli --json hash ./property-dir | jq -r .property_cid"
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
@@ -304,7 +305,10 @@ struct Hash {
     /// Entity field forming the record identity (repeat for composite identity, e.g. parcel_identifier); requires --output-car
     #[arg(long, value_name = "FIELD", requires = "output_car")]
     identity_field: Vec<String>,
-    /// Existing DataGroupIndex v2 CAR to merge into (requires --base-cid, --identity-field and --output-car)
+    /// Index format of --output-car: 2, or 3 for the lexicon's Upload data group (DataGroupIndex v3)
+    #[arg(long, value_name = "VERSION", env = "ELEPHANT_CAR_FORMAT_VERSION", default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=3))]
+    format_version: u8,
+    /// Existing DataGroupIndex v2 or v3 CAR to merge into (requires --base-cid, --identity-field and --output-car)
     #[arg(long, value_name = "PATH", requires_all = ["base_cid", "identity_field", "output_car"])]
     base_car: Option<PathBuf>,
     /// Expected root CID of --base-car (requires --base-car, --identity-field and --output-car)
@@ -323,7 +327,7 @@ struct Hash {
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline;\nwith --expected-root, malformed or truncated CAR files report an integrity finding (exit 1) while local I/O errors still exit 2.\nA schema or linked block that cannot be read is no finding: exit 2, with error_kind dependency_unavailable under --json.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. Accepts DataGroupIndex v2 and v3 archives and legacy CountyIndex v1 archives.\nA v3 index is checked against the lexicon's Upload data group, part by part, and its merkle_cid values are recomputed.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline;\nwith --expected-root, malformed or truncated CAR files report an integrity finding (exit 1) while local I/O errors still exit 2.\nA schema or linked block that cannot be read is no finding: exit 2, with error_kind dependency_unavailable under --json.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)
@@ -587,6 +591,9 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
 }
 
 fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
+    let _ = hash::FORMAT.set(args.format_version);
+    // The configuration that made these records, checked like any other, goes on the v3 index.
+    let _ = hash::CONFIGURATION.set(cli.configuration.as_deref().map(str::trim).filter(|cid| !cid.is_empty()).map(str::to_owned));
     if !args.input.exists() {
         return Err(format!("{} is not a readable file", args.input.display()).into());
     }
@@ -703,7 +710,9 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         "group_cid": match outcome.group_cids.as_slice() { [cid] => Some(cid), _ => None },
         "output_zip": output_zip,
         "output_csv": args.output_csv,
-        "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),
+        "car": outcome.car.as_ref().map(|(blocks, root)| {
+            json!({ "path": args.output_car, "blocks": blocks, "root": root, "format_version": args.format_version })
+        }),
     });
     if let Some(counts) = outcome.records {
         json["identity_fields"] = json!(args.identity_field);
@@ -1290,8 +1299,13 @@ pub(crate) fn given(matches: &ArgMatches, id: &str) -> bool {
 
 /// `--offline`, `--schema-cache`, or `--json` given on the command line to a command they cannot apply to.
 fn stray(cli: &Cli, matches: &ArgMatches) -> Option<String> {
-    if given(matches, "configuration") && !matches!(cli.command, Command::Prepare(_) | Command::Transform(_)) {
-        return Some("--configuration applies to prepare and transform only".to_string());
+    let takes = |command: &Command| match command {
+        Command::Prepare(_) | Command::Transform(_) => true,
+        Command::Hash(args) => args.format_version == 3,
+        _ => false,
+    };
+    if given(matches, "configuration") && !takes(&cli.command) {
+        return Some("--configuration applies to prepare, transform and hash --format-version 3 only".to_string());
     }
     if let Command::Serve(_) = &cli.command {
         let option = ["offline", "schema_cache", "json"].into_iter().find(|id| given(matches, id))?;

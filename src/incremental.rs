@@ -389,8 +389,8 @@ fn load_base(
     }
     let root_value: Value =
         serde_json::from_slice(root_bytes).map_err(|error| format!("base CAR root {expected_root} is not JSON: {error}"))?;
-    if root_value["label"] != "DataGroupIndex" {
-        return Err(format!("base CAR root {expected_root} must be a DataGroupIndex v2 archive").into());
+    if !Index::is(&root_value) {
+        return Err(format!("base CAR root {expected_root} must be a DataGroupIndex v2 or v3 archive").into());
     }
     let index = Index::read(&root_value).map_err(|error| format!("base CAR root {expected_root}: {error}"))?;
 
@@ -404,7 +404,7 @@ fn load_base(
         }
         let shard_value: Value =
             serde_json::from_slice(shard_bytes).map_err(|error| format!("base CAR shard {shard_cid} is not JSON: {error}"))?;
-        let groups = Index::groups(&shard_value).map_err(|error| format!("base CAR shard {shard_cid}: {error}"))?;
+        let groups = index.groups(shard_cid, &shard_value).map_err(|error| format!("base CAR shard {shard_cid}: {error}"))?;
         for group_cid in groups {
             let place =
                 *raw_index.get(&group_cid).ok_or_else(|| format!("base CAR is missing packed record block {group_cid}"))?;
@@ -818,7 +818,7 @@ mod tests {
         let shard_sizes: Vec<usize> = parsed
             .shards
             .iter()
-            .map(|shard| Index::groups(&serde_json::from_slice(blocks[shard]).unwrap()).unwrap().len())
+            .map(|shard| parsed.groups(shard, &serde_json::from_slice(blocks[shard]).unwrap()).unwrap().len())
             .collect();
         assert_eq!(shard_sizes, vec![2, 2, 1]);
     }

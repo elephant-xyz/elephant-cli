@@ -331,6 +331,7 @@ fn property(
 /// What the main thread keeps across the whole file.
 struct Check<'a> {
     schema: Option<String>,
+    index: Option<Index>,
     report: &'a mut Report,
     errors: [u64; 6],
     twins: &'a HashSet<Cid>,
@@ -437,10 +438,11 @@ impl Check<'_> {
     /// Read one shard's entries, reporting every malformed piece under index.
     fn entries(&mut self, view: &View, shard: &Cid, body: Option<&Value>) -> Result<Vec<Option<Entry>>, Fail> {
         if let Some(schema) = self.schema.clone() {
-            let groups = match Index::groups(body.unwrap_or(&Value::Null)) {
+            let listed = self.index.as_ref().map(|index| index.groups(shard, body.unwrap_or(&Value::Null)));
+            let groups = match listed.unwrap_or_else(|| Err("no index".into())) {
                 Ok(groups) => groups,
                 Err(message) => {
-                    self.note(INDEX, &shard.to_string(), message.to_owned())?;
+                    self.note(INDEX, &shard.to_string(), message)?;
                     return Ok(Vec::new());
                 }
             };
@@ -505,6 +507,34 @@ impl Check<'_> {
         Ok(entries)
     }
 
+    /// Check one v3 part, with its shard and the index, against the lexicon's Upload data group.
+    fn upload(&mut self, lexicon: &mut Lexicon, schemas: &mut Schemas, part: &Cid, slice: &Value) -> Result<(), Fail> {
+        let Some(schema) = schemas.group(crate::index::LABEL)? else {
+            let message = "the lexicon has no Upload data group, which a DataGroupIndex v3 CAR needs".to_string();
+            return self.note(LEXICON, &part.to_string(), message);
+        };
+        let group = lexicon.group(&schema, schemas)?;
+        let inline =
+            |pointer: &str| -> Result<Cow<'_, Value>, String> { Err(format!("{pointer} is not in the packed data group")) };
+        let (packing, found) = packed::validate(&group, slice, &inline);
+        let unusable = || {
+            vec![crate::lexicon::Finding {
+                path: "root".into(),
+                message: "the Upload schema cannot be used".into(),
+                value: String::new(),
+            }]
+        };
+        let findings = packing
+            .into_iter()
+            .map(|(path, message)| (path, message, String::new()))
+            .chain(found.unwrap_or_else(unusable).into_iter().map(|finding| (finding.path, finding.message, finding.value)));
+        for (path, message, value) in findings {
+            let row = Row { property: String::new(), group: schema.clone(), file: part.to_string(), path, message, value };
+            self.write(LEXICON, row)?;
+        }
+        Ok(())
+    }
+
     /// Check one shard: its entries, every link below it, and each property's
     /// data groups. Returns the blocks its walk reached.
     fn shard(
@@ -524,6 +554,10 @@ impl Check<'_> {
             entries = self.entries(view, cid, body.as_ref())?;
         }
         self.properties += (entries.iter().flatten().count() * times) as u64;
+        let slice = self.index.as_ref().zip(body.as_ref()).and_then(|(index, body)| index.slice(body));
+        if let Some(slice) = slice.filter(|_| !entries.is_empty()) {
+            self.upload(lexicon, schemas, cid, &slice)?;
+        }
         let mut groups = HashMap::new();
         for (schema, _) in entries.iter().flatten().flat_map(|entry| &entry.groups) {
             if !groups.contains_key(schema) {
@@ -532,8 +566,13 @@ impl Check<'_> {
         }
         let groups = &groups;
         let field = if self.schema.is_some() { "groups" } else { "properties" };
+        // A v3 part lists its groups as references: walk from each group, as from a v2 link.
+        let linked: Vec<Value> = match self.index.as_ref().is_some_and(|index| index.version() == 3) {
+            true => entries.iter().flatten().map(|entry| serde_json::json!({ "/": entry.property.to_string() })).collect(),
+            false => Vec::new(),
+        };
         let items = body.as_ref().and_then(|body| body.get(field)).and_then(Value::as_array);
-        let listed = items.map_or(&[][..], Vec::as_slice);
+        let listed = if linked.is_empty() { items.map_or(&[][..], Vec::as_slice) } else { linked.as_slice() };
         // Last entry first: the order of one depth-first walk from the shard block.
         let work: Vec<(&Value, Option<&Entry>)> = listed.iter().zip(entries.iter().map(Option::as_ref)).rev().collect();
         let checked = crate::spread(&work, threads, |(item, entry)| {
@@ -636,7 +675,7 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
         check.note(ROOT, &root.to_string(), message.to_string())?;
         return Ok(None);
     };
-    if index["label"] == "DataGroupIndex" {
+    if Index::is(&index) {
         let index = match Index::read(&index) {
             Ok(index) => index,
             Err(message) => {
@@ -644,8 +683,10 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
                 return Ok(None);
             }
         };
-        check.schema = Some(index.schema);
-        return Ok(Some(Head { root, shards: index.shards.into_iter().map(Some).collect(), declared: Some(index.count as f64) }));
+        check.schema = Some(index.schema.clone());
+        let head = Head { root, shards: index.shards.iter().copied().map(Some).collect(), declared: Some(index.count as f64) };
+        check.index = Some(index);
+        return Ok(Some(head));
     }
     let listed = index.get("shards").and_then(Value::as_array);
     let shards: Vec<Option<Cid>> = listed.into_iter().flatten().map(link).collect();
@@ -746,6 +787,7 @@ pub fn validate(
         loose: HashSet::new(),
         candidates: Vec::new(),
         schema: None,
+        index: None,
         properties: 0,
         groups: 0,
         archives: HashSet::new(),

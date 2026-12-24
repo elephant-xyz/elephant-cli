@@ -882,7 +882,7 @@ elephant-cli --json validate county.car | jq .errors
 
 - `--output-zip` writes one ZIP per input. Without `--output-car`, it defaults to `hashed-data.zip` unless `--no-output-zip` is set. With `--output-car`, hashed ZIPs are skipped unless `--output-zip` is explicitly passed. JSON blocks, complete `<archive CID>.tar.gz` files and images sit under the property CID or the single standalone group CID. For multiple standalone groups in one input, these files sit at the top level of the ZIP.
 - `--output-csv`: `propertyCid,dataGroupCid,dataCid,filePath,uploadedAt`, one row per data group. For standalone groups, `propertyCid` is empty and `dataCid` holds the group CID.
-- `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing.
+- `--output-car`: one county CAR per data-group schema. Each shard follows up to 5000 packed records. The `DataGroupIndex` root comes last. Split mixed inputs by schema before hashing. `--format-version 3` writes the index as the lexicon's [Upload data group](#datagroupindex-v3) instead of the v2 root; the `--json` result's `car.format_version` says which.
 - stdout: `CAR written: <path> (<n> blocks, root <cid>)`, and for a directory `Properties processed: <n>, succeeded: <n>, failed: <n>`. When `--identity-field` is set, stdout also includes `Records: <n> total (<n> added, <n> updated, <n> unchanged, <n> preserved)`, and `Duplicate copies left out: <n>` when there are any. For a single input the report lists the `Property CID` or each `Group CID`. The JSON result has `property_cid` for a property or `group_cid` for one standalone group. The `group_cids` array lists all standalone roots in file name order for a single input. It is empty for a seeded property or batch. Unused singular fields are `null`. When `--identity-field` is set, `--json` also includes `identity_fields`, `base_cid` (or `null`), and `records` (`total`, `added`, `updated`, `unchanged`, `preserved`, `duplicates`). `total` is the number of data groups in the CAR and the sum of the four numbers after it. `duplicates` counts the copies left out of the baseline and the input. The CSV still lists every input group.
 - With `--state`, `--county` and `--data-group`, `--json` also includes `state`, `county`, `data_group`, `config_commit` (`null` for a local checkout) and `publication_priority` (the ranked entries, or `null` when the group declares none). When a [publication priority](#publication-priority) applies, `records` also has `outranked` and `protected`, and stdout includes a `Publication priority:` line. Neither count is part of `total`.
 - The JSON result counts packed groups in `packed` and packing failures in `not_packed`, excluding Seeds. `not_packed_first` lists the first 20 failures as `<property>: <file>`. Failed groups are omitted from the ZIP, CSV and CAR. Check the exit code before publishing because the outputs can contain successful groups from the same input. In identity mode (`--identity-field`), any input, identity, schema or baseline error, or different facts under one identity, fails safe (exit `2`) without writing `--output-car`, overwriting `--output-csv` or touching `--base-car`.
@@ -898,7 +898,8 @@ elephant-cli --json validate county.car | jq .errors
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
 | `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
-| `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
+| `--format-version <2\|3>` | Index format of `--output-car`: `2`, or `3` for the lexicon's [Upload data group](#datagroupindex-v3). Also `ELEPHANT_CAR_FORMAT_VERSION`. | `2` |
+| `--base-car <PATH>` | Existing `DataGroupIndex` v2 or v3 county CAR to merge into (never modified); the output takes `--format-version`, so a v2 base can be merged into a v3 CAR. Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
 | `--base-cid <CID>` | Expected root CID of `--base-car`. Requires `--base-car`, `--identity-field` and `--output-car`. | None |
 | `--state <STATE>` | State of the county manifest whose [publication priority](#publication-priority) applies (such as `FL`). Requires `--county`, `--data-group` and `--identity-field`. | None |
 | `--county <COUNTY>` | County of that manifest (such as `Lee`). | None |
@@ -983,13 +984,47 @@ Each packed block holds the relationships and their entities together. For examp
 - A relationship is its linked block with `from` and `to` as plain CID strings, not `{"/": ...}` links: the entity is not a block of its own. A list of relationships keeps the order of the linked root, which is by the CID of the linked relationship block.
 - The bytes are the same canonical JSON and the CID is computed as for every other block (dag-json, sha2-256). Unpacking the block gives back the linked root, with the CID it has in the linked layout.
 - The CSV's `dataCid` identifies the packed block in the hashed ZIP and the county CAR. Only the ZIP keeps the optional Seed and its child blocks.
-- [`validate`](#validate) and [`export-tables`](#export-tables) read packed records in `DataGroupIndex` v2 archives. They also read older `CountyIndex` v1 archives with linked, packed or split groups. [`upload`](#upload) checks individual source links before sending a CAR.
+- [`validate`](#validate) and [`export-tables`](#export-tables) read packed records in `DataGroupIndex` v2 and [v3](#datagroupindex-v3) archives. They also read older `CountyIndex` v1 archives with linked, packed or split groups. [`upload`](#upload) checks individual source links before sending a CAR.
 
 Only the `content` field of an individual source document can link outside the packed block. Its UnixFS CID counts toward the size limit. Its archive bytes travel in separate CAR blocks.
 
 Packing fails if the group exceeds 2,097,152 canonical bytes ([2 MiB](https://specs.ipfs.tech/bitswap-protocol/#block-sizes)), contains an extra link, or cannot be represented as dag-json. Each relationship must link two local JSON entities through `from` and `to`. Each block must match the CID of its canonical JSON.
 
 An already packed root must be final, with no remaining file pointers or `ipfs_url` values to resolve. The same size limit applies. A Seed cannot be supplied packed.
+
+#### DataGroupIndex v3
+
+`--format-version 3` writes the index of a county CAR as the lexicon's **Upload** data group: a `data_group_index`, its `data_group_index_shard`s, and one `data_group_reference` per packed record, in the same [packed layout](#packed-data-groups) as every other group. A county is larger than one 2 MiB block, so each shard's references sit in a part block of their own:
+
+```json
+{
+  "entities": {
+    "<index>": { "count": 2, "format_version": "3", "label": "DataGroupIndex", "merkle_cid": "bafkrei...", "schema": "<schema CID>" },
+    "<shard>": { "merkle_cid": "bafkrei...", "position": 0 }
+  },
+  "label": "Upload",
+  "relationships": {
+    "data_group_index_has_data_group_index_shard": [{ "from": "<index>", "to": "<shard>" }],
+    "data_group_index_shard_has_data_group_reference": { "parts": [{ "/": "<part CID>" }] }
+  }
+}
+```
+
+```json
+{
+  "entities": {
+    "<reference>": { "block_cid": { "/": "<record CID>" }, "position": 0 },
+    "<reference>": { "block_cid": { "/": "<record CID>" }, "position": 1 }
+  },
+  "relationships": [{ "from": "<shard>", "to": "<reference>" }, { "from": "<shard>", "to": "<reference>" }]
+}
+```
+
+- Entities sit under the CID of their canonical JSON, and relationship lists follow the order of their linked blocks, as in any packed group. Parts are listed in link order; each names its shard in `from`.
+- A reference's `block_cid` is the IPLD link to the packed record, so pinning the root pins every record. Positions run from 0 within each shard, at most 4999.
+- `merkle_cid` is computed exactly as `scripts/upload-merkle-cid.mjs` in the lexicon computes it: the index's covers its properties and its shards, each shard's covers its position and its records in order. Changing any record changes the index.
+- With `--configuration <CID>` (see [Configurations](#configurations)), the index records which configuration made the records, as `configuration`.
+- `validate` checks every part, with its shard and the index, against the lexicon's Upload data group, and recomputes each `merkle_cid`. A lexicon without the Upload group cannot check a v3 CAR, so it is not valid. `export-tables`, `upload` and incremental merges (`--base-car`) read v3 as they read v2.
 
 #### Split data-group roots
 
@@ -1344,7 +1379,7 @@ elephant-cli transform --configuration <CID> --state FL --county Lee --transform
 
 - **What it holds.** Every `manifest.yaml` and `handler.js` of `states/<ST>/<County>/`, by path inside that folder. `merkle_cid` covers the configuration's properties and its scripts (CID and path, ordered by path), so a changed script gives a new configuration. The date is when the folder last changed, not when the command ran, so the same files always give the same CID.
 - **Hashing.** `hash` stores each file as UnixFS and links it from its `script` (`block_cid`), packs the group, and writes the files into the CAR with it. The packed group's CID (the `dataCid` of the hash CSV) is the configuration's CID. A hashed ZIP keeps each file as `<cid>.file`, so it can be hashed again.
-- **Running from it.** `--configuration <CID>` (or `ELEPHANT_CONFIGURATION`) makes `prepare` and `transform` read the group from `ELEPHANT_CAR_GATEWAY` (default `http://127.0.0.1:8080`), check its `merkle_cid` and every file against its CID, keep it in `~/.elephant-cli/configurations/<CID>/`, and run those files instead of cli-configurations. Later runs, offline ones included, read the kept copy. A configuration holds one county; asking for another exits `2`. It cannot be combined with `ELEPHANT_CLI_CONFIGURATIONS` or `ELEPHANT_CLI_CONFIGURATIONS_REF`, and other commands refuse it.
+- **Running from it.** `--configuration <CID>` (or `ELEPHANT_CONFIGURATION`) makes `prepare` and `transform` read the group from `ELEPHANT_CAR_GATEWAY` (default `http://127.0.0.1:8080`), check its `merkle_cid` and every file against its CID, keep it in `~/.elephant-cli/configurations/<CID>/`, and run those files instead of cli-configurations. Later runs, offline ones included, read the kept copy. A configuration holds one county; asking for another exits `2`. It cannot be combined with `ELEPHANT_CLI_CONFIGURATIONS` or `ELEPHANT_CLI_CONFIGURATIONS_REF`. `hash --format-version 3` checks it the same way and records it on the [v3 index](#datagroupindex-v3); other commands refuse it.
 - **What ran.** `transform` writes `configuration: <CID>` into every [work ledger](#work-ledgers), so each record reaches its configuration through its `work`. With `--json`, `script` reports `configuration`, `repository: ipfs://<CID>` and `commit: null`; `prepare --plan` reports `configuration`.
 
 ## Publish a County
@@ -1387,8 +1422,9 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
-| `ELEPHANT_CONFIGURATION` | `prepare`, `transform` | The CID of an uploaded [configuration](#configurations) to run (`--configuration`). |
-| `ELEPHANT_CAR_GATEWAY` | `prepare`, `transform` | With `--configuration`, the gateway to read it from. Defaults to `http://127.0.0.1:8080`. |
+| `ELEPHANT_CAR_FORMAT_VERSION` | `hash` | `3` writes the [v3 index](#datagroupindex-v3) (`--format-version`). |
+| `ELEPHANT_CONFIGURATION` | `prepare`, `transform`, `hash --format-version 3` | The CID of an uploaded [configuration](#configurations) to run (`--configuration`). |
+| `ELEPHANT_CAR_GATEWAY` | `prepare`, `transform`, `hash` | With `--configuration`, the gateway to read it from. Defaults to `http://127.0.0.1:8080`. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
 | `ELEPHANT_CAMOUCAT_PYTHON` | `prepare list`, `prepare fetch` | Absolute path of the Python interpreter for sources that [require Camoucat](#sources-that-require-a-browser). |
 | `ELEPHANT_ORANGE_API` | `prepare` | Base URL of the Orange County API, for testing. |

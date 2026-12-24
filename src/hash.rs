@@ -30,6 +30,12 @@ const SEED: &str = "bafkreif7ywbjxu3s6jfi6ginvmsufeux3cd5eujuivg2y7tmqt2qk4rsoe"
 const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
 /// Records per shard of the data-group index.
 pub(crate) const SHARD: usize = 5000;
+
+/// The index format `--output-car` writes: 2 (the default) or 3, the lexicon's Upload data group.
+pub(crate) static FORMAT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+/// The `--configuration` CID a v3 index records.
+pub(crate) static CONFIGURATION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 /// Packing failures that a run names; a county may have one per property.
 const NAMED: usize = 20;
 
@@ -338,6 +344,9 @@ pub(crate) struct Archive {
     /// UnixFS blocks already written for this shard.
     written: HashSet<cid::Cid>,
     shards: Vec<String>,
+    /// v3: each shard with the CID of its part block.
+    parts: Vec<(crate::index::Part, String)>,
+    version: u8,
     shard_limit: usize,
     count: u64,
     blocks: u64,
@@ -368,7 +377,9 @@ impl Archive {
             pending: Vec::new(),
             written: HashSet::new(),
             shards: Vec::new(),
-            shard_limit,
+            parts: Vec::new(),
+            version: *FORMAT.get().unwrap_or(&2),
+            shard_limit: shard_limit.min(crate::index::SHARD),
             count: 0,
             blocks: 0,
         })
@@ -391,15 +402,22 @@ impl Archive {
     }
 
     fn shard(&mut self) -> Result<(), Fail> {
-        let shard = self.put(format!("{{\"groups\":[{}]}}", self.pending.join(",")))?;
-        self.shards.push(shard);
+        if self.version == 3 {
+            let part = crate::index::part(self.parts.len(), &self.pending)?;
+            let cid = self.put(part.bytes.clone())?;
+            self.parts.push((part, cid));
+        } else {
+            let groups: Vec<String> = self.pending.iter().map(|cid| linked(cid)).collect();
+            let shard = self.put(format!("{{\"groups\":[{}]}}", groups.join(",")))?;
+            self.shards.push(shard);
+        }
         self.pending.clear();
         self.written.clear();
         Ok(())
     }
 
     pub(crate) fn record_group(&mut self, cid: &str) -> Result<(), Fail> {
-        self.pending.push(linked(cid));
+        self.pending.push(cid.to_owned());
         self.count += 1;
         if self.pending.len() == self.shard_limit {
             self.shard()?;
@@ -436,12 +454,18 @@ impl Archive {
         if !self.pending.is_empty() {
             self.shard()?;
         }
-        let shards: Vec<String> = self.shards.iter().map(|shard| linked(shard)).collect();
-        let root = self.put(format!(
-            "{{\"count\":{},\"label\":\"DataGroupIndex\",\"schema\":\"{schema}\",\"shards\":[{}],\"version\":2}}",
-            self.count,
-            shards.join(",")
-        ))?;
+        let root = if self.version == 3 {
+            let configuration = CONFIGURATION.get().and_then(Option::as_deref);
+            let bytes = crate::index::root(schema, self.count, configuration, &self.parts)?;
+            self.put(bytes)?
+        } else {
+            let shards: Vec<String> = self.shards.iter().map(|shard| linked(shard)).collect();
+            self.put(format!(
+                "{{\"count\":{},\"label\":\"DataGroupIndex\",\"schema\":\"{schema}\",\"shards\":[{}],\"version\":2}}",
+                self.count,
+                shards.join(",")
+            ))?
+        };
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&car::header(&[cid::Cid::try_from(root.as_str())?]))?;
         self.out.flush()?;
