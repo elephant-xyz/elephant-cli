@@ -116,7 +116,7 @@ impl Property {
         match &self.files {
             Files::Zip(entries) => entries.keys().filter(|name| !name.contains('/')).cloned().collect(),
             Files::Dir(dir) => names(dir),
-            Files::Mem { fs, dir } => fs.borrow().direct_file_names(dir),
+            Files::Mem { fs, dir } => fs.borrow().direct_file_names(dir).into_iter().filter(|name| !hidden(name)).collect(),
         }
     }
 
@@ -129,7 +129,9 @@ impl Property {
         match &self.files {
             Files::Zip(entries) => entries.get(name).map(|bytes| Cow::Borrowed(bytes.as_slice())),
             Files::Dir(dir) => std::fs::read(dir.join(name)).ok().map(Cow::Owned),
-            Files::Mem { fs, dir } => fs.borrow().read(&format!("{dir}/{name}")).ok().map(|bytes| Cow::Owned(bytes.to_vec())),
+            Files::Mem { fs, dir } => (!name.contains('/') && !hidden(name))
+                .then(|| fs.borrow().read(&format!("{dir}/{name}")).ok().map(|bytes| Cow::Owned(bytes.to_vec())))
+                .flatten(),
         }
     }
 

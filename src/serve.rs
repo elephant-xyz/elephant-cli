@@ -3,7 +3,7 @@
 //!
 //! Wire protocol (single-line UTF-8 NDJSON on stdin/stdout; nothing else ever touches stdout):
 //! - Handshake (first stdout line):
-//!   `{"protocol":1,"version":"<CARGO_PKG_VERSION>","capabilities":["prepare.fetch","transform","validate"]}`
+//!   `{"protocol":1,"version":"<CARGO_PKG_VERSION>","capabilities":["prepare.fetch","transform","validate","transform.validate"]}`
 //! - Request (stdin line):
 //!   `{"id":1,"args":[...],"env":{...},"timeout_ms":300000}`
 //! - Response (stdout line):
@@ -25,7 +25,7 @@ use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc, Mutex};
 
 const PROTOCOL_VERSION: u64 = 1;
-const CAPABILITIES: &[&str] = &["prepare.fetch", "transform", "validate"];
+const CAPABILITIES: &[&str] = &["prepare.fetch", "transform", "validate", "transform.validate"];
 const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 const SCHEMA_CACHE_LIMIT: usize = 64;
 

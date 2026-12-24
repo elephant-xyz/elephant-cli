@@ -46,6 +46,7 @@ pub struct Options<'a> {
     pub group: Option<&'a str>,
     pub embed_captures: bool,
     pub allow_outcomes: bool,
+    pub validate: bool,
     pub timeout_ms: Option<u64>,
 }
 
@@ -59,6 +60,11 @@ pub enum Done {
         mode: &'static str,
         /// The files written under `data/` in the output ZIP.
         files: Vec<String>,
+        validation: Option<crate::validate::Checked>,
+    },
+    Invalid {
+        mode: &'static str,
+        validation: crate::validate::Checked,
     },
     Decided(Decision),
 }
@@ -295,15 +301,33 @@ fn unzip_into(file: &Path, fs: &mut MemFs, prefix: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Stream staged `data/` files into a buffered destination-side temporary ZIP and persist atomically.
-fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
-    for (name, bytes) in data.iter().filter(|(name, _)| name.ends_with(".json")) {
+/// Verify every staged JSON file parses and every individual source links to a tar.gz archive.
+fn check_sources(fs: &MemFs) -> Result<(), Fail> {
+    for name in fs.direct_file_names("data") {
+        if !name.ends_with(".json") {
+            continue;
+        }
         check_interrupted()?;
-        let parsed = parse_json(name, bytes)?;
+        let bytes = fs.read(&format!("data/{name}")).map_err(|error| format!("cannot read data/{name}: {error}"))?;
+        let parsed = parse_json(&name, bytes)?;
         for doc in crate::archive::documents(&parsed) {
             crate::archive::pointer(doc).map_err(|error| format!("{name}: {error}"))?;
         }
     }
+    Ok(())
+}
+
+fn zip_stem(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.to_ascii_lowercase().ends_with(".zip") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.into_owned()
+    }
+}
+
+/// Stream staged `data/` files into a buffered destination-side temporary ZIP and persist atomically.
+fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
     check_interrupted()?;
     let (dest, existing_perms) = match output.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -1028,9 +1052,22 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
         seed(&mut store, shared)?;
         "seed"
     };
+    check_sources(&fs.borrow())?;
+    let validation = if options.validate {
+        let property = Property::in_memory(zip_stem(options.output), PathBuf::new(), Rc::clone(&fs), "data");
+        let checked = crate::validate::property(&property, shared)?;
+        drop(property);
+        check_interrupted()?;
+        if !checked.rows.is_empty() {
+            return Ok(Done::Invalid { mode, validation: checked });
+        }
+        Some(checked)
+    } else {
+        None
+    };
     let data = Rc::try_unwrap(fs)
         .map_err(|_| "internal error: transform filesystem still referenced")?
         .into_inner()
         .into_direct_files("data");
-    Ok(Done::Produced { mode, files: pack(data, options.output)? })
+    Ok(Done::Produced { mode, files: pack(data, options.output)?, validation })
 }

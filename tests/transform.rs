@@ -943,3 +943,458 @@ fn output_symlink_stays_intact_preserves_target_permissions_and_rejects_readonly
     }
     let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644));
 }
+
+#[test]
+fn validates_transformed_output_in_memory_without_temp_files_or_csv() {
+    let scratch = Scratch::new();
+    let blocked = blocked_tmp(&scratch);
+    scratch.lexicon_source_document();
+    pack("transform/v2/input", &scratch.path("input.zip"));
+    pack("transform/v2/handler", &scratch.path("handler.zip"));
+
+    // Baseline without --validate: no "validation" field in JSON.
+    let baseline = scratch.run_with(
+        &[
+            "--json",
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--output-zip",
+            "baseline.zip",
+        ],
+        &[("TMPDIR", blocked.as_str())],
+    );
+    assert_eq!(baseline.code, 0, "{}", baseline.stderr);
+    assert!(baseline.json().get("validation").is_none(), "baseline should omit validation: {}", baseline.stdout);
+
+    // Combined transform --validate with --json: validates in memory with blocked TMPDIR, writes no CSV.
+    let combined = scratch.run_with(
+        &[
+            "--json",
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--validate",
+            "--output-zip",
+            "combined.zip",
+        ],
+        &[("TMPDIR", blocked.as_str())],
+    );
+    assert_eq!(combined.code, 0, "stderr: {}\nstdout: {}", combined.stderr, combined.stdout);
+    let report = combined.json();
+    assert_eq!(report["command"], "transform");
+    assert_eq!(report["mode"], "handler");
+    assert_eq!(report["output_zip"], "combined.zip");
+    assert_eq!(report["files"], baseline.json()["files"]);
+    assert_eq!(
+        report["validation"],
+        json!({
+            "valid": true,
+            "data_groups": 1,
+            "error_count": 0,
+            "errors": [],
+        })
+    );
+    assert_eq!(entries(&scratch.path("combined.zip")), entries(&scratch.path("baseline.zip")));
+    assert_sorted_deflated(&scratch.path("combined.zip"));
+
+    // Text mode also reports validation passed.
+    let text_run = scratch.run_with(
+        &[
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--validate",
+            "--output-zip",
+            "combined-text.zip",
+        ],
+        &[("TMPDIR", blocked.as_str())],
+    );
+    assert_eq!(text_run.code, 0, "{}", text_run.stderr);
+    assert!(text_run.stdout.contains("Validation:     passed (1 data group)"), "{}", text_run.stdout);
+
+    // Zero CSV files written anywhere in scratch dir.
+    let csvs: Vec<_> = std::fs::read_dir(&scratch.0)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "csv"))
+        .collect();
+    assert!(csvs.is_empty(), "unexpected CSV files created: {csvs:?}");
+}
+
+#[test]
+fn transform_validate_matches_standalone_validate_for_invalid_outputs_and_preserves_existing_zip() {
+    let scratch = Scratch::new();
+    let blocked = blocked_tmp(&scratch);
+    scratch.lexicon_source_document();
+    pack("transform/v2/input", &scratch.path("input.zip"));
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "bad-enum",
+            r#"
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'NotAType' });
+                await writeJson('address', input.address);
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+            }
+            "#,
+        ),
+        (
+            "orphan-file",
+            r#"
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'SingleFamily', property_legal_description_text: null });
+                await writeJson('address', input.address);
+                await writeJson('orphan', { note: 'unlinked' });
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+            }
+            "#,
+        ),
+        (
+            "missing-link",
+            r#"
+            import fs from 'node:fs';
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'SingleFamily', property_legal_description_text: null });
+                await writeJson('address', input.address);
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+                fs.unlinkSync('../data/address.json');
+            }
+            "#,
+        ),
+        (
+            "corrupt-archive",
+            r#"
+            import fs from 'node:fs';
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'SingleFamily', property_legal_description_text: null });
+                await writeJson('source_http_request', input.source_http_request);
+                await writeJson('source_document', {
+                    name: 'detail',
+                    scope: 'individual',
+                    content_type: 'text/html',
+                    content_encoding: 'tar.gz',
+                    content: { '/': './detail.tar.gz' },
+                });
+                fs.writeFileSync('../data/detail.tar.gz', 'not-valid-gzip');
+                await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_req', from: 'property', to: 'source_http_request' });
+                await writeRelationship({ type: 'source_http_request_has_source_document', name: 'rel_doc', from: 'source_http_request', to: 'source_document' });
+            }
+            "#,
+        ),
+        (
+            "nested-and-hidden",
+            r#"
+            import fs from 'node:fs';
+            export async function handler({ input, writeJson, writeRelationship }) {
+                await writeJson('property', { parcel_identifier: input.parcel.parcel_identifier, property_type: 'SingleFamily', property_legal_description_text: null });
+                await writeJson('address', input.address);
+                await writeRelationship({ type: 'property_has_address', name: 'rel_addr', from: 'property', to: 'address' });
+                fs.mkdirSync('../data/sub', { recursive: true });
+                fs.writeFileSync('../data/sub/nested.json', JSON.stringify(input.address));
+                fs.writeFileSync('../data/.hidden.json', '{"ignored":true}');
+                fs.writeFileSync('../data/rel_addr.json', JSON.stringify({ from: { '/': './property.json' }, to: { '/': './sub/nested.json' } }));
+            }
+            "#,
+        ),
+    ];
+
+    for (name, source) in cases {
+        let handler_zip = format!("{name}-handler.zip");
+        zip_of(&[("handler.js", source)], &scratch.path(&handler_zip));
+
+        // 1. Standalone transform -> validate
+        let standalone_zip = format!("{name}.zip");
+        let standalone_csv = format!("{name}.csv");
+        let t = scratch.run(&[
+            "--json",
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            &handler_zip,
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--output-zip",
+            &standalone_zip,
+        ]);
+        assert_eq!(t.code, 0, "{name} standalone transform failed: {}", t.stderr);
+        let v = scratch.run(&["--json", "validate", &standalone_zip, "--output-csv", &standalone_csv]);
+        assert_eq!(v.code, 1, "{name} standalone validate expected exit 1: {} {}", v.stdout, v.stderr);
+        let standalone_errors: Vec<serde_json::Value> = scratch
+            .rows(&standalone_csv)
+            .into_iter()
+            .map(|row| {
+                let file_name = std::path::Path::new(&row[2]).file_name().unwrap().to_string_lossy().into_owned();
+                json!({
+                    "property_cid": row[0],
+                    "data_group_cid": row[1],
+                    "file_path": file_name,
+                    "error_path": row[3],
+                    "error_message": row[4],
+                    "current_value": row[5],
+                })
+            })
+            .collect();
+        assert!(!standalone_errors.is_empty(), "{name}: expected at least one finding");
+
+        // 2. Combined transform --validate with existing sentinel output (same stem name for exact property_cid parity!)
+        let sentinel = b"keep-existing-output";
+        std::fs::write(scratch.path(&standalone_zip), sentinel).unwrap();
+        let combined = scratch.run_with(
+            &[
+                "--json",
+                "transform",
+                "--input-zip",
+                "input.zip",
+                "--transform-zip",
+                &handler_zip,
+                "--data-group",
+                "County",
+                "--embed-captures",
+                "--validate",
+                "--output-zip",
+                &standalone_zip,
+            ],
+            &[("TMPDIR", blocked.as_str())],
+        );
+        assert_eq!(combined.code, 1, "{name}: stderr={} stdout={}", combined.stderr, combined.stdout);
+        assert_eq!(
+            std::fs::read(scratch.path(&standalone_zip)).unwrap(),
+            sentinel,
+            "{name}: existing output ZIP must stay untouched on validation failure"
+        );
+        let report = combined.json();
+        assert_eq!(report["command"], "transform", "{name}: {report}");
+        assert_eq!(report["mode"], "handler", "{name}: {report}");
+        assert!(report.get("output_zip").is_none(), "{name}: output_zip should be omitted: {report}");
+        assert!(report.get("files").is_none(), "{name}: files should be omitted: {report}");
+        assert_eq!(report["validation"]["valid"], false, "{name}: {report}");
+        assert_eq!(report["validation"]["data_groups"], v.json()["data_groups"], "{name}: {report}");
+        assert_eq!(report["validation"]["error_count"], standalone_errors.len(), "{name}: {report}");
+        assert_eq!(report["validation"]["errors"], json!(standalone_errors), "{name}: parity mismatch");
+
+        // 3. Text mode with nonexistent destination: writes no output ZIP and reports findings on stdout.
+        let fresh_zip = format!("{name}-fresh.zip");
+        let text_run = scratch.run_with(
+            &[
+                "transform",
+                "--input-zip",
+                "input.zip",
+                "--transform-zip",
+                &handler_zip,
+                "--data-group",
+                "County",
+                "--embed-captures",
+                "--validate",
+                "--output-zip",
+                &fresh_zip,
+            ],
+            &[("TMPDIR", blocked.as_str())],
+        );
+        assert_eq!(text_run.code, 1, "{name} text: {}", text_run.stderr);
+        assert!(!scratch.path(&fresh_zip).exists(), "{name}: fresh output ZIP should not be created");
+        assert!(text_run.stdout.contains("Transform failed validation (handler mode)"), "{name}: {}", text_run.stdout);
+    }
+}
+
+#[test]
+fn transform_validate_skips_validation_on_manifest_outcomes_and_fails_closed_on_missing_schema_or_roots() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    pack("transform/v2/input", &scratch.path("input.zip"));
+
+    // 1. Manifest outcomes (skip/reject/block/retry) with --validate must NOT run validation or write output.
+    let conf = scratch.path("conf");
+    support::write_file(
+        &conf,
+        "states/AZ/Pinal/manifest.yaml",
+        "\
+version: 1
+sources:
+  assessor:
+    mode: direct
+    host: example.com
+datasets:
+  assessor:
+    sources: [assessor]
+transforms:
+  t_skip:
+    dataset: assessor
+  t_reject:
+    dataset: assessor
+  t_block:
+    dataset: assessor
+  t_retry:
+    dataset: assessor
+publications:
+  County: [t_skip, t_reject, t_block, t_retry]
+",
+    );
+    support::write_file(&conf, "states/AZ/Pinal/sources/assessor/prepare/handler.js", "export async function fetch() {}\n");
+    support::write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_skip/handler.js",
+        "export async function handler({ skip }) { skip('NO_RECORD'); }\n",
+    );
+    support::write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_reject/handler.js",
+        "export async function handler({ reject }) { reject('BAD_DATA'); }\n",
+    );
+    support::write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_block/handler.js",
+        "export async function handler({ block }) { block('CAPTCHA_WALL'); }\n",
+    );
+    support::write_file(
+        &conf,
+        "states/AZ/Pinal/transforms/t_retry/handler.js",
+        "export async function handler({ retry }) { retry('TRY_LATER'); }\n",
+    );
+
+    // Empty schema cache proves validation is never invoked on explicit non-producing outcomes.
+    let empty_schemas = scratch.path("empty-schemas");
+    std::fs::create_dir_all(&empty_schemas).unwrap();
+    for (tf, outcome, reason) in [
+        ("t_skip", "skipped", "NO_RECORD"),
+        ("t_reject", "rejected", "BAD_DATA"),
+        ("t_block", "blocked", "CAPTCHA_WALL"),
+        ("t_retry", "retryable", "TRY_LATER"),
+    ] {
+        let out = format!("{tf}.zip");
+        let ran = scratch.run_with(
+            &[
+                "--json",
+                "transform",
+                "--state",
+                "AZ",
+                "--county",
+                "Pinal",
+                "--transform",
+                tf,
+                "--input-zip",
+                "input.zip",
+                "--validate",
+                "--output-zip",
+                &out,
+            ],
+            &[
+                ("ELEPHANT_CLI_CONFIGURATIONS", &conf.to_string_lossy()),
+                ("ELEPHANT_SCHEMA_CACHE_DIR", &empty_schemas.to_string_lossy()),
+            ],
+        );
+        assert_eq!(ran.code, 1, "{tf}: stderr={} stdout={}", ran.stderr, ran.stdout);
+        let report = ran.json();
+        assert_eq!((&report["outcome"], &report["reason"]), (&json!(outcome), &json!(reason)), "{tf}: {report}");
+        assert!(report.get("validation").is_none(), "{tf}: outcome must not include validation: {report}");
+        assert!(!scratch.path(&out).exists(), "{tf}: output zip must not be written");
+    }
+
+    // 2. Handler producing files with no data-group root -> exit 2, no output ZIP.
+    zip_of(
+        &[(
+            "handler.js",
+            "export async function handler({ writeJson }) { await writeJson('property', { parcel_identifier: 'P-1' }); }\n",
+        )],
+        &scratch.path("no-root.zip"),
+    );
+    let no_root = scratch.run(&[
+        "--json",
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        "no-root.zip",
+        "--validate",
+        "--output-zip",
+        "no-root-out.zip",
+    ]);
+    assert_eq!(no_root.code, 2, "{}", no_root.stdout);
+    assert!(no_root.json()["error"].as_str().unwrap().contains("No files found to validate"), "{}", no_root.stdout);
+    assert!(no_root.json().get("error_kind").is_none(), "{}", no_root.stdout);
+    assert!(!scratch.path("no-root-out.zip").exists());
+
+    // 3. Inline individual source with --validate -> exit 2 (same as transform without --validate).
+    zip_of(
+        &[(
+            "handler.js",
+            r#"export async function handler({ writeJson }) {
+                await writeJson('detail', { scope: 'individual', name: 'detail', content_type: 'text/html', content_encoding: 'identity', content: '<p>Old</p>' });
+            }"#,
+        )],
+        &scratch.path("inline-source.zip"),
+    );
+    let inline = scratch.run(&[
+        "--json",
+        "transform",
+        "--input-zip",
+        "input.zip",
+        "--transform-zip",
+        "inline-source.zip",
+        "--validate",
+        "--output-zip",
+        "inline-out.zip",
+    ]);
+    assert_eq!(inline.code, 2, "{}", inline.stdout);
+    assert!(inline.stderr.contains("tar.gz"), "{}", inline.stderr);
+    assert!(!scratch.path("inline-out.zip").exists());
+
+    // 4. Missing entity/relationship schema during validation offline -> exit 2 with dependency_unavailable.
+    let partial_schemas = scratch.path("partial-schemas");
+    scratch.copy("lexicon-source-document", "partial-schemas");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(partial_schemas.join("manifest.json")).unwrap()).unwrap();
+    let prop_cid = manifest["property"]["ipfsCid"].as_str().unwrap();
+    std::fs::remove_file(partial_schemas.join(format!("{prop_cid}.json"))).unwrap();
+    pack("transform/v2/handler", &scratch.path("handler.zip"));
+    let missing_schema = scratch.run_with(
+        &[
+            "--json",
+            "transform",
+            "--input-zip",
+            "input.zip",
+            "--transform-zip",
+            "handler.zip",
+            "--data-group",
+            "County",
+            "--embed-captures",
+            "--validate",
+            "--output-zip",
+            "missing-schema-out.zip",
+        ],
+        &[("ELEPHANT_SCHEMA_CACHE_DIR", &partial_schemas.to_string_lossy())],
+    );
+    assert_eq!(missing_schema.code, 2, "stderr={} stdout={}", missing_schema.stderr, missing_schema.stdout);
+    assert_eq!(missing_schema.json()["error_kind"], "dependency_unavailable", "{}", missing_schema.stdout);
+    assert!(!scratch.path("missing-schema-out.zip").exists());
+
+    // 5. Seed mode with --validate matches standalone transform (seed) + validate.
+    pack("transform/seed/input", &scratch.path("seed.zip"));
+    let seed_standalone = scratch.run(&["--json", "transform", "--input-zip", "seed.zip", "--output-zip", "seed-out.zip"]);
+    assert_eq!(seed_standalone.code, 0, "{}", seed_standalone.stderr);
+    let seed_val = scratch.run(&["--json", "validate", "seed-out.zip", "--output-csv", "seed-val.csv"]);
+    let seed_combined =
+        scratch.run(&["--json", "transform", "--input-zip", "seed.zip", "--validate", "--output-zip", "seed-out.zip"]);
+    assert_eq!(seed_combined.code, seed_val.code, "stderr={} stdout={}", seed_combined.stderr, seed_combined.stdout);
+    assert_eq!(seed_combined.json()["mode"], "seed");
+    assert_eq!(seed_combined.json()["validation"]["valid"], seed_val.json()["valid"]);
+    assert_eq!(seed_combined.json()["validation"]["error_count"], seed_val.json()["error_count"]);
+}
