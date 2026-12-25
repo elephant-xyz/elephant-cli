@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-cli"
-version = "2.20.0"
+version = "2.21.0"
 dependencies = [
  "chrono",
  "cid",
