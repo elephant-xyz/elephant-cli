@@ -181,7 +181,7 @@ elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 
 `hash` and `export-tables` check the free space on the disks of `--output-car`, `--output-zip` and `--output`. They stop with exit code `2` when less than `--keep-free <BYTES>` would stay free. The default is `0`, so without the option they stop only when the disk is too small or full. The CSV and JSON files are small and not checked in advance, so a run that writes only a CSV does not use `--keep-free`.
 
-- **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
+- **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`, uncompressed. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
 - **`export-tables` has no estimate.** Tables take from under 1% to about a quarter of the CAR in published groups, and more with `--decode-source-documents`. It only checks that `--keep-free` is available before it starts.
 - **While writing**, both commands check again every 4 MiB and before they put the finished files in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
 
@@ -917,7 +917,7 @@ elephant-cli --json validate county.car | jq .errors
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |
 | `--output-car <PATH>` | County CAR to write. | Not written |
 | `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
-| `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
+| `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). It can be [compressed](#compressed-base-car). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
 | `--base-cid <CID>` | Expected root CID of `--base-car`. Requires `--base-car`, `--identity-field` and `--output-car`. | None |
 | `--state <STATE>` | State of the county manifest whose [publication priority](#publication-priority) applies (such as `FL`). Requires `--county`, `--data-group` and `--identity-field`. | None |
 | `--county <COUNTY>` | County of that manifest (such as `Lee`). | None |
@@ -952,6 +952,12 @@ ELEPHANT_CLI_CONFIGURATIONS_REF=<COMMIT> elephant-cli hash ./county-delta \
   --base-car county.car --base-cid <BASE_ROOT_CID> \
   --state FL --county Lee --data-group County
 ```
+
+#### Compressed base CAR
+
+`--base-car` also takes a CAR compressed with zstd, whatever its file name. `hash` unpacks the parts it needs in memory, so the base takes no extra disk space. The result is the same as with the uncompressed CAR.
+
+The file must be a series of zstd frames. Each frame names its uncompressed size and holds 1 byte to 4 MiB; 1 MiB is a good size. Frames that zstd skips are allowed. The `zstd` command puts the whole CAR in one frame, so `hash` refuses its output for a CAR over 4 MiB with exit code `2`. Unpack such a file first with `zstd -d`.
 
 #### Publication priority
 

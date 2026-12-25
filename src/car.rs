@@ -109,29 +109,47 @@ fn roots(header: &[u8]) -> Result<Vec<Cid>, Fail> {
 
 const V2_PRAGMA: [u8; 11] = [0x0a, 0xa1, 0x67, b'v', b'e', b'r', b's', b'i', b'o', b'n', 0x02];
 
+/// The roots of a CAR of `size` bytes, and where its first block starts and its last one ends. `data` is the CAR or
+/// its first part.
+pub fn front(data: &[u8], size: usize) -> Result<(Vec<Cid>, Place), Fail> {
+    let mut span = (0, size);
+    if data.starts_with(&V2_PRAGMA) {
+        // CARv2: 16 bytes of characteristics, then where the CARv1 inside starts and how long it is.
+        let field = |at: usize| -> Result<usize, Fail> {
+            let bytes = data.get(at..at + 8).ok_or("carv2 header is cut short")?;
+            Ok(usize::try_from(u64::from_le_bytes(bytes.try_into()?))?)
+        };
+        span = (field(27)?, field(27)?.checked_add(field(35)?).ok_or("car is shorter than its header says")?);
+    }
+    if span.1 > size || span.0 > span.1 {
+        return Err("car is shorter than its header says".into());
+    }
+    let data = &data[..span.1.min(data.len())];
+    let mut at = span.0;
+    let length = varint(data, &mut at)?;
+    let header = take(data, at, length).filter(|header| !header.is_empty()).ok_or("car header is cut short")?;
+    Ok((roots(header)?, (at + header.len(), span.1)))
+}
+
+/// The block at `at` of a CAR whose blocks end at `end`. `data` starts at `at` and holds at least the length and CID.
+pub fn section(data: &[u8], at: usize, end: usize) -> Result<(Cid, Place), Fail> {
+    let mut head = 0;
+    let length = varint(data, &mut head)? as usize;
+    let next = (at + head).checked_add(length).filter(|next| *next <= end).ok_or("car ends inside a block")?;
+    let mut rest = &data[head..data.len().min(next - at)];
+    let held = rest.len();
+    let cid = Cid::read_bytes(&mut rest)?;
+    Ok((cid, (at + head + held - rest.len(), next)))
+}
+
 impl Car {
     pub fn open(path: &Path) -> Result<Car, Fail> {
         let file = File::open(path)?;
         // SAFETY: the map is read-only and the archive is not written while it
         // is checked; a file truncated underneath would fault, as with any map.
         let map = unsafe { Mmap::map(&file)? };
-        let mut span = (0, map.len());
-        if map.starts_with(&V2_PRAGMA) {
-            // CARv2: 16 bytes of characteristics, then where the CARv1 inside starts and how long it is.
-            let field = |at: usize| -> Result<usize, Fail> {
-                let bytes = map.get(at..at + 8).ok_or("carv2 header is cut short")?;
-                Ok(usize::try_from(u64::from_le_bytes(bytes.try_into()?))?)
-            };
-            span = (field(27)?, field(27)?.checked_add(field(35)?).ok_or("car is shorter than its header says")?);
-        }
-        if span.1 > map.len() || span.0 > span.1 {
-            return Err("car is shorter than its header says".into());
-        }
-        let mut at = span.0;
-        let length = varint(&map[..span.1], &mut at)?;
-        let header = take(&map[..span.1], at, length).filter(|header| !header.is_empty()).ok_or("car header is cut short")?;
-        let (roots, blocks) = (roots(header)?, at + header.len());
-        Ok(Car { map, roots, span: (blocks, span.1) })
+        let (roots, span) = front(&map, map.len())?;
+        Ok(Car { map, roots, span })
     }
 
     pub fn size(&self) -> u64 {
@@ -153,18 +171,6 @@ pub struct Blocks<'a> {
     at: usize,
 }
 
-impl Blocks<'_> {
-    fn read(&mut self) -> Result<(Cid, Place), Fail> {
-        let length = varint(self.data, &mut self.at)? as usize;
-        let end = self.at.checked_add(length).filter(|end| *end <= self.data.len()).ok_or("car ends inside a block")?;
-        let mut section = &self.data[self.at..end];
-        let cid = Cid::read_bytes(&mut section)?;
-        let place = (end - section.len(), end);
-        self.at = end;
-        Ok((cid, place))
-    }
-}
-
 impl Iterator for Blocks<'_> {
     type Item = Result<(Cid, Place), Fail>;
 
@@ -172,10 +178,8 @@ impl Iterator for Blocks<'_> {
         if self.at >= self.data.len() {
             return None;
         }
-        let block = self.read();
-        if block.is_err() {
-            self.at = self.data.len();
-        }
+        let block = section(&self.data[self.at..], self.at, self.data.len());
+        self.at = block.as_ref().map_or(self.data.len(), |(_, place)| place.1);
         Some(block)
     }
 }

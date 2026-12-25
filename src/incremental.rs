@@ -10,8 +10,9 @@
 //! order the records come in.
 
 use crate::archive;
+use crate::base::Base;
 use crate::canonical::canonical;
-use crate::car::{Car, Index, Place};
+use crate::car::{Index, Place};
 use crate::cids::{self, DAG_JSON, RAW};
 use crate::hash::{Archive, IdentityOptions, SHARD};
 use crate::ledger;
@@ -277,9 +278,9 @@ fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTre
     Ok(same.then_some(requests))
 }
 
-/// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for zero-copy block reuse.
+/// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for block reuse, without a copy if it is not compressed.
 struct BaseCar {
-    car: Car,
+    car: Base,
     /// Only blocks that were reached from the expected root and passed SHA-256 verification.
     verified: HashMap<Cid, Place>,
 }
@@ -371,9 +372,9 @@ fn load_base(
     if expected_root.codec() != DAG_JSON {
         return Err(format!("--base-cid {expected_root} must be a dag-json CID").into());
     }
-    let car = Car::open(path).map_err(|error| format!("base CAR {}: {error}", path.display()))?;
-    if car.roots.len() != 1 || car.roots[0] != expected_root {
-        let actual = match car.roots.as_slice() {
+    let car = Base::open(path).map_err(|error| format!("base CAR {}: {error}", path.display()))?;
+    if car.roots() != [expected_root] {
+        let actual = match car.roots() {
             [only] => only.to_string(),
             many => format!("{} roots", many.len()),
         };
@@ -389,7 +390,7 @@ fn load_base(
 
     // Verify root block integrity and DataGroupIndex v2 structure.
     let root_place = *raw_index.get(&expected_root).ok_or_else(|| format!("base CAR is missing root block {expected_root}"))?;
-    let root_bytes = car.bytes(root_place);
+    let root_bytes = &*car.bytes(root_place)?;
     if !cids::intact(&expected_root, root_bytes) {
         return Err(format!("base CAR root block {expected_root} bytes do not hash to its CID").into());
     }
@@ -404,7 +405,7 @@ fn load_base(
     let mut located: Vec<(Cid, Place)> = Vec::new();
     for shard_cid in &index.shards {
         let shard_place = *raw_index.get(shard_cid).ok_or_else(|| format!("base CAR is missing shard block {shard_cid}"))?;
-        let shard_bytes = car.bytes(shard_place);
+        let shard_bytes = &*car.bytes(shard_place)?;
         if !cids::intact(shard_cid, shard_bytes) {
             return Err(format!("base CAR shard block {shard_cid} bytes do not hash to its CID").into());
         }
@@ -432,7 +433,7 @@ fn load_base(
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
-            let bytes = car.bytes(*place);
+            let bytes = &*car.bytes(*place).map_err(|error| error.to_string())?;
             if bytes.len() > packed::LIMIT {
                 return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
             }
@@ -486,7 +487,7 @@ fn load_base(
                     free.insert(copy);
                 }
                 Entry::Occupied(mut held) => {
-                    let (one, other) = (car.bytes(verified[&held.get().cid]), car.bytes(record.place));
+                    let (one, other) = (&*car.bytes(verified[&held.get().cid])?, &*car.bytes(record.place)?);
                     let replaces = match same_facts(one, other) {
                         Ok(()) => {
                             if asked(one)? != asked(other)? {
@@ -521,7 +522,7 @@ fn load_base(
 
     // A request that also gave records of other identities, such as a bulk file, does not tell which are one record.
     for (cid, place) in located.iter().filter(|_| !captures.is_empty()) {
-        let bytes = car.bytes(*place);
+        let bytes = &*car.bytes(*place)?;
         let Some(key) = captures.get(&asked(bytes)?) else { continue };
         let other = identity(&serde_json::from_slice(bytes)?, fields)?;
         if other != *key {
@@ -558,19 +559,20 @@ fn load_base(
             let place = *raw_index
                 .get(&cid)
                 .ok_or_else(|| format!("base CAR is missing referenced source block {cid} (under {root})"))?;
-            let bytes = car.bytes(place);
             match cid.codec() {
                 RAW => {
-                    if bytes.len() > unixfs::CHUNK {
+                    let length = place.1 - place.0;
+                    if length > unixfs::CHUNK {
                         return Err(format!("base CAR source block {cid} exceeds the {}-byte chunk limit", unixfs::CHUNK).into());
                     }
-                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    total_bytes = total_bytes.saturating_add(length);
                     if total_bytes > archive::MAX_ARCHIVE_BYTES {
                         return Err(format!("base CAR source {root} exceeds the archive size limit").into());
                     }
                 }
                 DAG_PB if depth < 2 => {
-                    let children = unixfs::links(bytes).map_err(|err| format!("base CAR source block {cid}: {err}"))?;
+                    let children =
+                        unixfs::links(&car.bytes(place)?).map_err(|err| format!("base CAR source block {cid}: {err}"))?;
                     pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
                 }
                 _ => return Err(format!("base CAR contains invalid UnixFS source block {cid}").into()),
@@ -580,8 +582,11 @@ fn load_base(
             }
         }
     }
-    if let Some(cid) = crate::county::broken(&car, &unixfs, threads).first() {
-        return Err(format!("base CAR source block {cid} bytes do not hash to its CID").into());
+    for intact in crate::spread(&unixfs, threads, |(cid, place)| match cids::intact(cid, &car.bytes(*place)?) {
+        true => Ok(()),
+        false => Err(Fail::from(format!("base CAR source block {cid} bytes do not hash to its CID"))),
+    }) {
+        intact?;
     }
     verified.extend(unixfs);
 
@@ -691,8 +696,8 @@ impl Builder {
         if let Some(held) = self.batch.get(&slot) {
             let checked = if held.cid == cid {
                 same_facts(packed_bytes, packed_bytes)
-            } else if let Some(bytes) = self.base.as_ref().and_then(|base| Some(base.car.bytes(*base.verified.get(&held.cid)?))) {
-                same_facts(bytes, packed_bytes)
+            } else if let Some((base, place)) = self.base.as_ref().and_then(|base| Some((base, base.verified.get(&held.cid)?))) {
+                same_facts(&base.car.bytes(*place)?, packed_bytes)
             } else {
                 let held_item = held.item.ok_or_else(|| format!("missing base block {}", held.cid))?;
                 let loaded = match &mut self.cached {
@@ -805,7 +810,7 @@ impl Builder {
 
 fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(), Fail> {
     let place = *base.verified.get(&record.cid).ok_or_else(|| format!("missing base block {}", record.cid))?;
-    writer.put_block(&record.cid, base.car.bytes(place))?;
+    writer.put_block(&record.cid, &base.car.bytes(place)?)?;
     for archive_root in &record.archives {
         emit_unixfs(archive_root, base, writer)?;
     }
@@ -834,7 +839,7 @@ fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(
         for cid in current {
             if cid.codec() == DAG_PB {
                 let place = *base.verified.get(cid).ok_or_else(|| format!("missing base block {cid}"))?;
-                let children = unixfs::links(base.car.bytes(place)).map_err(|err| format!("{cid}: {err}"))?;
+                let children = unixfs::links(&base.car.bytes(place)?).map_err(|err| format!("{cid}: {err}"))?;
                 next.extend(children);
             }
         }
@@ -847,7 +852,7 @@ fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(
         for cid in level {
             if writer.mark_written(cid) {
                 let place = *base.verified.get(&cid).ok_or_else(|| format!("missing base block {cid}"))?;
-                writer.put_block(&cid, base.car.bytes(place))?;
+                writer.put_block(&cid, &base.car.bytes(place)?)?;
             }
         }
     }
@@ -857,6 +862,7 @@ fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::car::Car;
     use serde_json::json;
 
     #[test]

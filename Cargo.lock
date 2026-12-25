@@ -552,6 +552,7 @@ dependencies = [
  "ureq",
  "url",
  "zip",
+ "zstd",
 ]
 
 [[package]]

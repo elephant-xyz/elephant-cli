@@ -37,6 +37,7 @@ tempfile = { version = "3", default-features = false }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 ureq = { version = "3", features = ["cookies", "socks-proxy"] }
 url = "2"
+zstd = { version = "0.14", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = { version = "0.4", default-features = false }
 
