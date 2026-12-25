@@ -317,6 +317,7 @@ pub(crate) struct Archive<'a> {
     out: BufWriter<NamedTempFile>,
     /// For a compressed CAR, the bytes for the next frames.
     frames: Option<Vec<u8>>,
+    threads: usize,
     schema: Option<String>,
     pending: Vec<String>,
     /// UnixFS blocks already written for this shard.
@@ -348,6 +349,7 @@ impl<'a> Archive<'a> {
             path: path.to_path_buf(),
             out,
             frames: compress.then(Vec::new),
+            threads: crate::threads(),
             schema: None,
             pending: Vec::new(),
             written: HashSet::new(),
@@ -367,20 +369,21 @@ impl<'a> Archive<'a> {
     }
 
     pub(crate) fn put_block(&mut self, cid: &cid::Cid, bytes: &[u8]) -> Result<(), Fail> {
-        match &mut self.frames {
-            None => car::put(&mut self.out, cid, bytes)?,
-            Some(pending) => {
-                car::put(pending, cid, bytes)?;
-                // At least one frame per thread at a time.
-                let (threads, full) = (crate::threads(), pending.len() / compressed::PIECE * compressed::PIECE);
-                if full >= threads * compressed::PIECE {
-                    let rest = pending.split_off(full);
-                    self.out.write_all(&compressed::pack(&std::mem::replace(pending, rest), threads)?)?;
-                }
-            }
-        }
         self.blocks += 1;
-        Ok(self.space.wrote(bytes.len() as u64)?)
+        let Some(pending) = &mut self.frames else {
+            car::put(&mut self.out, cid, bytes)?;
+            return Ok(self.space.wrote(bytes.len() as u64)?);
+        };
+        car::put(pending, cid, bytes)?;
+        // At least one frame per thread at a time.
+        let full = pending.len() / compressed::PIECE * compressed::PIECE;
+        if full >= self.threads * compressed::PIECE {
+            let rest = pending.split_off(full);
+            let frames = compressed::pack(&std::mem::replace(pending, rest), self.threads)?;
+            self.out.write_all(&frames)?;
+            self.space.wrote(frames.len() as u64)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_written(&mut self, cid: cid::Cid) -> bool {
@@ -446,7 +449,7 @@ impl<'a> Archive<'a> {
             shards.join(",")
         ))?;
         if let Some(pending) = &self.frames {
-            self.out.write_all(&compressed::pack(pending, crate::threads())?)?;
+            self.out.write_all(&compressed::pack(pending, self.threads)?)?;
         }
         self.out.seek(SeekFrom::Start(0))?;
         self.header(cid::Cid::try_from(root.as_str())?)?;
