@@ -19,7 +19,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
@@ -33,6 +33,8 @@ const MAX_ZIP_BYTES: u64 = 1 << 30;
 const MAX_ZIP_CD_BYTES: u64 = 64 << 20;
 const MAX_ZIP64_EXTENSIBLE_BYTES: u64 = 64 * 1024;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
+/// Larger outputs are packed on disk, so that parallel transforms need little memory.
+const MAX_BUFFERED_BYTES: usize = 4 << 20;
 
 pub enum Package<'a> {
     Bytes(&'a [u8]),
@@ -355,8 +357,23 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
     if let Some(perms) = existing_perms {
         temp.as_file().set_permissions(perms).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     }
-    // Build in memory and write once because the writer seeks back over every entry it finishes.
-    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let failed = |error: std::io::Error| format!("cannot write {}: {error}", output.display());
+    // The ZIP writer seeks back over every entry it finishes, and each seek is a write to the file.
+    let (temp, listed) = if data.values().map(Vec::len).sum::<usize>() <= MAX_BUFFERED_BYTES {
+        let (packed, listed) = zip_data(std::io::Cursor::new(Vec::new()), data)?;
+        temp.write_all(packed.get_ref()).map_err(failed)?;
+        (temp, listed)
+    } else {
+        let (buffered, listed) = zip_data(BufWriter::with_capacity(256 * 1024, temp), data)?;
+        (buffered.into_inner().map_err(|error| failed(error.into_error()))?, listed)
+    };
+    check_interrupted()?;
+    temp.persist(&dest).map_err(|error| format!("cannot write {}: {}", output.display(), error.error))?;
+    Ok(listed)
+}
+
+fn zip_data<W: Write + Seek>(to: W, data: BTreeMap<String, Vec<u8>>) -> Result<(W, Vec<String>), Fail> {
+    let mut writer = zip::ZipWriter::new(to);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut listed = Vec::with_capacity(data.len());
     for (name, bytes) in data {
@@ -368,11 +385,7 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
         }
         listed.push(name);
     }
-    let packed = writer.finish()?.into_inner();
-    temp.write_all(&packed).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
-    check_interrupted()?;
-    temp.persist(&dest).map_err(|error| format!("cannot write {}: {}", output.display(), error.error))?;
-    Ok(listed)
+    Ok((writer.finish()?, listed))
 }
 
 /// Seed mode: turn the first row of seed.csv into the Seed records and data-group root.
