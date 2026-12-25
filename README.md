@@ -183,7 +183,7 @@ elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 
 - **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`, uncompressed. With [`--compress-car`](#compressed-cars), sources and JSON count with their size in the input, compressed if that is a ZIP, and the base with the size of its file. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
 - **`export-tables` has no estimate.** Tables take from under 1% to about a quarter of the CAR in published groups, and more with `--decode-source-documents`. It only checks that `--keep-free` is available before it starts.
-- **While writing**, both commands check again every 4 MiB, or with `--compress-car` after the frames of all cores, 1 MiB each, and before they put the finished files in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
+- **While writing**, both commands check again about every 4 MiB, or with `--compress-car` every 1 MiB per core if that is more, and before they put the finished files in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
 
 With `--json`, stdout then holds the numbers in bytes. `needed_bytes` is the estimate plus `--keep-free`. It is left out when there is no estimate: for `export-tables`, and for a run that had already started. `available_bytes` is `0` when the system reports a full disk or a used-up quota.
 
@@ -956,11 +956,11 @@ ELEPHANT_CLI_CONFIGURATIONS_REF=<COMMIT> elephant-cli hash ./county-delta \
 
 #### Compressed CARs
 
-A CAR can be compressed with zstd, so that the uncompressed one never has to be on the disk. `--compress-car` writes it that way. `--base-car`, `validate`, `export-tables` and `upload` recognize a compressed CAR by its first bytes and unpack the parts they need in memory. For `validate` and `upload`, its file name ends in `.car` as well. The blocks, the root CID, the findings and the bytes sent to the IPFS node are the same as with the uncompressed CAR. In sizes and limits such as `--chunk-bytes`, the uncompressed bytes count.
+A CAR can be compressed with zstd, so that the uncompressed one never has to be on the disk. `--compress-car` writes it that way. `--base-car`, `validate`, `export-tables` and `upload` recognize a compressed CAR by its first bytes and unpack the parts they need in memory. For `validate` and `upload`, its file name ends in `.car` as well. The blocks, the root CID, the findings and the bytes sent to the IPFS node are the same as with the uncompressed CAR. In sizes and limits such as `--chunk-bytes`, the uncompressed bytes count, and each chunk is still written uncompressed to the temporary folder before it is sent.
 
-`--compress-car` writes the CAR header and then each 1 MiB as a zstd frame with its size and a checksum, and before it a frame that zstd skips with the length of the next. `zstd -d` unpacks the file.
+`--compress-car` writes the CAR header and then each 1 MiB as a zstd frame with its size and a checksum, and before it a frame that zstd skips with the length of the next. `zstd -d county.car -o plain.car` unpacks the file.
 
-Any other series of zstd frames can be read if each frame names its uncompressed size and holds 1 byte to 4 MiB. The `zstd` command puts the whole CAR in one frame, so its output for a CAR over 4 MiB is refused. Unpack such a file first with `zstd -d`.
+Any other series of zstd frames can be read if each frame names its uncompressed size and holds 1 byte to 4 MiB. The `zstd` command puts the whole CAR in one frame, so its output for a CAR over 4 MiB is refused. Unpack such a file first.
 
 #### Publication priority
 
