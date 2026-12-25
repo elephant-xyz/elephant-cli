@@ -570,8 +570,11 @@ impl Check<'_> {
             let mut read = Vec::new();
             let file = crate::unixfs::read(root, |key| match view.find(key) {
                 Found::Near(bytes) | Found::Far(bytes) => {
-                    view.car.ahead(bytes);
-                    read.push(bytes);
+                    // Small blocks share their pages with others, and go with the shard.
+                    if bytes.len() >= 1 << 16 {
+                        view.car.ahead(bytes);
+                        read.push(bytes);
+                    }
                     Some(bytes)
                 }
                 Found::Absent => None,
@@ -712,10 +715,11 @@ pub fn validate(
         summary.errors[INTEGRITY] = 1;
         Ok(summary)
     };
-    let car = match Car::open(file) {
+    let mut car = match Car::open(file) {
         Ok(car) => car,
         Err(error) => return malformed(error),
     };
+    car.synced = cfg!(target_os = "macos") && std::fs::File::open(file)?.sync_all().is_ok();
     let roots = car.roots.clone();
     let mut bloom = Bloom::new(car.size());
     let mut twins = HashSet::new();
@@ -823,6 +827,7 @@ pub fn validate(
     check.walk(&view, (head.root, head.root), &mut seen)?;
     check.release(&previous, [&last, &seen]);
     check.release(&current, [&seen, &seen]);
+    car.done(car.bytes((starts.0, car.size() as usize)));
     if let Some(declared) = head.declared.filter(|declared| *declared != check.properties as f64) {
         check.note(
             INDEX,

@@ -425,17 +425,8 @@ fn reports_bad_archives_in_stable_order() {
 fn lets_go_of_what_it_has_read_of_a_car() {
     let scratch = archived_loan("receipt.json");
     std::fs::create_dir(scratch.path("batch")).unwrap();
-    let mut seed = 1u64;
     for n in 0..200 {
-        // 512 KiB that do not compress
-        let source: Vec<u8> = (0..65_536)
-            .flat_map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                seed.to_le_bytes()
-            })
-            .collect();
+        let source = support::incompressible_pdf(2 * n + 1, 512 << 10);
         let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none()));
         let mut header = tar::Header::new_ustar();
         header.set_size(source.len() as u64);
