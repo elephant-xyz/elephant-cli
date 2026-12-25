@@ -222,6 +222,8 @@ fn damage_to_a_compressed_car_is_found_before_it_is_used() {
 fn the_estimate_with_compress_car_counts_compressed_bytes() {
     let (scratch, root, car) = base_and_batch();
     std::fs::write(scratch.path("small.car"), frames(&car, 1 << 20, true)).unwrap();
+    // An image stays out of the CAR.
+    std::fs::write(scratch.path("new/p3/photo.png"), incompressible_pdf(5, 1_000_000)).unwrap();
     std::fs::write(scratch.path("new/p2/text.json"), format!("{{\"text\":\"{}\"}}", "a".repeat(3_000_000))).unwrap();
     std::fs::create_dir(scratch.path("zips")).unwrap();
     for name in ["p2", "p3"] {
@@ -237,6 +239,7 @@ fn the_estimate_with_compress_car_counts_compressed_bytes() {
     let size = |name: &str| scratch.path(name).metadata().unwrap().len();
     let (plain, small) = (needed("small.car", &[]), needed("small.car", &["--compress-car"]));
     assert!(plain > small + 2_900_000, "{plain} {small}");
-    assert!(small > size("small.car") + size("zips/p2.zip"), "{small}");
+    let inputs = size("small.car") + size("zips/p2.zip") + size("zips/p3.zip");
+    assert!((inputs - 1_000_000..inputs).contains(&small), "{small} {inputs}");
     assert_eq!(needed("base.car", &["--compress-car"]) + size("small.car"), small + size("base.car"));
 }

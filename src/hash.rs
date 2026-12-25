@@ -542,10 +542,11 @@ fn total(sizes: impl Iterator<Item = Sizes>) -> Sizes {
 /// The most bytes a file adds, by its name, its size and its size in a ZIP. The blocks of a packed record
 /// and of a chunked source, and the entries of a ZIP, add something to it: its CID wherever it is named,
 /// and the chunk CIDs or DEFLATE headers of a large one.
-fn adds(name: &str, unpacked: u64, stored: u64) -> Sizes {
+fn adds(name: &str, unpacked: u64, stored: u64, compress: bool) -> Sizes {
     let lower = name.to_lowercase();
-    let car = unpacked.saturating_add(unpacked / 2048 + 128);
     let zip = stored.saturating_add(stored / 2048 + 256);
+    // zstd makes a file about as small as the ZIP of the input does.
+    let car = if compress { zip } else { unpacked.saturating_add(unpacked / 2048 + 128) };
     match lower.ends_with(".json") || lower.ends_with(".tar.gz") {
         true => (car, zip),
         false if image(name) => (0, zip),
@@ -553,29 +554,29 @@ fn adds(name: &str, unpacked: u64, stored: u64) -> Sizes {
     }
 }
 
-fn held(dir: &Path) -> Sizes {
+fn held(dir: &Path, compress: bool) -> Sizes {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     total(entries.map(|entry| {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            return held(&entry.path());
+            return held(&entry.path(), compress);
         }
         let bytes = std::fs::metadata(entry.path()).map_or(0, |meta| meta.len());
-        adds(&entry.file_name().to_string_lossy(), bytes, bytes)
+        adds(&entry.file_name().to_string_lossy(), bytes, bytes, compress)
     }))
 }
 
 /// The most bytes one input adds, from file sizes and the ZIP's directory alone. An input that cannot be
 /// read counts as empty: reading it later names the reason.
-fn most(input: &Path) -> Sizes {
+fn most(input: &Path, compress: bool) -> Sizes {
     // Opening a pipe would take its bytes away from the run.
     let opened = input.is_file().then(|| zip::ZipArchive::new(File::open(input).ok()?).ok()).flatten();
     let Some(archive) = opened else {
-        return held(input);
+        return held(input, compress);
     };
     total((0..archive.len()).filter_map(|at| {
         let entry = archive.by_index_data(at).ok()?;
         let name = entry.name().ok().filter(|name| !crate::property::ignored(name))?;
-        Some(adds(&name, entry.size(), entry.compressed_size()))
+        Some(adds(&name, entry.size(), entry.compressed_size(), compress))
     }))
 }
 
@@ -590,17 +591,15 @@ pub fn space(
     if output_car.is_none() && items.iter().all(|(_, to)| to.is_none()) {
         return Space::new(keep, []);
     }
-    let sizes = crate::spread(items, threads, |(from, _)| most(from));
-    let car = output_car.map(|(path, compress)| {
-        let (unpacked, stored) = total(sizes.iter().copied());
-        // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
-        let kept = base.filter(|base| base.is_file()).and_then(|base| match compress {
-            // zstd makes the blocks about as small as the ZIPs of the inputs and the frames of the base do.
-            true => Some(base.metadata().ok()?.len()),
-            false => Some(Car::open(base).ok()?.size()),
-        });
-        (path.to_path_buf(), if compress { stored } else { unpacked }.saturating_add(kept.unwrap_or(0)))
+    let compress = output_car.is_some_and(|(_, compress)| compress);
+    let sizes = crate::spread(items, threads, |(from, _)| most(from, compress));
+    // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
+    let kept = base.filter(|base| base.is_file()).and_then(|base| match compress {
+        true => Some(base.metadata().ok()?.len()),
+        false => Some(Car::open(base).ok()?.size()),
     });
+    let most = total(sizes.iter().copied()).0.saturating_add(kept.unwrap_or(0));
+    let car = output_car.map(|(path, _)| (path.to_path_buf(), most));
     let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| {
         let to = to.as_deref().filter(|to| replaceable(to))?;
         // A link that cannot be followed fails when the ZIP is written.

@@ -176,14 +176,13 @@ fn retryable_error(error: &Fail) -> bool {
     !(text.contains(" failed: 4"))
 }
 
-fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
+fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
     let pin_roots = unpinned.is_none();
     let call = format!("dag/import?pin-roots={pin_roots}&stats=true");
-    let car = Car::open(file)?;
     let mut attempt = 0;
     let text = loop {
         attempt += 1;
-        match target.post(&call, file, car.size(), Stream { car: &car, at: 0 }) {
+        match target.post(&call, file, car.size(), Stream { car, at: 0 }) {
             Ok(text) => break text,
             Err(error) if attempt < attempts && retryable_error(&error) => {
                 std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
@@ -214,14 +213,14 @@ fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, att
     Ok(count.unwrap_or(0))
 }
 
-fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Place)]) -> Result<(), Fail> {
+fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Place)]) -> Result<Car, Fail> {
     let mut out = BufWriter::new(File::create(path)?);
     out.write_all(&car::header(&[*header_root]))?;
     for (cid, place) in blocks {
         car::put(&mut out, cid, &archive.bytes(*place)?)?;
     }
     out.flush()?;
-    Ok(())
+    Car::open(path)
 }
 
 /// Check the whole archive before the first POST, even when importing it in chunks.
@@ -262,7 +261,7 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
     }
     sources(&archive)?;
     let (blocks, chunks) = match chunk_bytes.filter(|limit| archive.size() > *limit) {
-        None => (import(file, &root, None, target, 1)?, 1),
+        None => (import(file, &archive, &root, None, target, 1)?, 1),
         Some(limit) => {
             let scratch = Work::new("upload-chunk")?;
             let chunk_path = scratch.0.join("chunk.car");
@@ -280,8 +279,8 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
                 let section = (place.1 - place.0) as u64 + 64;
                 if !pending.is_empty() && pending_bytes.saturating_add(section) > limit {
                     let chunk_root = pending.last().expect("non-empty chunk").0;
-                    write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
-                    total_blocks += import(&chunk_path, &chunk_root, Some(pending.len()), target, 3)?;
+                    let chunk = write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
+                    total_blocks += import(&chunk_path, &chunk, &chunk_root, Some(pending.len()), target, 3)?;
                     chunk_count += 1;
                     pending.clear();
                     pending_bytes = 0;
@@ -295,14 +294,14 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
             let root_section = (root_place.1 - root_place.0) as u64 + 64;
             if !pending.is_empty() && pending_bytes.saturating_add(root_section) > limit {
                 let chunk_root = pending.last().expect("non-empty chunk").0;
-                write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
-                total_blocks += import(&chunk_path, &chunk_root, Some(pending.len()), target, 3)?;
+                let chunk = write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
+                total_blocks += import(&chunk_path, &chunk, &chunk_root, Some(pending.len()), target, 3)?;
                 chunk_count += 1;
                 pending.clear();
             }
             pending.push((root, root_place));
-            write_chunk(&chunk_path, &archive, &root, &pending)?;
-            total_blocks += import(&chunk_path, &root, None, target, 3)?;
+            let chunk = write_chunk(&chunk_path, &archive, &root, &pending)?;
+            total_blocks += import(&chunk_path, &chunk, &root, None, target, 3)?;
             chunk_count += 1;
             (total_blocks, chunk_count)
         }
@@ -409,7 +408,7 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
             return Err(format!("Gateway bytes for {cid} hash to {served}, not the recorded part").into());
         }
     }
-    target.retain(root, || match import(&index, root, None, target, 1) {
+    target.retain(root, || match import(&index, &archive, root, None, target, 1) {
         Ok(_) => Ok(()),
         Err(error) if root.codec() == DAG_JSON && error.to_string().contains("dag/import failed: 400") => {
             Err(format!("{error}. For a legacy tables CAR, rerun export-tables with --atlas-page to publish a new raw root")

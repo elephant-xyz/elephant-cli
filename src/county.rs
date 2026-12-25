@@ -765,7 +765,7 @@ pub fn validate(
             batch.push((cid, place));
         }
         // Few enough bytes that the frames of a compressed CAR are still unpacked.
-        if batch.last().is_some_and(|(_, last)| last.1 - batch[0].1 .0 >= 1 << 26) || next.is_none() {
+        if batch.len() == 1 << 16 || batch.last().is_some_and(|(_, last)| last.1 - batch[0].1 .0 >= 1 << 26) || next.is_none() {
             match broken(&car, &batch, threads) {
                 Ok(found) => altered.extend(found),
                 Err(error) => return malformed(error),
