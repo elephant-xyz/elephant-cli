@@ -567,10 +567,16 @@ impl Check<'_> {
         sources.sort_unstable();
         sources.dedup();
         let errors = crate::spread(&sources, threads, |(root, member)| {
+            let mut read = Vec::new();
             let file = crate::unixfs::read(root, |key| match view.find(key) {
-                Found::Near(bytes) | Found::Far(bytes) => Some(bytes),
+                Found::Near(bytes) | Found::Far(bytes) => {
+                    view.car.ahead(bytes);
+                    read.push(bytes);
+                    Some(bytes)
+                }
                 Found::Absent => None,
             });
+            read.into_iter().for_each(|bytes| view.car.done(bytes));
             file.and_then(|bytes| crate::archive::check(member, &bytes)).err().map(|message| (*root, message))
         });
         for (root, message) in errors.into_iter().flatten() {
@@ -666,10 +672,19 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
 
 /// The CIDs among `blocks` whose bytes do not hash to them, checked on `threads` cores.
 fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
-    crate::spread(blocks, threads, |(cid, place)| (!crate::cids::intact(cid, car.bytes(*place))).then_some(*cid))
-        .into_iter()
-        .flatten()
-        .collect()
+    // Together, the blocks that start in the same MiB of the file.
+    let runs: Vec<_> = blocks.chunk_by(|(_, a), (_, b)| a.0 >> 20 == b.0 >> 20).collect();
+    crate::spread(&runs, threads, |run| {
+        let bytes = car.bytes((run[0].1 .0, run[run.len() - 1].1 .1));
+        car.ahead(bytes);
+        let altered = run.iter().filter(|(cid, place)| !crate::cids::intact(cid, car.bytes(*place)));
+        let altered: Vec<Cid> = altered.map(|(cid, _)| *cid).collect();
+        car.done(bytes);
+        altered
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 pub fn validate(
@@ -770,6 +785,8 @@ pub fn validate(
     let mut previous = Segment::new();
     let mut current = Segment::new();
     let mut last = HashSet::new();
+    // Where the segments start in the file.
+    let mut starts = (0, 0);
     for block in car.blocks() {
         let (cid, place) = block?;
         // A second copy in the same segment adds nothing.
@@ -784,6 +801,8 @@ pub fn validate(
             last = seen;
             done.insert(shard);
         }
+        car.done(car.bytes(starts));
+        starts = (starts.1, place.1);
         previous = std::mem::take(&mut current);
         pending = Some(cid);
     }

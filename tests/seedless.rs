@@ -419,6 +419,52 @@ fn reports_bad_archives_in_stable_order() {
     assert_eq!(findings(), findings());
 }
 
+/// `validate` must not push the files of other programs out of memory by keeping every page of a large CAR.
+#[cfg(target_os = "linux")]
+#[test]
+fn lets_go_of_what_it_has_read_of_a_car() {
+    let scratch = archived_loan("receipt.json");
+    std::fs::create_dir(scratch.path("batch")).unwrap();
+    let mut seed = 1u64;
+    for n in 0..200 {
+        // 512 KiB that do not compress
+        let source: Vec<u8> = (0..65_536)
+            .flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed.to_le_bytes()
+            })
+            .collect();
+        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none()));
+        let mut header = tar::Header::new_ustar();
+        header.set_size(source.len() as u64);
+        archive.append_data(&mut header, "receipt.json", source.as_slice()).unwrap();
+        std::fs::write(scratch.path("loan/source.tar.gz"), archive.into_inner().unwrap().finish().unwrap()).unwrap();
+        support::zip_dir(&scratch.path("loan"), &scratch.path("batch").join(format!("{n}.zip")));
+    }
+    let hash = scratch.run(&["hash", "batch", "--no-output-zip", "--output-car", "county.car"]);
+    assert_eq!(hash.code, 0, "{}", hash.stderr);
+    let mut child = scratch.command(&["validate", "county.car"], &[]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut peak = 0u64;
+    let code = loop {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
+        // The pages of a file on tmpfs count as shared memory.
+        let mapped = status.lines().filter_map(|line| {
+            let size = line.strip_prefix("RssFile:").or_else(|| line.strip_prefix("RssShmem:"))?;
+            size.trim().strip_suffix(" kB")?.parse::<u64>().ok()
+        });
+        peak = peak.max(mapped.sum());
+        if let Some(status) = child.try_wait().unwrap() {
+            break status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert_eq!(code, Some(0));
+    let size = std::fs::metadata(scratch.path("county.car")).unwrap().len() / 1024;
+    assert!(peak > 0 && peak < size * 3 / 4, "{peak} kB of a CAR of {size} kB");
+}
+
 #[test]
 fn preserves_individual_scope_in_a_request_body() {
     let scratch = scratch();

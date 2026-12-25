@@ -1,6 +1,6 @@
 [package]
 name = "elephant-cli"
-version = "2.19.2"
+version = "2.20.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -20,6 +20,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # Cross-process file locks on Rust 1.85 (std::fs::File::lock needs 1.89).
 fs4 = "1"
 jsonschema = { version = "0.61", default-features = false }
+# msync, which memmap2 has only for writable maps (`Car::done`)
+libc = "0.2"
 memmap2 = "0.9"
 # the allocator of every binary, QuickJS included (ALLOCATOR in src/main.rs): musl's own is slow
 mimalloc = "0.1"

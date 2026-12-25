@@ -1,3 +1,13 @@
+# [2.20.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.19.2...v2.20.0) (2026-12-25)
+
+### Features
+
+* `hash --base-car` also takes a CAR compressed with zstd in small frames. It unpacks only the parts it needs, in memory, so the base takes no extra disk space. The result is the same as with the uncompressed CAR (#377).
+
+### Performance
+
+* `validate` of a county CAR reads the file in larger pieces and takes them out of memory after use. On macOS a large CAR no longer pushes the files of other programs out of memory, and the check takes about a third less time. The findings are the same.
+
 # [2.19.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.19.1...v2.19.2) (2026-12-25)
 
 ### Bug Fixes

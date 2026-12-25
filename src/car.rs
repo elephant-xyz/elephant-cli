@@ -5,7 +5,7 @@
 
 use crate::Fail;
 use cid::Cid;
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap, UncheckedAdvice};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -15,6 +15,8 @@ pub type Place = (usize, usize);
 
 pub struct Car {
     map: Mmap,
+    /// On macOS, and the file is on the disk in full.
+    synced: bool,
     pub roots: Vec<Cid>,
     /// The first block section and the end of the last one.
     span: Place,
@@ -149,7 +151,8 @@ impl Car {
         // is checked; a file truncated underneath would fault, as with any map.
         let map = unsafe { Mmap::map(&file)? };
         let (roots, span) = front(&map, map.len())?;
-        Ok(Car { map, roots, span })
+        let synced = cfg!(target_os = "macos") && file.sync_all().is_ok();
+        Ok(Car { map, synced, roots, span })
     }
 
     pub fn size(&self) -> u64 {
@@ -158,6 +161,31 @@ impl Car {
 
     pub fn bytes(&self, place: Place) -> &[u8] {
         &self.map[place.0..place.1]
+    }
+
+    /// Fetch these bytes of the file in one go. Without this macOS reads page by page, several times slower.
+    pub fn ahead(&self, bytes: &[u8]) {
+        let _ = self.map.advise_range(Advice::WillNeed, self.offset(bytes), bytes.len());
+    }
+
+    /// Take these bytes of the file out of memory. Otherwise a large archive pushes out what other programs still use.
+    pub fn done(&self, bytes: &[u8]) {
+        let (at, length) = (self.offset(bytes), bytes.len());
+        // SAFETY: both stay inside the map, which is shared and read-only: a later read gets the same bytes from
+        // the file again. `synced` says that no written byte exists in memory alone.
+        unsafe {
+            if self.synced {
+                // On macOS DontNeed is a weak hint. Pages there have at most 16 KiB.
+                let start = at & !0x3fff;
+                libc::msync(self.map.as_ptr().add(start) as *mut _, at + length - start, libc::MS_SYNC | libc::MS_INVALIDATE);
+            } else {
+                let _ = self.map.unchecked_advise_range(UncheckedAdvice::DontNeed, at, length);
+            }
+        }
+    }
+
+    fn offset(&self, bytes: &[u8]) -> usize {
+        bytes.as_ptr() as usize - self.map.as_ptr() as usize
     }
 
     /// Every block in file order: its CID and where its bytes sit.
