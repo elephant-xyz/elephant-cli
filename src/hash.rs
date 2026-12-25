@@ -10,8 +10,9 @@
 
 use crate::archive;
 use crate::canonical::canonical;
-use crate::car;
+use crate::car::{self, Car};
 use crate::cids::{self, RAW};
+use crate::compressed;
 use crate::incremental;
 use crate::property::Property;
 use crate::space::{replaceable, target, Output, Space};
@@ -306,11 +307,16 @@ fn zip(file: &Path, property: &Property, hashed: &Hashed, space: &Space) -> Resu
     space.output(file, &bytes)
 }
 
+/// The CAR to write, and whether to compress it.
+pub type Target<'a> = (&'a Path, bool);
+
 /// Publish only after all records have agreed on a single schema.
 pub(crate) struct Archive<'a> {
     space: &'a Space,
     path: PathBuf,
     out: BufWriter<NamedTempFile>,
+    /// For a compressed CAR, the bytes for the next frames.
+    frames: Option<Vec<u8>>,
     schema: Option<String>,
     pending: Vec<String>,
     /// UnixFS blocks already written for this shard.
@@ -326,23 +332,22 @@ fn linked(cid: &str) -> String {
 }
 
 impl<'a> Archive<'a> {
-    pub(crate) fn create(path: &Path, space: &'a Space) -> Result<Self, Fail> {
-        Self::with_shard_limit(path, SHARD, space)
+    pub(crate) fn create(to: Target<'_>, space: &'a Space) -> Result<Self, Fail> {
+        Self::with_shard_limit(to, SHARD, space)
     }
 
-    pub(crate) fn with_shard_limit(path: &Path, shard_limit: usize, space: &'a Space) -> Result<Self, Fail> {
+    pub(crate) fn with_shard_limit((path, compress): Target<'_>, shard_limit: usize, space: &'a Space) -> Result<Self, Fail> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let mut out =
+        let out =
             BufWriter::new(NamedTempFile::new_in(dir).map_err(|error| format!("cannot write {}: {error}", path.display()))?);
-        // The root is only known at the end: a placeholder of the same length holds its place.
-        out.write_all(&car::header(&[cids::of(cids::DAG_JSON, b"{}")]))?;
-        Ok(Archive {
+        let mut archive = Archive {
             space,
             path: path.to_path_buf(),
             out,
+            frames: compress.then(Vec::new),
             schema: None,
             pending: Vec::new(),
             written: HashSet::new(),
@@ -350,11 +355,30 @@ impl<'a> Archive<'a> {
             shard_limit,
             count: 0,
             blocks: 0,
-        })
+        };
+        // The root is only known at the end: a placeholder of the same length holds its place.
+        archive.header(cids::of(cids::DAG_JSON, b"{}"))?;
+        Ok(archive)
+    }
+
+    fn header(&mut self, root: cid::Cid) -> Result<(), Fail> {
+        let header = car::header(&[root]);
+        Ok(self.out.write_all(&if self.frames.is_some() { compressed::front(&header)? } else { header })?)
     }
 
     pub(crate) fn put_block(&mut self, cid: &cid::Cid, bytes: &[u8]) -> Result<(), Fail> {
-        car::put(&mut self.out, cid, bytes)?;
+        match &mut self.frames {
+            None => car::put(&mut self.out, cid, bytes)?,
+            Some(pending) => {
+                car::put(pending, cid, bytes)?;
+                // At least one frame per thread at a time.
+                let (threads, full) = (crate::threads(), pending.len() / compressed::PIECE * compressed::PIECE);
+                if full >= threads * compressed::PIECE {
+                    let rest = pending.split_off(full);
+                    self.out.write_all(&compressed::pack(&std::mem::replace(pending, rest), threads)?)?;
+                }
+            }
+        }
         self.blocks += 1;
         Ok(self.space.wrote(bytes.len() as u64)?)
     }
@@ -421,8 +445,11 @@ impl<'a> Archive<'a> {
             self.count,
             shards.join(",")
         ))?;
+        if let Some(pending) = &self.frames {
+            self.out.write_all(&compressed::pack(pending, crate::threads())?)?;
+        }
         self.out.seek(SeekFrom::Start(0))?;
-        self.out.write_all(&car::header(&[cid::Cid::try_from(root.as_str())?]))?;
+        self.header(cid::Cid::try_from(root.as_str())?)?;
         self.out.flush()?;
         self.space.look()?;
         self.out
@@ -553,7 +580,7 @@ fn most(input: &Path) -> Sizes {
 pub fn space(
     keep: u64,
     (_, _, items): &HashInputs,
-    output_car: Option<&Path>,
+    output_car: Option<Target<'_>>,
     base: Option<&Path>,
     threads: usize,
 ) -> Result<Space, Fail> {
@@ -561,9 +588,16 @@ pub fn space(
         return Space::new(keep, []);
     }
     let sizes = crate::spread(items, threads, |(from, _)| most(from));
-    // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
-    let kept = base.filter(|base| base.is_file()).and_then(|base| crate::base::size(base).ok()).unwrap_or(0);
-    let car = output_car.map(|path| (path.to_path_buf(), total(sizes.iter().copied()).0.saturating_add(kept)));
+    let car = output_car.map(|(path, compress)| {
+        let (unpacked, stored) = total(sizes.iter().copied());
+        // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
+        let kept = base.filter(|base| base.is_file()).and_then(|base| match compress {
+            // zstd makes the blocks about as small as the ZIPs of the inputs and the frames of the base do.
+            true => Some(base.metadata().ok()?.len()),
+            false => Some(Car::open(base).ok()?.size()),
+        });
+        (path.to_path_buf(), if compress { stored } else { unpacked }.saturating_add(kept.unwrap_or(0)))
+    });
     let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| {
         let to = to.as_deref().filter(|to| replaceable(to))?;
         // A link that cannot be followed fails when the ZIP is written.
@@ -583,7 +617,7 @@ fn hash_one((from, to): &(PathBuf, Option<PathBuf>), space: &Space, shared: &Mut
 pub fn run(
     inputs: &HashInputs,
     output_csv: &Path,
-    output_car: Option<&Path>,
+    output_car: Option<Target<'_>>,
     identity: Option<&IdentityOptions<'_>>,
     space: &Space,
     shared: &Mutex<Shared>,
@@ -591,7 +625,7 @@ pub fn run(
 ) -> Result<Outcome, Fail> {
     let zips = inputs.2.iter().filter_map(|(_, to)| to.as_deref());
     let mut seen = HashSet::new();
-    for path in output_car.into_iter().chain([output_csv]).chain(zips).filter(|path| replaceable(path)) {
+    for path in output_car.map(|(path, _)| path).into_iter().chain([output_csv]).chain(zips).filter(|path| replaceable(path)) {
         let resolved = target(path).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         if !seen.insert(std::path::absolute(resolved)?) {
             return Err(format!("{} is given for two outputs", path.display()).into());
@@ -606,7 +640,7 @@ pub fn run(
     let mut csv = BufWriter::new(space.checked(file));
     let mut zips = Vec::new();
     writeln!(csv, "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt")?;
-    let mut archive = output_car.map(|path| Archive::create(path, space)).transpose()?;
+    let mut archive = output_car.map(|to| Archive::create(to, space)).transpose()?;
     let mut outcome = Outcome { properties: names.len(), batch: !single, ..Default::default() };
     let mut done = 0;
     // Each result holds its source archives until written. Keep only one
@@ -685,18 +719,18 @@ pub(crate) fn load_property(path: &Path, name: &str, shared: &Mutex<Shared>) -> 
 fn run_identity(
     &(single, ref names, ref items): &HashInputs,
     output_csv: &Path,
-    output_car: &Path,
+    output_car: Target<'_>,
     identity: &IdentityOptions<'_>,
     space: &Space,
     shared: &Mutex<Shared>,
     threads: usize,
 ) -> Result<Outcome, Fail> {
-    let outputs = [("--output-car", output_car), ("--output-csv", output_csv)]
+    let outputs = [("--output-car", output_car.0), ("--output-csv", output_csv)]
         .into_iter()
         .chain(items.iter().filter_map(|(_, to)| to.as_deref().map(|path| ("--output-zip", path))));
     let mut builder = incremental::Builder::new(identity, outputs, shared, threads)?;
     // Fail before Pass 1 (and any --output-zip writes) if --output-car's directory is not writable.
-    drop(crate::temporary(output_car).map_err(|error| format!("cannot write {}: {error}", output_car.display()))?);
+    drop(crate::temporary(output_car.0).map_err(|error| format!("cannot write {}: {error}", output_car.0.display()))?);
     let (file, output) = Output::create(output_csv)?;
     let mut csv = BufWriter::new(space.checked(file));
     let mut zips = Vec::new();

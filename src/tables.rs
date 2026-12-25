@@ -343,8 +343,8 @@ impl<'a> ShardView<'a> {
         self.place(cid).is_some()
     }
 
-    fn bytes(&self, cid: &Cid) -> Option<&'a [u8]> {
-        self.place(cid).map(|place| self.car.bytes(place))
+    fn bytes(&self, cid: &Cid) -> Result<Option<Cow<'a, [u8]>>, Fail> {
+        self.place(cid).map(|place| self.car.bytes(place)).transpose()
     }
 }
 
@@ -502,8 +502,8 @@ impl<'a> Export<'a> {
         if let Some(Value::Object(fields)) = self.inline.remove(cid) {
             return Ok(fields);
         }
-        let bytes = (cid.codec() == DAG_JSON).then(|| view.bytes(cid)).flatten();
-        match bytes.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()) {
+        let bytes = if cid.codec() == DAG_JSON { view.bytes(cid)? } else { None };
+        match bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
             Some(Value::Object(fields)) => Ok(fields),
             _ => Err(format!("block {cid} is not a dag-json object in the car").into()),
         }
@@ -683,7 +683,7 @@ fn read_head(car: &Car) -> Result<Head, Fail> {
         return Err(format!("root: root block is not in the car ({root})").into());
     };
     let head: Value =
-        serde_json::from_slice(car.bytes(place)).map_err(|_| format!("root: root block is not dag-json ({root})"))?;
+        serde_json::from_slice(&car.bytes(place)?).map_err(|_| format!("root: root block is not dag-json ({root})"))?;
     if head["label"] == "DataGroupIndex" {
         let index = car::Index::read(&head).map_err(|e| format!("root: {e} ({root})"))?;
         return Ok(Head { root, schema: Some(index.schema), shards: index.shards, declared: index.count.into() });
@@ -709,7 +709,7 @@ fn parse_shard(head: &Head, shard: &Cid, place: Place, view: &ShardView<'_>) -> 
             false => Err(format!("link {to} from {from} is not in the car").into()),
         }
     };
-    let body: Value = serde_json::from_slice(view.car.bytes(place)).unwrap_or(Value::Null);
+    let body: Value = serde_json::from_slice(&view.car.bytes(place)?).unwrap_or(Value::Null);
     if let Some(schema) = &head.schema {
         return car::Index::groups(&body)
             .map_err(|e| format!("index: {e} ({shard})"))?
@@ -834,8 +834,10 @@ fn census_cid(cid: Cid, local_seen: &mut HashSet<Cid>, bloom: &mut Bloom, repeat
 fn join(view: &ShardView<'_>, root: &Value) -> Result<Value, String> {
     let fetch = |pointer: &str| -> Result<Cow<'_, Value>, String> {
         let cid = Cid::try_from(pointer).map_err(|error| error.to_string())?;
-        let bytes = (cid.codec() == DAG_JSON).then(|| view.bytes(&cid)).flatten().ok_or("not a dag-json block in the car")?;
-        serde_json::from_slice(bytes).map(Cow::Owned).map_err(|error| error.to_string())
+        let bytes = if cid.codec() == DAG_JSON { view.bytes(&cid).map_err(|error| error.to_string())? } else { None };
+        serde_json::from_slice(&bytes.ok_or("not a dag-json block in the car")?)
+            .map(Cow::Owned)
+            .map_err(|error| error.to_string())
     };
     let (joined, findings) = split::join(root, &fetch);
     match findings.first() {
@@ -855,10 +857,11 @@ fn census_group(
     if data.codec() != DAG_JSON {
         return;
     }
-    let Some(bytes) = view.bytes(data) else {
+    // The second pass reports a damaged block.
+    let Ok(Some(bytes)) = view.bytes(data) else {
         return;
     };
-    let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(&bytes) else {
         return;
     };
     let is_packed = root.contains_key("entities");
@@ -925,10 +928,10 @@ fn census_group(
             if pointer.codec() != DAG_JSON {
                 continue;
             }
-            let Some(rel_bytes) = view.bytes(&pointer) else {
+            let Ok(Some(rel_bytes)) = view.bytes(&pointer) else {
                 continue;
             };
-            let Ok(Value::Object(rel)) = serde_json::from_slice::<Value>(rel_bytes) else {
+            let Ok(Value::Object(rel)) = serde_json::from_slice::<Value>(&rel_bytes) else {
                 continue;
             };
             if let Some(from) = rel.get("from").and_then(link) {

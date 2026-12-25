@@ -233,6 +233,28 @@ pub fn write_record_with_source(scratch: &Scratch, dir: &str, parcel_id: &str, l
     .unwrap();
 }
 
+/// One frame with its size and a checksum.
+pub fn frame(bytes: &[u8]) -> Vec<u8> {
+    let mut packer = zstd::bulk::Compressor::new(3).unwrap();
+    packer.include_checksum(true).unwrap();
+    packer.compress(bytes).unwrap()
+}
+
+/// Compress each `size` bytes of a CAR on their own. With `heads`, a frame that zstd skips comes before each.
+pub fn frames(car: &[u8], size: usize, heads: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for piece in car.chunks(size) {
+        let frame = frame(piece);
+        if heads {
+            out.extend(0x184d_2a50u32.to_le_bytes());
+            out.extend(4u32.to_le_bytes());
+            out.extend((frame.len() as u32).to_le_bytes());
+        }
+        out.extend(frame);
+    }
+    out
+}
+
 /// Entry names and contents of a ZIP file.
 pub fn entries(file: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     use std::io::Read;

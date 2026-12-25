@@ -92,11 +92,11 @@ impl Bloom {
 /// The blocks between two shard blocks, by CID.
 type Segment = HashMap<Cid, Place>;
 
-enum Found<'a> {
+enum Found {
     /// In one of the two segments held for the shard being checked.
-    Near(&'a [u8]),
+    Near(Place),
     /// Elsewhere in the file, found through the index of the whole file.
-    Far(&'a [u8]),
+    Far(Place),
     Absent,
 }
 
@@ -111,15 +111,18 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    fn near(&self, cid: &Cid) -> Option<&[u8]> {
+    fn near(&self, cid: &Cid) -> Option<Place> {
         let place = self.current.get(cid).or_else(|| self.previous.get(cid));
-        let place = place.or_else(|| (*cid == self.top.0).then_some(&self.top.1));
-        place.map(|place| self.car.bytes(*place))
+        place.or_else(|| (*cid == self.top.0).then_some(&self.top.1)).copied()
     }
 
-    fn find(&self, cid: &Cid) -> Found<'_> {
-        if let Some(bytes) = self.near(cid) {
-            return Found::Near(bytes);
+    fn bytes(&self, place: Place) -> Cow<'_, [u8]> {
+        self.car.bytes(place).expect("the first read unpacked every block")
+    }
+
+    fn find(&self, cid: &Cid) -> Found {
+        if let Some(place) = self.near(cid) {
+            return Found::Near(place);
         }
         if !self.bloom.has(cid) {
             return Found::Absent;
@@ -135,7 +138,7 @@ impl View<'_> {
             index
         });
         match index.get(cid) {
-            Some(place) => Found::Far(self.car.bytes(*place)),
+            Some(place) => Found::Far(*place),
             None => Found::Absent,
         }
     }
@@ -222,11 +225,11 @@ fn property(
         if seen.contains(&cid) {
             continue;
         }
-        let bytes = match view.find(&cid) {
-            Found::Near(bytes) => bytes,
-            Found::Far(bytes) => {
+        let place = match view.find(&cid) {
+            Found::Near(place) => place,
+            Found::Far(place) => {
                 found.far.push(cid);
-                bytes
+                place
             }
             Found::Absent => {
                 found.dangling.push((cid, from));
@@ -235,7 +238,12 @@ fn property(
         };
         seen.insert(cid);
         found.reached.push(cid);
-        match children(&cid, bytes, &mut below) {
+        // A raw block has no links. To unpack a compressed one takes time.
+        if cid.codec() == RAW {
+            continue;
+        }
+        let bytes = view.bytes(place);
+        match children(&cid, &bytes, &mut below) {
             Ok(value) => {
                 stack.extend(below.iter().map(|to| (*to, cid)));
                 if let Some(value) = value {
@@ -259,10 +267,12 @@ fn property(
         if let Some(value) = values.get(&cid) {
             return Ok(Cow::Borrowed(value));
         }
-        let (Found::Near(bytes) | Found::Far(bytes)) = view.find(&cid) else {
+        let (Found::Near(place) | Found::Far(place)) = view.find(&cid) else {
             return Err(format!("block {pointer} is not in the car"));
         };
-        let value = serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
+        let bytes = view.bytes(place);
+        let value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         if crate::archive::individual(&value) {
             return Err(format!("individual source {cid} must be a dag-json block"));
         }
@@ -424,8 +434,8 @@ impl Check<'_> {
                 continue;
             }
             self.reach(cid, seen);
-            if let Found::Near(bytes) | Found::Far(bytes) = view.find(&cid) {
-                match children(&cid, bytes, &mut found) {
+            if let Found::Near(place) | Found::Far(place) = view.find(&cid) {
+                match children(&cid, &view.bytes(place), &mut found) {
                     Ok(_) => stack.extend(found.iter().map(|to| (*to, cid))),
                     Err(message) => self.flag(&cid, message)?,
                 }
@@ -517,7 +527,7 @@ impl Check<'_> {
         threads: usize,
     ) -> Result<HashSet<Cid>, Fail> {
         let top = view.top.0;
-        let body: Option<Value> = view.near(cid).and_then(|bytes| serde_json::from_slice(bytes).ok());
+        let body: Option<Value> = view.near(cid).and_then(|place| serde_json::from_slice(&view.bytes(place)).ok());
         // Once per listing, as in `property`; the entries are the same each time.
         let mut entries = Vec::new();
         for _ in 0..times {
@@ -566,23 +576,30 @@ impl Check<'_> {
         // error regardless of worker order or whether the metadata was packed.
         sources.sort_unstable();
         sources.dedup();
+        // In file order, because the sources in one frame of a compressed CAR are unpacked together.
+        sources.sort_by_key(|(root, _)| match view.find(root) {
+            Found::Near(place) | Found::Far(place) => place,
+            Found::Absent => (0, 0),
+        });
         let errors = crate::spread(&sources, threads, |(root, member)| {
             let mut read = Vec::new();
             let file = crate::unixfs::read(root, |key| match view.find(key) {
-                Found::Near(bytes) | Found::Far(bytes) => {
+                Found::Near(place) | Found::Far(place) => {
                     // Small blocks share their pages with others, and go with the shard.
-                    if bytes.len() >= 1 << 16 {
-                        view.car.ahead(bytes);
-                        read.push(bytes);
+                    if place.1 - place.0 >= 1 << 16 {
+                        view.car.ahead(place);
+                        read.push(place);
                     }
-                    Some(bytes)
+                    view.car.bytes(place).map(Some)
                 }
-                Found::Absent => None,
+                Found::Absent => Ok(None),
             });
-            read.into_iter().for_each(|bytes| view.car.done(bytes));
+            read.into_iter().for_each(|place| view.car.done(place));
             file.and_then(|bytes| crate::archive::check(member, &bytes)).err().map(|message| (*root, message))
         });
-        for (root, message) in errors.into_iter().flatten() {
+        let mut errors: Vec<_> = errors.into_iter().flatten().collect();
+        errors.sort_by_key(|(root, _)| *root);
+        for (root, message) in errors {
             self.flag(&root, message)?;
         }
         // The shard block itself and any link it holds outside its entries.
@@ -674,20 +691,22 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
 }
 
 /// The CIDs among `blocks` whose bytes do not hash to them, checked on `threads` cores.
-fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
+fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Result<Vec<Cid>, Fail> {
     // Together, the blocks that start in the same MiB of the file.
     let runs: Vec<_> = blocks.chunk_by(|(_, a), (_, b)| a.0 >> 20 == b.0 >> 20).collect();
-    crate::spread(&runs, threads, |run| {
-        let bytes = car.bytes((run[0].1 .0, run[run.len() - 1].1 .1));
-        car.ahead(bytes);
-        let altered = run.iter().filter(|(cid, place)| !crate::cids::intact(cid, car.bytes(*place)));
-        let altered: Vec<Cid> = altered.map(|(cid, _)| *cid).collect();
-        car.done(bytes);
-        altered
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+    let altered = crate::spread(&runs, threads, |run| {
+        let (from, to) = (run[0].1 .0, run[run.len() - 1].1 .1);
+        car.ahead((from, to));
+        let mut altered = Vec::new();
+        for (cid, place) in *run {
+            if !crate::cids::intact(cid, &car.bytes(*place)?) {
+                altered.push(*cid);
+            }
+        }
+        car.done((from, to));
+        Ok(altered)
+    });
+    Ok(altered.into_iter().collect::<Result<Vec<_>, Fail>>()?.concat())
 }
 
 pub fn validate(
@@ -728,7 +747,7 @@ pub fn validate(
     let mut blocks = 0u64;
     let mut top = None;
     let mut altered = Vec::new();
-    let mut batch = Vec::with_capacity(1 << 16);
+    let mut batch: Vec<(Cid, Place)> = Vec::new();
     let mut all = car.blocks();
     loop {
         let next = match all.next().transpose() {
@@ -745,8 +764,12 @@ pub fn validate(
             }
             batch.push((cid, place));
         }
-        if batch.len() == batch.capacity() || next.is_none() {
-            altered.extend(broken(&car, &batch, threads));
+        // Few enough bytes that the frames of a compressed CAR are still unpacked.
+        if batch.last().is_some_and(|(_, last)| last.1 - batch[0].1 .0 >= 1 << 26) || next.is_none() {
+            match broken(&car, &batch, threads) {
+                Ok(found) => altered.extend(found),
+                Err(error) => return malformed(error),
+            }
             batch.clear();
         }
         if next.is_none() {
@@ -773,7 +796,7 @@ pub fn validate(
         check.note(INTEGRITY, &cid.to_string(), "block bytes do not hash to their cid".to_string())?;
     }
     let mut summary = Summary { root: (roots.len() == 1).then(|| roots[0]), blocks, ..Summary::default() };
-    let Some(head) = head(&roots, top.map(|place| car.bytes(place)), expected_root, &mut check)? else {
+    let Some(head) = head(&roots, top.map(|place| car.bytes(place)).transpose()?.as_deref(), expected_root, &mut check)? else {
         summary.errors = check.errors;
         return Ok(summary);
     };
@@ -804,7 +827,7 @@ pub fn validate(
             check.release(&previous, [&last, &seen]);
             last = seen;
             done.insert(shard);
-            car.done(car.bytes(starts));
+            car.done(starts);
         }
         starts = (starts.1, place.1);
         previous = std::mem::take(&mut current);
@@ -827,7 +850,7 @@ pub fn validate(
     check.walk(&view, (head.root, head.root), &mut seen)?;
     check.release(&previous, [&last, &seen]);
     check.release(&current, [&seen, &seen]);
-    car.done(car.bytes((starts.0, car.size() as usize)));
+    car.done((starts.0, car.size() as usize));
     if let Some(declared) = head.declared.filter(|declared| *declared != check.properties as f64) {
         check.note(
             INDEX,

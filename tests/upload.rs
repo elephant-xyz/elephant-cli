@@ -203,6 +203,24 @@ fn uploads_a_county_with_an_individual_source_archive() {
 }
 
 #[test]
+fn a_compressed_car_is_sent_uncompressed() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    let car = std::fs::read(scratch.path("in/county.car")).unwrap();
+    let send = |bytes: &[u8], chunks: &[&str]| {
+        std::fs::write(scratch.path("county.car"), bytes).unwrap();
+        let node = node(Fault::None);
+        let ran = scratch.run(&[&["upload", "county.car", "--api", &node.url, "--gateway", &node.url][..], chunks].concat());
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        node.requests().iter().filter(|sent| sent.method == "POST").map(file).collect::<Vec<_>>()
+    };
+    let compressed = support::frames(&car, 1000, true);
+    assert!(send(&compressed, &[]) == [car.clone()]);
+    let chunks = ["--chunk-bytes", "2k"];
+    assert!(send(&compressed, &chunks) == send(&car, &chunks));
+}
+
+#[test]
 fn imports_a_car_and_reads_its_root_back() {
     let scratch = Scratch::new();
     county(&scratch);

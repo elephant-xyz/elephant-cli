@@ -1,21 +1,30 @@
 //! CAR files: read one through a memory map, write one block by block.
 //!
-//! Reading never copies block bytes: a block is a range of the mapped file,
-//! and the operating system decides how much of the file stays in memory.
+//! Reading a plain file never copies block bytes: a block is a range of the
+//! mapped file, and the operating system decides how much of the file stays in
+//! memory. A compressed file (see `compressed`) reads the same, but its blocks
+//! are unpacked one by one.
 
+use crate::compressed::{self, Frames};
 use crate::Fail;
 use cid::Cid;
 use memmap2::{Advice, Mmap};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
-/// Where a block's bytes sit in the file.
+/// Where a block's bytes sit in the CAR, before compression.
 pub type Place = (usize, usize);
+
+/// Enough bytes for the length and the CID of a block, whose digest has at most 64 bytes.
+const HEAD: usize = 128;
 
 pub struct Car {
     map: Mmap,
     file: File,
+    /// Set when the file is compressed.
+    frames: Option<Frames>,
     /// On macOS, and the file is on the disk in full: `done` may drop its pages.
     synced: bool,
     pub roots: Vec<Cid>,
@@ -114,7 +123,7 @@ const V2_PRAGMA: [u8; 11] = [0x0a, 0xa1, 0x67, b'v', b'e', b'r', b's', b'i', b'o
 
 /// The roots of a CAR of `size` bytes, and where its first block starts and its last one ends. `data` is the CAR or
 /// its first part.
-pub fn front(data: &[u8], size: usize) -> Result<(Vec<Cid>, Place), Fail> {
+fn front(data: &[u8], size: usize) -> Result<(Vec<Cid>, Place), Fail> {
     let mut span = (0, size);
     if data.starts_with(&V2_PRAGMA) {
         // CARv2: 16 bytes of characteristics, then where the CARv1 inside starts and how long it is.
@@ -135,7 +144,7 @@ pub fn front(data: &[u8], size: usize) -> Result<(Vec<Cid>, Place), Fail> {
 }
 
 /// The block at `at` of a CAR whose blocks end at `end`. `data` starts at `at` and holds at least the length and CID.
-pub fn section(data: &[u8], at: usize, end: usize) -> Result<(Cid, Place), Fail> {
+fn section(data: &[u8], at: usize, end: usize) -> Result<(Cid, Place), Fail> {
     let mut head = 0;
     let length = varint(data, &mut head)? as usize;
     let next = (at + head).checked_add(length).filter(|next| *next <= end).ok_or("car ends inside a block")?;
@@ -151,16 +160,28 @@ impl Car {
         // SAFETY: the map is read-only and the archive is not written while it
         // is checked; a file truncated underneath would fault, as with any map.
         let map = unsafe { Mmap::map(&file)? };
-        let (roots, span) = front(&map, map.len())?;
-        Ok(Car { map, file, synced: false, roots, span })
+        let frames = compressed::detect(&map).then(|| Frames::new(&map)).transpose()?;
+        let mut car = Car { map, file, frames, synced: false, roots: Vec::new(), span: (0, 0) };
+        let size = car.size() as usize;
+        // The header is in the first part.
+        let first = car.bytes((0, if car.frames.is_some() { size.min(compressed::LIMIT) } else { size }))?;
+        let (roots, span) = front(&first, size)?;
+        drop(first);
+        (car.roots, car.span) = (roots, span);
+        Ok(car)
     }
 
+    /// The bytes of the uncompressed CAR.
     pub fn size(&self) -> u64 {
-        self.map.len() as u64
+        self.frames.as_ref().map_or(self.map.len(), |frames| frames.size) as u64
     }
 
-    pub fn bytes(&self, place: Place) -> &[u8] {
-        &self.map[place.0..place.1]
+    /// Fails only when the file is compressed and a frame is damaged.
+    pub fn bytes(&self, place: Place) -> Result<Cow<'_, [u8]>, Fail> {
+        Ok(match &self.frames {
+            None => Cow::Borrowed(&self.map[place.0..place.1]),
+            Some(frames) => Cow::Owned(frames.bytes(&self.map, place)?),
+        })
     }
 
     /// Write the file to the disk in full, so that `done` works on macOS.
@@ -168,17 +189,23 @@ impl Car {
         self.synced = cfg!(target_os = "macos") && self.file.sync_all().is_ok();
     }
 
-    /// Fetch these bytes of the file in one go. Without this macOS reads page by page, several times slower.
-    pub fn ahead(&self, bytes: &[u8]) {
-        let _ = self.map.advise_range(Advice::WillNeed, self.offset(bytes), bytes.len());
+    /// Where a part of the CAR sits in the file.
+    fn held(&self, place: Place) -> Place {
+        self.frames.as_ref().map_or(place, |frames| frames.held(place))
     }
 
-    /// Take these bytes of the file out of memory. Otherwise a large archive pushes out what other programs still use.
-    pub fn done(&self, bytes: &[u8]) {
-        let at = self.offset(bytes);
+    /// Fetch this part of the file in one go. Without this macOS reads page by page, several times slower.
+    pub fn ahead(&self, place: Place) {
+        let (from, to) = self.held(place);
+        let _ = self.map.advise_range(Advice::WillNeed, from, to - from);
+    }
+
+    /// Take this part of the file out of memory. Otherwise a large archive pushes out what other programs still use.
+    pub fn done(&self, place: Place) {
+        let (from, to) = self.held(place);
         // From the start of a page: they have at most 16 KiB here. Larger ones get no hint.
-        let start = at & !0x3fff;
-        let (pages, length) = (self.map[start..].as_ptr() as *mut libc::c_void, at + bytes.len() - start);
+        let start = from & !0x3fff;
+        let (pages, length) = (self.map[start..to].as_ptr() as *mut libc::c_void, to - start);
         // SAFETY: the range is inside the map, which is shared and read-only over a file that does not change: the next
         // read of any slice gets the same bytes from the file again. `synced` says none of them exist in memory alone.
         unsafe {
@@ -191,34 +218,30 @@ impl Car {
         }
     }
 
-    /// Where a part of the map starts.
-    fn offset(&self, bytes: &[u8]) -> usize {
-        let at = (bytes.as_ptr() as usize).wrapping_sub(self.map.as_ptr() as usize);
-        assert!(at <= self.map.len() && bytes.len() <= self.map.len() - at, "bytes of another file");
-        at
-    }
-
     /// Every block in file order: its CID and where its bytes sit.
-    pub fn blocks(&self) -> Blocks<'_> {
-        Blocks { data: &self.map[..self.span.1], at: self.span.0 }
+    pub fn blocks(&self) -> impl Iterator<Item = Result<(Cid, Place), Fail>> + '_ {
+        let (mut at, end) = self.span;
+        std::iter::from_fn(move || {
+            let block = (at < end).then(|| section(&self.bytes((at, end.min(at + HEAD)))?, at, end))?;
+            at = block.as_ref().map_or(end, |(_, place)| place.1);
+            Some(block)
+        })
     }
 }
 
-pub struct Blocks<'a> {
-    data: &'a [u8],
-    at: usize,
+/// The uncompressed CAR from start to end.
+pub struct Stream<'a> {
+    pub car: &'a Car,
+    pub at: usize,
 }
 
-impl Iterator for Blocks<'_> {
-    type Item = Result<(Cid, Place), Fail>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.data.len() {
-            return None;
-        }
-        let block = section(&self.data[self.at..], self.at, self.data.len());
-        self.at = block.as_ref().map_or(self.data.len(), |(_, place)| place.1);
-        Some(block)
+impl Read for Stream<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let end = (self.at + into.len()).min(self.car.size() as usize);
+        let bytes = self.car.bytes((self.at, end)).map_err(std::io::Error::other)?;
+        into[..bytes.len()].copy_from_slice(&bytes);
+        self.at = end;
+        Ok(bytes.len())
     }
 }
 
