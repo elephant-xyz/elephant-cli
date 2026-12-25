@@ -5,7 +5,7 @@
 use crate::car::{self, Car, Place};
 use crate::Fail;
 use cid::Cid;
-use memmap2::{Advice, Mmap, UncheckedAdvice};
+use memmap2::Mmap;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -142,13 +142,8 @@ impl Frames {
         let (start, (from, to)) = self.table[index];
         let holds = self.table.get(index + 1).map_or(self.size, |next| next.0) - start;
         // Outside the lock: two threads can unpack one frame, but none waits for another.
-        // The file is read in one go, because macOS otherwise reads it page by page. Its pages are the first to leave
-        // memory afterwards, or a large base pushes out what other programs still use.
-        let _ = self.map.advise_range(Advice::WillNeed, from, to - from);
         let frame = zstd::bulk::decompress(&self.map[from..to], holds)
             .map_err(|error| format!("damaged zstd frame at byte {from} of the base CAR: {error}"))?;
-        // SAFETY: the map is shared and read-only, so a later read gets the same bytes from the file again.
-        let _ = unsafe { self.map.unchecked_advise_range(UncheckedAdvice::DontNeed, from, to - from) };
         if frame.len() != holds {
             return Err(format!("zstd frame at byte {from} of the base CAR does not hold the {holds} bytes it names").into());
         }
