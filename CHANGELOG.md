@@ -1,3 +1,9 @@
+# [2.21.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.21.0...v2.21.1) (2026-12-25)
+
+### Performance
+
+* `transform` packs an output of up to 4 MiB in memory and writes it to the disk at once, instead of in several small writes per file. An output of 34 files took 2 writes instead of 106. The bytes are the same (#382).
+
 # [2.21.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.20.0...v2.21.0) (2026-12-25)
 
 ### Features
