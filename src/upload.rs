@@ -6,7 +6,7 @@
 //! hash to it. A raw CountyTables block has no traversable links, so each
 //! distinct part needs its own pin and full UnixFS readback first.
 
-use crate::car::{self, Car, Place};
+use crate::car::{self, Car, Place, Stream};
 use crate::cids::{self, DAG_JSON, RAW};
 use crate::property::Work;
 use crate::report::now;
@@ -68,8 +68,8 @@ impl Target {
         request
     }
 
-    /// Stream the file as the one field of a multipart form.
-    fn post(&self, call: &str, file: &Path) -> Result<String, Fail> {
+    /// Stream `size` bytes as the one field of a multipart form, under the name of the file.
+    fn post(&self, call: &str, file: &Path, size: u64, bytes: impl Read) -> Result<String, Fail> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let boundary = format!("----elephant-cli-{stamp:x}-{:x}", std::process::id());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -77,8 +77,8 @@ impl Target {
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
         );
         let tail = format!("\r\n--{boundary}--\r\n");
-        let length = head.len() as u64 + std::fs::metadata(file)?.len() + tail.len() as u64;
-        let mut body = Cursor::new(head.into_bytes()).chain(File::open(file)?).chain(Cursor::new(tail.into_bytes()));
+        let length = head.len() as u64 + size + tail.len() as u64;
+        let mut body = Cursor::new(head.into_bytes()).chain(bytes).chain(Cursor::new(tail.into_bytes()));
         let mut response = self
             .rpc(call, None)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
@@ -176,13 +176,13 @@ fn retryable_error(error: &Fail) -> bool {
     !(text.contains(" failed: 4"))
 }
 
-fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
+fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
     let pin_roots = unpinned.is_none();
     let call = format!("dag/import?pin-roots={pin_roots}&stats=true");
     let mut attempt = 0;
     let text = loop {
         attempt += 1;
-        match target.post(&call, file) {
+        match target.post(&call, file, car.size(), Stream { car, at: 0 }) {
             Ok(text) => break text,
             Err(error) if attempt < attempts && retryable_error(&error) => {
                 std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
@@ -213,14 +213,14 @@ fn import(file: &Path, root: &Cid, unpinned: Option<usize>, target: &Target, att
     Ok(count.unwrap_or(0))
 }
 
-fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Place)]) -> Result<(), Fail> {
+fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Place)]) -> Result<Car, Fail> {
     let mut out = BufWriter::new(File::create(path)?);
     out.write_all(&car::header(&[*header_root]))?;
     for (cid, place) in blocks {
-        car::put(&mut out, cid, archive.bytes(*place))?;
+        car::put(&mut out, cid, &archive.bytes(*place)?)?;
     }
     out.flush()?;
-    Ok(())
+    Car::open(path)
 }
 
 /// Check the whole archive before the first POST, even when importing it in chunks.
@@ -228,7 +228,7 @@ fn sources(car: &Car) -> Result<(), Fail> {
     for entry in car.blocks() {
         let (cid, place) = entry?;
         // Raw blocks can hold JSON entities as well as binary data.
-        let value = match serde_json::from_slice::<Value>(car.bytes(place)) {
+        let value = match serde_json::from_slice::<Value>(&car.bytes(place)?) {
             Ok(value) => value,
             Err(error) if cid.codec() == DAG_JSON => return Err(format!("{cid}: {error}").into()),
             Err(_) => continue,
@@ -260,9 +260,8 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
         .into());
     }
     sources(&archive)?;
-    let total_size = std::fs::metadata(file)?.len();
-    let (blocks, chunks) = match chunk_bytes.filter(|limit| total_size > *limit) {
-        None => (import(file, &root, None, target, 1)?, 1),
+    let (blocks, chunks) = match chunk_bytes.filter(|limit| archive.size() > *limit) {
+        None => (import(file, &archive, &root, None, target, 1)?, 1),
         Some(limit) => {
             let scratch = Work::new("upload-chunk")?;
             let chunk_path = scratch.0.join("chunk.car");
@@ -280,8 +279,8 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
                 let section = (place.1 - place.0) as u64 + 64;
                 if !pending.is_empty() && pending_bytes.saturating_add(section) > limit {
                     let chunk_root = pending.last().expect("non-empty chunk").0;
-                    write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
-                    total_blocks += import(&chunk_path, &chunk_root, Some(pending.len()), target, 3)?;
+                    let chunk = write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
+                    total_blocks += import(&chunk_path, &chunk, &chunk_root, Some(pending.len()), target, 3)?;
                     chunk_count += 1;
                     pending.clear();
                     pending_bytes = 0;
@@ -295,14 +294,14 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
             let root_section = (root_place.1 - root_place.0) as u64 + 64;
             if !pending.is_empty() && pending_bytes.saturating_add(root_section) > limit {
                 let chunk_root = pending.last().expect("non-empty chunk").0;
-                write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
-                total_blocks += import(&chunk_path, &chunk_root, Some(pending.len()), target, 3)?;
+                let chunk = write_chunk(&chunk_path, &archive, &chunk_root, &pending)?;
+                total_blocks += import(&chunk_path, &chunk, &chunk_root, Some(pending.len()), target, 3)?;
                 chunk_count += 1;
                 pending.clear();
             }
             pending.push((root, root_place));
-            write_chunk(&chunk_path, &archive, &root, &pending)?;
-            total_blocks += import(&chunk_path, &root, None, target, 3)?;
+            let chunk = write_chunk(&chunk_path, &archive, &root, &pending)?;
+            total_blocks += import(&chunk_path, &chunk, &root, None, target, 3)?;
             chunk_count += 1;
             (total_blocks, chunk_count)
         }
@@ -340,7 +339,7 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     let ([root], [(cid, place)]) = (&archive.roots[..], &blocks[..]) else {
         return Err(format!("{} must hold one CountyTables block", index.display()).into());
     };
-    let bytes = archive.bytes(*place);
+    let bytes = &*archive.bytes(*place)?;
     if root != cid || !matches!(root.codec(), RAW | DAG_JSON) || cids::of(root.codec(), bytes) != *root {
         return Err(format!("{} does not match its CountyTables root {root}", index.display()).into());
     }
@@ -385,7 +384,7 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     for (file, cid, recorded) in parts.iter().filter(|part| seen.insert(part.1)) {
         target.retain(cid, || {
             let text = target
-                .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", file)
+                .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", file, *recorded, File::open(file)?)
                 .map_err(|error| format!("{}: {error}", file.display()))?;
             let answers = lines(&text)?;
             let hash = answers.iter().find_map(|answer| answer["Hash"].as_str());
@@ -409,7 +408,7 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
             return Err(format!("Gateway bytes for {cid} hash to {served}, not the recorded part").into());
         }
     }
-    target.retain(root, || match import(&index, root, None, target, 1) {
+    target.retain(root, || match import(&index, &archive, root, None, target, 1) {
         Ok(_) => Ok(()),
         Err(error) if root.codec() == DAG_JSON && error.to_string().contains("dag/import failed: 400") => {
             Err(format!("{error}. For a legacy tables CAR, rerun export-tables with --atlas-page to publish a new raw root")

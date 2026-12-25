@@ -386,7 +386,7 @@ mod filling {
         if !isolated() {
             return;
         }
-        for extra in [&["in"][..], &["in", "merge"]] {
+        for extra in [&["in"][..], &["in", "merge"], &["in", "--compress-car"]] {
             // 1 MiB of the 2.5 MiB left, then only 0.5 MiB, for a CAR of 1 MiB.
             let left = lost(1, 8, 5.5, 2, extra);
             assert!((MIB..2 * MIB).contains(&left), "{left}");

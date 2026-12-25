@@ -10,11 +10,11 @@
 //! order the records come in.
 
 use crate::archive;
-use crate::base::Base;
 use crate::canonical::canonical;
+use crate::car::Car;
 use crate::car::{Index, Place};
 use crate::cids::{self, DAG_JSON, RAW};
-use crate::hash::{Archive, IdentityOptions, SHARD};
+use crate::hash::{Archive, IdentityOptions, Target, SHARD};
 use crate::ledger;
 use crate::packed;
 use crate::space::Space;
@@ -280,7 +280,7 @@ fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTre
 
 /// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for block reuse, without a copy if it is not compressed.
 struct BaseCar {
-    car: Base,
+    car: Car,
     /// Only blocks that were reached from the expected root and passed SHA-256 verification.
     verified: HashMap<Cid, Place>,
 }
@@ -372,9 +372,9 @@ fn load_base(
     if expected_root.codec() != DAG_JSON {
         return Err(format!("--base-cid {expected_root} must be a dag-json CID").into());
     }
-    let car = Base::open(path).map_err(|error| format!("base CAR {}: {error}", path.display()))?;
-    if car.roots() != [expected_root] {
-        let actual = match car.roots() {
+    let car = Car::open(path).map_err(|error| format!("base CAR {}: {error}", path.display()))?;
+    if car.roots != [expected_root] {
+        let actual = match &car.roots[..] {
             [only] => only.to_string(),
             many => format!("{} roots", many.len()),
         };
@@ -720,7 +720,7 @@ impl Builder {
 
     pub fn finish(
         self,
-        output_car: &Path,
+        output_car: Target<'_>,
         space: &Space,
         threads: usize,
         load: impl Fn(usize) -> Result<Loaded, String> + Sync,
@@ -730,7 +730,7 @@ impl Builder {
 
     fn write(
         mut self,
-        output_car: &Path,
+        output_car: Target<'_>,
         shard_limit: usize,
         space: &Space,
         threads: usize,
@@ -915,7 +915,7 @@ mod tests {
             stored.push((cid, bytes));
         }
         let ((_, root), counts) = builder
-            .write(&out, 2, &Space::new(0, []).unwrap(), 2, |item| {
+            .write((&out, false), 2, &Space::new(0, []).unwrap(), 2, |item| {
                 let (cid, bytes) = &stored[item];
                 Ok(Loaded {
                     name: format!("item-{item}"),
@@ -926,21 +926,21 @@ mod tests {
         assert_eq!(counts.total, 5);
         let car = Car::open(&out).unwrap();
         assert_eq!(car.roots, vec![Cid::try_from(root.as_str()).unwrap()]);
-        let blocks: HashMap<Cid, &[u8]> = car
+        let blocks: HashMap<Cid, std::borrow::Cow<'_, [u8]>> = car
             .blocks()
             .map(|r| {
                 let (cid, place) = r.unwrap();
-                (cid, car.bytes(place))
+                (cid, car.bytes(place).unwrap())
             })
             .collect();
-        let index: Value = serde_json::from_slice(blocks[&car.roots[0]]).unwrap();
+        let index: Value = serde_json::from_slice(&blocks[&car.roots[0]]).unwrap();
         let parsed = Index::read(&index).unwrap();
         assert_eq!(parsed.count, 5);
         // 5 records with shard limit 2 -> compact shards of [2, 2, 1].
         let shard_sizes: Vec<usize> = parsed
             .shards
             .iter()
-            .map(|shard| Index::groups(&serde_json::from_slice(blocks[shard]).unwrap()).unwrap().len())
+            .map(|shard| Index::groups(&serde_json::from_slice(&blocks[shard]).unwrap()).unwrap().len())
             .collect();
         assert_eq!(shard_sizes, vec![2, 2, 1]);
     }
@@ -1065,7 +1065,7 @@ mod tests {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
             }
             mutate(&zip0);
-            let err = builder.finish(&out, &Space::new(0, []).unwrap(), 2, load).unwrap_err().to_string();
+            let err = builder.finish((&out, false), &Space::new(0, []).unwrap(), 2, load).unwrap_err().to_string();
             assert!(err.contains(expected_err), "expected error containing {expected_err:?}, got: {err}");
             assert_eq!(std::fs::read(&out).unwrap(), b"prior-car-bytes", "existing output CAR must stay untouched");
             assert_eq!(std::fs::read_dir(&out_dir).unwrap().flatten().count(), 1, "no temporary CAR file may remain");
@@ -1179,7 +1179,7 @@ mod tests {
             for item in 0..indices.len() {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();
             }
-            builder.write(out, 2, &Space::new(0, []).unwrap(), 2, load).unwrap()
+            builder.write((out, false), 2, &Space::new(0, []).unwrap(), 2, load).unwrap()
         };
 
         let ((_, base_root), _) = build(&[0, 2, 4], None, &base_car);

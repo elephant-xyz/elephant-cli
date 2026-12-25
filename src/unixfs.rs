@@ -6,6 +6,7 @@ use crate::car::leb;
 use crate::cids;
 use crate::Fail;
 use cid::Cid;
+use std::borrow::Cow;
 use std::io::Read;
 
 pub(crate) const CHUNK: usize = 262_144;
@@ -117,22 +118,22 @@ pub fn links(mut block: &[u8]) -> Result<Vec<Cid>, String> {
 
 /// Reassemble a bounded source archive in link order, including repeated
 /// chunks. Check the canonical tree, not just the concatenated file bytes.
-pub fn read<'a>(root: &Cid, mut get: impl FnMut(&Cid) -> Option<&'a [u8]>) -> Result<Vec<u8>, String> {
+pub fn read<'a>(root: &Cid, mut get: impl FnMut(&Cid) -> Result<Option<Cow<'a, [u8]>>, Fail>) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pending = vec![(*root, 0)];
     while let Some((key, depth)) = pending.pop() {
-        let bytes = get(&key).ok_or_else(|| format!("missing UnixFS block {key}"))?;
+        let bytes = get(&key).map_err(|err| err.to_string())?.ok_or_else(|| format!("missing UnixFS block {key}"))?;
         match key.codec() {
             cids::RAW => {
                 if bytes.len() > CHUNK || out.len() + bytes.len() > crate::archive::MAX_ARCHIVE_BYTES {
                     return Err(format!("UnixFS source {root} exceeds the size limit"));
                 }
-                out.extend_from_slice(bytes);
+                out.extend_from_slice(&bytes);
             }
             // Two parent levels already cover over 7 GiB. Bound the walk even
             // if a corrupt block links back to itself.
             DAG_PB if depth < 2 => {
-                let children = links(bytes).map_err(|err| format!("{key}: {err}"))?;
+                let children = links(&bytes).map_err(|err| format!("{key}: {err}"))?;
                 pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
             }
             _ => return Err(format!("invalid UnixFS source block {key}")),

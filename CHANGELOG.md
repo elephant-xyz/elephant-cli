@@ -1,3 +1,9 @@
+# [2.21.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.20.0...v2.21.0) (2026-12-25)
+
+### Features
+
+* `hash --compress-car` writes the CAR compressed with zstd in small frames from the start, so the disk never has to hold the plain CAR. `validate`, `export-tables`, `upload` and `--base-car` read such a file as it is, and `upload` sends the plain CAR: same bytes, same root. The free space estimate counts compressed sizes. Three published county CARs took 69 to 79 % less disk; CARs of PDF files hardly shrink (#381).
+
 # [2.20.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.19.2...v2.20.0) (2026-12-25)
 
 ### Features
