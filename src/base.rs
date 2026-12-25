@@ -15,6 +15,8 @@ use zstd::zstd_safe;
 
 /// The most bytes one frame may hold, because any of its blocks needs the whole frame.
 const LIMIT: usize = 4 << 20;
+/// More than any block of a base holds: records end at 2 MiB, source chunks at 256 KiB.
+const BLOCK: usize = 64 << 20;
 /// Unpacked frames kept for the next blocks: more than there are threads, and 128 MB with frames of 1 MB.
 const KEPT: usize = 128;
 /// Enough bytes for the length and the CID of a block, whose digest has at most 64 bytes.
@@ -118,6 +120,9 @@ impl Frames {
     }
 
     fn bytes(&self, (mut at, end): Place) -> Result<Vec<u8>, Fail> {
+        if end - at > BLOCK {
+            return Err(format!("block of {} bytes in the base CAR, more than {BLOCK}", end - at).into());
+        }
         let mut out = Vec::with_capacity(end - at);
         while at < end {
             let index = self.table.partition_point(|(start, _)| *start <= at) - 1;
