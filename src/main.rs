@@ -13,6 +13,7 @@ mod acquire;
 mod archive;
 mod assemble;
 mod attached;
+mod base;
 mod browser;
 mod camoucat;
 mod canonical;
@@ -288,7 +289,7 @@ struct Hash {
     /// Entity field forming the record identity (repeat for composite identity, e.g. parcel_identifier); requires --output-car
     #[arg(long, value_name = "FIELD", requires = "output_car")]
     identity_field: Vec<String>,
-    /// Existing DataGroupIndex v2 CAR to merge into (requires --base-cid, --identity-field and --output-car)
+    /// Existing DataGroupIndex v2 CAR to merge into, plain or in zstd frames of at most 4 MiB (requires --base-cid, --identity-field and --output-car)
     #[arg(long, value_name = "PATH", requires_all = ["base_cid", "identity_field", "output_car"])]
     base_car: Option<PathBuf>,
     /// Expected root CID of --base-car (requires --base-car, --identity-field and --output-car)

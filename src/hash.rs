@@ -562,7 +562,7 @@ pub fn space(
     }
     let sizes = crate::spread(items, threads, |(from, _)| most(from));
     // The kept base blocks are copied. A base that cannot be read is reported when it is verified.
-    let kept = base.and_then(|base| base.metadata().ok()).map_or(0, |meta| meta.len());
+    let kept = base.filter(|base| base.is_file()).and_then(|base| crate::base::size(base).ok()).unwrap_or(0);
     let car = output_car.map(|path| (path.to_path_buf(), total(sizes.iter().copied()).0.saturating_add(kept)));
     let zips = items.iter().zip(&sizes).filter_map(|((_, to), (_, bytes))| {
         let to = to.as_deref().filter(|to| replaceable(to))?;

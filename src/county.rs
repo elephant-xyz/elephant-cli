@@ -665,7 +665,7 @@ fn head(roots: &[Cid], bytes: Option<&[u8]>, expected_root: Option<Cid>, check: 
 }
 
 /// The CIDs among `blocks` whose bytes do not hash to them, checked on `threads` cores.
-pub(crate) fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
+fn broken(car: &Car, blocks: &[(Cid, Place)], threads: usize) -> Vec<Cid> {
     crate::spread(blocks, threads, |(cid, place)| (!crate::cids::intact(cid, car.bytes(*place))).then_some(*cid))
         .into_iter()
         .flatten()
