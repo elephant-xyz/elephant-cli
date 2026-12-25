@@ -19,7 +19,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
@@ -323,7 +323,7 @@ fn zip_stem(path: &Path) -> String {
     }
 }
 
-/// Stream staged `data/` files into a buffered destination-side temporary ZIP and persist atomically.
+/// Pack staged `data/` files into a destination-side temporary ZIP and persist atomically.
 fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, Fail> {
     check_interrupted()?;
     let (dest, existing_perms) = match output.symlink_metadata() {
@@ -351,11 +351,12 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
             .open(&dest)
             .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     }
-    let temp = crate::temporary(&dest).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    let mut temp = crate::temporary(&dest).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     if let Some(perms) = existing_perms {
         temp.as_file().set_permissions(perms).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     }
-    let mut writer = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, temp));
+    // Build in memory and write once because the writer seeks back over every entry it finishes.
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut listed = Vec::with_capacity(data.len());
     for (name, bytes) in data {
@@ -367,9 +368,8 @@ fn pack(data: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<Vec<String>, F
         }
         listed.push(name);
     }
-    let mut buffered = writer.finish()?;
-    buffered.flush()?;
-    let temp = buffered.into_inner().map_err(|error| format!("cannot write {}: {}", output.display(), error.error()))?;
+    let packed = writer.finish()?.into_inner();
+    temp.write_all(&packed).map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     check_interrupted()?;
     temp.persist(&dest).map_err(|error| format!("cannot write {}: {}", output.display(), error.error))?;
     Ok(listed)
