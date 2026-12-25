@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-cli"
-version = "2.19.2"
+version = "2.20.0"
 dependencies = [
  "chrono",
  "cid",
@@ -536,6 +536,7 @@ dependencies = [
  "flate2",
  "fs4",
  "jsonschema",
+ "libc",
  "memmap2",
  "mimalloc",
  "parquet",
