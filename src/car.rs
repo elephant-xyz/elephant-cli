@@ -15,8 +15,9 @@ pub type Place = (usize, usize);
 
 pub struct Car {
     map: Mmap,
+    file: File,
     /// On macOS, and the file is on the disk in full: `done` may drop its pages.
-    pub synced: bool,
+    synced: bool,
     pub roots: Vec<Cid>,
     /// The first block section and the end of the last one.
     span: Place,
@@ -151,7 +152,7 @@ impl Car {
         // is checked; a file truncated underneath would fault, as with any map.
         let map = unsafe { Mmap::map(&file)? };
         let (roots, span) = front(&map, map.len())?;
-        Ok(Car { map, synced: false, roots, span })
+        Ok(Car { map, file, synced: false, roots, span })
     }
 
     pub fn size(&self) -> u64 {
@@ -160,6 +161,11 @@ impl Car {
 
     pub fn bytes(&self, place: Place) -> &[u8] {
         &self.map[place.0..place.1]
+    }
+
+    /// Write the file to the disk in full, so that `done` works on macOS.
+    pub fn sync(&mut self) {
+        self.synced = cfg!(target_os = "macos") && self.file.sync_all().is_ok();
     }
 
     /// Fetch these bytes of the file in one go. Without this macOS reads page by page, several times slower.

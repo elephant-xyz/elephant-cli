@@ -719,7 +719,7 @@ pub fn validate(
         Ok(car) => car,
         Err(error) => return malformed(error),
     };
-    car.synced = cfg!(target_os = "macos") && std::fs::File::open(file)?.sync_all().is_ok();
+    car.sync();
     let roots = car.roots.clone();
     let mut bloom = Bloom::new(car.size());
     let mut twins = HashSet::new();
@@ -804,8 +804,8 @@ pub fn validate(
             check.release(&previous, [&last, &seen]);
             last = seen;
             done.insert(shard);
+            car.done(car.bytes(starts));
         }
-        car.done(car.bytes(starts));
         starts = (starts.1, place.1);
         previous = std::mem::take(&mut current);
         pending = Some(cid);
