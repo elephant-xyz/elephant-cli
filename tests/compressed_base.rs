@@ -90,7 +90,7 @@ fn a_base_compressed_without_small_frames_is_refused_with_the_reason() {
 }
 
 #[test]
-fn a_damaged_compressed_base_never_gives_a_car() {
+fn damage_to_what_is_read_of_a_compressed_base_never_gives_a_car() {
     let (scratch, root, car) = base_and_batch();
     let packed = frames(&car, 100_000, true);
     let first = 12 + u32::from_le_bytes(packed[8..12].try_into().unwrap()) as usize;

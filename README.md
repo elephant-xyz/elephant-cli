@@ -957,7 +957,7 @@ ELEPHANT_CLI_CONFIGURATIONS_REF=<COMMIT> elephant-cli hash ./county-delta \
 
 `--base-car` also takes a CAR compressed with zstd, whatever its file name. `hash` unpacks the parts it needs in memory, so the base takes no extra disk space. The result is the same as with the uncompressed CAR.
 
-The file must be a series of zstd frames. Each frame names its uncompressed size and holds at most 4 MiB; 1 MiB is a good size. Frames that zstd skips are allowed. The `zstd` command puts the whole CAR in one frame, so `hash` refuses its output for a CAR over 4 MiB with exit code `2`. Unpack such a file first with `zstd -d`.
+The file must be a series of zstd frames. Each frame names its uncompressed size and holds 1 byte to 4 MiB; 1 MiB is a good size. Frames that zstd skips are allowed. The `zstd` command puts the whole CAR in one frame, so `hash` refuses its output for a CAR over 4 MiB with exit code `2`. Unpack such a file first with `zstd -d`.
 
 #### Publication priority
 
