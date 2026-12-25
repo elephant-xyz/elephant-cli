@@ -559,19 +559,20 @@ fn load_base(
             let place = *raw_index
                 .get(&cid)
                 .ok_or_else(|| format!("base CAR is missing referenced source block {cid} (under {root})"))?;
-            let bytes = &*car.bytes(place)?;
             match cid.codec() {
                 RAW => {
-                    if bytes.len() > unixfs::CHUNK {
+                    let length = place.1 - place.0;
+                    if length > unixfs::CHUNK {
                         return Err(format!("base CAR source block {cid} exceeds the {}-byte chunk limit", unixfs::CHUNK).into());
                     }
-                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    total_bytes = total_bytes.saturating_add(length);
                     if total_bytes > archive::MAX_ARCHIVE_BYTES {
                         return Err(format!("base CAR source {root} exceeds the archive size limit").into());
                     }
                 }
                 DAG_PB if depth < 2 => {
-                    let children = unixfs::links(bytes).map_err(|err| format!("base CAR source block {cid}: {err}"))?;
+                    let children =
+                        unixfs::links(&car.bytes(place)?).map_err(|err| format!("base CAR source block {cid}: {err}"))?;
                     pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
                 }
                 _ => return Err(format!("base CAR contains invalid UnixFS source block {cid}").into()),

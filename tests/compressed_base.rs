@@ -5,11 +5,18 @@ mod support;
 use serde_json::json;
 use support::{incompressible_pdf, make_pdf_tar_gz, write_record_with_source, Ran, Scratch};
 
+/// One frame with its size and a checksum.
+fn frame(bytes: &[u8]) -> Vec<u8> {
+    let mut packer = zstd::bulk::Compressor::new(3).unwrap();
+    packer.include_checksum(true).unwrap();
+    packer.compress(bytes).unwrap()
+}
+
 /// Compress each `size` bytes of a CAR on their own. With `heads`, a frame that zstd skips comes before each.
 fn frames(car: &[u8], size: usize, heads: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for piece in car.chunks(size) {
-        let frame = zstd::bulk::compress(piece, 3).unwrap();
+        let frame = frame(piece);
         if heads {
             out.extend(0x184d_2a50u32.to_le_bytes());
             out.extend(4u32.to_le_bytes());
@@ -20,11 +27,11 @@ fn frames(car: &[u8], size: usize, heads: bool) -> Vec<u8> {
     out
 }
 
-/// A base of two records, one with a source of several blocks, and a batch that changes one record and adds one.
+/// A base of two records, one with a source of 5 MB, and a batch that changes one record and adds one.
 fn base_and_batch() -> (Scratch, String, Vec<u8>) {
     let scratch = Scratch::new();
     scratch.lexicon_source_document();
-    let large = make_pdf_tar_gz(&incompressible_pdf(111, 320_000));
+    let large = make_pdf_tar_gz(&incompressible_pdf(111, 5_000_000));
     write_record_with_source(&scratch, "old/p1", "P-1", "LOT 1", &large);
     write_record_with_source(&scratch, "old/p2", "P-2", "LOT 2", &make_pdf_tar_gz(b"%PDF-1.4\nsmall\n"));
     write_record_with_source(&scratch, "new/p2", "P-2", "LOT 2 UPDATED", &large);
@@ -34,6 +41,12 @@ fn base_and_batch() -> (Scratch, String, Vec<u8>) {
     let root = base.json()["car"]["root"].as_str().unwrap().to_owned();
     let car = std::fs::read(scratch.path("base.car")).unwrap();
     (scratch, root, car)
+}
+
+/// The same frames, but the last byte is wrong.
+fn broken(frames: &[u8]) -> Vec<u8> {
+    let (last, rest) = frames.split_last().unwrap();
+    [rest, &[!last]].concat()
 }
 
 fn build(scratch: &Scratch, base: &str, root: &str, out: &str, extra: &[&str]) -> Ran {
@@ -87,6 +100,8 @@ fn a_damaged_compressed_base_never_gives_a_car() {
         packed[first..].to_vec(),
         [&packed[first..], &packed[..first]].concat(),
         [&packed[..], b"more"].concat(),
+        [&packed[..], &broken(&frame(b""))].concat(),
+        broken(&packed),
     ];
     for at in (0..packed.len()).step_by(packed.len() / 20) {
         let mut flipped = packed.clone();

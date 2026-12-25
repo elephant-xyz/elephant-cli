@@ -98,15 +98,15 @@ impl Frames {
             let rest = &map[at..];
             let length = zstd_safe::find_frame_compressed_size(rest)
                 .map_err(|code| format!("damaged zstd frame at byte {at}: {}", zstd_safe::get_error_name(code)))?;
-            // 0 for a frame that zstd skips.
+            // 0 for a frame that zstd skips. A real frame (it starts with 0x28) that holds nothing would never be read.
             let holds = zstd_safe::get_frame_content_size(rest)
                 .ok()
                 .flatten()
                 .and_then(|bytes| usize::try_from(bytes).ok())
-                .filter(|bytes| *bytes <= LIMIT)
+                .filter(|bytes| *bytes <= LIMIT && (*bytes > 0 || rest[0] != 0x28))
                 .ok_or_else(|| {
                     format!(
-                        "it is compressed, but not in zstd frames that name their size and hold at most {LIMIT} bytes; \
+                        "it is compressed, but not in zstd frames that name their size and hold 1 to {LIMIT} bytes; \
                          unpack it first"
                     )
                 })?;
