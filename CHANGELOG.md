@@ -1,3 +1,9 @@
+# [2.21.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.21.1...v2.21.2) (2026-12-25)
+
+### Bug Fixes
+
+* A compressed CAR may contain zstd frames that hold nothing. Node's zlib adds one when a frame ends exactly at the end of its output buffer, so some CARs that mining-node packed were refused by `hash --base-car`, `validate`, `export-tables` and `upload` (#383).
+
 # [2.21.1](https://github.com/elephant-xyz/elephant-cli/compare/v2.21.0...v2.21.1) (2026-12-25)
 
 ### Performance

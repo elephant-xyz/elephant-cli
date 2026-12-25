@@ -53,6 +53,22 @@ fn a_base_in_frames_gives_the_same_car_as_the_uncompressed_one() {
     }
 }
 
+/// Node's zlib adds a frame that holds nothing when a frame ends exactly at the end of its output buffer. mining-node
+/// has published CARs with such frames.
+#[test]
+fn frames_that_hold_nothing_are_skipped() {
+    let (scratch, root, car) = base_and_batch();
+    let packed: Vec<u8> = car.chunks(100_000).flat_map(|piece| [frame(piece), frame(b"")].concat()).collect();
+    std::fs::write(scratch.path("packed.car"), packed).unwrap();
+    let checked = scratch.run(&["validate", "packed.car", "--output-csv", "errors.csv", "--expected-root", &root]);
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    let ran = build(&scratch, "packed.car", &root, "next.car", &[]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let plain = build(&scratch, "base.car", &root, "plain.car", &[]);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert_eq!(std::fs::read(scratch.path("next.car")).unwrap(), std::fs::read(scratch.path("plain.car")).unwrap());
+}
+
 #[test]
 fn a_base_compressed_without_small_frames_is_refused_with_the_reason() {
     let (scratch, root, car) = base_and_batch();
