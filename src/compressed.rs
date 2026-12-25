@@ -77,20 +77,23 @@ impl Frames {
             let rest = &map[at..];
             let length =
                 zstd_safe::find_frame_compressed_size(rest).map_err(|code| damaged(at, zstd_safe::get_error_name(code)))?;
-            // 0 for a frame that zstd skips. A real frame (it starts with 0x28) that holds nothing would never be read.
+            // 0 for a frame that zstd skips, and for a real one that holds nothing, which Node's zlib can add.
             let holds = zstd_safe::get_frame_content_size(rest)
                 .ok()
                 .flatten()
                 .and_then(|bytes| usize::try_from(bytes).ok())
-                .filter(|bytes| *bytes <= LIMIT && (*bytes > 0 || rest[0] != 0x28))
+                .filter(|bytes| *bytes <= LIMIT)
                 .ok_or_else(|| {
                     format!(
-                        "it is compressed, but not in zstd frames that name their size and hold 1 to {LIMIT} bytes; \
+                        "it is compressed, but not in zstd frames that name their size and hold at most {LIMIT} bytes; \
                          unpack it first"
                     )
                 })?;
             if holds > 0 {
                 table.push((size, (at, at + length)));
+            } else {
+                // Nothing reads it later, so its checksum counts now.
+                zstd::bulk::decompress(&rest[..length], 0).map_err(|error| damaged(at, error))?;
             }
             size += holds;
             at += length;
