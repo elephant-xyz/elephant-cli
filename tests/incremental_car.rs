@@ -121,7 +121,7 @@ fn a_list_of_inputs_that_cannot_be_read_as_told_writes_nothing() {
     for (list, reason) in [
         ("", "names no input"),
         ("a.zip", "line 1"),
-        ("../a.zip\tbatch-store/0/output.zip", "line 1"),
+        ("dir/a.zip\tbatch-store/0/output.zip", "line 1"),
         (".a.zip\tbatch-store/0/output.zip", "line 1"),
         ("a.txt\tbatch-store/0/output.zip", "line 1"),
         (&*format!("{good}\n"), "line 2"),

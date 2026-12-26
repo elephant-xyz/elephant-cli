@@ -886,7 +886,7 @@ elephant-cli --json validate county.car | jq .errors
 
 **Required inputs**
 
-- A ZIP or directory containing one or more data-group roots and their referenced files, a batch directory of such inputs, or a list of them (`--input-list`).
+- A ZIP or directory containing one or more data-group roots and their referenced files, a batch directory of such inputs, or a list of ZIPs (`--input-list`).
 - A Seed is optional. With a Seed, its root CID identifies the property. Without one, each [standalone data group](#standalone-data-groups) is identified by its own root CID.
 
 **What happens**
