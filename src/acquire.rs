@@ -1032,6 +1032,7 @@ fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_download(
     agent: &ureq::Agent,
     may_have_idle: &mut bool,
