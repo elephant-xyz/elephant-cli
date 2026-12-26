@@ -10,6 +10,7 @@
 //! - Nothing prompts, nothing needs a terminal.
 
 mod acquire;
+mod answer;
 mod archive;
 mod assemble;
 mod attached;

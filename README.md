@@ -1164,6 +1164,8 @@ elephant-cli export-tables county.car --output ./county-tables \
 - For a tables directory, the CLI checks the manifest bytes against the CAR root and every local part against its size and UnixFS CID before sending anything.
 - IPFS cannot follow the links inside a raw block. The CLI adds each distinct part with pinning enabled, confirms its recursive pin with `pin/ls`, and streams `/ipfs/<part-cid>` from the gateway to recompute the UnixFS CID. Only after every part passes does it import, pin and verify the manifest by its own CID.
 
+If the connection breaks while a file is being sent, the error names the bytes and seconds until then and what the server answered before it closed the connection, if it did. Through a proxy it names only the failed write.
+
 If a step fails, rerun `upload` on the same directory. The CLI reuses confirmed pins and reads the bytes back again. A successful tables upload requires both pin confirmation and gateway verification for every distinct part and the manifest.
 
 Older directories with a DAG-JSON `tables.car` keep their original root on nodes that can resolve the links. Filebase can reject that CAR with HTTP 400 because it lacks the linked blocks. To publish a new root, rerun `export-tables` with `--atlas-page` and upload the resulting directory.
