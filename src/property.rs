@@ -69,7 +69,11 @@ pub fn stem(path: &Path) -> String {
 
 /// The names of a batch's children; two that differ only by case or by `.zip` are refused.
 pub fn stems(children: &[PathBuf], input: &Path) -> Result<Vec<String>, String> {
-    let names: Vec<String> = children.iter().map(|child| stem(child)).collect();
+    unique(children.iter().map(|child| stem(child)).collect(), input)
+}
+
+/// The names of the inputs of a batch; two that differ only by case are refused.
+pub fn unique(names: Vec<String>, input: &Path) -> Result<Vec<String>, String> {
     let mut seen = std::collections::HashSet::new();
     let repeated: Vec<&str> = names.iter().filter(|name| !seen.insert(name.to_lowercase())).map(String::as_str).collect();
     if !repeated.is_empty() {

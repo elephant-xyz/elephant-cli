@@ -51,6 +51,90 @@ fn skips_writing_zips_when_no_output_zip_is_set() {
     assert!(!scratch.path("nope.car").exists());
 }
 
+/// The same records in a folder and, all with one file name, in folders of their own with a list that names them.
+fn listed(scratch: &Scratch, records: &[(&str, &[u32])], folder: &str, list: &str) {
+    std::fs::create_dir_all(scratch.path(folder)).unwrap();
+    let mut lines = String::new();
+    for (at, (name, years)) in records.iter().enumerate() {
+        let made = format!("{folder}-store/{at}");
+        write_tax_history(scratch, &format!("{made}/record"), years);
+        support::zip_dir(&scratch.path(&format!("{made}/record")), &scratch.path(&format!("{made}/output.zip")));
+        std::fs::copy(scratch.path(&format!("{made}/output.zip")), scratch.path(folder).join(name)).unwrap();
+        lines += &format!("{name}\t{made}/output.zip\n");
+    }
+    std::fs::write(scratch.path(list), lines).unwrap();
+}
+
+#[test]
+fn a_list_of_inputs_gives_the_files_of_the_same_folder() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    // Not in order, and `b-1.zip` sorts before `b.zip` although `b` sorts before `b-1`.
+    let records: &[(&str, &[u32])] = &[("c.zip", &[2021]), ("b.zip", &[2022]), ("b-1.zip", &[2023]), ("A.ZIP", &[2024])];
+    listed(&scratch, records, "batch", "batch.tsv");
+    let run = |input: &[&str], out: &str, extra: &[&str]| {
+        let (csv, car) = (format!("{out}.csv"), format!("{out}.car"));
+        let output = ["--no-output-zip", "--output-csv", csv.as_str(), "--output-car", car.as_str()];
+        let ran = scratch.run(&[&["--json", "hash"], input, &output, extra].concat());
+        assert_eq!(ran.code, 0, "{} {}", ran.stderr, ran.stdout);
+        let files = [csv, car].map(|file| std::fs::read(scratch.path(&file)).unwrap());
+        (files, ran.json())
+    };
+    let same = |folder: &str, list: &str, extra: &[&str]| {
+        let (files, mut report) = run(&[folder], "folder", extra);
+        let (from_list, mut other) = run(&["--input-list", list], "list", extra);
+        assert!(files == from_list);
+        assert_eq!((&report["input"], &other["input"]), (&json!(folder), &json!(list)));
+        for report in [&mut report, &mut other] {
+            for field in ["input", "output_csv"] {
+                report[field] = Value::Null;
+            }
+            report["car"]["path"] = Value::Null;
+        }
+        assert_eq!(report, other);
+        report
+    };
+    let report = same("batch", "batch.tsv", &[]);
+    assert_eq!((&report["properties"], &report["kind"]), (&json!(4), &json!("batch")));
+
+    // One record is a batch too, and both passes of an update read the listed files.
+    listed(&scratch, &[("one.zip", &[2020])], "one", "one.tsv");
+    let identity = ["--identity-field", "parcel_identifier"];
+    let base = same("one", "one.tsv", &identity)["car"]["root"].as_str().unwrap().to_owned();
+    std::fs::rename(scratch.path("list.car"), scratch.path("base.car")).unwrap();
+    listed(&scratch, &[("two.zip", &[2020, 2021])], "two", "two.tsv");
+    let update = [&identity[..], &["--base-car", "base.car", "--base-cid", &base]].concat();
+    assert_eq!(same("two", "two.tsv", &update)["records"]["updated"], json!(1));
+}
+
+#[test]
+fn a_list_of_inputs_that_cannot_be_read_as_told_writes_nothing() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    listed(&scratch, &[("a.zip", &[2020])], "batch", "good.tsv");
+    let good = scratch.text("good.tsv");
+    let identity = ["--identity-field", "parcel_identifier"];
+    for (list, reason) in [
+        ("", "names no input"),
+        ("a.zip", "line 1"),
+        (&*format!("{good}\n"), "line 2"),
+        (&*format!("{good}{}", good.to_uppercase().replace("BATCH-STORE/0/OUTPUT", "batch-store/0/output")), "Duplicate"),
+        (&*format!("{good}gone.zip\tbatch-store/gone.zip\n"), "batch-store/gone.zip"),
+    ] {
+        std::fs::write(scratch.path("bad.tsv"), list).unwrap();
+        let ran = scratch.run(&[&["hash", "--input-list", "bad.tsv", "--output-car", "bad.car"][..], &identity].concat());
+        assert_eq!(ran.code, 2, "{list:?}: {}", ran.stdout);
+        assert!(ran.stderr.contains(reason), "{list:?}: {}", ran.stderr);
+        assert!(!scratch.path("bad.car").exists());
+    }
+    for args in
+        [&["hash", "--output-car", "bad.car"][..], &["hash", "batch", "--input-list", "good.tsv", "--output-car", "bad.car"]]
+    {
+        assert_eq!(scratch.run(args).code, 2);
+        assert!(!scratch.path("bad.car").exists());
+    }
+}
+
 fn write_tax_history(scratch: &Scratch, dir: &str, years: &[u32]) {
     let base = scratch.path(dir);
     std::fs::create_dir_all(&base).unwrap();
