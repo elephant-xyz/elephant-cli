@@ -32,7 +32,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Summary counts for an identity-mode CAR build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -316,7 +316,7 @@ struct RecordRef {
     /// `None` for verified `--base-car` records; `Some(index)` for input items re-read on demand.
     item: Option<usize>,
     /// Why a `--base-car` record fails the current schema. Always `None` when the base already names that one.
-    fails: Option<String>,
+    fails: Option<Arc<str>>,
 }
 
 impl RecordRef {
@@ -439,9 +439,19 @@ fn load_base(
         return Err(format!("base CAR index declares {} records but shards hold {}", index.count, located.len()).into());
     }
 
-    // The first record names the data group, and the loop below holds every record to its schema.
-    let first = located.first().map(|(_, place)| car.bytes(*place)).transpose()?;
-    let first: Value = first.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let read = |(cid, place): &(Cid, Place)| -> Result<Value, String> {
+        let bytes = &*car.bytes(*place).map_err(|error| error.to_string())?;
+        if bytes.len() > packed::LIMIT {
+            return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
+        }
+        if !cids::intact(cid, bytes) {
+            return Err(format!("base CAR record {cid} bytes do not hash to its CID"));
+        }
+        serde_json::from_slice(bytes).map_err(|error| format!("base CAR record {cid} is not JSON: {error}"))
+    };
+
+    // The first record names the data group, and the loop below holds every record to its schema. An index lists at least one.
+    let first = read(&located[0])?;
     let (schema, changed) = {
         let Shared { lexicon, schemas } = &mut *shared.lock().expect("shared state");
         let schema = schemas.group(first["label"].as_str().unwrap_or_default())?;
@@ -458,18 +468,12 @@ fn load_base(
     let mut captures: HashMap<BTreeSet<String>, IdentityKey> = HashMap::new();
     // Identities with copies from different requests. Which of those a later capture replaces cannot be told.
     let mut mixed: HashSet<(IdentityKey, Tier)> = HashSet::new();
+    // After a schema change, millions of records can fail for the same few reasons.
+    let mut reasons: HashMap<String, Arc<str>> = HashMap::new();
 
     for batch in located.chunks(1 << 12) {
-        let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
-            let bytes = &*car.bytes(*place).map_err(|error| error.to_string())?;
-            if bytes.len() > packed::LIMIT {
-                return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
-            }
-            if !cids::intact(cid, bytes) {
-                return Err(format!("base CAR record {cid} bytes do not hash to its CID"));
-            }
-            let value: Value =
-                serde_json::from_slice(bytes).map_err(|error| format!("base CAR record {cid} is not JSON: {error}"))?;
+        let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |entry| {
+            let (cid, value) = (entry.0, read(entry)?);
             if !cids::dag_json(&value) || packed::extra_links(&value) {
                 return Err(format!("base CAR record {cid} is not a valid packed DAG-JSON block"));
             }
@@ -497,7 +501,7 @@ fn load_base(
                 }
             }
             let fails = changed.as_ref().and_then(|group| failure(group, &unpacked));
-            Ok(VerifiedRecord { key, tier, cid: *cid, place: *place, label, archives: archives.into_values().collect(), fails })
+            Ok(VerifiedRecord { key, tier, cid, place: entry.1, label, archives: archives.into_values().collect(), fails })
         });
         for item in checked {
             let record = item?;
@@ -510,7 +514,8 @@ fn load_base(
                 .into());
             }
             verified.insert(record.cid, record.place);
-            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None, fails: record.fails };
+            let fails = record.fails.map(|reason| reasons.entry(reason).or_insert_with_key(|new| new.as_str().into()).clone());
+            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None, fails };
             match records.entry((record.key, record.tier)) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
