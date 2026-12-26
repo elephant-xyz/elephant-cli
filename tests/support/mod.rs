@@ -450,13 +450,17 @@ pub fn write_car(file: &Path, root: &Cid, blocks: &[Block]) {
     let mut out = Vec::new();
     varint(header.len(), &mut out);
     out.extend(header);
-    for block in blocks {
-        let cid = block.cid.to_bytes();
-        varint(cid.len() + block.bytes.len(), &mut out);
-        out.extend(cid);
-        out.extend(&block.bytes);
-    }
+    out.extend(blocks.iter().flat_map(|block| section(&block.cid, &block.bytes)));
     std::fs::write(file, out).unwrap();
+}
+
+/// One block as it sits in a CAR.
+pub fn section(cid: &Cid, bytes: &[u8]) -> Vec<u8> {
+    let (cid, mut out) = (cid.to_bytes(), Vec::new());
+    varint(cid.len() + bytes.len(), &mut out);
+    out.extend(cid);
+    out.extend(bytes);
+    out
 }
 
 pub fn unvarint(bytes: &[u8], at: &mut usize) -> usize {

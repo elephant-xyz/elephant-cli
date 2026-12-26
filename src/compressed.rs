@@ -22,9 +22,14 @@ pub fn detect(file: &[u8]) -> bool {
     matches!(file.get(..4), Some([0x28, 0xb5, 0x2f, 0xfd] | [0x50..=0x5f, 0x2a, 0x4d, 0x18]))
 }
 
+/// The zstd frame that a reader skips, before its length.
+const SKIPPED: [u8; 4] = 0x184d_2a50u32.to_le_bytes();
+/// The bytes `append` puts before a frame.
+const HEAD: usize = 12;
+
 /// Append `frame`, after a frame that zstd skips and that holds its length, so that a reader can skip it unread.
 fn append(frame: &[u8], into: &mut Vec<u8>) {
-    into.extend(0x184d_2a50u32.to_le_bytes());
+    into.extend(SKIPPED);
     into.extend(4u32.to_le_bytes());
     into.extend((frame.len() as u32).to_le_bytes());
     into.extend(frame);
@@ -58,6 +63,55 @@ pub fn front(header: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     append(&frame, &mut out);
     Ok(out)
+}
+
+/// One frame of a compressed CAR with the head before it. The head can also cover a frame after it that zstd skips:
+/// what an update left out.
+pub struct Slot {
+    /// Where it sits in the file.
+    pub place: Place,
+    /// The bytes of the uncompressed CAR in it.
+    pub holds: usize,
+    /// The bytes of the file that hold nothing.
+    pub dead: usize,
+}
+
+/// All of a CAR that `pack` and `patch` wrote. `None` for another file, and for one that mining-node could not read.
+pub fn slots(map: &[u8]) -> Option<Vec<Slot>> {
+    let (mut slots, mut at) = (Vec::new(), 0);
+    while at < map.len() {
+        let length = map.get(at..at + HEAD)?.strip_prefix(&SKIPPED)?.strip_prefix(&4u32.to_le_bytes())?;
+        let end = at + HEAD + u32::from_le_bytes(length.try_into().ok()?) as usize;
+        let inside = map.get(at + HEAD..end)?;
+        let (frame, dead) = inside.split_at(zstd_safe::find_frame_compressed_size(inside).ok()?);
+        let holds = usize::try_from(zstd_safe::get_frame_content_size(frame).ok()??).ok()?;
+        // A frame with a checksum and no window of its own, which can be larger than Node takes.
+        let checked = frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) && frame[4] & 0x24 == 0x24;
+        let skipped =
+            dead.is_empty() || dead.starts_with(&SKIPPED) && zstd_safe::find_frame_compressed_size(dead).ok() == Some(dead.len());
+        if !checked || !skipped || holds > PIECE || inside.len() > 2 * PIECE {
+            return None;
+        }
+        slots.push(Slot { place: (at, end), holds, dead: dead.len() });
+        at = end;
+    }
+    Some(slots)
+}
+
+/// The start of a slot that holds `bytes` now and stays `size` bytes long: what comes after it is skipped.
+/// `None` when that does not fit.
+pub fn patch(bytes: &[u8], size: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let frame = squeeze(bytes)?;
+    let mut out = [&SKIPPED[..], &4u32.to_le_bytes(), &((size - HEAD) as u32).to_le_bytes(), &frame].concat();
+    match size.checked_sub(out.len()) {
+        Some(0) => {}
+        Some(rest @ 8..) => {
+            out.extend(SKIPPED);
+            out.extend((rest as u32 - 8).to_le_bytes());
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(out))
 }
 
 /// Where the frames of a compressed CAR are, and those unpacked last. `map` is the file in all calls.
