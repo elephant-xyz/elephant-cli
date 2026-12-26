@@ -587,7 +587,16 @@ impl Workflow {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let spec = parse_download_spec(&args[1])?;
-                    match stream_download(agent, may_have_idle, name, &spec, prepared, deadline, remaining_bulk_bytes) {
+                    match stream_download(
+                        agent,
+                        may_have_idle,
+                        name,
+                        &spec,
+                        prepared,
+                        deadline,
+                        remaining_bulk_bytes,
+                        &mut last_status,
+                    ) {
                         Ok((entry, written)) => {
                             remaining_bulk_bytes -= written;
                             source_url.get_or_insert(spec.url);
@@ -1031,6 +1040,7 @@ fn stream_download(
     prepared: &Path,
     deadline: Instant,
     limit: u64,
+    last_status: &mut Option<u64>,
 ) -> Result<(Value, u64), Fail> {
     let raw_url = spec.url.as_str();
     let (request, mut response) = match &spec.zip_post {
@@ -1075,6 +1085,7 @@ fn stream_download(
     };
     *may_have_idle = true;
     let status = response.status().as_u16();
+    *last_status = Some(status.into());
     if status == 429 {
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
         return Err(RateLimit(retry_after).into());
@@ -1152,13 +1163,15 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let blob = DownloadSpec { url: format!("http://{addr}/blob"), zip_post: None };
 
-        let over =
-            stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
+        let over = stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384, &mut None)
+            .unwrap_err()
+            .to_string();
         assert!(over.contains("limit"), "expected limit error, got: {over}");
         let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
-        let (entry, written) = stream_download(&agent, &mut may_have_idle, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
+        let (entry, written) =
+            stream_download(&agent, &mut may_have_idle, "exact", &blob, dir.path(), deadline, 16_385, &mut None).unwrap();
         assert_eq!(written, 16_385);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");

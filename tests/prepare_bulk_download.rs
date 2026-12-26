@@ -1222,3 +1222,27 @@ fn invalid_catalog_forms_make_no_requests() {
     }
     assert!(site.requests().is_empty());
 }
+
+#[test]
+fn a_failed_bulk_source_names_the_http_error_it_was_last_answered_with() {
+    let site = http::serve(|r| match r.path.as_str() {
+        "/refused" => http::Reply { status: 403, headers: vec![], body: b"no".to_vec() },
+        _ => http::ok("roll"),
+    });
+    let dir = Scratch::new();
+    let conf = dir.path("conf");
+    let handler = "export async function fetch({ input, tools }) {
+  if (input.first) await tools.http.get(input.first);
+  await tools.capture.download('roll', { url: input.url });
+  throw Error('unusable roll');
+}
+";
+    bulk_county(&conf, "RefusedBulk", handler);
+    for (first, last, status) in [(None, "/refused", Some(403)), (Some("/refused"), "/roll", None)] {
+        let row = json!({ "first": first.map(|path| site.url.clone() + path), "url": site.url.clone() + last });
+        std::fs::write(dir.path("row.json"), row.to_string()).unwrap();
+        let ran = fetch(&dir, &conf, "RefusedBulk", "bulk", "row.json", "out.zip", &[]);
+        assert_eq!(ran.code, 2, "{}", ran.stdout);
+        assert_eq!(ran.json()["http_status"], json!(status), "{}", ran.stdout);
+    }
+}
