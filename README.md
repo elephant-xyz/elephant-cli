@@ -152,7 +152,7 @@ Every command follows the same rules, so the CLI is easy to script and to drive 
 - **stdout carries the result.** Without options it is a short text report. With `--json` it is exactly one JSON document.
 - **stderr carries everything else**: warnings, per-item errors and the reason a command could not run.
 - **Exit codes:** `0` success; `1` the input was checked and failed (validation findings, a property that could not be hashed); `2` the command could not run (bad arguments, unreadable input, network or browser failure).
-- **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`. `validate` and `transform` add `"error_kind": "dependency_unavailable"` when the schema manifest, a schema or a linked block cannot be read from the cache or any gateway. That says nothing about the input: retry it. `hash` and `export-tables` add `"error_kind": "insufficient_disk_space"` when the [disk is too full](#disk-space).
+- **Errors with `--json`:** when a command exits `2`, stdout holds `{"error": "<reason>"}`. `validate`, `transform` and, for the schema of a `--base-car`, `hash` add `"error_kind": "dependency_unavailable"` when the schema manifest, a schema or a linked block cannot be read from the cache or any gateway. That says nothing about the input: retry it. `hash` and `export-tables` add `"error_kind": "insufficient_disk_space"` when the [disk is too full](#disk-space).
 - **Nothing prompts** and nothing needs a terminal. Only [`update`](#update) checks for new releases.
 - **`--help` on every command** lists its options, modes and examples.
 

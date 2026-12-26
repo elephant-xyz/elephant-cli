@@ -1412,10 +1412,8 @@ fn a_base_with_an_earlier_schema_becomes_a_car_with_the_current_one() {
     assert_eq!(read_car(&scratch.path("merged.car")).0["schema"], json!(current));
 
     // The same file as when all records are hashed with the current schema.
-    write_county_record(&scratch, "all/p1", "P-100", json!("R-1"), json!("R-1"), 1990, "100 Main St");
-    write_county_record(&scratch, "all/p3", "P-300", json!("R-3"), json!("R-3"), 2010, "300 Pine Rd");
-    write_county_record(&scratch, "all/p2", "P-200", json!("R-2"), json!("R-2"), 2000, "200 Oak Ave");
-    merge(&scratch, "all", None, "all");
+    std::fs::rename(scratch.path("new/p2"), scratch.path("old/p2")).unwrap();
+    merge(&scratch, "old", None, "all");
     assert_eq!(std::fs::read(scratch.path("merged.car")).unwrap(), std::fs::read(scratch.path("all.car")).unwrap());
 }
 

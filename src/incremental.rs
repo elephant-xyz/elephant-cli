@@ -439,7 +439,7 @@ fn load_base(
         return Err(format!("base CAR index declares {} records but shards hold {}", index.count, located.len()).into());
     }
 
-    let read = |(cid, place): &(Cid, Place)| -> Result<Value, String> {
+    let read = |(cid, place): &(Cid, Place)| -> Result<(Value, String), String> {
         let bytes = &*car.bytes(*place).map_err(|error| error.to_string())?;
         if bytes.len() > packed::LIMIT {
             return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
@@ -447,16 +447,18 @@ fn load_base(
         if !cids::intact(cid, bytes) {
             return Err(format!("base CAR record {cid} bytes do not hash to its CID"));
         }
-        serde_json::from_slice(bytes).map_err(|error| format!("base CAR record {cid} is not JSON: {error}"))
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|error| format!("base CAR record {cid} is not JSON: {error}"))?;
+        let label = value["label"].as_str().ok_or_else(|| format!("base CAR record {cid} is missing a string label"))?.to_owned();
+        Ok((value, label))
     };
 
     // The first record names the data group, and the loop below holds every record to its schema. An index lists at least one.
-    let first = read(&located[0])?;
+    let (_, label) = read(&located[0])?;
     let (schema, changed) = {
         let Shared { lexicon, schemas } = &mut *shared.lock().expect("shared state");
-        let schema = schemas.group(first["label"].as_str().unwrap_or_default())?;
-        let changed = schema.as_ref().filter(|schema| **schema != index.schema);
-        let changed = changed.map(|schema| lexicon.group(schema, schemas)).transpose()?;
+        let schema = schemas.group(&label)?.ok_or_else(|| format!("base CAR label '{label}' names no data group"))?;
+        let changed = (schema != index.schema).then(|| lexicon.group(&schema, schemas)).transpose()?;
         (schema, changed)
     };
 
@@ -473,7 +475,7 @@ fn load_base(
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |entry| {
-            let (cid, value) = (entry.0, read(entry)?);
+            let (cid, (value, label)) = (entry.0, read(entry)?);
             if !cids::dag_json(&value) || packed::extra_links(&value) {
                 return Err(format!("base CAR record {cid} is not a valid packed DAG-JSON block"));
             }
@@ -483,8 +485,6 @@ fn load_base(
             if let Some((path, message)) = unpacked.findings.first() {
                 return Err(format!("base CAR record {cid} at {path}: {message}"));
             }
-            let label =
-                value["label"].as_str().ok_or_else(|| format!("base CAR record {cid} is missing a string label"))?.to_owned();
             let key = identity(&value, fields).map_err(|reason| format!("base CAR record {cid}: {reason}"))?;
             let tier = match priority {
                 Some(priority) => {
@@ -506,7 +506,7 @@ fn load_base(
         for item in checked {
             let record = item?;
             let mapped = shared.lock().expect("shared state").schemas.group(&record.label)?;
-            if mapped.is_none() || mapped != schema {
+            if mapped.as_ref() != Some(&schema) {
                 return Err(format!(
                     "base CAR record {} has label '{}' which does not name the data group of the base",
                     record.cid, record.label
@@ -625,14 +625,7 @@ fn load_base(
     verified.extend(unixfs);
 
     let (records, outranked) = preferred(records);
-    Ok(Baseline {
-        car: BaseCar { car, verified },
-        schema: schema.unwrap_or(index.schema),
-        records,
-        duplicates: copies.len() as u64,
-        superseded,
-        outranked,
-    })
+    Ok(Baseline { car: BaseCar { car, verified }, schema, records, duplicates: copies.len() as u64, superseded, outranked })
 }
 
 /// Accumulates identity-keyed packed record metadata (optionally over a verified
