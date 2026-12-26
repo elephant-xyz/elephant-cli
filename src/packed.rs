@@ -114,6 +114,16 @@ pub struct Unpacked {
     pub findings: Vec<(String, String)>,
 }
 
+impl Unpacked {
+    /// What `Group::validate` says, with nothing below the root looked up outside the block.
+    pub fn validate(&self, group: &Group) -> Option<Vec<Finding>> {
+        let inline = |pointer: &str| {
+            self.blocks.get(pointer).map(Cow::Borrowed).ok_or_else(|| format!("{pointer} is not in the packed data group"))
+        };
+        group.validate(&self.root, &inline)
+    }
+}
+
 /// The linked form of a packed data-group root; a root that is not packed comes back as it is.
 pub fn unpack(packed: Value) -> Result<Unpacked, Value> {
     let Value::Object(mut root) = packed else {
@@ -202,10 +212,7 @@ pub fn validate<'a>(group: &Group, root: &Value, source: Source<'_, 'a>) -> (Vec
         }
         return (findings, group.validate(&joined, source));
     };
-    let inline = |pointer: &str| {
-        unpacked.blocks.get(pointer).map(Cow::Borrowed).ok_or_else(|| format!("{pointer} is not in the packed data group"))
-    };
-    let found = group.validate(&unpacked.root, &inline);
+    let found = unpacked.validate(group);
     (unpacked.findings, found)
 }
 
