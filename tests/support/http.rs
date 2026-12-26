@@ -124,6 +124,9 @@ pub fn cut_off(after: usize, answer: &'static str) -> String {
         let (mut stream, _) = listener.accept().unwrap();
         stream.read_exact(&mut vec![0; after]).unwrap();
         stream.write_all(answer.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        // Dropping the socket resets the connection. Let the answer arrive first.
+        std::thread::sleep(std::time::Duration::from_millis(200));
     });
     url
 }

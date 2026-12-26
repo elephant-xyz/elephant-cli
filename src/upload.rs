@@ -19,6 +19,7 @@ use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Connector, TcpConnector};
 
 pub struct Target {
     pub api: String,
@@ -62,7 +63,14 @@ impl Target {
 
     fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
         let config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build();
-        let agent = ureq::Agent::with_parts(config, crate::answer::connector(), DefaultResolver::default());
+        let agent = match (within, config.proxy()) {
+            // The transfer of a file. Through a proxy, ureq's own connectors do it.
+            (None, None) => {
+                let connector = ().chain(TcpConnector::default()).chain(crate::answer::Tls::default());
+                ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+            }
+            _ => config.into(),
+        };
         let mut request = agent.post(format!("{}/api/v0/{call}", self.api));
         if let Some(token) = &self.token {
             request = request.header("authorization", format!("Bearer {token}"));
@@ -85,7 +93,8 @@ impl Target {
             .rpc(call, None)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
             .header("content-length", length.to_string())
-            .send(ureq::SendBody::from_reader(&mut body))?;
+            .send(ureq::SendBody::from_reader(&mut body))
+            .map_err(|error| self.redacted(error.to_string()))?;
         let status = response.status();
         let text = response.body_mut().with_config().limit(64 << 20).read_to_string()?;
         if !status.is_success() {
@@ -93,6 +102,11 @@ impl Target {
             return Err(format!("{call} failed: {} {}: {text}", status.as_u16(), status.canonical_reason().unwrap_or("")).into());
         }
         Ok(text)
+    }
+
+    /// An error that quotes a server, without the token: a server can repeat what it was sent.
+    fn redacted(&self, error: String) -> String {
+        self.token.as_ref().map_or(error.clone(), |token| error.replace(token, "<token>"))
     }
 
     /// A retry can reuse an independent pin, but must still read back the bytes.
@@ -173,9 +187,9 @@ pub struct Imported {
 }
 
 fn retryable_error(error: &Fail) -> bool {
-    let text = error.to_string();
-    // Do not retry 4xx client errors from Kubo/Filebase; retry 5xx and transport failures.
-    !(text.contains(" failed: 4"))
+    // Do not retry 4xx client errors from Kubo/Filebase; retry 5xx and transport failures. The rest of the
+    // text can quote the server.
+    !error.to_string().starts_with("dag/import failed: 4")
 }
 
 fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
