@@ -964,7 +964,7 @@ Any other series of zstd frames can be read if each frame names its uncompressed
 
 ##### Updates in place
 
-With `--compress-car`, an update does not have to write the records of the baseline again. The new CAR starts as a clone of the file of `--base-car`, which shares its blocks on the disk, and `hash` appends the new records and the new index. So it takes about as much disk space as the new records do, also after the old file is deleted. `--base-car` itself does not change, whenever the run ends.
+With `--compress-car`, an update does not have to write the records of the baseline again. The new CAR starts as a clone of the file of `--base-car`, which shares its blocks on the disk, and `hash` appends the new records and the new index. So it needs about as much free disk space as the new records take. When the old file is deleted, the new one keeps the blocks of the records that stay. `--base-car` itself does not change, whenever the run ends.
 
 This needs a baseline that `--compress-car` wrote, and `--output-car` on the same filesystem, one that can clone files: APFS on macOS, for example Btrfs or XFS on Linux. In all other cases `hash` writes the new CAR in full. The root CID and the set of blocks are the same either way. The order of the blocks in the file differs, and how often a block is in it that several shards use: after an update in place, `validate` and `export-tables` look some of them up in an index of the whole file, which `validate` mentions.
 

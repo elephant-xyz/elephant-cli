@@ -381,11 +381,11 @@ impl<'a> Archive<'a> {
         base: &Car,
         keep: HashSet<cid::Cid>,
         intact: impl Fn(&cid::Cid, car::Place) -> bool,
-        (path, compress): Target<'_>,
+        path: &Path,
         shard_limit: usize,
         space: &'a Space,
     ) -> Result<Option<Self>, Fail> {
-        let Some(slots) = compress.then(|| base.slots()).transpose()?.flatten() else {
+        let Some(slots) = base.slots()? else {
             return Ok(None);
         };
         // The sections to keep, in the uncompressed CAR. Neighbours are one part.
@@ -444,7 +444,7 @@ impl<'a> Archive<'a> {
             space.wrote(bytes.len() as u64)?;
         }
         file.as_file().set_len(tail.place.0 as u64)?;
-        let mut archive = Self::on(file, (path, compress), shard_limit, space);
+        let mut archive = Self::on(file, (path, true), shard_limit, space);
         archive.out.seek(SeekFrom::End(0))?;
         archive.frames = Some(read(&pieces)?);
         (archive.kept, archive.blocks) = (keep, blocks);
@@ -823,6 +823,19 @@ pub(crate) fn load_property(path: &Path, name: &str, shared: &Mutex<Shared>) -> 
     Ok(incremental::Loaded { name: name.to_owned(), entries })
 }
 
+/// Fail when an output would replace the base or another output. All their folders exist by now, so this also sees
+/// paths such as `missing/../base.car`.
+fn apart<'a>(base: Option<&'a Path>, outputs: impl Iterator<Item = &'a Path>) -> Result<(), Fail> {
+    let mut seen = HashSet::new();
+    for path in base.into_iter().chain(outputs).filter(|path| replaceable(path)) {
+        let to = target(path)?;
+        if !seen.insert(folder(&to).canonicalize()?.join(to.file_name().unwrap_or_default())) {
+            return Err(format!("{} is the same file as --base-car or another output", path.display()).into());
+        }
+    }
+    Ok(())
+}
+
 /// Fail-safe identity-keyed CAR build: any invalid input, identity error, identity with different facts,
 /// or schema mismatch aborts before persisting the output CAR or CSV.
 fn run_identity(
@@ -890,6 +903,8 @@ fn run_identity(
     }
     csv.flush()?;
     outcome.superseded = builder.superseded.iter().take(NAMED).cloned().collect();
+    let zipped = items.iter().filter_map(|(_, to)| to.as_deref());
+    apart(identity.base.map(|(base, _)| base), [output_car.0, output_csv].into_iter().chain(zipped))?;
     let (car, counts) = builder.finish(output_car, space, threads, load_item)?;
     zips.into_iter().chain([output]).try_for_each(Output::commit)?;
     outcome.car = Some(car);

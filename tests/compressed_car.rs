@@ -137,7 +137,7 @@ fn unpack(mut file: &[u8]) -> Vec<u8> {
         let (head, rest) = file.split_at(12);
         assert_eq!(head[..8], [0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0]);
         let (frame, rest) = rest.split_at(u32::from_le_bytes(head[8..].try_into().unwrap()) as usize);
-        assert_eq!(frame[4] & 4, 4, "a frame without a checksum");
+        assert_eq!(frame[4] & 0x24, 0x24, "a frame without a checksum or with a window of its own");
         let (frame, rest_of_it) = frame.split_at(zstd::zstd_safe::find_frame_compressed_size(frame).unwrap());
         if !rest_of_it.is_empty() {
             assert_eq!(rest_of_it[..4], [0x50, 0x2a, 0x4d, 0x18]);
@@ -411,21 +411,41 @@ fn a_base_in_other_frames_is_written_in_full() {
     let plain = unchecked.compress(&car[header..header + (1 << 20)]).unwrap();
     let headed = |frame: &[u8]| [&base[first..first + 8], &(frame.len() as u32).to_le_bytes(), frame].concat();
     let no_checksum = [&base[..first], &headed(&plain), &base[first + second..]].concat();
+    // Node refuses to unpack a frame that asks for so much memory.
+    let mut wide = zstd::bulk::Compressor::new(3).unwrap();
+    wide.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true)).unwrap();
+    let mut window = wide.compress(&car[header..header + (1 << 20)]).unwrap();
+    assert_eq!(window[4] & 0x20, 0x20);
+    window[4] &= !0x20;
+    window.insert(5, 18 << 3);
+    let window = [&base[..first], &headed(&window), &base[first + second..]].concat();
     let too_large = [&base[..first], &frames(&car[header..], 3 << 20, true)].concat();
-    for (name, bytes) in [("two.car", two_in_one), ("unchecked.car", no_checksum), ("large.car", too_large)] {
+    for (name, bytes) in
+        [("two.car", two_in_one), ("unchecked.car", no_checksum), ("window.car", window), ("large.car", too_large)]
+    {
         std::fs::write(scratch.path(name), bytes).unwrap();
         update(&scratch, name, &root, "next.car");
     }
 }
 
+/// These paths lead to the base only once `hash` has made the folders of its outputs.
 #[test]
-fn an_output_path_through_a_missing_folder_cannot_replace_the_base() {
+fn no_output_path_can_replace_the_base_or_another_output() {
     let (scratch, root) = large_base();
     let before = std::fs::read(scratch.path("base.car")).unwrap();
-    let ran = build(&scratch, "base.car", &root, "missing/../base.car", &["--compress-car"]);
-    assert_eq!(ran.code, 2, "{}", ran.stdout);
-    assert!(ran.stderr.contains("must not point to the same file as --base-car"), "{}", ran.stderr);
-    assert!(std::fs::read(scratch.path("base.car")).unwrap() == before);
+    std::os::unix::fs::symlink("later", scratch.path("broken")).unwrap();
+    std::os::unix::fs::symlink("absent/../base.car", scratch.path("link.csv")).unwrap();
+    for (car, csv) in [
+        ("missing/../base.car", "hash.csv"),
+        ("broken/../base.car", "later/hash.csv"),
+        ("absent/next.car", "link.csv"),
+        ("out.car", "other/../out.car"),
+    ] {
+        let ran = build(&scratch, "base.car", &root, car, &["--compress-car", "--output-csv", csv]);
+        assert_eq!(ran.code, 2, "{car} {csv}: {}", ran.stdout);
+        assert!(std::fs::read(scratch.path("base.car")).unwrap() == before, "{car} {csv}");
+        assert!(!scratch.path("out.car").exists());
+    }
 }
 
 #[test]

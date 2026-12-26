@@ -673,8 +673,6 @@ impl Builder {
         };
         if let Ok(base_canon) = path.canonicalize() {
             for (flag, out) in outputs {
-                // Without it, a path such as `missing/../base.car` leads nowhere yet.
-                let _ = out.parent().map(std::fs::create_dir_all);
                 if out.canonicalize().ok().as_ref() == Some(&base_canon) {
                     return Err(format!(
                         "{flag} ({}) must not point to the same file as --base-car ({})",
@@ -814,7 +812,8 @@ impl Builder {
         }
 
         let records: Vec<RecordRef> = self.records.into_values().map(|(_, record)| record).collect();
-        let over = self.base.as_ref().map(|base| over(base, &records, output_car, shard_limit, space)).transpose()?.flatten();
+        let base = self.base.as_ref().filter(|_| output_car.1);
+        let over = base.map(|base| over(base, &records, output_car.0, shard_limit, space)).transpose()?.flatten();
         let mut writer = match over {
             Some(writer) => writer,
             None => {
@@ -862,7 +861,7 @@ impl Builder {
 fn over<'a>(
     base: &BaseCar,
     records: &[RecordRef],
-    output_car: Target<'_>,
+    output_car: &Path,
     shard_limit: usize,
     space: &'a Space,
 ) -> Result<Option<Archive<'a>>, Fail> {
