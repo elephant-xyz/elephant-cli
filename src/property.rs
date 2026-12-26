@@ -3,13 +3,78 @@
 
 use crate::js::MemFs;
 use crate::Fail;
+use memmap2::Mmap;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// The extension of an archive that `transform` wrote for many records, see `batch`.
+pub const BATCH: &str = "batch";
+
+fn batched(path: &Path) -> bool {
+    path.extension().is_some_and(|kind| kind == BATCH)
+}
+
+/// A batch archive in memory-mapped form: where the bytes of each stored output ZIP are.
+struct Archive {
+    map: Mmap,
+    places: BTreeMap<String, Range<usize>>,
+}
+
+// ponytail: an archive stays mapped until the process ends. Drop the oldest if one run reads very many.
+static ARCHIVES: LazyLock<Mutex<HashMap<PathBuf, Arc<Archive>>>> = LazyLock::new(Mutex::default);
+
+fn archive(path: &Path) -> Result<Arc<Archive>, Fail> {
+    let mut opened = ARCHIVES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = opened.get(path) {
+        return Ok(Arc::clone(known));
+    }
+    // SAFETY: the map is read-only, and `transform` replaces an archive as a whole, never in place.
+    let map = unsafe { Mmap::map(&File::open(path)?)? };
+    let mut index = zip::ZipArchive::new(Cursor::new(&map[..]))?;
+    let mut places = BTreeMap::new();
+    for at in 0..index.len() {
+        let entry = index.by_index_raw(at)?;
+        let name = entry.name()?.into_owned();
+        let start = entry.data_start().ok_or("a batch archive entry has no data")? as usize;
+        let place = start..start + entry.size() as usize;
+        if entry.compression() != zip::CompressionMethod::Stored || map.get(place.clone()).is_none() {
+            return Err(format!("{name} is not stored in the batch archive").into());
+        }
+        if name.ends_with(".zip") {
+            places.insert(name, place);
+        }
+    }
+    let found = Arc::new(Archive { map, places });
+    opened.insert(path.to_path_buf(), Arc::clone(&found));
+    Ok(found)
+}
+
+/// The bytes of an input file, which can be `<archive>.batch/<record>.zip`.
+pub fn bytes(path: &Path) -> Result<Vec<u8>, Fail> {
+    let Some(from) = path.parent().filter(|parent| batched(parent)) else {
+        return Ok(std::fs::read(path)?);
+    };
+    let archive = archive(from)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let place = archive.places.get(name.as_ref()).ok_or("no such record in the batch archive")?;
+    Ok(archive.map[place.clone()].to_vec())
+}
+
+/// The records of a batch archive; an archive that cannot be read stands for itself, so that opening it says why.
+fn records(path: PathBuf) -> Vec<PathBuf> {
+    match archive(&path) {
+        Ok(archive) => archive.places.keys().map(|name| path.join(name)).collect(),
+        Err(_) => vec![path],
+    }
+}
 
 enum Files {
     Dir(PathBuf),
@@ -39,6 +104,9 @@ pub fn ignored(entry: &str) -> bool {
 /// The properties of a batch directory: its visible subdirectories and ZIPs,
 /// sorted by name. Empty when `dir` is a single property or not a directory.
 pub fn children(dir: &Path) -> Vec<PathBuf> {
+    if batched(dir) {
+        return records(dir.to_path_buf());
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -47,10 +115,14 @@ pub fn children(dir: &Path) -> Vec<PathBuf> {
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let kind = entry.file_type();
-            let zipped = kind.as_ref().is_ok_and(|kind| kind.is_file()) && name.to_lowercase().ends_with(".zip");
+            let zipped = kind.as_ref().is_ok_and(|kind| kind.is_file())
+                && (name.to_lowercase().ends_with(".zip") || batched(&entry.path()));
             !hidden(&name) && (kind.is_ok_and(|kind| kind.is_dir()) || zipped)
         })
-        .map(|entry| entry.path())
+        .flat_map(|entry| match batched(&entry.path()) {
+            true => records(entry.path()),
+            false => vec![entry.path()],
+        })
         .collect();
     // ponytail: byte order; elephant-cli 1.x used locale collation, which only
     // differs for names that mix case or punctuation
@@ -61,7 +133,7 @@ pub fn children(dir: &Path) -> Vec<PathBuf> {
 /// The name a batch child is reported under.
 pub fn stem(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    match path.is_file() && name.to_lowercase().ends_with(".zip") {
+    match !path.is_dir() && name.to_lowercase().ends_with(".zip") {
         true => name[..name.len() - 4].to_string(),
         false => name,
     }
@@ -106,7 +178,7 @@ impl Property {
         if base.is_dir() {
             return Ok(Property { name: stem(&base), files: Files::Dir(base.clone()), base });
         }
-        let bytes = std::fs::read(&base).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let bytes = bytes(&base).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         let zipped = base.to_string_lossy().to_lowercase().ends_with(".zip") || bytes.starts_with(b"PK");
         if !zipped {
             return Err(format!("{} is not a directory or a ZIP file", path.display()));

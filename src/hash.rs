@@ -665,10 +665,19 @@ fn held(dir: &Path, compress: bool) -> Sizes {
 /// read counts as empty: reading it later names the reason.
 fn most(input: &Path, compress: bool) -> Sizes {
     // Opening a pipe would take its bytes away from the run.
-    let opened = input.is_file().then(|| zip::ZipArchive::new(File::open(input).ok()?).ok()).flatten();
-    let Some(archive) = opened else {
+    if input.is_file() {
+        let opened = File::open(input).ok().and_then(|file| zip::ZipArchive::new(file).ok());
+        return opened.map_or_else(|| held(input, compress), |archive| listed(&archive, compress));
+    }
+    if input.is_dir() {
         return held(input, compress);
-    };
+    }
+    // A record of a batch archive.
+    let opened = crate::property::bytes(input).ok().and_then(|bytes| zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok());
+    opened.map_or((0, 0), |archive| listed(&archive, compress))
+}
+
+fn listed<R: std::io::Read + Seek>(archive: &zip::ZipArchive<R>, compress: bool) -> Sizes {
     total((0..archive.len()).filter_map(|at| {
         let entry = archive.by_index_data(at).ok()?;
         let name = entry.name().ok().filter(|name| !crate::property::ignored(name))?;

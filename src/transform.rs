@@ -44,6 +44,8 @@ pub enum Package<'a> {
 pub struct Options<'a> {
     pub input: &'a Path,
     pub output: &'a Path,
+    /// Takes the bytes of the output ZIP, which is then not written to `output`.
+    pub kept: Option<&'a RefCell<Vec<u8>>>,
     pub package: Option<Package<'a>>,
     pub group: Option<&'a str>,
     pub embed_captures: bool,
@@ -1096,5 +1098,13 @@ pub fn run(options: &Options, shared: &Mutex<Shared>) -> Result<Done, Fail> {
     } else {
         (data, None)
     };
-    Ok(Done::Produced { mode, files: pack(data, options.output)?, validation })
+    let files = match options.kept {
+        Some(kept) => {
+            let (packed, files) = zip_data(std::io::Cursor::new(Vec::new()), data)?;
+            kept.replace(packed.into_inner());
+            files
+        }
+        None => pack(data, options.output)?,
+    };
+    Ok(Done::Produced { mode, files, validation })
 }
