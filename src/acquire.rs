@@ -169,6 +169,19 @@ impl std::fmt::Display for RateLimit {
 }
 impl std::error::Error for RateLimit {}
 
+/// A workflow that failed after the site answered its last request with an HTTP error.
+#[derive(Debug)]
+struct Refused {
+    status: u64,
+    message: String,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Refused {}
+
 impl Operation {
     pub fn failure(&self, error: &Fail) -> Value {
         if let Self::Assemble(args) = self {
@@ -189,6 +202,9 @@ impl Operation {
         }
         if error.is::<crate::browser::Timeout>() {
             report["error_kind"] = json!("timeout");
+        }
+        if let Some(Refused { status, .. }) = error.downcast_ref::<Refused>() {
+            report["http_status"] = json!(status);
         }
         if let Some(RateLimit(delay)) = error.downcast_ref::<RateLimit>() {
             report["error_kind"] = json!("rate_limited");
@@ -369,13 +385,9 @@ fn run_resolved(
     let mut report = operation.report(bundled);
     let text = match operation {
         Operation::List { .. } => {
-            let rows = result["rows"].take();
-            let rows = rows.as_array().ok_or("list must return an array of records")?;
+            let Value::Array(rows) = result["rows"].take() else { unreachable!("checked by execute") };
             let mut writer = std::io::BufWriter::new(&mut out);
-            for row in rows {
-                if !valid_row(row) {
-                    return Err("Each list row must be an object with an optional text request_identifier".into());
-                }
+            for row in &rows {
                 serde_json::to_writer(&mut writer, row)?;
                 writer.write_all(b"\n")?;
             }
@@ -478,6 +490,7 @@ impl Workflow {
             .transpose()
             .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
+        let mut last_status = None;
         let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
             if limited.is_some() {
                 return Err("HTTP 429 Too Many Requests".into());
@@ -516,7 +529,11 @@ impl Workflow {
                     args[1].as_str().ok_or("Expected a string body")?,
                 )
                 .map_err(|e| e.to_string()),
-                "http" => request(agent, may_have_idle, &args[0], deadline).map_err(|e| e.to_string()),
+                "http" => request(agent, may_have_idle, &args[0], deadline, &mut last_status).map_err(|e| e.to_string()),
+                "replied" => {
+                    last_status = args[0].as_u64();
+                    Ok(Value::Null)
+                }
                 "rateLimit" => {
                     let error = RateLimit(args[0].as_str().map(str::to_owned));
                     let message = error.to_string();
@@ -570,7 +587,16 @@ impl Workflow {
                         return Err(format!("Invalid or duplicate capture name: {name}"));
                     }
                     let spec = parse_download_spec(&args[1])?;
-                    match stream_download(agent, may_have_idle, name, &spec, prepared, deadline, remaining_bulk_bytes) {
+                    match stream_download(
+                        agent,
+                        may_have_idle,
+                        name,
+                        &spec,
+                        prepared,
+                        deadline,
+                        remaining_bulk_bytes,
+                        &mut last_status,
+                    ) {
                         Ok((entry, written)) => {
                             remaining_bulk_bytes -= written;
                             source_url.get_or_insert(spec.url);
@@ -626,10 +652,19 @@ impl Workflow {
         if Instant::now() >= deadline {
             return Err(timeout().into());
         }
-        outcome?;
-        let result = result.ok_or("Workflow exited before completing")?;
-        if action == "fetch" {
-            let source = source_url.as_deref().ok_or("fetch must save at least one capture")?;
+        let failed = |message: String| match last_status {
+            Some(status) if status >= 400 => Fail::from(Refused { status, message }),
+            _ => message.into(),
+        };
+        outcome.map_err(failed)?;
+        let result = result.ok_or_else(|| failed("Workflow exited before completing".into()))?;
+        if action == "list" {
+            let rows = result["rows"].as_array().ok_or_else(|| failed("list must return an array of records".into()))?;
+            if !rows.iter().all(valid_row) {
+                return Err(failed("Each list row must be an object with an optional text request_identifier".into()));
+            }
+        } else {
+            let source = source_url.as_deref().ok_or_else(|| failed("fetch must save at least one capture".into()))?;
             let source_file = prepared.join("source_http_request.json");
             if captures.len() == 1 && !source_file.exists() && !prepared.join("captures.json").exists() {
                 std::fs::write(source_file, crate::canonical::pretty(&captures[0]["request"]))?;
@@ -717,7 +752,14 @@ fn retrying<T>(stale: bool, send: impl Fn(bool) -> Result<T, Fail>) -> Result<T,
     }
 }
 
-fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
+/// `last_status` is set even when the body of the reply cannot be read.
+fn request(
+    agent: &ureq::Agent,
+    may_have_idle: &mut bool,
+    spec: &Value,
+    deadline: Instant,
+    last_status: &mut Option<u64>,
+) -> Result<Value, Fail> {
     let url = prepare::address(spec)?;
     let method = spec["method"].as_str().unwrap_or("GET");
     if !matches!(method, "GET" | "POST") {
@@ -761,6 +803,7 @@ fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline
     })?;
     *may_have_idle = true;
     let status = response.status().as_u16();
+    *last_status = Some(status.into());
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
     if status == 429 {
@@ -989,6 +1032,7 @@ fn verify_complete_zip(file: std::fs::File, written: u64) -> Result<(), Fail> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_download(
     agent: &ureq::Agent,
     may_have_idle: &mut bool,
@@ -997,6 +1041,7 @@ fn stream_download(
     prepared: &Path,
     deadline: Instant,
     limit: u64,
+    last_status: &mut Option<u64>,
 ) -> Result<(Value, u64), Fail> {
     let raw_url = spec.url.as_str();
     let (request, mut response) = match &spec.zip_post {
@@ -1041,6 +1086,7 @@ fn stream_download(
     };
     *may_have_idle = true;
     let status = response.status().as_u16();
+    *last_status = Some(status.into());
     if status == 429 {
         let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
         return Err(RateLimit(retry_after).into());
@@ -1118,13 +1164,15 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let blob = DownloadSpec { url: format!("http://{addr}/blob"), zip_post: None };
 
-        let over =
-            stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384).unwrap_err().to_string();
+        let over = stream_download(&agent, &mut may_have_idle, "too-big", &blob, dir.path(), deadline, 16_384, &mut None)
+            .unwrap_err()
+            .to_string();
         assert!(over.contains("limit"), "expected limit error, got: {over}");
         let leftover: Vec<_> = std::fs::read_dir(dir.path().join("captures")).unwrap().collect();
         assert!(leftover.is_empty(), "failed download must leave zero temp files behind");
 
-        let (entry, written) = stream_download(&agent, &mut may_have_idle, "exact", &blob, dir.path(), deadline, 16_385).unwrap();
+        let (entry, written) =
+            stream_download(&agent, &mut may_have_idle, "exact", &blob, dir.path(), deadline, 16_385, &mut None).unwrap();
         assert_eq!(written, 16_385);
         assert_eq!(entry["name"], "exact");
         assert_eq!(entry["content_type"], "application/octet-stream");
