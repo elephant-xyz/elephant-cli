@@ -180,6 +180,9 @@ impl Car {
     /// The frames of a CAR that `hash --compress-car` wrote, the first of which holds only the header.
     /// `None` for another CAR.
     pub fn slots(&self) -> Result<Option<Vec<Slot>>, Fail> {
+        if self.roots.len() != 1 {
+            return Ok(None);
+        }
         let front = compressed::front(&header(&self.roots))?;
         Ok(self.map.starts_with(&front).then(|| compressed::slots(&self.map)).flatten())
     }

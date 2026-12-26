@@ -380,7 +380,7 @@ impl<'a> Archive<'a> {
     pub(crate) fn over(
         base: &Car,
         keep: HashSet<cid::Cid>,
-        intact: impl Fn(&cid::Cid, car::Place) -> Result<bool, Fail>,
+        intact: impl Fn(&cid::Cid, car::Place) -> bool,
         (path, compress): Target<'_>,
         shard_limit: usize,
         space: &'a Space,
@@ -392,7 +392,7 @@ impl<'a> Archive<'a> {
         let (mut parts, mut blocks, mut at): (Vec<car::Place>, _, _) = (Vec::new(), 0, base.start());
         for block in base.blocks() {
             let (cid, place) = block?;
-            if keep.contains(&cid) && intact(&cid, place)? {
+            if keep.contains(&cid) && intact(&cid, place) {
                 blocks += 1;
                 match parts.last_mut().filter(|part| part.1 == at) {
                     Some(part) => part.1 = place.1,
@@ -402,8 +402,9 @@ impl<'a> Archive<'a> {
             at = place.1;
         }
         // What each slot after the header keeps.
-        let (mut plan, mut start, mut next) = (Vec::new(), 0, 0);
-        for slot in slots {
+        let size = slots.last().map_or(0, |slot| slot.place.1);
+        let (mut plan, mut start, mut next) = (Vec::new(), base.start(), 0);
+        for slot in slots.into_iter().skip(1) {
             let end = start + slot.holds;
             while parts.get(next).is_some_and(|part| part.1 <= start) {
                 next += 1;
@@ -413,7 +414,6 @@ impl<'a> Archive<'a> {
             plan.push((slot, pieces));
             start = end;
         }
-        plan.remove(0);
         // The file goes on from the last slot with something to keep, whose bytes join the new ones.
         while plan.last().is_some_and(|(_, pieces)| pieces.is_empty()) {
             plan.pop();
@@ -429,7 +429,8 @@ impl<'a> Archive<'a> {
             true => slot.dead,
             false => slot.place.1 - slot.place.0,
         });
-        if costs.sum::<usize>() > tail.place.0 / SHARE {
+        // The new index takes about as much as the old one, which is most of what follows.
+        if costs.sum::<usize>() + size - tail.place.0 > size / SHARE {
             return Ok(None);
         }
         let Ok(file) = base.clone(folder(path)) else {

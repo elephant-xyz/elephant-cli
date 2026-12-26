@@ -956,7 +956,7 @@ ELEPHANT_CLI_CONFIGURATIONS_REF=<COMMIT> elephant-cli hash ./county-delta \
 
 #### Compressed CARs
 
-A CAR can be compressed with zstd, so that the uncompressed one never has to be on the disk. `--compress-car` writes it that way. `--base-car`, `validate`, `export-tables` and `upload` recognize a compressed CAR by its first bytes and unpack the parts they need in memory. For `validate` and `upload`, its file name ends in `.car` as well. The blocks, the root CID, the findings and the bytes sent to the IPFS node are the same as with the uncompressed CAR. In sizes and limits such as `--chunk-bytes`, the uncompressed bytes count, and each chunk is still written uncompressed to the temporary folder before it is sent.
+A CAR can be compressed with zstd, so that the uncompressed one never has to be on the disk. `--compress-car` writes it that way. `--base-car`, `validate`, `export-tables` and `upload` recognize a compressed CAR by its first bytes and unpack the parts they need in memory. For `validate` and `upload`, its file name ends in `.car` as well. The blocks, the root CID, the findings and the bytes sent to the IPFS node are the same as with the same CAR uncompressed. In sizes and limits such as `--chunk-bytes`, the uncompressed bytes count, and each chunk is still written uncompressed to the temporary folder before it is sent.
 
 `--compress-car` writes the CAR header and then each 1 MiB as a zstd frame with its size and a checksum, and before it a frame that zstd skips with the length of the next. `zstd -d county.car -o plain.car` unpacks the file.
 
@@ -966,7 +966,7 @@ Any other series of zstd frames can be read if each frame names its uncompressed
 
 With `--compress-car`, an update does not have to write the records of the baseline again. The new CAR starts as a clone of the file of `--base-car`, which shares its blocks on the disk, and `hash` appends the new records and the new index. So it takes about as much disk space as the new records do, also after the old file is deleted. `--base-car` itself does not change, whenever the run ends.
 
-This needs a baseline that `--compress-car` wrote, and `--output-car` on the same filesystem, one that can clone files: APFS on macOS, for example Btrfs or XFS on Linux. In all other cases `hash` writes the new CAR in full. The root CID and the blocks are the same either way. Only the order of the blocks in the file differs: after an update in place, `validate` and `export-tables` look some of them up in an index of the whole file, which `validate` mentions.
+This needs a baseline that `--compress-car` wrote, and `--output-car` on the same filesystem, one that can clone files: APFS on macOS, for example Btrfs or XFS on Linux. In all other cases `hash` writes the new CAR in full. The root CID and the set of blocks are the same either way. The order of the blocks in the file differs, and how often a block is in it that several shards use: after an update in place, `validate` and `export-tables` look some of them up in an index of the whole file, which `validate` mentions.
 
 What the new CAR leaves out of the baseline, such as the old index and replaced records, stays in the file as bytes that every zstd reader skips. Once these and the frames to write again would be more than a tenth of the file, `hash` writes it in full. That is the usual case when records in most parts of the CAR change. The free space is then checked again, for the whole baseline, before the CAR is written.
 

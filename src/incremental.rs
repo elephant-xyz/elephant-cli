@@ -673,6 +673,8 @@ impl Builder {
         };
         if let Ok(base_canon) = path.canonicalize() {
             for (flag, out) in outputs {
+                // Without it, a path such as `missing/../base.car` leads nowhere yet.
+                let _ = out.parent().map(std::fs::create_dir_all);
                 if out.canonicalize().ok().as_ref() == Some(&base_canon) {
                     return Err(format!(
                         "{flag} ({}) must not point to the same file as --base-car ({})",
@@ -872,7 +874,11 @@ fn over<'a>(
         }
     }
     // Only the first copy of a block was verified.
-    let intact = |cid: &Cid, place| Ok(base.verified.get(cid) == Some(&place) || cids::intact(cid, &base.car.bytes(place)?));
+    let intact = |cid: &Cid, place: Place| {
+        let first = base.verified[cid];
+        first == place
+            || first.1 - first.0 == place.1 - place.0 && base.car.bytes(place).is_ok_and(|bytes| cids::intact(cid, &bytes))
+    };
     Archive::over(&base.car, keep, intact, output_car, shard_limit, space)
 }
 

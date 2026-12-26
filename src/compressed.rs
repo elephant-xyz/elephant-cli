@@ -76,16 +76,22 @@ pub struct Slot {
     pub dead: usize,
 }
 
-/// All of a CAR that `pack` and `patch` wrote. `None` for another file.
+/// All of a CAR that `pack` and `patch` wrote. `None` for another file, also one that only mining-node cannot read.
 pub fn slots(map: &[u8]) -> Option<Vec<Slot>> {
     let (mut slots, mut at) = (Vec::new(), 0);
     while at < map.len() {
         let length = map.get(at..at + HEAD)?.strip_prefix(&SKIPPED)?.strip_prefix(&4u32.to_le_bytes())?;
         let end = at + HEAD + u32::from_le_bytes(length.try_into().ok()?) as usize;
         let inside = map.get(at + HEAD..end)?;
-        let frame = zstd_safe::find_frame_compressed_size(inside).ok()?;
-        let holds = zstd_safe::get_frame_content_size(inside).ok()??;
-        slots.push(Slot { place: (at, end), holds: usize::try_from(holds).ok()?, dead: inside.len() - frame });
+        let (frame, dead) = inside.split_at(zstd_safe::find_frame_compressed_size(inside).ok()?);
+        let holds = usize::try_from(zstd_safe::get_frame_content_size(frame).ok()??).ok()?;
+        let checked = frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) && frame[4] & 4 != 0;
+        let skipped =
+            dead.is_empty() || dead.starts_with(&SKIPPED) && zstd_safe::find_frame_compressed_size(dead).ok() == Some(dead.len());
+        if !checked || !skipped || holds > PIECE || inside.len() > 2 * PIECE {
+            return None;
+        }
+        slots.push(Slot { place: (at, end), holds, dead: dead.len() });
         at = end;
     }
     Some(slots)

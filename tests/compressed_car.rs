@@ -374,8 +374,10 @@ fn a_damaged_second_copy_and_unreachable_blocks_do_not_stay() {
     damaged[1000] ^= 1;
     let unreachable = support::text("nobody links here");
     let mut sections = Vec::new();
+    let too_long = vec![0; (64 << 20) + 1];
     for (cid, bytes) in [
         (Cid::try_from(chunks[0].0.as_str()).unwrap(), &damaged),
+        (Cid::try_from(chunks[0].0.as_str()).unwrap(), &too_long),
         (unreachable.cid, &unreachable.bytes),
         (Cid::try_from(chunks[1].0.as_str()).unwrap(), chunks[1].1),
     ] {
@@ -391,6 +393,39 @@ fn a_damaged_second_copy_and_unreachable_blocks_do_not_stay() {
     let checked = scratch.run(&["--json", "validate", "next.car", "--output-csv", "errors.csv", "--expected-root", &new_root]);
     assert_eq!(checked.code, 0, "{}", checked.stdout);
     assert_eq!(checked.json()["blocks"], next.json()["car"]["blocks"]);
+}
+
+/// `frames` can give a CAR that is like those of `--compress-car`, but that mining-node cannot read.
+#[test]
+fn a_base_in_other_frames_is_written_in_full() {
+    let (scratch, root) = large_base();
+    let base = std::fs::read(scratch.path("base.car")).unwrap();
+    let head = |at: usize| u32::from_le_bytes(base[at + 8..at + 12].try_into().unwrap()) as usize + 12;
+    let (first, second) = (head(0), head(head(0)));
+    let mut two_in_one = base.clone();
+    let both = (second + head(first + second) - 12) as u32;
+    two_in_one[first + 8..first + 12].copy_from_slice(&both.to_le_bytes());
+    let car = unpack(&base);
+    let header = car.len() - unpack(&base[first..]).len();
+    let mut unchecked = zstd::bulk::Compressor::new(3).unwrap();
+    let plain = unchecked.compress(&car[header..header + (1 << 20)]).unwrap();
+    let headed = |frame: &[u8]| [&base[first..first + 8], &(frame.len() as u32).to_le_bytes(), frame].concat();
+    let no_checksum = [&base[..first], &headed(&plain), &base[first + second..]].concat();
+    let too_large = [&base[..first], &frames(&car[header..], 3 << 20, true)].concat();
+    for (name, bytes) in [("two.car", two_in_one), ("unchecked.car", no_checksum), ("large.car", too_large)] {
+        std::fs::write(scratch.path(name), bytes).unwrap();
+        update(&scratch, name, &root, "next.car");
+    }
+}
+
+#[test]
+fn an_output_path_through_a_missing_folder_cannot_replace_the_base() {
+    let (scratch, root) = large_base();
+    let before = std::fs::read(scratch.path("base.car")).unwrap();
+    let ran = build(&scratch, "base.car", &root, "missing/../base.car", &["--compress-car"]);
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    assert!(ran.stderr.contains("must not point to the same file as --base-car"), "{}", ran.stderr);
+    assert!(std::fs::read(scratch.path("base.car")).unwrap() == before);
 }
 
 #[test]
