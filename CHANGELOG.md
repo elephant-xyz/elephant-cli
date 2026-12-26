@@ -1,3 +1,14 @@
+# [2.22.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.21.2...v2.22.0) (2026-12-26)
+
+### Features
+
+* `hash --base-car` accepts a base CAR that names an earlier schema of its data group, if every record it keeps passes the current one. The new CAR names the current schema (#385).
+* `prepare` reports the HTTP status a failed workflow was last answered with, as `http_status` (#384).
+
+### Performance
+
+* `hash --base-car --compress-car` keeps the blocks of a compressed base in place and appends only what is new, when both files are on one disk that can clone (APFS, Btrfs) and little of the base changes. 200 MB of new records on a CAR of 30 GB took 236 MB of disk instead of a second full CAR. The root is the same. In every other case the whole CAR is written as before (#386).
+
 # [2.21.2](https://github.com/elephant-xyz/elephant-cli/compare/v2.21.1...v2.21.2) (2026-12-25)
 
 ### Bug Fixes
