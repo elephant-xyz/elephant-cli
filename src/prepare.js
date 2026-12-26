@@ -1,6 +1,7 @@
 (async (module, call, _limit, builtin) => {
   const { action, input, params, browser } = call('context');
   function response(reply) {
+    call('replied', reply.status);
     if (reply.status === 429) call('rateLimit', reply.headers['retry-after']);
     if (reply.bodyError) {
       const unavailable = () => { throw Error(reply.bodyError); };

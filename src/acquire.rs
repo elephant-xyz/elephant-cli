@@ -169,6 +169,19 @@ impl std::fmt::Display for RateLimit {
 }
 impl std::error::Error for RateLimit {}
 
+/// A workflow that failed after the site answered its last request with an HTTP error.
+#[derive(Debug)]
+struct Refused {
+    status: u64,
+    message: String,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Refused {}
+
 impl Operation {
     pub fn failure(&self, error: &Fail) -> Value {
         if let Self::Assemble(args) = self {
@@ -189,6 +202,9 @@ impl Operation {
         }
         if error.is::<crate::browser::Timeout>() {
             report["error_kind"] = json!("timeout");
+        }
+        if let Some(Refused { status, .. }) = error.downcast_ref::<Refused>() {
+            report["http_status"] = json!(status);
         }
         if let Some(RateLimit(delay)) = error.downcast_ref::<RateLimit>() {
             report["error_kind"] = json!("rate_limited");
@@ -478,6 +494,7 @@ impl Workflow {
             .transpose()
             .map_err(|e| if Instant::now() >= deadline { timeout().into() } else { e })?;
         let mut limited = None;
+        let mut last_status = None;
         let mut bridge = |method: &str, mut args: Value| -> Result<Value, String> {
             if limited.is_some() {
                 return Err("HTTP 429 Too Many Requests".into());
@@ -517,6 +534,10 @@ impl Workflow {
                 )
                 .map_err(|e| e.to_string()),
                 "http" => request(agent, may_have_idle, &args[0], deadline).map_err(|e| e.to_string()),
+                "replied" => {
+                    last_status = args[0].as_u64();
+                    Ok(Value::Null)
+                }
                 "rateLimit" => {
                     let error = RateLimit(args[0].as_str().map(str::to_owned));
                     let message = error.to_string();
@@ -626,7 +647,10 @@ impl Workflow {
         if Instant::now() >= deadline {
             return Err(timeout().into());
         }
-        outcome?;
+        outcome.map_err(|message| match last_status {
+            Some(status) if status >= 400 => Fail::from(Refused { status, message }),
+            _ => message.into(),
+        })?;
         let result = result.ok_or("Workflow exited before completing")?;
         if action == "fetch" {
             let source = source_url.as_deref().ok_or("fetch must save at least one capture")?;

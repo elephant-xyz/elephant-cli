@@ -146,6 +146,27 @@ fn a_caught_browser_rate_limit_still_stops_the_workflow() {
 }
 
 #[test]
+fn a_failed_workflow_names_the_http_error_it_was_last_answered_with() {
+    let site = http::serve(|r| match r.path.as_str() {
+        "/refused" => http::Reply { status: 403, headers: vec![], body: b"no".to_vec() },
+        _ => http::ok("<p>record</p>"),
+    });
+    for (paths, status) in [(r#"["/record", "/refused"]"#, json!(403)), (r#"["/refused", "/record"]"#, Value::Null)] {
+        let js = r#"export async function fetch({tools: {http}}) {
+            for (const path of PATHS) await http.get('SITE' + path)
+            throw Error('no record')
+        }"#
+        .replace("PATHS", paths)
+        .replace("SITE", &site.url);
+        let ran = fetch(&Scratch::new(), &js, &["--json"]);
+        assert_eq!(ran.code, 2, "{}", ran.stderr);
+        assert_eq!(ran.json()["error_kind"], "workflow_failed");
+        assert!(ran.json()["error"].as_str().unwrap().contains("no record"), "{}", ran.stdout);
+        assert_eq!(ran.json()["http_status"], status, "{paths}");
+    }
+}
+
+#[test]
 fn browser_post_uses_the_tab_cookie_without_recording_it_or_private_headers() {
     let Some(chrome) = Chrome::start() else { return };
     let site = http::serve(|r| match r.path.as_str() {
