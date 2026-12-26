@@ -1,3 +1,13 @@
+# [2.24.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.23.0...v2.24.0) (2026-12-26)
+
+### Features
+
+* `upload` leaves the line usable for other requests at nearly full upload speed. `--unpaced` or `ELEPHANT_UPLOAD_UNPACED=1` switches it off (#393).
+
+### Bug Fixes
+
+* When the server closes the connection during an upload, the error says how many bytes were sent and what the server answered (#392).
+
 # [2.23.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.22.0...v2.23.0) (2026-12-26)
 
 ### Features
