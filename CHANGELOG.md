@@ -1,3 +1,9 @@
+# [2.23.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.22.0...v2.23.0) (2026-12-26)
+
+### Features
+
+* `hash --input-list <PATH>` reads the inputs of a batch from a file with a name and a path per line, instead of from one directory. The output is the same as for a directory with these files (#390).
+
 # [2.22.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.21.2...v2.22.0) (2026-12-26)
 
 ### Features
