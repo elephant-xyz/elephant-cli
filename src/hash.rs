@@ -603,13 +603,39 @@ pub struct IdentityOptions<'a> {
 /// Whether there is one input, the names of the inputs, and each input with its hashed ZIP.
 pub type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
 
-pub fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
-    let children = crate::property::children(input);
-    let single = children.is_empty();
-    let names = match single {
-        true => vec![crate::property::stem(input)],
-        false => crate::property::stems(&children, input)?,
+/// The names and paths of a list, in the order in which a folder would give ZIPs with these names.
+fn listed(list: &Path) -> Result<(Vec<String>, Vec<PathBuf>), Fail> {
+    let text = std::fs::read_to_string(list).map_err(|error| format!("cannot read {}: {error}", list.display()))?;
+    let mut lines = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        // What a folder would leave out must not get lost here without a word.
+        let zip =
+            |name: &str| name.to_lowercase().ends_with(".zip") && !name.contains(['/', '\\']) && !crate::property::ignored(name);
+        let parts = line.split_once('\t').filter(|(name, path)| zip(name) && !path.is_empty());
+        lines.push(parts.ok_or_else(|| {
+            format!("{} line {}: expected the name of a visible .zip file, a tab and a path", list.display(), at + 1)
+        })?);
+    }
+    if lines.is_empty() {
+        return Err(format!("{} names no input", list.display()).into());
+    }
+    lines.sort_unstable();
+    let names = lines.iter().map(|(name, _)| name[..name.len() - ".zip".len()].to_string()).collect();
+    let names = crate::property::unique(names, list)?;
+    Ok((names, lines.into_iter().map(|(_, path)| PathBuf::from(path)).collect()))
+}
+
+/// `list` tells whether `input` is a list of inputs.
+pub fn inputs(input: &Path, list: bool, output_zip: Option<&Path>) -> Result<HashInputs, Fail> {
+    let (names, children) = match list {
+        true => listed(input)?,
+        false => {
+            let children = crate::property::children(input);
+            (crate::property::stems(&children, input)?, children)
+        }
     };
+    let single = children.is_empty();
+    let names = if single { vec![crate::property::stem(input)] } else { names };
     if let Some(zip_dir) = output_zip.filter(|zip_dir| !single && zip_dir.is_file()) {
         return Err(format!(
             "Output ZIP path {} is a file; with a directory input it must be a directory that receives one ZIP per property",
@@ -620,9 +646,9 @@ pub fn inputs(input: &Path, output_zip: Option<&Path>) -> Result<HashInputs, Fai
     let items = match single {
         true => vec![(input.to_path_buf(), output_zip.map(Path::to_path_buf))],
         false => children
-            .iter()
+            .into_iter()
             .zip(&names)
-            .map(|(child, name)| (child.clone(), output_zip.map(|dir| dir.join(format!("{name}.zip")))))
+            .map(|(child, name)| (child, output_zip.map(|dir| dir.join(format!("{name}.zip")))))
             .collect(),
     };
     Ok((single, names, items))
