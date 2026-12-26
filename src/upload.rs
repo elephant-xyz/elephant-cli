@@ -26,12 +26,19 @@ pub struct Target {
     token: Option<String>,
     gateway: String,
     timeout: Duration,
+    unpaced: bool,
 }
 
 impl Target {
     /// Options win over `IPFS_API`, `IPFS_API_TOKEN` and `ELEPHANT_CAR_GATEWAY`;
     /// with all three `FILEBASE_*` variables set they make the token.
-    pub fn new(api: Option<&str>, token: Option<&str>, gateway: Option<&str>, timeout: &str) -> Result<Target, Fail> {
+    pub fn new(
+        api: Option<&str>,
+        token: Option<&str>,
+        gateway: Option<&str>,
+        timeout: &str,
+        unpaced: bool,
+    ) -> Result<Target, Fail> {
         let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let given = |option: Option<&str>| option.filter(|value| !value.is_empty()).map(str::to_string);
         let seconds: f64 = timeout
@@ -58,20 +65,25 @@ impl Target {
             gateway: gateway.trim_end_matches('/').to_string(),
             timeout: Duration::from_secs_f64(seconds),
             api,
+            unpaced,
         })
     }
 
     fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
         let config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build();
-        let agent = match (within, config.proxy()) {
+        let (tls, resolver) = (crate::answer::Tls::default(), DefaultResolver::default());
+        let url = format!("{}/api/v0/{call}", self.api);
+        // A host in NO_PROXY is reached without the proxy.
+        let proxy = config.proxy().filter(|proxy| !url.parse().is_ok_and(|url| proxy.is_no_proxy(&url)));
+        let agent = match (within, proxy) {
             // The transfer of a file. Through a proxy, ureq's own connectors do it.
-            (None, None) => {
-                let connector = ().chain(TcpConnector::default()).chain(crate::answer::Tls::default());
-                ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+            (None, None) if self.unpaced => {
+                ureq::Agent::with_parts(config, ().chain(TcpConnector::default()).chain(tls), resolver)
             }
+            (None, None) => ureq::Agent::with_parts(config, crate::pace::Tcp.chain(tls), resolver),
             _ => config.into(),
         };
-        let mut request = agent.post(format!("{}/api/v0/{call}", self.api));
+        let mut request = agent.post(url);
         if let Some(token) = &self.token {
             request = request.header("authorization", format!("Bearer {token}"));
         }

@@ -88,12 +88,24 @@ pub fn serve(handler: impl Fn(&Request) -> Reply + Send + 'static) -> Server {
     serve_with_body(handler, |stream, body| stream.write_all(body))
 }
 
+/// As `serve`, on an address of the test's own network namespace.
+pub fn serve_at(address: &str, handler: impl Fn(&Request) -> Reply + Send + 'static) -> Server {
+    serve_on(TcpListener::bind(address).unwrap(), handler, |stream, body| stream.write_all(body))
+}
+
 /// Allow a gateway test to stream the body in several writes.
 pub fn serve_with_body(
     handler: impl Fn(&Request) -> Reply + Send + 'static,
+    write_body: impl FnMut(&mut std::net::TcpStream, &[u8]) -> std::io::Result<()> + Send + 'static,
+) -> Server {
+    serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), handler, write_body)
+}
+
+fn serve_on(
+    listener: TcpListener,
+    handler: impl Fn(&Request) -> Reply + Send + 'static,
     mut write_body: impl FnMut(&mut std::net::TcpStream, &[u8]) -> std::io::Result<()> + Send + 'static,
 ) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();

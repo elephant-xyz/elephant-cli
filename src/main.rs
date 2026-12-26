@@ -30,6 +30,7 @@ mod ledger;
 mod lexicon;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod ocr;
+mod pace;
 mod packed;
 mod prepare;
 mod property;
@@ -228,6 +229,9 @@ struct Upload {
     /// Filebase requires whole CARs, so omit this option there
     #[arg(long, value_name = "BYTES")]
     chunk_bytes: Option<String>,
+    /// Send as fast as TCP does. By default a transfer leaves room on the line for other connections
+    #[arg(long, env = "ELEPHANT_UPLOAD_UNPACED", value_parser = clap::builder::BoolishValueParser::new())]
+    unpaced: bool,
 }
 
 #[derive(Args)]
@@ -818,7 +822,8 @@ fn document(command: &str, input: &Path, record: &Value) -> Value {
 }
 
 fn upload(args: &Upload) -> Result<Done, Fail> {
-    let target = upload::Target::new(args.api.as_deref(), args.token.as_deref(), args.gateway.as_deref(), &args.timeout)?;
+    let target =
+        upload::Target::new(args.api.as_deref(), args.token.as_deref(), args.gateway.as_deref(), &args.timeout, args.unpaced)?;
     let chunk_bytes = match &args.chunk_bytes {
         Some(text) => {
             Some(size(text).ok_or_else(|| format!("--chunk-bytes must be a positive byte count such as 2g, got {text}"))?)

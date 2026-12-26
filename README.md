@@ -1186,6 +1186,9 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--timeout <SECONDS>` | How long to wait for each pin or gateway response. For a streaming Parquet part this also limits the wait between reads. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
+| `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
+
+An upload fills the line without filling the queue of the router in front of it, so other connections keep their response times. The CLI measures the round trip of the upload and aims at about 30 ms of queue; on a slow line (10 Mbit/s or less) it is longer. It needs no setting. When another transfer fills that queue, the upload gives way to it. Through a proxy an upload is not paced.
 
 Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
 
@@ -1406,6 +1409,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
+| `ELEPHANT_UPLOAD_UNPACED` | `upload` | `1` is `--unpaced`. |
 | `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET` | `upload` | Together they make the Filebase token when none is given. |
 | `ELEPHANT_CAMOUCAT_PYTHON` | `prepare list`, `prepare fetch` | Absolute path of the Python interpreter for sources that [require Camoucat](#sources-that-require-a-browser). |
 | `ELEPHANT_ORANGE_API` | `prepare` | Base URL of the Orange County API, for testing. |
