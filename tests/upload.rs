@@ -666,3 +666,81 @@ fn reports_what_the_node_answered_before_it_closed_the_connection() {
         assert!(ran.stderr.contains("the connection broke after "), "{}", ran.stderr);
     }
 }
+
+/// The line of a home: 40 Mbit/s, 20 ms there and back, and a router that queues whatever comes. The test
+/// runs a second time in network namespaces of its own: one for the CLI, one for the router, one for the
+/// node and for another program that waits for answers over the same line. Reno fills the queue within the
+/// first second; cubic, the usual one, gets there too, but after a longer upload.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upload_leaves_the_line_usable_and_fills_it() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const NAME: &str = "an_upload_leaves_the_line_usable_and_fills_it";
+    const LINE: &str = r#"
+        mount -t tmpfs tmpfs /run && ip netns add home && ip netns add router || exit 99
+        ip link add name out type veth peer name in netns router
+        ip -n home link add name out type veth peer name home netns router
+        ip addr add 10.9.1.1/24 dev out; ip link set out up; ip route add 10.9.0.0/24 via 10.9.1.2
+        ip -n home addr add 10.9.0.1/24 dev out; ip -n home link set out up; ip -n home route add default via 10.9.0.2
+        ip -n router addr add 10.9.1.2/24 dev in; ip -n router link set in up
+        ip -n router addr add 10.9.0.2/24 dev home; ip -n router link set home up
+        ip netns exec router sysctl -qw net.ipv4.ip_forward=1
+        ip netns exec home sysctl -qw net.ipv4.tcp_congestion_control=reno net.ipv4.tcp_wmem="4096 65536 16777216"
+        sysctl -qw net.ipv4.tcp_rmem="4096 131072 33554432"
+        tc -n router qdisc add dev in root tbf rate 40mbit burst 32k latency 5s || exit 99
+        tc -n router qdisc add dev home root netem delay 20ms limit 100000 || exit 99
+        unset ELEPHANT_UPLOAD_UNPACED; export ALL_PROXY=http://10.9.1.1:1 NO_PROXY=10.9.1.1
+        exec "$@""#;
+    if std::env::var_os("ELEPHANT_TEST_LINE").is_none() {
+        let ran = Command::new("timeout")
+            .args(["60", "unshare", "-Urnm", "sh", "-c", LINE, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("ELEPHANT_TEST_LINE", "1")
+            .status()
+            .unwrap();
+        // Some containers forbid the namespaces or have no `tc`. CI has to allow it.
+        if matches!(ran.code(), Some(1 | 99 | 127)) && std::env::var_os("CI").is_none() {
+            return eprintln!("skipped: no network namespace with a slow line ({ran})");
+        }
+        return assert!(ran.success());
+    }
+
+    let scratch = Scratch::new();
+    let block = support::text(&"x".repeat(20_000_000));
+    support::write_car(&scratch.path("large.car"), &block.cid, std::slice::from_ref(&block));
+    let send = |flags: &[&str]| {
+        let node = support::http::serve_at("10.9.1.1:0", |_| status(400));
+        let started = Instant::now();
+        let mut cli = Command::new("ip")
+            .args(["netns", "exec", "home", env!("CARGO_BIN_EXE_elephant-cli"), "upload", "large.car"])
+            .args(["--api", &node.url])
+            .args(flags)
+            .current_dir(&scratch.0)
+            .spawn()
+            .unwrap();
+        let mut waits = Vec::new();
+        while node.requests().is_empty() {
+            let ended = cli.try_wait().unwrap().is_some();
+            assert!(!ended || !node.requests().is_empty(), "the upload ended early");
+            let asked = Instant::now();
+            // Nothing listens there: the refusal takes one round trip.
+            std::net::TcpStream::connect("10.9.0.1:9").unwrap_err();
+            waits.push(asked.elapsed());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let took = started.elapsed();
+        cli.wait().unwrap();
+        let longest = *waits.iter().max().unwrap();
+        eprintln!("{flags:?}: {took:?}, {} answers for others, the slowest after {longest:?}", waits.len());
+        (took, longest)
+    };
+    // 20 MB take 4 s when nothing else is on the line.
+    let (_, queued) = send(&["--unpaced"]);
+    assert!(queued > Duration::from_secs(1), "this line has no queue to avoid: others wait {queued:?}");
+    let (took, longest) = send(&[]);
+    assert!(took < Duration::from_millis(5500), "the upload took {took:?}");
+    assert!(longest < Duration::from_millis(500), "others wait {longest:?}");
+}
