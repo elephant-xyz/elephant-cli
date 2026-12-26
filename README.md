@@ -912,7 +912,7 @@ elephant-cli --json validate county.car | jq .errors
 | Option | Description | Default |
 | --- | --- | --- |
 | `<INPUT>` | ZIP or directory of data groups, or a batch directory. | None |
-| `--input-list <PATH>` | Instead of `<INPUT>`, a file that names the inputs of a batch where they are, so that nothing has to be copied or linked into a directory. Each line is the name the input would have in the batch directory, such as `first.zip`, a tab and its path. The order of the lines does not matter: the outputs are those of that directory. | None |
+| `--input-list <PATH>` | Instead of `<INPUT>`, a file that names the ZIPs of a batch where they are, so that nothing has to be copied or linked into a directory. Each line is the name the ZIP would have in the batch directory, such as `first.zip`, a tab and its path. The order of the lines does not matter: the outputs are those of that directory. | None |
 | `-o, --output-zip <PATH>` | Hashed ZIP, or directory of hashed ZIPs. Conflicts with `--no-output-zip`. | `hashed-data.zip` without `--output-car`; omitted with `--output-car` |
 | `--no-output-zip` | Skip writing hashed ZIP output(s). Accepted with or without `--output-car`. Conflicts with `--output-zip`. | On with `--output-car`; off otherwise |
 | `-c, --output-csv <PATH>` | CSV of data-group CIDs. | `hash-results.csv` |

@@ -275,7 +275,7 @@ struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
     #[arg(required_unless_present = "input_list")]
     input: Option<PathBuf>,
-    /// Instead of a batch directory, a file with one input per line: the name it would have there, a tab and its path
+    /// Instead of a batch directory, a file with one ZIP per line: the name it would have there, a tab and its path
     #[arg(long, value_name = "PATH", conflicts_with = "input")]
     input_list: Option<PathBuf>,
     /// Hashed ZIP to write, or a directory for one ZIP per batch input [default: hashed-data.zip without --output-car; omitted with --output-car]

@@ -603,23 +603,25 @@ pub struct IdentityOptions<'a> {
 /// Whether there is one input, the names of the inputs, and each input with its hashed ZIP.
 pub type HashInputs = (bool, Vec<String>, Vec<(PathBuf, Option<PathBuf>)>);
 
-/// The names and paths of a list, in the order in which a folder would give files with these names.
+/// The names and paths of a list, in the order in which a folder would give ZIPs with these names.
 fn listed(list: &Path) -> Result<(Vec<String>, Vec<PathBuf>), Fail> {
     let text = std::fs::read_to_string(list).map_err(|error| format!("cannot read {}: {error}", list.display()))?;
     let mut lines = Vec::new();
     for (at, line) in text.lines().enumerate() {
-        let parts = line.split_once('\t').filter(|(name, path)| !name.is_empty() && !path.is_empty());
-        lines.push(parts.ok_or_else(|| format!("{} line {}: expected a name, a tab and a path", list.display(), at + 1))?);
+        // What a folder would leave out must not get lost here without a word.
+        let zip =
+            |name: &str| name.to_lowercase().ends_with(".zip") && !name.contains(['/', '\\']) && !crate::property::ignored(name);
+        let parts = line.split_once('\t').filter(|(name, path)| zip(name) && !path.is_empty());
+        lines.push(parts.ok_or_else(|| {
+            format!("{} line {}: expected the name of a visible .zip file, a tab and a path", list.display(), at + 1)
+        })?);
     }
     if lines.is_empty() {
         return Err(format!("{} names no input", list.display()).into());
     }
     lines.sort_unstable();
-    let stem = |name: &str| match name.to_lowercase().ends_with(".zip") {
-        true => name[..name.len() - 4].to_string(),
-        false => name.to_string(),
-    };
-    let names = crate::property::unique(lines.iter().map(|(name, _)| stem(name)).collect(), list)?;
+    let names = lines.iter().map(|(name, _)| name[..name.len() - ".zip".len()].to_string()).collect();
+    let names = crate::property::unique(names, list)?;
     Ok((names, lines.into_iter().map(|(_, path)| PathBuf::from(path)).collect()))
 }
 
@@ -644,9 +646,9 @@ pub fn inputs(input: &Path, list: bool, output_zip: Option<&Path>) -> Result<Has
     let items = match single {
         true => vec![(input.to_path_buf(), output_zip.map(Path::to_path_buf))],
         false => children
-            .iter()
+            .into_iter()
             .zip(&names)
-            .map(|(child, name)| (child.clone(), output_zip.map(|dir| dir.join(format!("{name}.zip")))))
+            .map(|(child, name)| (child, output_zip.map(|dir| dir.join(format!("{name}.zip")))))
             .collect(),
     };
     Ok((single, names, items))

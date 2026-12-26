@@ -74,10 +74,14 @@ fn a_list_of_inputs_gives_the_files_of_the_same_folder() {
     listed(&scratch, records, "batch", "batch.tsv");
     let run = |input: &[&str], out: &str, extra: &[&str]| {
         let (csv, car) = (format!("{out}.csv"), format!("{out}.car"));
-        let output = ["--no-output-zip", "--output-csv", csv.as_str(), "--output-car", car.as_str()];
+        let zips = format!("{out}-hashed");
+        let output = ["--output-zip", zips.as_str(), "--output-csv", csv.as_str(), "--output-car", car.as_str()];
         let ran = scratch.run(&[&["--json", "hash"], input, &output, extra].concat());
         assert_eq!(ran.code, 0, "{} {}", ran.stderr, ran.stdout);
-        let files = [csv, car].map(|file| std::fs::read(scratch.path(&file)).unwrap());
+        let hashed = std::fs::read_dir(scratch.path(&zips)).unwrap().map(|entry| entry.unwrap());
+        let mut hashed: Vec<_> = hashed.map(|zip| (zip.file_name(), std::fs::read(zip.path()).unwrap())).collect();
+        hashed.sort();
+        let files = ([csv, car].map(|file| std::fs::read(scratch.path(&file)).unwrap()), hashed);
         (files, ran.json())
     };
     let same = |folder: &str, list: &str, extra: &[&str]| {
@@ -86,7 +90,7 @@ fn a_list_of_inputs_gives_the_files_of_the_same_folder() {
         assert!(files == from_list);
         assert_eq!((&report["input"], &other["input"]), (&json!(folder), &json!(list)));
         for report in [&mut report, &mut other] {
-            for field in ["input", "output_csv"] {
+            for field in ["input", "output_csv", "output_zip"] {
                 report[field] = Value::Null;
             }
             report["car"]["path"] = Value::Null;
@@ -117,6 +121,9 @@ fn a_list_of_inputs_that_cannot_be_read_as_told_writes_nothing() {
     for (list, reason) in [
         ("", "names no input"),
         ("a.zip", "line 1"),
+        ("../a.zip\tbatch-store/0/output.zip", "line 1"),
+        (".a.zip\tbatch-store/0/output.zip", "line 1"),
+        ("a.txt\tbatch-store/0/output.zip", "line 1"),
         (&*format!("{good}\n"), "line 2"),
         (&*format!("{good}{}", good.to_uppercase().replace("BATCH-STORE/0/OUTPUT", "batch-store/0/output")), "Duplicate"),
         (&*format!("{good}gone.zip\tbatch-store/gone.zip\n"), "batch-store/gone.zip"),
