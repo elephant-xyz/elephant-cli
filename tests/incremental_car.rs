@@ -1367,3 +1367,84 @@ fn allows_output_zip_to_overwrite_input_in_identity_mode_and_checks_output_car_d
     assert_eq!(bad_dir.code, 2, "stdout={}", bad_dir.stdout);
     assert!(!scratch.path("should_not_exist.zip").exists(), "--output-zip was written despite unwritable --output-car dir");
 }
+
+/// Publish a new version of the County schema in the schema cache. `property` edits the property class it links.
+/// Returns its CID.
+fn publish_county_schema(scratch: &Scratch, property: impl Fn(&mut Value)) -> String {
+    let load = |cid: &Value| -> Value {
+        serde_json::from_str(&scratch.text(&format!("schemas/{}.json", cid.as_str().unwrap()))).unwrap()
+    };
+    let store = |schema: &Value| -> Value {
+        let block = support::text(&schema.to_string());
+        std::fs::write(scratch.path(&format!("schemas/{}.json", block.cid)), &block.bytes).unwrap();
+        json!(block.cid.to_string())
+    };
+    let mut manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
+    let mut group = load(&manifest["County"]["ipfsCid"]);
+    let link = &mut group["properties"]["relationships"]["properties"]["property_has_address"]["cid"];
+    let mut relation = load(link);
+    let mut class = load(&relation["properties"]["from"]["cid"]);
+    property(&mut class);
+    relation["properties"]["from"]["cid"] = store(&class);
+    *link = store(&relation);
+    manifest["County"]["ipfsCid"] = store(&group);
+    std::fs::write(scratch.path("schemas/manifest.json"), manifest.to_string()).unwrap();
+    manifest["County"]["ipfsCid"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_base_with_an_earlier_schema_becomes_a_car_with_the_current_one() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    write_county_record(&scratch, "old/p1", "P-100", json!("R-1"), json!("R-1"), 1990, "100 Main St");
+    write_county_record(&scratch, "old/p3", "P-300", json!("R-3"), json!("R-3"), 2010, "300 Pine Rd");
+    let base_cid = publish(&scratch, "old");
+
+    let current = publish_county_schema(&scratch, |class| {
+        class["properties"]["property_structure_built_year"]["minimum"] = json!(0);
+    });
+    write_county_record(&scratch, "new/p2", "P-200", json!("R-2"), json!("R-2"), 2000, "200 Oak Ave");
+    let merged = merge(&scratch, "new", Some(("old", &base_cid)), "merged");
+    assert_eq!(
+        merged["records"],
+        json!({ "total": 3, "added": 1, "updated": 0, "unchanged": 0, "preserved": 2, "duplicates": 0 })
+    );
+    assert_eq!(read_car(&scratch.path("merged.car")).0["schema"], json!(current));
+
+    // The same file as when all records are hashed with the current schema.
+    std::fs::rename(scratch.path("new/p2"), scratch.path("old/p2")).unwrap();
+    merge(&scratch, "old", None, "all");
+    assert_eq!(std::fs::read(scratch.path("merged.car")).unwrap(), std::fs::read(scratch.path("all.car")).unwrap());
+}
+
+#[test]
+fn refuses_to_keep_a_base_record_that_fails_the_current_schema() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    write_county_record(&scratch, "old/p1", "P-100", json!("R-1"), json!("R-1"), 1990, "100 Main St");
+    write_county_record(&scratch, "old/p3", "P-300", json!("R-3"), json!("R-3"), 2010, "300 Pine Rd");
+    let base_cid = publish(&scratch, "old");
+    let flags = ["--identity-field", "parcel_identifier", "--base-car", "old.car", "--base-cid", &base_cid];
+
+    let current = publish_county_schema(&scratch, |class| {
+        class["properties"]["property_structure_built_year"]["minimum"] = json!(2000);
+    });
+    write_county_record(&scratch, "new/p2", "P-200", json!("R-2"), json!("R-2"), 2000, "200 Oak Ave");
+    let refused = id_hash(&scratch, "new", "refused", &flags);
+    assert_eq!(refused.code, 2, "stdout={}", refused.stdout);
+    for part in [&current, "Count: 1.", "\"P-100\"", "property_structure_built_year: must be >= 2000", "--base-car"] {
+        assert!(refused.stderr.contains(part), "{part} is not in {}", refused.stderr);
+    }
+    assert!(!refused.stderr.contains("P-300"), "{}", refused.stderr);
+    assert!(!scratch.path("refused.car").exists() && !scratch.path("refused.csv").exists());
+
+    // The input replaces the record that fails, so nothing in the new CAR does.
+    write_county_record(&scratch, "new/p1", "P-100", json!("R-1"), json!("R-1"), 2005, "100 Main St");
+    merge(&scratch, "new", Some(("old", &base_cid)), "merged");
+
+    // Without the current schema nobody can tell whether the kept records pass.
+    std::fs::remove_file(scratch.path(&format!("schemas/{current}.json"))).unwrap();
+    let unknown = id_hash(&scratch, "new", "unknown", &flags);
+    assert_eq!((unknown.code, &unknown.json()["error_kind"]), (2, &json!("dependency_unavailable")), "{}", unknown.stderr);
+    assert!(!scratch.path("unknown.car").exists());
+}

@@ -16,7 +16,9 @@ use crate::car::{Index, Place};
 use crate::cids::{self, DAG_JSON, RAW};
 use crate::hash::{Archive, IdentityOptions, Target, SHARD};
 use crate::ledger;
-use crate::packed;
+use crate::lexicon::{self, Group};
+use crate::packed::{self, Unpacked};
+use crate::report::Row;
 use crate::space::Space;
 use crate::unixfs::{self, DAG_PB};
 use crate::validate::Shared;
@@ -30,7 +32,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Summary counts for an identity-mode CAR build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -313,6 +315,8 @@ struct RecordRef {
     archives: Vec<Cid>,
     /// `None` for verified `--base-car` records; `Some(index)` for input items re-read on demand.
     item: Option<usize>,
+    /// Why a `--base-car` record fails the current schema. Always `None` when the base already names that one.
+    fails: Option<Arc<str>>,
 }
 
 impl RecordRef {
@@ -334,7 +338,8 @@ fn preferred(ranked: BTreeMap<(IdentityKey, Tier), RecordRef>) -> (BTreeMap<Iden
     (kept, left)
 }
 
-/// A verified base: its blocks, its schema, the one record each identity keeps, and what was left out.
+/// A verified base: its blocks, the current schema of its data group, the one record each identity keeps, and what was
+/// left out.
 struct Baseline {
     car: BaseCar,
     schema: String,
@@ -351,13 +356,25 @@ struct VerifiedRecord {
     place: Place,
     label: String,
     archives: Vec<Cid>,
+    fails: Option<String>,
+}
+
+/// The first finding of a packed record against a schema, as `validate` reports it without the value.
+fn failure(group: &Group, record: &Unpacked) -> Option<String> {
+    let Some(findings) = record.validate(group) else {
+        return Some("root: the schema is not a valid data group schema".to_owned());
+    };
+    let rows = findings.into_iter().map(|found| Row { path: found.path, message: found.message, ..Row::default() });
+    lexicon::filter(rows.collect()).first().map(|row| format!("{}: {}", row.path, row.message))
 }
 
 /// Load and verify a baseline `DataGroupIndex` v2 CAR against `expected_root`:
 /// exact root CID, full referenced block integrity and completeness (root, shards,
-/// packed records, UnixFS source trees), valid packed structure, schema consistency,
+/// packed records, UnixFS source trees), valid packed structure, one data group,
 /// and non-ambiguous identities. Of the records that state the same facts for one identity only one is returned, of
 /// several captures of one record the last in the CAR, and with a priority only the one of the preferred source.
+/// If the base names another schema than the current one of its group, every record is also checked against the
+/// current one, because the new root names that for all records.
 fn load_base(
     path: &Path,
     expected_root: Cid,
@@ -422,6 +439,29 @@ fn load_base(
         return Err(format!("base CAR index declares {} records but shards hold {}", index.count, located.len()).into());
     }
 
+    let read = |(cid, place): &(Cid, Place)| -> Result<(Value, String), String> {
+        let bytes = &*car.bytes(*place).map_err(|error| error.to_string())?;
+        if bytes.len() > packed::LIMIT {
+            return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
+        }
+        if !cids::intact(cid, bytes) {
+            return Err(format!("base CAR record {cid} bytes do not hash to its CID"));
+        }
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|error| format!("base CAR record {cid} is not JSON: {error}"))?;
+        let label = value["label"].as_str().ok_or_else(|| format!("base CAR record {cid} is missing a string label"))?.to_owned();
+        Ok((value, label))
+    };
+
+    // The first record names the data group, and the loop below holds every record to its schema. An index lists at least one.
+    let (_, label) = read(&located[0])?;
+    let (schema, changed) = {
+        let Shared { lexicon, schemas } = &mut *shared.lock().expect("shared state");
+        let schema = schemas.group(&label)?.ok_or_else(|| format!("base CAR label '{label}' names no data group"))?;
+        let changed = (schema != index.schema).then(|| lexicon.group(&schema, schemas)).transpose()?;
+        (schema, changed)
+    };
+
     // Verify packed record integrity, structure, identity, and source links in parallel batches.
     let mut verified: HashMap<Cid, Place> = HashMap::with_capacity(located.len());
     let mut records: BTreeMap<(IdentityKey, Tier), RecordRef> = BTreeMap::new();
@@ -430,18 +470,12 @@ fn load_base(
     let mut captures: HashMap<BTreeSet<String>, IdentityKey> = HashMap::new();
     // Identities with copies from different requests. Which of those a later capture replaces cannot be told.
     let mut mixed: HashSet<(IdentityKey, Tier)> = HashSet::new();
+    // After a schema change, millions of records can fail for the same few reasons.
+    let mut reasons: HashMap<String, Arc<str>> = HashMap::new();
 
     for batch in located.chunks(1 << 12) {
-        let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |(cid, place)| {
-            let bytes = &*car.bytes(*place).map_err(|error| error.to_string())?;
-            if bytes.len() > packed::LIMIT {
-                return Err(format!("base CAR record {cid} exceeds the {}-byte packed block limit", packed::LIMIT));
-            }
-            if !cids::intact(cid, bytes) {
-                return Err(format!("base CAR record {cid} bytes do not hash to its CID"));
-            }
-            let value: Value =
-                serde_json::from_slice(bytes).map_err(|error| format!("base CAR record {cid} is not JSON: {error}"))?;
+        let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |entry| {
+            let (cid, (value, label)) = (entry.0, read(entry)?);
             if !cids::dag_json(&value) || packed::extra_links(&value) {
                 return Err(format!("base CAR record {cid} is not a valid packed DAG-JSON block"));
             }
@@ -451,8 +485,6 @@ fn load_base(
             if let Some((path, message)) = unpacked.findings.first() {
                 return Err(format!("base CAR record {cid} at {path}: {message}"));
             }
-            let label =
-                value["label"].as_str().ok_or_else(|| format!("base CAR record {cid} is missing a string label"))?.to_owned();
             let key = identity(&value, fields).map_err(|reason| format!("base CAR record {cid}: {reason}"))?;
             let tier = match priority {
                 Some(priority) => {
@@ -468,20 +500,22 @@ fn load_base(
                     archives.insert(root.to_string(), root);
                 }
             }
-            Ok(VerifiedRecord { key, tier, cid: *cid, place: *place, label, archives: archives.into_values().collect() })
+            let fails = changed.as_ref().and_then(|group| failure(group, &unpacked));
+            Ok(VerifiedRecord { key, tier, cid, place: entry.1, label, archives: archives.into_values().collect(), fails })
         });
         for item in checked {
             let record = item?;
             let mapped = shared.lock().expect("shared state").schemas.group(&record.label)?;
-            if mapped.as_deref() != Some(index.schema.as_str()) {
+            if mapped.as_ref() != Some(&schema) {
                 return Err(format!(
-                    "base CAR record {} has label '{}' which does not match index schema {}",
-                    record.cid, record.label, index.schema
+                    "base CAR record {} has label '{}' which does not name the data group of the base",
+                    record.cid, record.label
                 )
                 .into());
             }
             verified.insert(record.cid, record.place);
-            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None };
+            let fails = record.fails.map(|reason| reasons.entry(reason).or_insert_with_key(|new| new.as_str().into()).clone());
+            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None, fails };
             match records.entry((record.key, record.tier)) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
@@ -591,14 +625,7 @@ fn load_base(
     verified.extend(unixfs);
 
     let (records, outranked) = preferred(records);
-    Ok(Baseline {
-        car: BaseCar { car, verified },
-        schema: index.schema,
-        records,
-        duplicates: copies.len() as u64,
-        superseded,
-        outranked,
-    })
+    Ok(Baseline { car: BaseCar { car, verified }, schema, records, duplicates: copies.len() as u64, superseded, outranked })
 }
 
 /// Accumulates identity-keyed packed record metadata (optionally over a verified
@@ -692,7 +719,7 @@ impl Builder {
         };
         let slot = (key, Some(place));
         let roots = archives.keys().map(|root| Cid::try_from(root.as_str())).collect::<Result<_, _>>()?;
-        let record = RecordRef { cid, archives: roots, item: Some(item) };
+        let record = RecordRef { cid, archives: roots, item: Some(item), fails: None };
         if let Some(held) = self.batch.get(&slot) {
             let checked = if held.cid == cid {
                 same_facts(packed_bytes, packed_bytes)
@@ -768,6 +795,20 @@ impl Builder {
         counts.preserved = counts.total - (counts.added + counts.updated + counts.unchanged);
         if self.priority.is_some() {
             (counts.outranked, counts.protected) = (Some(outranked), Some(protected));
+        }
+
+        let failing = || self.records.iter().filter_map(|(key, (_, record))| Some((key, record.cid, record.fails.as_ref()?)));
+        let named: Vec<String> =
+            failing().take(3).map(|(key, cid, reason)| format!("({key}): record {cid} at {reason}")).collect();
+        if !named.is_empty() {
+            return Err(format!(
+                "the base CAR names an earlier schema, and records to keep from it fail the current one, {schema}. \
+                 Count: {}. First: {}. Transform these records again and add their outputs to the input, \
+                 or build without --base-car",
+                failing().count(),
+                named.join("; ")
+            )
+            .into());
         }
 
         let mut writer = Archive::with_shard_limit(output_car, shard_limit, space)?;
