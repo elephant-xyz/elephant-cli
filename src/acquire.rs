@@ -385,13 +385,9 @@ fn run_resolved(
     let mut report = operation.report(bundled);
     let text = match operation {
         Operation::List { .. } => {
-            let rows = result["rows"].take();
-            let rows = rows.as_array().ok_or("list must return an array of records")?;
+            let Value::Array(rows) = result["rows"].take() else { unreachable!("checked by execute") };
             let mut writer = std::io::BufWriter::new(&mut out);
-            for row in rows {
-                if !valid_row(row) {
-                    return Err("Each list row must be an object with an optional text request_identifier".into());
-                }
+            for row in &rows {
                 serde_json::to_writer(&mut writer, row)?;
                 writer.write_all(b"\n")?;
             }
@@ -653,7 +649,12 @@ impl Workflow {
         };
         outcome.map_err(failed)?;
         let result = result.ok_or_else(|| failed("Workflow exited before completing".into()))?;
-        if action == "fetch" {
+        if action == "list" {
+            let rows = result["rows"].as_array().ok_or_else(|| failed("list must return an array of records".into()))?;
+            if !rows.iter().all(valid_row) {
+                return Err(failed("Each list row must be an object with an optional text request_identifier".into()));
+            }
+        } else {
             let source = source_url.as_deref().ok_or_else(|| failed("fetch must save at least one capture".into()))?;
             let source_file = prepared.join("source_http_request.json");
             if captures.len() == 1 && !source_file.exists() && !prepared.join("captures.json").exists() {

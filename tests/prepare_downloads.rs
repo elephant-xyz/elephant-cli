@@ -1,7 +1,7 @@
 mod support;
 
 use serde_json::{json, Value};
-use support::browser::{endpoint, fetch, Chrome};
+use support::browser::{endpoint, fetch, list, Chrome};
 use support::{entries, http, Scratch};
 
 #[test]
@@ -182,6 +182,21 @@ fn a_failed_workflow_names_the_http_error_it_was_last_answered_with() {
         assert_eq!(ran.code, 2, "{}", ran.stderr);
         assert_eq!(ran.json()["error_kind"], "workflow_failed");
         assert_eq!(ran.json()["http_status"], json!(status), "{paths}");
+    }
+}
+
+#[test]
+fn a_list_without_usable_rows_names_the_http_error_too() {
+    let site = refusing_site();
+    for rows in ["{error: 'no'}", "[null]"] {
+        let dir = Scratch::new();
+        let js = "await arguments[0].tools.http.get('SITE/refused'); return {rows: ROWS}"
+            .replace("ROWS", rows)
+            .replace("SITE", &site.url);
+        let ran = list(&dir, &js, &["--json"]);
+        assert_eq!(ran.code, 2, "{}", ran.stderr);
+        assert_eq!(ran.json()["http_status"], 403, "{rows}: {}", ran.stdout);
+        assert!(!dir.path("rows.jsonl").exists());
     }
 }
 

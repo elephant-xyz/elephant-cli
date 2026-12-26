@@ -3,6 +3,7 @@
   function response(reply) {
     call('replied', reply.status);
     if (reply.status === 429) call('rateLimit', reply.headers['retry-after']);
+    if (reply.failed) throw Error(reply.failed);
     if (reply.bodyError) {
       const unavailable = () => { throw Error(reply.bodyError); };
       return { ...reply, get body() { return unavailable(); }, get encoded() { return unavailable(); },
@@ -133,10 +134,6 @@
         }
         return { url: res.url, status: res.status, headers, encoded: btoa(binary) };
       }, url, options);
-      if (reply.failed) {
-        call('replied', reply.status);
-        throw Error(reply.failed);
-      }
       return response({ ...reply, post });
     },
     content: async () => call('evaluate', 'document.documentElement.outerHTML'),
