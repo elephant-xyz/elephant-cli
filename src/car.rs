@@ -5,14 +5,15 @@
 //! memory. A compressed file (see `compressed`) reads the same, but its blocks
 //! are unpacked one by one.
 
-use crate::compressed::{self, Frames};
-use crate::Fail;
+use crate::compressed::{self, Frames, Slot};
+use crate::{space, Fail};
 use cid::Cid;
 use memmap2::{Advice, Mmap};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 /// Where a block's bytes sit in the CAR, before compression.
 pub type Place = (usize, usize);
@@ -174,6 +175,23 @@ impl Car {
     /// The bytes of the uncompressed CAR.
     pub fn size(&self) -> u64 {
         self.frames.as_ref().map_or(self.map.len(), |frames| frames.size) as u64
+    }
+
+    /// The frames of a CAR that `hash --compress-car` wrote, the first of which holds only the header.
+    /// `None` for another CAR.
+    pub fn slots(&self) -> Result<Option<Vec<Slot>>, Fail> {
+        let front = compressed::front(&header(&self.roots))?;
+        Ok(self.map.starts_with(&front).then(|| compressed::slots(&self.map)).flatten())
+    }
+
+    /// See `space::clone`.
+    pub fn clone(&self, dir: &Path) -> std::io::Result<NamedTempFile> {
+        space::clone(&self.file, dir)
+    }
+
+    /// Where the first block section starts.
+    pub fn start(&self) -> usize {
+        self.span.0
     }
 
     /// Fails only when the file is compressed and a frame is damaged.

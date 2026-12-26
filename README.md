@@ -181,11 +181,11 @@ elephant-cli validate county.car --output-csv - | cut -d, -f4 | sort | uniq -c
 
 `hash` and `export-tables` check the free space on the disks of `--output-car`, `--output-zip` and `--output`. They stop with exit code `2` when less than `--keep-free <BYTES>` would stay free. The default is `0`, so without the option they stop only when the disk is too small or full. The CSV and JSON files are small and not checked in advance, so a run that writes only a CSV does not use `--keep-free`.
 
-- **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`, uncompressed. With [`--compress-car`](#compressed-cars), sources and JSON count with their size in the input, compressed if that is a ZIP, and the base with the size of its file. `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
+- **Before reading records or writing**, `hash` compares the free space with an estimate from file sizes. The CAR needs at most the unpacked JSON files and source archives of the input plus the whole `--base-car`, uncompressed. With [`--compress-car`](#compressed-cars), sources and JSON count with their size in the input, compressed if that is a ZIP, and the base with the size of its file, or a tenth of it when it can [stay in place](#updates-in-place). `--output-zip` needs about the size of the inputs again. Outputs on one filesystem add up. An existing output does not count as free, because it stays until the new one is complete. The estimate can be too high, for example when the input replaces records of the baseline. It leaves out copies of a source that ends up in several shards.
 - **`export-tables` has no estimate.** Tables take from under 1% to about a quarter of the CAR in published groups, and more with `--decode-source-documents`. It only checks that `--keep-free` is available before it starts.
 - **While writing**, both commands check again about every 4 MiB, or with `--compress-car` every 1 MiB per core if that is more, and before they put the finished files in place, because other processes share the disk. A run can therefore take some megabytes of `--keep-free` before it stops.
 
-With `--json`, stdout then holds the numbers in bytes. `needed_bytes` is the estimate plus `--keep-free`. It is left out when there is no estimate: for `export-tables`, and for a run that had already started. `available_bytes` is `0` when the system reports a full disk or a used-up quota.
+With `--json`, stdout then holds the numbers in bytes. `needed_bytes` is the estimate plus `--keep-free`. It is left out when there is no estimate: for `export-tables`, and for a run that had already started to write the CAR. `available_bytes` is `0` when the system reports a full disk or a used-up quota.
 
 ```json
 {"error":"insufficient disk space in /data: 104.9 GB needed (89.9 GB estimated, 15.0 GB to keep free), 60.2 GB available","error_kind":"insufficient_disk_space","needed_bytes":104900000000,"available_bytes":60200000000}
@@ -961,6 +961,14 @@ A CAR can be compressed with zstd, so that the uncompressed one never has to be 
 `--compress-car` writes the CAR header and then each 1 MiB as a zstd frame with its size and a checksum, and before it a frame that zstd skips with the length of the next. `zstd -d county.car -o plain.car` unpacks the file.
 
 Any other series of zstd frames can be read if each frame names its uncompressed size and holds 1 byte to 4 MiB. The `zstd` command puts the whole CAR in one frame, so its output for a CAR over 4 MiB is refused. Unpack such a file first.
+
+##### Updates in place
+
+With `--compress-car`, an update does not have to write the records of the baseline again. The new CAR starts as a clone of the file of `--base-car`, which shares its blocks on the disk, and `hash` appends the new records and the new index. So it takes about as much disk space as the new records do, also after the old file is deleted. `--base-car` itself does not change, whenever the run ends.
+
+This needs a baseline that `--compress-car` wrote, and `--output-car` on the same filesystem, one that can clone files: APFS on macOS, for example Btrfs or XFS on Linux. In all other cases `hash` writes the new CAR in full. The root CID and the blocks are the same either way. Only the order of the blocks in the file differs: after an update in place, `validate` and `export-tables` look some of them up in an index of the whole file, which `validate` mentions.
+
+What the new CAR leaves out of the baseline, such as the old index and replaced records, stays in the file as bytes that every zstd reader skips. Once these and the frames to write again would be more than a tenth of the file, `hash` writes it in full. That is the usual case when records in most parts of the CAR change. The free space is then checked again, for the whole baseline, before the CAR is written.
 
 #### Publication priority
 

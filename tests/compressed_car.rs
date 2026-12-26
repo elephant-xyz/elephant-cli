@@ -3,7 +3,9 @@
 
 mod support;
 
+use cid::Cid;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use support::{frame, frames, incompressible_pdf, make_pdf_tar_gz, write_record_with_source, zip_dir, Ran, Scratch};
 
@@ -127,7 +129,8 @@ fn the_estimate_counts_what_a_compressed_base_holds() {
 }
 
 /// Unpack what `--compress-car` wrote as mining-node does: before each frame, one that zstd skips and that
-/// holds the length of the next. Each frame names its size, at most 1 MiB, and has a checksum.
+/// holds the length of the next. Each frame names its size, at most 1 MiB, and has a checksum. The length can also
+/// cover one more frame that zstd skips, over what an update left out.
 fn unpack(mut file: &[u8]) -> Vec<u8> {
     let mut car = Vec::new();
     while !file.is_empty() {
@@ -135,8 +138,13 @@ fn unpack(mut file: &[u8]) -> Vec<u8> {
         assert_eq!(head[..8], [0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0]);
         let (frame, rest) = rest.split_at(u32::from_le_bytes(head[8..].try_into().unwrap()) as usize);
         assert_eq!(frame[4] & 4, 4, "a frame without a checksum");
+        let (frame, rest_of_it) = frame.split_at(zstd::zstd_safe::find_frame_compressed_size(frame).unwrap());
+        if !rest_of_it.is_empty() {
+            assert_eq!(rest_of_it[..4], [0x50, 0x2a, 0x4d, 0x18]);
+            assert_eq!(u32::from_le_bytes(rest_of_it[4..8].try_into().unwrap()) as usize, rest_of_it.len() - 8);
+        }
         let size = zstd::zstd_safe::get_frame_content_size(frame).unwrap().unwrap() as usize;
-        assert!((1..=1 << 20).contains(&size), "{size}");
+        assert!(size <= 1 << 20, "{size}");
         car.extend(zstd::bulk::decompress(frame, size).unwrap());
         file = rest;
     }
@@ -258,4 +266,164 @@ fn the_estimate_with_compress_car_counts_compressed_bytes() {
     let inputs = size("small.car") + size("zips/p2.zip") + size("zips/p3.zip");
     assert!((inputs - 1_000_000..inputs).contains(&small), "{small} {inputs}");
     assert_eq!(needed("base.car", &["--compress-car"]) + size("small.car"), small + size("base.car"));
+}
+
+/// Whether a copy in this directory can share its blocks with the original until one of them changes.
+fn clones(scratch: &Scratch) -> bool {
+    std::fs::write(scratch.path("one"), "clone").unwrap();
+    let flag = if cfg!(target_os = "macos") { "-c" } else { "--reflink=always" };
+    let copied = std::process::Command::new("cp").args([flag, "one", "two"]).current_dir(&scratch.0).output().unwrap();
+    copied.status.success()
+}
+
+/// A compressed base with two large sources and a small record between them, and a batch that changes the small one
+/// and adds a record before all others, so that every record gets another place in the shard.
+fn large_base() -> (Scratch, String) {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    for (id, seed) in [("P-2", 7), ("P-4", 9)] {
+        let large = make_pdf_tar_gz(&incompressible_pdf(seed, 20_000_000));
+        write_record_with_source(&scratch, &format!("old/{id}"), id, "LOT", &large);
+    }
+    write_record_with_source(&scratch, "old/P-3", "P-3", "LOT 3", &make_pdf_tar_gz(b"%PDF-1.4\nsmall\n"));
+    write_record_with_source(&scratch, "new/P-3", "P-3", "LOT 3 UPDATED", &make_pdf_tar_gz(b"%PDF-1.4\nlater\n"));
+    write_record_with_source(&scratch, "new/P-1", "P-1", "LOT 1", &make_pdf_tar_gz(b"%PDF-1.4\nfirst\n"));
+    let hash = ["--json", "hash", "old", "--output-car", "base.car", "--compress-car", "--identity-field", "parcel_identifier"];
+    let base = scratch.run(&hash);
+    assert_eq!(base.code, 0, "{}", base.stderr);
+    let root = base.json()["car"]["root"].as_str().unwrap().to_owned();
+    let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o444);
+    std::fs::set_permissions(scratch.path("base.car"), read_only).unwrap();
+    (scratch, root)
+}
+
+/// Merge `new` into a base with and without compression, and compare the two and what `validate` finds.
+fn update(scratch: &Scratch, base: &str, root: &str, out: &str) -> String {
+    let before = std::fs::read(scratch.path(base)).unwrap();
+    let whole = build(scratch, base, root, "whole.car", &[]);
+    let next = build(scratch, base, root, out, &["--compress-car"]);
+    assert_eq!((whole.code, next.code), (0, 0), "{} {}", whole.stderr, next.stderr);
+    assert_eq!(next.json()["records"], whole.json()["records"]);
+    assert!(blocks(scratch, out) == blocks(scratch, "whole.car"));
+    let root = whole.json()["car"]["root"].as_str().unwrap().to_owned();
+    let checked = scratch.run(&["--json", "validate", out, "--output-csv", "errors.csv", "--expected-root", &root]);
+    assert_eq!(checked.code, 0, "{}", checked.stdout);
+    assert_eq!(checked.json()["blocks"], next.json()["car"]["blocks"]);
+    assert!(std::fs::read(scratch.path(base)).unwrap() == before);
+    root
+}
+
+/// The root and the blocks of a CAR, compressed by the CLI or not.
+fn blocks(scratch: &Scratch, name: &str) -> (Cid, BTreeMap<String, Vec<u8>>) {
+    let mut car = std::fs::read(scratch.path(name)).unwrap();
+    if car.starts_with(&[0x50, 0x2a, 0x4d, 0x18]) {
+        car = unpack(&car);
+    }
+    std::fs::write(scratch.path("unpacked.car"), car).unwrap();
+    let (root, blocks) = support::read_car_blocks(&scratch.path("unpacked.car"));
+    (root, blocks.into_iter().map(|(cid, block)| (cid, block.bytes)).collect())
+}
+
+#[test]
+fn an_update_leaves_most_of_a_compressed_base_where_it_is() {
+    let (scratch, root) = large_base();
+    update(&scratch, "base.car", &root, "next.car");
+    if clones(&scratch) {
+        let (base, next) = (std::fs::read(scratch.path("base.car")).unwrap(), std::fs::read(scratch.path("next.car")).unwrap());
+        assert!(next[1_000_000..19_000_000] == base[1_000_000..19_000_000]);
+        assert!(next[21_500_000..39_000_000] == base[21_500_000..39_000_000]);
+    }
+}
+
+#[test]
+fn updates_of_updates_write_the_car_in_full_once_too_much_of_it_is_dead() {
+    let (scratch, mut root) = large_base();
+    let size = |name: &str| scratch.path(name).metadata().unwrap().len();
+    // Each round replaces a source of 1.5 MB that lies between the old records and those of a later round.
+    let mut sizes = Vec::new();
+    let mut base = "base.car".to_owned();
+    for round in 0..8 {
+        std::fs::remove_dir_all(scratch.path("new")).unwrap();
+        for (id, seed) in [("P-3".to_owned(), 100 + round), (format!("P-9{round}"), 200 + round)] {
+            let source = make_pdf_tar_gz(&incompressible_pdf(seed, 1_500_000));
+            write_record_with_source(&scratch, &format!("new/{id}"), &id, &format!("LOT {round}"), &source);
+        }
+        let next = format!("next{round}.car");
+        root = update(&scratch, &base, &root, &next);
+        sizes.push(size(&next) - size("whole.car"));
+        base = next;
+    }
+    // `whole.car` is not compressed, but the sources are not compressible.
+    match clones(&scratch) {
+        true => {
+            assert!(sizes.iter().any(|dead| *dead > 1_000_000), "{sizes:?}");
+            assert!(sizes.windows(2).any(|pair| pair[1] + 1_000_000 < pair[0]), "{sizes:?}");
+            assert!(sizes.iter().all(|dead| *dead < 7_000_000), "{sizes:?}");
+        }
+        false => assert!(sizes.iter().all(|dead| *dead < 100_000), "{sizes:?}"),
+    }
+}
+
+/// A CAR can hold a block twice, and only the first copy is what readers use.
+#[test]
+fn a_damaged_second_copy_and_unreachable_blocks_do_not_stay() {
+    let (scratch, root) = large_base();
+    let (_, held) = blocks(&scratch, "base.car");
+    let chunks: Vec<_> = held.iter().filter(|(_, bytes)| bytes.len() == 1 << 18).take(2).collect();
+    let mut damaged = chunks[0].1.clone();
+    damaged[1000] ^= 1;
+    let unreachable = support::text("nobody links here");
+    let mut sections = Vec::new();
+    for (cid, bytes) in [
+        (Cid::try_from(chunks[0].0.as_str()).unwrap(), &damaged),
+        (unreachable.cid, &unreachable.bytes),
+        (Cid::try_from(chunks[1].0.as_str()).unwrap(), chunks[1].1),
+    ] {
+        sections.extend(support::section(&cid, bytes));
+    }
+    let base = [std::fs::read(scratch.path("base.car")).unwrap(), frames(&sections, 1 << 20, true)].concat();
+    std::fs::write(scratch.path("copies.car"), base).unwrap();
+    let whole = build(&scratch, "copies.car", &root, "whole.car", &[]);
+    let next = build(&scratch, "copies.car", &root, "next.car", &["--compress-car"]);
+    assert_eq!(next.code, 0, "{}", next.stderr);
+    assert!(blocks(&scratch, "next.car") == blocks(&scratch, "whole.car"));
+    let new_root = whole.json()["car"]["root"].as_str().unwrap().to_owned();
+    let checked = scratch.run(&["--json", "validate", "next.car", "--output-csv", "errors.csv", "--expected-root", &new_root]);
+    assert_eq!(checked.code, 0, "{}", checked.stdout);
+    assert_eq!(checked.json()["blocks"], next.json()["car"]["blocks"]);
+}
+
+#[test]
+fn a_killed_update_leaves_the_base_as_it_was() {
+    let (scratch, root) = large_base();
+    let before = std::fs::read(scratch.path("base.car")).unwrap();
+    let merge = ["--identity-field", "parcel_identifier", "--base-car", "base.car", "--base-cid", &root];
+    for wait in (0..200).step_by(20) {
+        let args = [&["hash", "new", "--output-car", "next.car", "--compress-car"][..], &merge].concat();
+        let mut run = scratch.command(&args, &[]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        run.kill().unwrap();
+        run.wait().unwrap();
+        assert!(std::fs::read(scratch.path("base.car")).unwrap() == before, "{wait}");
+    }
+    update(&scratch, "base.car", &root, "next.car");
+}
+
+/// The bytes that `hash` asks for beside `--keep-free`.
+fn estimate(scratch: &Scratch, base: &str, root: &str, extra: &[&str]) -> u64 {
+    let ran = build(scratch, base, root, "next.car", &[&["--keep-free", "1000000000000000000"], extra].concat());
+    assert_eq!(ran.code, 2, "{}", ran.stdout);
+    ran.json()["needed_bytes"].as_u64().unwrap() - 1_000_000_000_000_000_000
+}
+
+#[test]
+fn the_estimate_counts_a_tenth_of_a_base_that_can_stay_in_place() {
+    let (scratch, root) = large_base();
+    let car = unpack(&std::fs::read(scratch.path("base.car")).unwrap());
+    // The same bytes, but the header is not alone in its frame.
+    std::fs::write(scratch.path("other.car"), frames(&car, 1 << 20, true)).unwrap();
+    let size = |name: &str| scratch.path(name).metadata().unwrap().len();
+    let inputs = estimate(&scratch, "other.car", &root, &["--compress-car"]) - size("other.car");
+    let base = size("base.car") / if clones(&scratch) { 10 } else { 1 };
+    assert_eq!(estimate(&scratch, "base.car", &root, &["--compress-car"]), inputs + base);
 }

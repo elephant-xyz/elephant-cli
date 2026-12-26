@@ -811,8 +811,15 @@ impl Builder {
             .into());
         }
 
-        let mut writer = Archive::with_shard_limit(output_car, shard_limit, space)?;
         let records: Vec<RecordRef> = self.records.into_values().map(|(_, record)| record).collect();
+        let over = self.base.as_ref().map(|base| over(base, &records, output_car, shard_limit, space)).transpose()?.flatten();
+        let mut writer = match over {
+            Some(writer) => writer,
+            None => {
+                space.whole()?;
+                Archive::with_shard_limit(output_car, shard_limit, space)?
+            }
+        };
         let width = threads.max(1);
         let mut at = 0;
         // ponytail: properties normally hold one or a few groups; many groups interleaved
@@ -849,7 +856,30 @@ impl Builder {
     }
 }
 
+/// See `Archive::over`: `base` with only the blocks of the `records` that stay from it.
+fn over<'a>(
+    base: &BaseCar,
+    records: &[RecordRef],
+    output_car: Target<'_>,
+    shard_limit: usize,
+    space: &'a Space,
+) -> Result<Option<Archive<'a>>, Fail> {
+    let mut keep = HashSet::new();
+    for record in records.iter().filter(|record| record.item.is_none()) {
+        keep.insert(record.cid);
+        for root in &record.archives {
+            keep.extend(tree(root, base)?.into_iter().flatten());
+        }
+    }
+    // Only the first copy of a block was verified.
+    let intact = |cid: &Cid, place| Ok(base.verified.get(cid) == Some(&place) || cids::intact(cid, &base.car.bytes(place)?));
+    Archive::over(&base.car, keep, intact, output_car, shard_limit, space)
+}
+
 fn emit_base(record: &RecordRef, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(), Fail> {
+    if writer.has(&record.cid) {
+        return writer.record_group(&record.cid.to_string());
+    }
     let place = *base.verified.get(&record.cid).ok_or_else(|| format!("missing base block {}", record.cid))?;
     writer.put_block(&record.cid, &base.car.bytes(place)?)?;
     for archive_root in &record.archives {
@@ -871,9 +901,8 @@ fn emit_input(cid: &Cid, entry: &Materialized, writer: &mut Archive<'_>) -> Resu
     writer.record_group(&cid.to_string())
 }
 
-/// Emit all UnixFS blocks under `root` from the verified base CAR in bottom-up level order
-/// (leaves first, ending with `root`), matching `unixfs::blocks` and deduplicating within the current shard.
-fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(), Fail> {
+/// All UnixFS blocks under `root` in the verified base CAR, by level, `root` first.
+fn tree(root: &Cid, base: &BaseCar) -> Result<Vec<Vec<Cid>>, Fail> {
     let mut levels: Vec<Vec<Cid>> = vec![vec![*root]];
     while let Some(current) = levels.last() {
         let mut next = Vec::new();
@@ -889,7 +918,13 @@ fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(
         }
         levels.push(next);
     }
-    for level in levels.into_iter().rev() {
+    Ok(levels)
+}
+
+/// Emit all UnixFS blocks under `root` from the verified base CAR in bottom-up level order
+/// (leaves first, ending with `root`), matching `unixfs::blocks` and deduplicating within the current shard.
+fn emit_unixfs(root: &Cid, base: &BaseCar, writer: &mut Archive<'_>) -> Result<(), Fail> {
+    for level in tree(root, base)?.into_iter().rev() {
         for cid in level {
             if writer.mark_written(cid) {
                 let place = *base.verified.get(&cid).ok_or_else(|| format!("missing base block {cid}"))?;

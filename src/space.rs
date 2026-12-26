@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use tempfile::TempPath;
+use tempfile::{NamedTempFile, TempPath};
 
 /// Bytes written between two looks at the free space, and the most written at once.
 const STEP: u64 = 4 << 20;
@@ -46,6 +46,8 @@ pub struct Space {
     keep: u64,
     dirs: Vec<PathBuf>,
     written: AtomicU64,
+    /// Where the CAR goes, and the most bytes it can take when nothing of its base can stay in place.
+    pub whole: Option<(PathBuf, u64)>,
     /// The first shortage met while writing.
     short: OnceLock<Shortage>,
 }
@@ -67,7 +69,13 @@ impl Space {
             }
         }
         let dirs = disks.into_values().map(|(dir, _)| dir).collect();
-        Ok(Space { keep, dirs, written: AtomicU64::new(0), short: OnceLock::new() })
+        Ok(Space { keep, dirs, written: AtomicU64::new(0), whole: None, short: OnceLock::new() })
+    }
+
+    /// Refuse to go on when a CAR that has to be written in full does not fit.
+    pub fn whole(&self) -> Result<(), Fail> {
+        let whole = self.whole.clone();
+        whole.map_or(Ok(()), |whole| Space::new(self.keep, [whole]).map(drop))
     }
 
     /// Count bytes just written, and look at the free space every `STEP` of them. Fails for every writer
@@ -169,6 +177,35 @@ impl Output {
             return Ok(());
         };
         staged.persist(&self.path).map_err(|error| format!("cannot write {}: {}", self.path.display(), error.error))
+    }
+}
+
+/// A temporary file in `dir` with the content of `from`. The two share their blocks on the disk until one of them
+/// changes, so it takes almost no space. Fails where the filesystem cannot do that, or `dir` is on another one.
+#[cfg(target_os = "macos")]
+pub fn clone(from: &File, dir: &Path) -> std::io::Result<NamedTempFile> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt, unix::fs::PermissionsExt};
+    tempfile::Builder::new().make_in(dir, |path| {
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `from` is open, and `name` ends with a zero and lives through the call.
+        if unsafe { libc::fclonefileat(from.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The clone has the permissions of the original, which can be read-only.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| File::options().read(true).write(true).open(path))
+            .inspect_err(|_| drop(std::fs::remove_file(path)))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clone(from: &File, dir: &Path) -> std::io::Result<NamedTempFile> {
+    use std::os::fd::AsRawFd;
+    let to = NamedTempFile::new_in(dir)?;
+    // SAFETY: both files are open, and the call takes no pointer.
+    match unsafe { libc::ioctl(to.as_file().as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } {
+        0 => Ok(to),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 
