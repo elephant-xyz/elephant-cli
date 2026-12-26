@@ -649,3 +649,18 @@ fn rejects_a_short_chunk_import_and_missing_final_root() {
         assert_eq!(server.requests().len(), 1);
     }
 }
+
+#[test]
+fn reports_what_the_node_answered_before_it_closed_the_connection() {
+    let scratch = Scratch::new();
+    let block = support::text(&"x".repeat(30_000_000));
+    support::write_car(&scratch.path("large.car"), &block.cid, std::slice::from_ref(&block));
+    let refusal = "HTTP/1.1 413 Too Large\r\nx-request-id: 7\r\ncontent-length: 18\r\n\r\nat most 20 GB here";
+    for (answer, expected) in [(refusal, refusal), ("", "it sent no answer")] {
+        let url = support::http::cut_off(1_000_000, answer);
+        let ran = scratch.run(&["upload", "large.car", "--api", &url]);
+        assert_eq!(ran.code, 2);
+        assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+        assert!(ran.stderr.contains("the connection broke after "), "{}", ran.stderr);
+    }
+}

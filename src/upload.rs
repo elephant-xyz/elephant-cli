@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use ureq::unversioned::resolver::DefaultResolver;
 
 pub struct Target {
     pub api: String,
@@ -60,7 +61,8 @@ impl Target {
     }
 
     fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build().into();
+        let config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build();
+        let agent = ureq::Agent::with_parts(config, crate::answer::connector(), DefaultResolver::default());
         let mut request = agent.post(format!("{}/api/v0/{call}", self.api));
         if let Some(token) = &self.token {
             request = request.header("authorization", format!("Bearer {token}"));
