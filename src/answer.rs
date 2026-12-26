@@ -62,8 +62,11 @@ impl<T: Transport> Transport for Below<T> {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
         let done = self.inner.transmit_output(amount, timeout);
         match (done, &mut *lock(&self.broken)) {
+            // One write of `Above` can be several here. The first error is the cause.
             (Err(Error::Io(error)), Some(last)) => {
-                *last = Err(error);
+                if last.is_ok() {
+                    *last = Err(error);
+                }
                 Ok(())
             }
             (done, _) => done,

@@ -99,14 +99,15 @@ impl Target {
         let text = response.body_mut().with_config().limit(64 << 20).read_to_string()?;
         if !status.is_success() {
             let call = call.split('?').next().unwrap_or(call);
+            let text = self.redacted(text);
             return Err(format!("{call} failed: {} {}: {text}", status.as_u16(), status.canonical_reason().unwrap_or("")).into());
         }
         Ok(text)
     }
 
-    /// An error that quotes a server, without the token: a server can repeat what it was sent.
-    fn redacted(&self, error: String) -> String {
-        self.token.as_ref().map_or(error.clone(), |token| error.replace(token, "<token>"))
+    /// What a server said, without the token: a server can repeat what it was sent.
+    fn redacted(&self, text: String) -> String {
+        self.token.as_ref().map_or(text.clone(), |token| text.replace(token, "<token>"))
     }
 
     /// A retry can reuse an independent pin, but must still read back the bytes.
