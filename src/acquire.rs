@@ -533,7 +533,7 @@ impl Workflow {
                     args[1].as_str().ok_or("Expected a string body")?,
                 )
                 .map_err(|e| e.to_string()),
-                "http" => request(agent, may_have_idle, &args[0], deadline).map_err(|e| e.to_string()),
+                "http" => request(agent, may_have_idle, &args[0], deadline, &mut last_status).map_err(|e| e.to_string()),
                 "replied" => {
                     last_status = args[0].as_u64();
                     Ok(Value::Null)
@@ -647,13 +647,14 @@ impl Workflow {
         if Instant::now() >= deadline {
             return Err(timeout().into());
         }
-        outcome.map_err(|message| match last_status {
+        let failed = |message: String| match last_status {
             Some(status) if status >= 400 => Fail::from(Refused { status, message }),
             _ => message.into(),
-        })?;
-        let result = result.ok_or("Workflow exited before completing")?;
+        };
+        outcome.map_err(failed)?;
+        let result = result.ok_or_else(|| failed("Workflow exited before completing".into()))?;
         if action == "fetch" {
-            let source = source_url.as_deref().ok_or("fetch must save at least one capture")?;
+            let source = source_url.as_deref().ok_or_else(|| failed("fetch must save at least one capture".into()))?;
             let source_file = prepared.join("source_http_request.json");
             if captures.len() == 1 && !source_file.exists() && !prepared.join("captures.json").exists() {
                 std::fs::write(source_file, crate::canonical::pretty(&captures[0]["request"]))?;
@@ -741,7 +742,14 @@ fn retrying<T>(stale: bool, send: impl Fn(bool) -> Result<T, Fail>) -> Result<T,
     }
 }
 
-fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline: Instant) -> Result<Value, Fail> {
+/// `last_status` is set even when the body of the reply cannot be read.
+fn request(
+    agent: &ureq::Agent,
+    may_have_idle: &mut bool,
+    spec: &Value,
+    deadline: Instant,
+    last_status: &mut Option<u64>,
+) -> Result<Value, Fail> {
     let url = prepare::address(spec)?;
     let method = spec["method"].as_str().unwrap_or("GET");
     if !matches!(method, "GET" | "POST") {
@@ -785,6 +793,7 @@ fn request(agent: &ureq::Agent, may_have_idle: &mut bool, spec: &Value, deadline
     })?;
     *may_have_idle = true;
     let status = response.status().as_u16();
+    *last_status = Some(status.into());
     let headers: serde_json::Map<_, _> =
         response.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
     if status == 429 {

@@ -121,14 +121,22 @@
         if (res.status === 429) return { status: 429, headers };
         // Bound the decoded body even when Content-Length describes compressed data.
         let binary = '';
-        for await (const bytes of res.body ?? []) {
-          if (binary.length + bytes.length > 64 * 1024 * 1024) throw Error('Browser download exceeds 64 MiB');
-          for (let i = 0; i < bytes.length; i += 32768) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+        try {
+          for await (const bytes of res.body ?? []) {
+            if (binary.length + bytes.length > 64 * 1024 * 1024) throw Error('Browser download exceeds 64 MiB');
+            for (let i = 0; i < bytes.length; i += 32768) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+            }
           }
+        } catch (error) {
+          return { status: res.status, headers, failed: String(error?.message ?? error) };
         }
         return { url: res.url, status: res.status, headers, encoded: btoa(binary) };
       }, url, options);
+      if (reply.failed) {
+        call('replied', reply.status);
+        throw Error(reply.failed);
+      }
       return response({ ...reply, post });
     },
     content: async () => call('evaluate', 'document.documentElement.outerHTML'),

@@ -145,24 +145,62 @@ fn a_caught_browser_rate_limit_still_stops_the_workflow() {
     assert_eq!(calls.join().unwrap().len(), 1);
 }
 
+/// Answers with this status and a body that ends too early.
+fn cut_off(status: u16) -> http::Reply {
+    http::Reply { status, headers: vec![("Content-Encoding".into(), "gzip".into())], body: vec![0x1f, 0x8b, 8, 0] }
+}
+
+fn refusing_site() -> http::Server {
+    http::serve(|r| match r.path.as_str() {
+        "/refused" => http::Reply { status: 403, headers: vec![], body: b"no".to_vec() },
+        "/refused-cut" => cut_off(403),
+        "/cut" => cut_off(200),
+        _ => http::ok("<p>record</p>"),
+    })
+}
+
+const REFUSALS: [(&str, &str, Option<u16>); 5] = [
+    (r#"["/record", "/refused"]"#, "throw Error('no record')", Some(403)),
+    (r#"["/refused", "/record"]"#, "throw Error('no record')", None),
+    (r#"["/refused"]"#, "", Some(403)),
+    (r#"["/refused-cut"]"#, "", Some(403)),
+    (r#"["/refused", "/cut"]"#, "", None),
+];
+
 #[test]
 fn a_failed_workflow_names_the_http_error_it_was_last_answered_with() {
-    let site = http::serve(|r| match r.path.as_str() {
-        "/refused" => http::Reply { status: 403, headers: vec![], body: b"no".to_vec() },
-        _ => http::ok("<p>record</p>"),
-    });
-    for (paths, status) in [(r#"["/record", "/refused"]"#, json!(403)), (r#"["/refused", "/record"]"#, Value::Null)] {
+    let site = refusing_site();
+    for (paths, end, status) in REFUSALS {
         let js = r#"export async function fetch({tools: {http}}) {
             for (const path of PATHS) await http.get('SITE' + path)
-            throw Error('no record')
+            END
         }"#
         .replace("PATHS", paths)
+        .replace("END", end)
         .replace("SITE", &site.url);
         let ran = fetch(&Scratch::new(), &js, &["--json"]);
         assert_eq!(ran.code, 2, "{}", ran.stderr);
         assert_eq!(ran.json()["error_kind"], "workflow_failed");
-        assert!(ran.json()["error"].as_str().unwrap().contains("no record"), "{}", ran.stdout);
-        assert_eq!(ran.json()["http_status"], status, "{paths}");
+        assert_eq!(ran.json()["http_status"], json!(status), "{paths}");
+    }
+}
+
+#[test]
+fn a_failed_page_fetch_names_the_http_error_too() {
+    let Some(chrome) = Chrome::start() else { return };
+    let site = refusing_site();
+    for (paths, end, status) in REFUSALS {
+        let js = r#"export async function fetch({tools: {page}}) {
+            await page.goto('SITE/record')
+            for (const path of PATHS) await page.fetch(path)
+            END
+        }"#
+        .replace("PATHS", paths)
+        .replace("END", end)
+        .replace("SITE", &site.url);
+        let ran = fetch(&Scratch::new(), &js, &["--cdp-url", &chrome.url, "--json"]);
+        assert_eq!(ran.code, 2, "{}", ran.stderr);
+        assert_eq!(ran.json()["http_status"], json!(status), "{paths}: {}", ran.stdout);
     }
 }
 
