@@ -631,3 +631,36 @@ fn rejects_a_short_chunk_import_and_missing_final_root() {
         assert_eq!(server.requests().len(), 1);
     }
 }
+
+#[test]
+fn uploads_tables_v2_part_by_part_and_names_the_county_by_its_index() {
+    let scratch = Scratch::new();
+    scratch.lexicon();
+    scratch.lexicon_upload();
+    scratch.copy("hash/batch/county", "county");
+    let hashed = scratch.run(&["hash", "county", "--output-csv", "h.csv", "--output-car", "county.car", "--format-version", "3"]);
+    assert_eq!(hashed.code, 0, "{}", hashed.stderr);
+    let exported = scratch.run(&["--json", "export-tables", "county.car", "--output", "tables", "--format-version", "2"]);
+    assert_eq!(exported.code, 0, "{}", exported.stderr);
+    let document: Value = serde_json::from_str(&scratch.text("tables/tables.json")).unwrap();
+    let index = document["relationships"]["tabular_export_has_data_group_index"]["to"].as_str().unwrap();
+    let merkle = document["entities"][index]["merkle_cid"].clone();
+    let parts = document["relationships"]["tabular_export_table_has_tabular_export_part"].as_array().unwrap().len();
+    let server = node(Fault::None);
+    let ran = upload(&scratch, &server);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let summary = ran.json();
+    assert_eq!(summary["root"], exported.json()["root"]);
+    assert_eq!((&summary["county_root"], &summary["index"], &summary["parts"]), (&Value::Null, &merkle, &json!(parts)));
+    let adds = server.requests().iter().filter(|request| request.path.starts_with("/api/v0/add")).count();
+    assert!(adds > 0 && adds <= parts, "{adds} adds for {parts} parts");
+    // A changed part is refused before anything is sent.
+    let (table, _) = document["relationships"]["tabular_export_table_has_tabular_export_part"][0]
+        .as_object()
+        .map(|edge| (edge["from"].as_str().unwrap(), edge["to"].as_str().unwrap()))
+        .unwrap();
+    let name = document["entities"][table]["name"].as_str().unwrap();
+    std::fs::write(scratch.path(&format!("tables/{name}/part-00000.parquet")), b"changed").unwrap();
+    let refused = upload(&scratch, &node(Fault::None));
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+}
