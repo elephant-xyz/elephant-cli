@@ -15,15 +15,7 @@ const REFERENCES: &str = "data_group_index_shard_has_data_group_reference";
 fn county() -> Scratch {
     let scratch = Scratch::new();
     scratch.lexicon();
-    let from = support::fixtures().join("lexicon-upload");
-    let mut manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
-    let added: Value = serde_json::from_slice(&std::fs::read(from.join("manifest.json")).unwrap()).unwrap();
-    for (key, entry) in added.as_object().unwrap() {
-        let cid = entry["ipfsCid"].as_str().unwrap();
-        std::fs::copy(from.join(format!("{cid}.json")), scratch.path(&format!("schemas/{cid}.json"))).unwrap();
-        manifest[key] = entry.clone();
-    }
-    std::fs::write(scratch.path("schemas/manifest.json"), manifest.to_string()).unwrap();
+    scratch.lexicon_upload();
     scratch.copy("hash/batch/county", "county");
     scratch
 }
@@ -183,4 +175,70 @@ fn incremental_merges_read_and_write_v3_and_move_a_v2_base_to_v3() {
         let (checked, plain) = (validate(&scratch, out), validate(&scratch, "base-v2.car"));
         assert_eq!(checked.json()["errors"], plain.json()["errors"], "{}", checked.stdout);
     }
+}
+
+/// Tables of a v3 county CAR, written as v1 and as v2.
+fn exported(scratch: &Scratch) {
+    assert_eq!(hash(scratch, "county", "v3.car", &["--format-version", "3"]).code, 0);
+    for (version, out) in [("1", "tables-v1"), ("2", "tables-v2")] {
+        let ran = scratch.run(&["--json", "export-tables", "v3.car", "--output", out, "--format-version", version]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(ran.json()["format_version"], version.parse::<u64>().unwrap());
+    }
+}
+
+#[test]
+fn writes_tables_v2_as_the_lexicon_upload_tables_group() {
+    let scratch = county();
+    exported(&scratch);
+    let document: Value = serde_json::from_str(&scratch.text("tables-v2/tables.json")).unwrap();
+    assert_eq!(document["label"], "Upload Tables");
+    // Still one raw block: the parts are pinned one by one, never walked to through the root.
+    let (root, blocks) = read_car_blocks(&scratch.path("tables-v2/tables.car"));
+    assert_eq!(root.codec(), 0x55);
+    assert_eq!(blocks[&root.to_string()].bytes, scratch.text("tables-v2/tables.json").into_bytes());
+    // The index is the county root's own entity.
+    let (county, _) = read_car(&scratch.path("v3.car"));
+    let index_key = county["relationships"][SHARDS][0]["from"].as_str().unwrap();
+    let edge = &document["relationships"]["tabular_export_has_data_group_index"];
+    assert_eq!(edge["to"], index_key);
+    assert_eq!(document["entities"][index_key], county["entities"][index_key]);
+    // The same Parquet parts as v1, listed per table in order.
+    let v1: Value = serde_json::from_str(&scratch.text("tables-v1/tables.json")).unwrap();
+    let mut from_v1: Vec<(String, u64, String)> = Vec::new();
+    for (name, table) in v1["tables"].as_object().unwrap() {
+        for (at, part) in table["parts"].as_array().unwrap().iter().enumerate() {
+            from_v1.push((name.clone(), at as u64, part["cid"]["/"].as_str().unwrap().to_string()));
+        }
+    }
+    let mut from_v2: Vec<(String, u64, String)> = Vec::new();
+    let entities = &document["entities"];
+    for table_edge in document["relationships"]["tabular_export_table_has_tabular_export_part"].as_array().unwrap() {
+        let (table, part) = (&entities[table_edge["from"].as_str().unwrap()], &entities[table_edge["to"].as_str().unwrap()]);
+        let cid = part["block_cid"]["/"].as_str().unwrap().to_string();
+        from_v2.push((table["name"].as_str().unwrap().to_string(), part["position"].as_u64().unwrap(), cid));
+    }
+    from_v1.sort();
+    from_v2.sort();
+    assert!(!from_v1.is_empty());
+    assert_eq!(from_v2, from_v1);
+    assert_eq!(rows(&scratch.path("tables-v2")), rows(&scratch.path("tables-v1")));
+}
+
+#[test]
+fn tables_v2_need_a_v3_county_and_the_lexicon_upload_tables_group() {
+    let scratch = county();
+    assert_eq!(hash(&scratch, "county", "v2.car", &[]).code, 0);
+    let ran = scratch.run(&["export-tables", "v2.car", "--output", "tables", "--format-version", "2"]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("needs a DataGroupIndex v3 county CAR"), "{}", ran.stderr);
+    assert_eq!(hash(&scratch, "county", "v3.car", &["--format-version", "3"]).code, 0);
+    let mut manifest: Value = serde_json::from_str(&scratch.text("schemas/manifest.json")).unwrap();
+    manifest.as_object_mut().unwrap().remove("Upload_Tables");
+    std::fs::write(scratch.path("schemas/manifest.json"), manifest.to_string()).unwrap();
+    let ran = scratch.run(&["export-tables", "v3.car", "--output", "tables", "--format-version", "2"]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("no Upload Tables data group"), "{}", ran.stderr);
+    let ran = scratch.run(&["export-tables", "v3.car", "--output", "tables", "--format-version", "3"]);
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
 }

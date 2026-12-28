@@ -969,10 +969,22 @@ pub fn export(
     cap: u64,
     atlas: Option<&Atlas>,
     decode_source_documents: bool,
+    version: u8,
     schemas: &mut Schemas,
 ) -> Result<Exported, Fail> {
     let car = Car::open(file)?;
     let head = read_head(&car)?;
+    // v2 tables carry the county's v3 index entity: refuse before writing anything else.
+    let index = match version {
+        2 => Some(
+            head.index
+                .as_ref()
+                .and_then(car::Index::entity)
+                .cloned()
+                .ok_or("CountyTables v2 needs a DataGroupIndex v3 county CAR: hash it with --format-version 3")?,
+        ),
+        _ => None,
+    };
     let root = head.root;
     let fallback: OnceLock<Segment> = OnceLock::new();
 
@@ -1163,15 +1175,34 @@ pub fn export(
             (writer.table.name.as_str(), json!({ "parts": parts, "rows": writer.total }))
         })
         .collect();
-    let document = json!({
-        "codec": "zstd",
-        "county_root": { "/": root.to_string() },
-        "label": "CountyTables",
-        "part_size_bytes": cap,
-        "tables": tables,
-        "version": 1,
-    })
-    .to_string();
+    let listed: Vec<crate::tabular::Table> = export
+        .writers
+        .iter()
+        .map(|writer| crate::tabular::Table {
+            name: writer.table.name.clone(),
+            rows: writer.total,
+            parts: writer.parts.iter().map(|part| (part.cid.to_string(), part.bytes, part.rows)).collect(),
+        })
+        .collect();
+    let written: Vec<(String, u64, usize)> =
+        export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect();
+    let sources = export.sources.len();
+    let document = match &index {
+        Some(index) => {
+            let document = crate::tabular::root(index, cap, &listed)?;
+            lexicon_check(&document, schemas)?;
+            document
+        }
+        None => json!({
+            "codec": "zstd",
+            "county_root": { "/": root.to_string() },
+            "label": "CountyTables",
+            "part_size_bytes": cap,
+            "tables": tables,
+            "version": 1,
+        })
+        .to_string(),
+    };
     let tables_root = cids::of(cids::RAW, document.as_bytes());
     std::fs::write(output.join("tables.json"), &document)?;
     // Keep the one-block CAR for RPC import and consumers of the car field.
@@ -1201,13 +1232,29 @@ pub fn export(
         std::fs::write(&atlas.page, format!("{}\n", serde_json::to_string_pretty(&page)?))?;
         group = Some(label);
     }
-    Ok(Exported {
-        root: tables_root.to_string(),
-        county_root: root.to_string(),
-        tables: export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect(),
-        group,
-        sources: export.sources.len(),
-    })
+    Ok(Exported { root: tables_root.to_string(), county_root: root.to_string(), tables: written, group, sources })
+}
+
+/// A v2 tables root must be valid against the lexicon's Upload Tables data group before it is written.
+fn lexicon_check(document: &str, schemas: &mut Schemas) -> Result<(), Fail> {
+    let Some(schema) = schemas.group(crate::tabular::LABEL)? else {
+        return Err("the lexicon has no Upload Tables data group, which CountyTables v2 needs".into());
+    };
+    let group = crate::lexicon::Lexicon::new().group(&schema, schemas)?;
+    let value: Value = serde_json::from_str(document)?;
+    let inline = |pointer: &str| -> Result<std::borrow::Cow<'_, Value>, String> {
+        Err(format!("{pointer} is not in the packed data group"))
+    };
+    let (packing, found) = crate::packed::validate(&group, &value, &inline);
+    let mut problems: Vec<String> = packing.into_iter().map(|(path, message)| format!("{path}: {message}")).collect();
+    match found {
+        None => problems.push("the Upload Tables schema cannot be used".into()),
+        Some(findings) => problems.extend(findings.into_iter().map(|finding| format!("{}: {}", finding.path, finding.message))),
+    }
+    match problems.first() {
+        None => Ok(()),
+        Some(first) => Err(format!("the tables root does not match the lexicon's Upload Tables ({first})").into()),
+    }
 }
 
 #[cfg(test)]

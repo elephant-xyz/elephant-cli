@@ -326,9 +326,14 @@ fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Impo
     Ok(Imported { root, blocks, chunks, gateway_url, uploaded_at })
 }
 
+/// A part as a tables root records it: its CID and byte count, either missing in a broken v1 root.
+type Recorded = (Option<Cid>, Option<u64>);
+
 pub struct Tables {
     pub imported: Imported,
-    pub county_root: String,
+    /// The county CAR's root (v1), or none: a v2 root names its county by the index merkle_cid.
+    pub county_root: Option<String>,
+    pub index: Option<String>,
     pub parts: usize,
 }
 
@@ -352,25 +357,39 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     }
     let document: Value = serde_json::from_slice(bytes).map_err(|error| format!("{root}: {error}"))?;
     let link = |value: &Value| value["/"].as_str().and_then(|text| Cid::try_from(text).ok());
-    let (Some("CountyTables"), Some(county), Some(listed)) =
-        (document["label"].as_str(), link(&document["county_root"]), document["tables"].as_object())
-    else {
-        return Err(format!("{} does not hold a CountyTables root", index.display()).into());
+    // Each table's parts in order: (CID, recorded bytes), from a v1 or a v2 root.
+    let mut listed: Vec<(String, Vec<Recorded>)> = Vec::new();
+    let (county, upload_index) = if document["label"] == crate::tabular::LABEL {
+        let read = crate::tabular::read(&document).map_err(|error| format!("{}: {error}", index.display()))?;
+        for (table, parts) in read.tables {
+            listed.push((table, parts.into_iter().map(|(cid, bytes)| (Some(cid), Some(bytes))).collect()));
+        }
+        (None, Some(read.index))
+    } else {
+        let (Some("CountyTables"), Some(county), Some(tables)) =
+            (document["label"].as_str(), link(&document["county_root"]), document["tables"].as_object())
+        else {
+            return Err(format!("{} does not hold a CountyTables root", index.display()).into());
+        };
+        for (table, entry) in tables {
+            let Some(entries) = entry["parts"].as_array() else {
+                return Err(format!("{} records no parts list for {table}", index.display()).into());
+            };
+            listed.push((table.clone(), entries.iter().map(|part| (link(&part["cid"]), part["bytes"].as_u64())).collect()));
+        }
+        (Some(county.to_string()), None)
     };
     // Every part is checked on disk before anything is sent.
     let mut parts = Vec::new();
-    for (table, entry) in listed {
-        let Some(entries) = entry["parts"].as_array() else {
-            return Err(format!("{} records no parts list for {table}", index.display()).into());
-        };
-        for (at, part) in entries.iter().enumerate() {
+    for (table, entries) in &listed {
+        for (at, (cid, recorded)) in entries.iter().enumerate() {
             let file = dir.join(table).join(format!("part-{at:05}.parquet"));
-            let Some(cid) = link(&part["cid"]) else {
+            let Some(cid) = *cid else {
                 return Err(format!("{} records no CID for {table} part {at}", index.display()).into());
             };
             let source = File::open(&file).map_err(|error| format!("{}: {error}", file.display()))?;
             let size = source.metadata()?.len();
-            let recorded = part["bytes"].as_u64().ok_or_else(|| format!("missing byte count for {}", file.display()))?;
+            let recorded = recorded.ok_or_else(|| format!("missing byte count for {}", file.display()))?;
             if size != recorded {
                 return Err(format!("{} is {size} bytes but {} records {recorded}", file.display(), index.display()).into());
             }
@@ -418,5 +437,5 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         Err(error) => Err(error),
     })?;
     let imported = verify(target, *root, 1, 1)?;
-    Ok(Tables { imported, county_root: county.to_string(), parts: parts.len() })
+    Ok(Tables { imported, county_root: county, index: upload_index, parts: parts.len() })
 }

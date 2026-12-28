@@ -115,6 +115,21 @@ impl Scratch {
         self.copy("lexicon", "schemas");
     }
 
+    /// Lay the Upload and Upload Tables data groups and their classes (elephant-xyz/lexicon#241) over
+    /// the schema cache.
+    #[allow(dead_code)]
+    pub fn lexicon_upload(&self) {
+        let from = fixtures().join("lexicon-upload");
+        let mut manifest: Value = serde_json::from_str(&self.text("schemas/manifest.json")).unwrap();
+        let added: Value = serde_json::from_slice(&std::fs::read(from.join("manifest.json")).unwrap()).unwrap();
+        for (key, entry) in added.as_object().unwrap() {
+            let cid = entry["ipfsCid"].as_str().unwrap();
+            std::fs::copy(from.join(format!("{cid}.json")), self.path(&format!("schemas/{cid}.json"))).unwrap();
+            manifest[key] = entry.clone();
+        }
+        std::fs::write(self.path("schemas/manifest.json"), manifest.to_string()).unwrap();
+    }
+
     /// Fill the schema cache with the source_http_request-class lexicon snapshot.
     pub fn lexicon_v2(&self) {
         self.copy("lexicon-source-class", "schemas");

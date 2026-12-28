@@ -39,6 +39,7 @@ mod serve;
 mod signal;
 mod split;
 mod tables;
+mod tabular;
 mod transform;
 mod units;
 mod unixfs;
@@ -250,7 +251,7 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\n--format-version 2 writes it as the lexicon's Upload Tables data group, checked against the lexicon, over the\nindex of a DataGroupIndex v3 county CAR (hash --format-version 3). The Parquet parts are the same as in v1.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
@@ -261,6 +262,9 @@ struct ExportTables {
     /// Largest part file, as a byte count with an optional k, m or g
     #[arg(long, value_name = "BYTES", default_value = "1g")]
     part_size: String,
+    /// Tables root format: 1, or 2 for the lexicon's Upload Tables data group (needs a v3 county CAR)
+    #[arg(long, value_name = "VERSION", env = "ELEPHANT_TABLES_FORMAT_VERSION", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    format_version: u8,
     /// Also write the camelCase summary to a separate file
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
@@ -754,7 +758,8 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         state: args.state.clone(),
         fips: args.fips.clone(),
     });
-    let exported = tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &mut schemas)
+    let decode = args.decode_source_documents;
+    let exported = tables::export(&args.input, &args.output, cap, atlas.as_ref(), decode, args.format_version, &mut schemas)
         .map_err(|error| format!("Failed to export tables: {error}"))?;
     let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let listed: serde_json::Map<String, Value> =
@@ -768,6 +773,7 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         "countyRoot": exported.county_root,
         "partSizeBytes": cap,
         "codec": "zstd",
+        "formatVersion": args.format_version,
         "tables": listed,
         "parts": parts,
         "exportedAt": report::now(),
@@ -847,6 +853,7 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
                 "api": target.api,
                 "root": sent.imported.root.to_string(),
                 "countyRoot": sent.county_root,
+                "index": sent.index,
                 "parts": sent.parts,
                 "gatewayUrl": sent.imported.gateway_url,
                 "uploadedAt": sent.imported.uploaded_at,

@@ -1109,7 +1109,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 - `<output>/<table>/part-NNNNN.parquet`: one table per lexicon class, one per relationship type, and `properties` for legacy property entries. Which table a block belongs to comes from the schemas, never from a file name. Parts are zstd-compressed and split at `--part-size`.
 - A [standalone data group](#standalone-data-groups) has no row in `properties`; its rows in the other tables have a null `property_cid` and keep `data_group_cid`. A PDF it embeds is written to `source_documents/<group cid>/<name>.pdf`.
-- `<output>/tables.json` holds the compact `CountyTables` v1 manifest. It records the county root and each part's CID as `{"/":"<cid>"}`, plus row and byte counts. Parts keep their UnixFS CIDs from `ipfs add --cid-version 1 --raw-leaves` with 256 KiB chunks.
+- `<output>/tables.json` holds the compact `CountyTables` v1 manifest. It records the county root and each part's CID as `{"/":"<cid>"}`, plus row and byte counts. Parts keep their UnixFS CIDs from `ipfs add --cid-version 1 --raw-leaves` with 256 KiB chunks. With `--format-version 2` it holds the lexicon's [Upload Tables data group](#countytables-v2) instead.
 - `root` and `groups.<label>.tables` name the exact bytes of `tables.json` as one CIDv1 raw block (codec `0x55`, sha2-256). Read the full JSON at `/ipfs/<root>?format=raw`. The county CAR keeps its own CID in `countyRoot` and `groups.<label>.cid`.
 - `<output>/tables.car` carries just that raw block for Kubo and Filebase RPC import and for existing CAR readers. Keep both files together.
 - `--output-json` writes the summary (`output`, `manifest`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`) to a separate path. The `manifest` and `car` fields point to the two files above.
@@ -1124,6 +1124,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `<INPUT>` | The county CAR. | None |
 | `--output <DIR>` | Directory for the tables. Required. | None |
 | `--part-size <BYTES>` | Largest part file, a byte count with an optional `k`, `m` or `g`. | `1g` |
+| `--format-version <1\|2>` | Tables root format: `1`, or `2` for the lexicon's [Upload Tables data group](#countytables-v2), which needs a [v3 county CAR](#datagroupindex-v3). Also `ELEPHANT_TABLES_FORMAT_VERSION`. | `1` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--atlas-page <PATH>` | Create or update the Atlas county page. | Not written |
 | `--county <KEY>` | County key for a new Atlas page. | From the page |
@@ -1138,6 +1139,33 @@ elephant-cli export-tables county.car --output ./county-tables \
   --output-json county-tables.json \
   --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161
 ```
+
+#### CountyTables v2
+
+`--format-version 2` writes the tables root as the lexicon's **Upload Tables** data group: a `tabular_export`, one `tabular_export_table` per table and one `tabular_export_part` per Parquet file, with the `data_group_index` entity of the [v3 county CAR](#datagroupindex-v3) they were read from, all packed in one block.
+
+```json
+{
+  "entities": {
+    "<export>": { "codec": "zstd", "format_version": "2", "label": "CountyTables", "merkle_cid": "bafkrei...", "part_size_bytes": 1073741824 },
+    "<index>": { "count": 2, "format_version": "3", "label": "DataGroupIndex", "merkle_cid": "bafkrei...", "schema": "<schema CID>" },
+    "<table>": { "merkle_cid": "bafkrei...", "name": "property", "rows": 2 },
+    "<part>": { "block_cid": { "/": "<UnixFS CID>" }, "bytes": 1200, "position": 0, "rows": 2 }
+  },
+  "label": "Upload Tables",
+  "relationships": {
+    "tabular_export_has_data_group_index": { "from": "<export>", "to": "<index>" },
+    "tabular_export_has_tabular_export_table": [{ "from": "<export>", "to": "<table>" }],
+    "tabular_export_table_has_tabular_export_part": [{ "from": "<table>", "to": "<part>" }]
+  }
+}
+```
+
+- The Parquet parts are the same files, with the same CIDs, as in v1. A table without rows has no part and is left out.
+- The block is stored raw, as in v1, so `root`, `tables.car`, Atlas pages and `upload` work the same way: each part is pinned and read back on its own.
+- The tables name their county by the index entity and its `merkle_cid`, not by the CAR root: v1's `county_root` is not part of the lexicon. `export-tables` still reports `countyRoot`; `upload` reports `countyRoot: null` and the index `merkle_cid` as `index`.
+- `merkle_cid` is computed as `scripts/upload-merkle-cid.mjs` in the lexicon computes it: each table's covers its name, rows and parts in order, the export's covers its properties, the index and its tables by name.
+- `export-tables` checks the root against the lexicon's Upload Tables data group before writing it; a lexicon without that group, or a v2 county CAR, exits `2`. `upload` reads v1 and v2 roots and recomputes every `merkle_cid` of a v2 root.
 
 ### upload
 
@@ -1161,7 +1189,7 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 
 **Outputs**
 
-- stdout and `--output-json`: `api`, `root`, `blocks` (CAR) or `countyRoot` and `parts` (tables), `gatewayUrl`, `uploadedAt`, under the names 1.x gave them.
+- stdout and `--output-json`: `api`, `root`, `blocks` (CAR) or `countyRoot`, `index` and `parts` (tables), `gatewayUrl`, `uploadedAt`, under the names 1.x gave them. `countyRoot` is `null` and `index` the county's index `merkle_cid` for a [v2 tables root](#countytables-v2); `index` is `null` for v1.
 - `--json`: the same values under snake_case names (`county_root`, `gateway_url`, `uploaded_at`), with `command` and `input`.
 
 **Options**
@@ -1422,6 +1450,7 @@ Each command stops the sequence with a non-zero exit code when its step fails, s
 | `ELEPHANT_SCHEMA_REFRESH_MINUTES` | `transform`, `validate`, `hash` | Minutes between online [manifest checks](#schema-cache). Defaults to `15`. Use `0` to check on each run. |
 | `ELEPHANT_IPFS_GATEWAYS` | `validate`, `transform`, `export-tables` | Comma-separated gateway origins for schema fetches; replaces the defaults. |
 | `IPFS_API`, `IPFS_API_TOKEN`, `ELEPHANT_CAR_GATEWAY` | `upload` | The node, its token and the readback gateway. |
+| `ELEPHANT_TABLES_FORMAT_VERSION` | `export-tables` | `2` writes the [v2 tables root](#countytables-v2) (`--format-version`). |
 | `ELEPHANT_CAR_FORMAT_VERSION` | `hash` | `3` writes the [v3 index](#datagroupindex-v3) (`--format-version`). |
 | `ELEPHANT_CONFIGURATION` | `prepare`, `transform`, `hash --format-version 3` | The CID of an uploaded [configuration](#configurations) to run (`--configuration`). |
 | `ELEPHANT_CAR_GATEWAY` | `prepare`, `transform`, `hash` | With `--configuration`, the gateway to read it from. Defaults to `http://127.0.0.1:8080`. |

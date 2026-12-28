@@ -274,6 +274,11 @@ impl Index {
         Ok(Self { schema: schema.to_owned(), count, shards, upload: None })
     }
 
+    /// The v3 index entity, for the tables export of this county.
+    pub fn entity(&self) -> Option<&serde_json::Value> {
+        self.upload.as_ref().map(crate::index::Upload::entity)
+    }
+
     /// A v3 part as the packed Upload group the lexicon checks (see `index::Upload::slice`).
     pub fn slice(&self, part: &serde_json::Value) -> Option<serde_json::Value> {
         self.upload.as_ref()?.slice(part)

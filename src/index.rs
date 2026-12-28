@@ -35,7 +35,13 @@ const LIMIT: usize = 2_097_152;
 /// The merkle_cid of a record with one many-relationship: raw sha2-256 CID of the canonical
 /// `{class, properties, children}`. `children` are already in position order.
 pub fn merkle(class: &str, properties: &Value, relationship: &str, children: &[String]) -> String {
-    let preimage = json!({ "children": { relationship: children }, "class": class, "properties": properties });
+    merkle_of(class, properties, json!({ relationship: children }))
+}
+
+/// The merkle_cid of a record whose `children` are already in their lexicon order: an id string for
+/// a single relationship, a list for a many-relationship.
+pub fn merkle_of(class: &str, properties: &Value, children: Value) -> String {
+    let preimage = json!({ "children": children, "class": class, "properties": properties });
     cids::of(RAW, canonical(&preimage).as_bytes()).to_string()
 }
 
@@ -225,6 +231,11 @@ impl Upload {
         }
         let index = (index.to_string(), record.clone());
         Ok(Upload { schema, count, parts, heads, index })
+    }
+
+    /// The index entity, which the county's v2 tables root carries.
+    pub fn entity(&self) -> &Value {
+        &self.index.1
     }
 
     /// One part as a packed Upload data group of its own: the index, the part's shard and its references.

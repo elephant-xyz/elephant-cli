@@ -22,5 +22,33 @@
   "Upload": {
     "ipfsCid": "bafkreiegpvk2hzlhjq6ldsqmdnoivrkc6wwe2fxl5yww3g2cep4z3n4z5m",
     "type": "dataGroup"
+  },
+  "tabular_export": {
+    "ipfsCid": "bafkreih3cktvwpwles3fohydlp5md4cysgpn3sdnmkd7oqoe7eo3y4iaq4",
+    "type": "class"
+  },
+  "tabular_export_table": {
+    "ipfsCid": "bafkreid64wigvdwg3udfqqx3j4mhv66qvrbjztkvdodycjc5lyedvstddu",
+    "type": "class"
+  },
+  "tabular_export_part": {
+    "ipfsCid": "bafkreied3i7wdpvfwxfzf54yaqscqwobbytmvjm6rngiu2zcidkyn57emu",
+    "type": "class"
+  },
+  "tabular_export_to_data_group_index": {
+    "ipfsCid": "bafkreibwamnrrruid3rs4wi4auw2kshxqxuynpkuts3bem5mvhwwplmss4",
+    "type": "relationship"
+  },
+  "tabular_export_to_tabular_export_table": {
+    "ipfsCid": "bafkreifgsgpqlr4kp6pvgk5wcj2r72ozgengyqbladhnqsvqw2pso4cddy",
+    "type": "relationship"
+  },
+  "tabular_export_table_to_tabular_export_part": {
+    "ipfsCid": "bafkreifj64ctl7lp7vyupke2xq7vqagr6rtgbqidqzvnloj52qe2awbvem",
+    "type": "relationship"
+  },
+  "Upload_Tables": {
+    "ipfsCid": "bafkreigpfivfjqgialmohgxvdzxrltyccxcfbi25hjfvql2hm47eerrt3u",
+    "type": "dataGroup"
   }
 }
