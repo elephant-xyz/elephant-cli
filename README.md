@@ -1186,11 +1186,15 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--timeout <SECONDS>` | How long to wait for each pin or gateway response. For a streaming Parquet part this also limits the wait between reads. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
+| `--s3-above <BYTES>` | Send a CAR larger than this size in parts through the S3 API of Filebase. | `99g` |
+| `--s3-api <URL>` | S3 API of Filebase. Without one, every CAR goes through `--api`. | `https://s3.filebase.com` when `--api` is Filebase's |
 | `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
 
 An upload fills the line without filling the queue of the router in front of it, so other connections keep their response times. The CLI measures the round trip of the upload and aims at about 30 ms of queue; on a slow line (10 Mbit/s or less) it is longer. It needs no setting. When another transfer fills that queue, the upload gives way to it. Through a proxy an upload is not paced.
 
 Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
+
+The RPC API of Filebase refuses a request over 100 GiB with HTTP 413. A larger CAR goes through its S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>.car` in the bucket, imports it and pins its root. The root is the same. A part that fails is sent again on its own. The CLI waits for the recursive pin before it reads the root back; that wait is `--timeout` plus a second for every 50 MB, because Filebase reads the whole CAR first. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them. An upload that fails removes its parts from the bucket. One that is killed cannot, and a rerun starts from the first part.
 
 **Examples**
 
