@@ -11,9 +11,11 @@ use crate::cids::{self, DAG_JSON, RAW};
 use crate::packages::Packages;
 use crate::property::Work;
 use crate::report::now;
+use crate::s3::{self, Agents, Store};
 use crate::{unixfs, Fail};
 use cid::Cid;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
@@ -28,7 +30,14 @@ pub struct Target {
     gateway: String,
     timeout: Duration,
     unpaced: bool,
+    /// Where a CAR goes that is too large for one request, and the most bytes of one request.
+    parts: Option<(String, u64)>,
 }
+
+/// What the end of an S3 upload can take: Filebase reads the whole CAR before it pins the root.
+const READ: u64 = 50_000_000;
+/// The same for the pin, which can come long after that.
+const PIN: u64 = 10_000_000;
 
 impl Target {
     /// Options win over `IPFS_API`, `IPFS_API_TOKEN` and `ELEPHANT_CAR_GATEWAY`;
@@ -39,6 +48,8 @@ impl Target {
         gateway: Option<&str>,
         timeout: &str,
         unpaced: bool,
+        s3: Option<&str>,
+        above: u64,
     ) -> Result<Target, Fail> {
         let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let given = |option: Option<&str>| option.filter(|value| !value.is_empty()).map(str::to_string);
@@ -61,7 +72,12 @@ impl Target {
             true => "https://ipfs.filebase.io".to_string(),
             false => "http://127.0.0.1:8080".to_string(),
         });
+        let s3 = given(s3).or_else(|| hosted.then(|| "https://s3.filebase.com".to_string()));
+        if let Some(url) = s3.as_ref().filter(|url| !url.contains("://")) {
+            return Err(format!("--s3-api must be a URL with a scheme, got {url}").into());
+        }
         Ok(Target {
+            parts: s3.map(|url| (url, above)),
             token: given(token).or_else(|| set("IPFS_API_TOKEN")).or_else(filebase),
             gateway: gateway.trim_end_matches('/').to_string(),
             timeout: Duration::from_secs_f64(seconds),
@@ -70,21 +86,46 @@ impl Target {
         })
     }
 
-    fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-        let config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build();
+    /// An agent for one URL. Without `within` it is for the transfer of a file.
+    fn agent(&self, url: &str, within: Option<Duration>) -> ureq::Agent {
+        self.connect(
+            url,
+            ureq::Agent::config_builder().http_status_as_error(false).timeout_global(within).build(),
+            within.is_none(),
+        )
+    }
+
+    /// An agent for the transfer of a file that gives up when the server takes nothing for `--timeout` or does not
+    /// answer within `answer`.
+    fn patient(&self, url: &str, answer: Duration) -> ureq::Agent {
+        let limit = Some(self.timeout);
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_resolve(limit)
+            .timeout_connect(limit)
+            .timeout_per_write(limit)
+            .timeout_recv_response(Some(answer))
+            .timeout_recv_body(Some(answer));
+        self.connect(url, config.build(), true)
+    }
+
+    fn connect(&self, url: &str, config: ureq::config::Config, transfer: bool) -> ureq::Agent {
         let (tls, resolver) = (crate::answer::Tls::default(), DefaultResolver::default());
-        let url = format!("{}/api/v0/{call}", self.api);
         // A host in NO_PROXY is reached without the proxy.
         let proxy = config.proxy().filter(|proxy| !url.parse().is_ok_and(|url| proxy.is_no_proxy(&url)));
-        let agent = match (within, proxy) {
-            // The transfer of a file. Through a proxy, ureq's own connectors do it.
-            (None, None) if self.unpaced => {
+        match (transfer, proxy) {
+            // Through a proxy, ureq's own connectors do it.
+            (true, None) if self.unpaced => {
                 ureq::Agent::with_parts(config, ().chain(TcpConnector::default()).chain(tls), resolver)
             }
-            (None, None) => ureq::Agent::with_parts(config, crate::pace::Tcp.chain(tls), resolver),
+            (true, None) => ureq::Agent::with_parts(config, crate::pace::Tcp.chain(tls), resolver),
             _ => config.into(),
-        };
-        let mut request = agent.post(url);
+        }
+    }
+
+    fn rpc(&self, call: &str, within: Option<Duration>) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+        let url = format!("{}/api/v0/{call}", self.api);
+        let mut request = self.agent(&url, within).post(url);
         if let Some(token) = &self.token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
@@ -123,27 +164,28 @@ impl Target {
         self.token.as_ref().map_or(text.clone(), |token| text.replace(token, "<token>"))
     }
 
+    /// Whether the node has pinned all of `cid`.
+    fn pinned(&self, cid: &Cid, left: Duration) -> Result<Option<()>, Fail> {
+        let mut response = self.rpc(&format!("pin/ls?arg={cid}&type=recursive"), Some(left)).send_empty()?;
+        let status = response.status();
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(format!("pin/ls failed: {status} for {cid}").into());
+        }
+        // Providers report absent pins with different errors. Only a confirmed pin skips a send.
+        if !status.is_success() {
+            return Ok(None);
+        }
+        let answer: Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+        Ok((answer["Keys"][cid.to_string()]["Type"] == "recursive").then_some(()))
+    }
+
     /// A retry can reuse an independent pin, but must still read back the bytes.
-    fn retain(&self, cid: &Cid, send: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
-        let query = format!("pin/ls?arg={cid}&type=recursive");
-        let pinned = |left| -> Result<Option<()>, Fail> {
-            let mut response = self.rpc(&query, Some(left)).send_empty()?;
-            let status = response.status();
-            if matches!(status.as_u16(), 401 | 403) {
-                return Err(format!("pin/ls failed: {status} for {cid}").into());
-            }
-            // Providers report absent pins with different errors. Only a confirmed pin skips a send.
-            if !status.is_success() {
-                return Ok(None);
-            }
-            let answer: Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;
-            Ok((answer["Keys"][cid.to_string()]["Type"] == "recursive").then_some(()))
-        };
-        if pinned(self.timeout)?.is_some() {
+    fn retain(&self, cid: &Cid, wait: Duration, send: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
+        if self.pinned(cid, self.timeout)?.is_some() {
             return Ok(());
         }
         send()?;
-        poll(Instant::now() + self.timeout, &format!("recursive pin of {cid}"), pinned)
+        poll(Instant::now() + wait, &format!("recursive pin of {cid}"), |left| self.pinned(cid, left.min(self.timeout)))
     }
 }
 
@@ -282,6 +324,7 @@ fn sources(car: &Car) -> Result<(), Fail> {
 }
 
 /// Import a CAR and read its root block back through the gateway.
+/// A CAR too large for one request to Filebase goes through its S3 API in parts.
 /// When `chunk_bytes` is set and the CAR is larger than that limit, non-root blocks are uploaded in
 /// chunk CARs (`pin-roots=false`, retried on transient failures) before importing and pinning the
 /// single root CAR (`pin-roots=true`).
@@ -298,6 +341,31 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
         .into());
     }
     sources(&archive)?;
+    let large = target.parts.as_ref().filter(|(_, above)| chunk_bytes.is_none() && archive.size() > *above);
+    if let Some((url, _)) = large {
+        let store = Store::new(url, target.token.as_deref())?;
+        let (mut blocks, mut layout) = (0, Sha256::new());
+        for entry in archive.blocks() {
+            let (cid, place) = entry?;
+            layout.update(cid.to_bytes());
+            layout.update((place.0 as u64).to_le_bytes());
+            blocks += 1;
+        }
+        let layout = cid::multibase::Base::Base16Lower.encode(&layout.finalize()[..8]);
+        let size = archive.size();
+        let within = |speed| target.timeout + Duration::from_secs(size / speed);
+        let agents =
+            Agents { parts: target.patient(url, target.timeout), end: target.patient(url, within(READ)), patience: s3::LONG };
+        // A pinned root is not sent again.
+        target.retain(&root, within(PIN), || {
+            // Neither is a CAR that an earlier run brought there: only its pin is missing.
+            if store.holds(&agents, &root, &layout, size)? {
+                return Ok(());
+            }
+            store.send(&agents, &root, &layout, &archive)
+        })?;
+        return verify(target, root, blocks, 1);
+    }
     let (blocks, chunks) = match chunk_bytes.filter(|limit| archive.size() > *limit) {
         None => (import(file, &archive, &root, None, target, 1)?, 1),
         Some(limit) => {
@@ -352,6 +420,13 @@ pub fn package(file: &Path, target: &Target, field: &str, name: &str) -> Result<
     let archive = Car::open(file)?;
     let package = Packages::new(&archive, field)?.stream(name)?;
     let root = package.root;
+    // The S3 API sends parts again, but a package can be read only once and in order.
+    if let Some((_, above)) = target.parts.as_ref().filter(|(_, above)| package.size > *above) {
+        let size = package.size;
+        return Err(
+            format!("package {name} has {size} bytes, but one request can send only {above}. Upload the whole CAR").into()
+        );
+    }
     let text = target.post(&dag_import(true), &file.with_file_name(format!("{name}.car")), package.size, package)?;
     let blocks = imported(&text, &root, None)?;
     verify(target, root, blocks, 1)
@@ -433,7 +508,7 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     }
     let mut seen = HashSet::new();
     for (file, cid, recorded) in parts.iter().filter(|part| seen.insert(part.1)) {
-        target.retain(cid, || {
+        target.retain(cid, target.timeout, || {
             let text = target
                 .post("add?pin=true&cid-version=1&raw-leaves=true&chunker=size-262144", file, *recorded, File::open(file)?)
                 .map_err(|error| format!("{}: {error}", file.display()))?;
@@ -460,10 +535,10 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         }
     }
     if let Some((file, list)) = &list {
-        target.retain(&county_root, || import(file, list, &county_root, None, target, 1).map(drop))?;
+        target.retain(&county_root, target.timeout, || import(file, list, &county_root, None, target, 1).map(drop))?;
         verify(target, county_root, 1, 1)?;
     }
-    target.retain(root, || match import(&index, &archive, root, None, target, 1) {
+    target.retain(root, target.timeout, || match import(&index, &archive, root, None, target, 1) {
         Ok(_) => Ok(()),
         Err(error) if root.codec() == DAG_JSON && error.to_string().contains("dag/import failed: 400") => {
             Err(format!("{error}. For a legacy tables CAR, rerun export-tables with --atlas-page to publish a new raw root")

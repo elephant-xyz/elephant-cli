@@ -1144,10 +1144,10 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 #### Packages by year
 
-A county CAR can be too large for one upload. Mortgages hold their scanned documents, and Filebase takes at most 100 GiB in one request. With `--by-year recording_date` the CAR is published as one package per recording year. It stays one file on the disk:
+`upload` sends a county CAR as a whole, however little of it is new. Mortgages hold their scanned documents, so theirs can have more than 100 GiB. With `--by-year recording_date` the CAR is published as one package per recording year. It stays one file on the disk:
 
 - `export-tables` writes one set of tables with every record. It also writes `packages.json`, a `DataGroupPackages` list with the root and the record count of each package, and `packages.car` with that list as one raw block. The CID of the list takes the place of the CAR's root: in `county_root` of `tables.json`, in `cid` of the Atlas page and in `countyRoot` of the summary. The summary adds `packages`, with the `root` and `records` of each, and `carRoot`, the root of the CAR on the disk.
-- `upload --by-year recording_date --package 2026` sends one package. The CLI reads it out of the county CAR while it sends it, so it takes no disk space.
+- `upload --by-year recording_date --package 2026` sends one package. The CLI reads it out of the county CAR while it sends it, so it takes no disk space. A package must fit into one request: one larger than `--s3-above` is refused.
 - `upload` of the tables directory also sends the list. It is a raw block, so its pin does not need the packages in the same upload. Upload every package as well: neither the tables nor the list brings them along.
 
 ```json
@@ -1211,11 +1211,22 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
 | `--by-year <FIELD>` with `--package <YEAR>` | Send one [package](#packages-by-year) of the county CAR. Not with `--chunk-bytes`. | The whole CAR |
+| `--s3-above <BYTES>` | Send a CAR larger than this size in parts through the S3 API of Filebase. | `99g` |
+| `--s3-api <URL>` | S3 API of Filebase. Without one, every CAR goes through `--api`. | `https://s3.filebase.com` when `--api` is Filebase's |
 | `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
 
 An upload fills the line without filling the queue of the router in front of it, so other connections keep their response times. The CLI measures the round trip of the upload and aims at about 30 ms of queue; on a slow line (10 Mbit/s or less) it is longer. It needs no setting. When another transfer fills that queue, the upload gives way to it. Through a proxy an upload is not paced.
 
 Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
+
+The RPC API of Filebase refuses a request over 100 GiB with HTTP 413. A larger CAR goes through its S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>-<layout>.car` in the bucket (`<layout>` stands for the order of the blocks), imports it and pins its root. The root is the same. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them.
+
+Such an upload can take hours, so it survives an interruption:
+
+- A part that fails, or whose connection is silent for `--timeout`, is sent again on its own, for up to 30 minutes. After that the upload fails and its parts stay in the bucket.
+- A rerun goes on with the parts of an unfinished upload, also of one that was killed, and removes other unfinished uploads of the same CAR when it is done. When Filebase refuses a part or their sum, the CLI removes the parts at once.
+- If the answer to the last request is lost, only the pin can tell whether the upload arrived, so the CLI waits for it.
+- The CLI waits for the recursive pin for `--timeout` plus a second for every 10 MB, about 3.5 hours for 125 GB. If it does not come in time, a rerun finds the whole CAR in the bucket and only waits for the pin. It sends the CAR again when Filebase marks the pinning as failed. To send it again without that mark, remove the object from the bucket.
 
 **Examples**
 

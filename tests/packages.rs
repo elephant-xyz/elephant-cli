@@ -242,6 +242,10 @@ fn refuses_what_it_cannot_split() {
     let ran = upload(&scratch, &node, "whole.car", &[&BY_YEAR[..], &["--package", "2024"]].concat());
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("no package 2024 in this CAR; it has 2025, 2026"), "{}", ran.stderr);
+    let limit = ["--package", "2025", "--s3-api", &node.url, "--s3-above", "100"];
+    let ran = upload(&scratch, &node, "whole.car", &[&BY_YEAR[..], &limit].concat());
+    assert_eq!(ran.code, 2);
+    assert!(ran.stderr.contains("but one request can send only 100"), "{}", ran.stderr);
     let ran = export(&scratch, "tables", &["--by-year", "loan_identifier"]);
     assert_eq!(ran.code, 2);
     assert!(ran.stderr.contains("not a date such as 2026-01-31"), "{}", ran.stderr);

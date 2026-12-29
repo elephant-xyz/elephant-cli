@@ -1,3 +1,9 @@
+# [2.25.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.24.0...v2.25.0) (2026-12-29)
+
+### Features
+
+* `upload` sends a CAR over 99 GiB to Filebase in parts through its S3 API, because the RPC API refuses a request over 100 GiB. A part that fails is sent again on its own, and a rerun goes on where an interrupted upload stopped. `--s3-above` changes the size and `--s3-api` the address (#396).
+
 # [2.24.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.23.0...v2.24.0) (2026-12-26)
 
 ### Features

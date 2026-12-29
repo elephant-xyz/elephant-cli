@@ -25,6 +25,7 @@ const PART: usize = 16 << 10;
 const HOLD: Duration = Duration::from_millis(250);
 
 /// Opens the connection of a request without a proxy and without a timeout for the whole request.
+/// It keeps the limits on one write and on the wait for the answer.
 #[derive(Debug)]
 pub struct Tcp;
 
@@ -32,7 +33,14 @@ impl Connector for Tcp {
     type Out = Paced;
 
     fn connect(&self, details: &ConnectionDetails, _: Option<()>) -> Result<Option<Paced>, Error> {
-        let stream = TcpStream::connect(&details.addrs[..])?;
+        let stream = match details.timeout.not_zero() {
+            None => TcpStream::connect(&details.addrs[..])?,
+            Some(within) => {
+                let mut tries = details.addrs.iter().map(|addr| TcpStream::connect_timeout(addr, *within));
+                let first = tries.next().ok_or(Error::HostNotFound)?;
+                tries.fold(first, |stream, next| stream.or(next))?
+            }
+        };
         stream.set_nodelay(true)?;
         let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
         let now = Instant::now();
@@ -85,10 +93,15 @@ impl Transport for Paced {
         &mut self.buffers
     }
 
-    fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), Error> {
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+        match self.stream.set_write_timeout(timeout.for_write().not_zero().map(|left| *left)) {
+            // As in `await_input`: the write then says that the connection is closed.
+            Err(error) if cfg!(target_os = "macos") && error.kind() == std::io::ErrorKind::InvalidInput => {}
+            set => set?,
+        }
         for at in (0..amount).step_by(PART) {
             self.hold();
-            self.stream.write_all(&self.buffers.output()[at..amount.min(at + PART)])?;
+            self.stream.write_all(&self.buffers.output()[at..amount.min(at + PART)]).map_err(silent)?;
         }
         Ok(())
     }
@@ -100,13 +113,21 @@ impl Transport for Paced {
             Err(error) if cfg!(target_os = "macos") && error.kind() == std::io::ErrorKind::InvalidInput => {}
             set => set?,
         }
-        let amount = self.stream.read(self.buffers.input_append_buf())?;
+        let amount = self.stream.read(self.buffers.input_append_buf()).map_err(silent)?;
         self.buffers.input_appended(amount);
         Ok(amount > 0)
     }
 
     fn is_open(&mut self) -> bool {
         false // each upload has a connection of its own
+    }
+}
+
+/// The system reports a time limit of a socket as if there were nothing to do yet.
+fn silent(error: std::io::Error) -> std::io::Error {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock => std::io::Error::new(std::io::ErrorKind::TimedOut, "the server was silent for too long"),
+        _ => error,
     }
 }
 
