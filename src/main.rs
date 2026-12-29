@@ -236,10 +236,10 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nA directory of <name>.car files, such as one per recording year, gives one set of tables for all of them. The names,\nroots and record counts go to packages.json and its one-block packages.car, whose raw CID is the county root of the\ntables and the cid of the Atlas page. Upload each package and packages.car, then the tables. All packages must have\none schema, and no record may be in two.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nPackages: a data group too large for one CAR can be split into several, such as one per recording year. Export each\nCAR to its own directory (tables/2025, tables/2026), then export the directory that holds them (tables). That writes one\nset of tables with every row once, and a page that names the root of each package. It reads no CAR.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
 )]
 struct ExportTables {
-    /// A county CAR written by `hash --output-car`, or a directory of them, one per package of the data group
+    /// A county CAR written by `hash --output-car`, or a directory with the tables directory of each package
     input: PathBuf,
     /// Directory for <table>/part-NNNNN.parquet, tables.json and its one-block tables.car
     #[arg(long, value_name = "DIR")]
@@ -749,8 +749,12 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     let Some(cap) = size(&args.part_size) else {
         return Err(format!("--part-size must be a positive byte count such as 1g, got {}", args.part_size).into());
     };
-    if !args.input.is_file() && !args.input.is_dir() {
+    let packages = args.input.is_dir();
+    if !packages && !args.input.is_file() {
         return Err(format!("{} is not a readable file or directory", args.input.display()).into());
+    }
+    if packages && args.decode_source_documents {
+        return Err("--decode-source-documents needs a county CAR; use it when exporting each package".into());
     }
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let atlas = args.atlas_page.as_ref().map(|page| tables::Atlas {
@@ -761,19 +765,28 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     });
     let space = space::Space::new(args.keep_free, [(args.output.clone(), 0)])?;
     let failed = |error: Fail| space.explain(format!("Failed to export tables: {error}").into());
-    let exported =
-        tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &space, &mut schemas)
-            .map_err(failed)?;
+    let exported = match packages {
+        true => tables::combine(&args.input, &args.output, cap, atlas.as_ref(), &space, &mut schemas),
+        false => {
+            let decode = args.decode_source_documents;
+            tables::export(&args.input, &args.output, cap, atlas.as_ref(), decode, &space, &mut schemas)
+        }
+    }
+    .map_err(failed)?;
     let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let listed: serde_json::Map<String, Value> =
         exported.tables.iter().map(|(name, rows, parts)| (name.clone(), json!({ "rows": rows, "parts": parts }))).collect();
     let parts: usize = exported.tables.iter().map(|table| table.2).sum();
+    let (root_key, roots) = match &exported.roots {
+        tables::Roots::County(root) => ("countyRoot", json!(root)),
+        tables::Roots::Packages(roots) => ("countyRoots", json!(roots)),
+    };
     let mut summary = json!({
         "output": whole(&args.output),
         "manifest": whole(&args.output).join("tables.json"),
         "car": whole(&args.output).join("tables.car"),
         "root": exported.root,
-        "countyRoot": exported.county_root,
+        root_key: roots,
         "partSizeBytes": cap,
         "codec": "zstd",
         "tables": listed,
@@ -786,15 +799,6 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         exported.tables.len(),
         exported.root
     );
-    if let Some(packages) = &exported.packages {
-        summary["packages"] = packages
-            .iter()
-            .map(|(name, root, count)| (name.clone(), json!({ "cid": root.to_string(), "count": count })))
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-        summary["packagesCar"] = json!(whole(&args.output).join("packages.car"));
-        text += &format!("Package list written: {} packages, root {}\n", packages.len(), exported.county_root);
-    }
     if exported.sources > 0 {
         summary["sourceFiles"] = json!(exported.sources);
         let noun = if exported.sources == 1 { "file" } else { "files" };

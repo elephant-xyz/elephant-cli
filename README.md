@@ -1108,7 +1108,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 **Required inputs**
 
-- A validated county CAR from `hash --output-car` or a legacy archive with linked, packed or split data groups. Or a directory of `<name>.car` files, the [packages](#packages) of one data group.
+- A validated county CAR from `hash --output-car` or a legacy archive with linked, packed or split data groups.
 - `--output`.
 - For a new Atlas page: `--atlas-page` with `--county`, `--state` and `--fips`.
 
@@ -1129,7 +1129,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `<INPUT>` | The county CAR, or a directory of [packages](#packages). | None |
+| `<INPUT>` | The county CAR. | None |
 | `--output <DIR>` | Directory for the tables. Required. | None |
 | `--part-size <BYTES>` | Largest part file, a byte count with an optional `k`, `m` or `g`. | `1g` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
@@ -1147,22 +1147,6 @@ elephant-cli export-tables county.car --output ./county-tables \
   --output-json county-tables.json \
   --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161
 ```
-
-#### Packages
-
-A data group too large to upload again for every new record can be split into packages, such as one county CAR per recording year. Put them in one directory as `2025.car`, `2026.car` and so on, and pass the directory:
-
-```bash
-elephant-cli export-tables ./packages --output ./county-tables --atlas-page ./atlas/counties/FL/osceola.json
-elephant-cli upload ./packages/2026.car          # only the packages that changed
-elephant-cli upload ./county-tables/packages.car
-elephant-cli upload ./county-tables
-```
-
-- The tables hold the rows of all packages, so every package must be in the directory, also those already published.
-- `packages.json` lists each package's root and record count, and `packages.car` carries it as one raw block. Its CID is the `county_root` of the tables and the `cid` of the Atlas page. A raw block has no IPFS links, so its pin does not cover the packages: pin each one.
-- Names may hold `a-z`, `0-9`, `-` and `_`. Every package needs a `DataGroupIndex` root and the same schema. A record in two packages fails the export. Two different records with one identity do not: put each identity in one package only.
-- Atlas must support package lists before a page with one is merged.
 
 ### upload
 

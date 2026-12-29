@@ -73,10 +73,6 @@ _Avoid_: Warning, issue
 What `export-tables` writes for a **County CAR**: Parquet parts per table and `tables.json`, the **CountyTables** document recording every part by CID. `tables.car` carries that document as one raw block. Older exports used a DAG-JSON block.
 _Avoid_: Export folder, Parquet dump
 
-**Package**:
-One of several **County CARs** that together hold one data group, such as the mortgages of one recording year. `export-tables` lists them in `packages.json`, a raw block that stands for all of them in Atlas.
-_Avoid_: Chunk, part, split archive
-
 **Schema Cache**:
 The directory holding the lexicon manifest and one `<cid>.json` per schema; with it the CLI runs offline.
 _Avoid_: Schema folder, lexicon directory
@@ -137,7 +133,7 @@ A canonical data-group label (such as `County`, `Tax`, or `Property Improvement`
 - A **Data-Group Root** indexes **Relationship Outputs** by **Relationship Key**.
 - A **Packed Data Group** unpacks to the linked **Data-Group Root** of the same data, with the same CID.
 - A **County CAR** has one **County Index**, which links one or more **Shards**; a **Shard** lists properties with their **Data-Group Roots** and standalone groups by their own roots.
-- A **Tables Directory** is exported from one **County CAR** or from all **Packages** of one data group.
+- A **Tables Directory** is exported from exactly one **County CAR**.
 - A **Capture** holds **Source Units**; a **Selector Set** marks some of them as boilerplate **Parts**.
 
 ## Example dialogue

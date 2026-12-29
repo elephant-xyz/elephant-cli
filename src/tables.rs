@@ -24,11 +24,13 @@ use parquet::basic::{Compression, ConvertedType, Repetition, Type as Physical, Z
 use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
+use parquet::record::Field;
 use parquet::schema::types::Type;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -302,21 +304,28 @@ pub struct Atlas {
     pub fips: Option<String>,
 }
 
+/// What the tables were exported from.
+#[derive(Clone)]
+pub enum Roots {
+    /// The root of one county CAR.
+    County(String),
+    /// The root of every package, by its name.
+    Packages(BTreeMap<String, String>),
+}
+
 pub struct Exported {
     /// The finished files, until `publish`.
     staged: tempfile::TempDir,
     page: Option<Output>,
     /// The `CountyTables` root.
     pub root: String,
-    pub county_root: String,
+    pub roots: Roots,
     /// Each table with its rows and parts, in the order first written.
     pub tables: Vec<(String, u64, usize)>,
     /// The Atlas group key written, when a page was asked for.
     pub group: Option<String>,
     /// Binary source files (PDFs) written under `source_documents/` by `--decode-source-documents`.
     pub sources: usize,
-    /// Name, root and record count of each package, when the input was a directory of them.
-    pub packages: Option<Vec<(String, Cid, u64)>>,
 }
 
 /// Blocks between two shard boundaries, by CID.
@@ -1018,91 +1027,8 @@ impl Exported {
     }
 }
 
-/// One archive of the export: a county CAR, or one of the packages of a directory.
-struct Source {
-    /// The file name without `.car`, of a package only.
-    name: Option<String>,
-    car: Car,
-    head: Head,
-    fallback: OnceLock<Segment>,
-    count: u64,
-}
-
-impl Source {
-    fn open(file: &Path, name: Option<String>) -> Result<Source, Fail> {
-        let car = Car::open(file)?;
-        let head = read_head(&car)?;
-        Ok(Source { name, car, head, fallback: OnceLock::new(), count: 0 })
-    }
-}
-
-/// The CARs directly in `dir` by name. Hidden files are skipped.
-fn packages(dir: &Path) -> Result<Vec<Source>, Fail> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if let Some(name) = name.strip_suffix(".car").filter(|name| !name.starts_with('.')) {
-            files.push((name.to_string(), path));
-        }
-    }
-    files.sort();
-    if files.is_empty() {
-        return Err(format!("{} holds no .car files", dir.display()).into());
-    }
-    let mut sources = Vec::with_capacity(files.len());
-    let mut roots: HashMap<Cid, String> = HashMap::new();
-    for (name, path) in files {
-        // Atlas accepts the same names.
-        if !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)) {
-            return Err(format!("{}: a package name may hold a-z, 0-9, - and _", path.display()).into());
-        }
-        let source = Source::open(&path, Some(name.clone())).map_err(|error| format!("{}: {error}", path.display()))?;
-        if source.head.schema.is_none() {
-            return Err(format!("{}: a package needs a DataGroupIndex root", path.display()).into());
-        }
-        if let Some(other) = roots.insert(source.head.root, name.clone()) {
-            return Err(format!("packages {other} and {name} are the same archive ({})", source.head.root).into());
-        }
-        sources.push(source);
-    }
-    Ok(sources)
-}
-
-/// The list that stands for all packages in the Atlas page. It is a raw block, so pinning it
-/// does not follow its links and each package is pinned on its own.
-fn package_list(sources: &[Source], schema: &str) -> String {
-    let listed: BTreeMap<&str, Value> = sources
-        .iter()
-        .filter_map(|source| {
-            let entry = json!({ "cid": { "/": source.head.root.to_string() }, "count": source.count });
-            Some((source.name.as_deref()?, entry))
-        })
-        .collect();
-    json!({
-        "count": sources.iter().map(|source| source.count).sum::<u64>(),
-        "label": "DataGroupPackages",
-        "packages": listed,
-        "schema": schema,
-        "version": 1,
-    })
-    .to_string()
-}
-
-/// Write a raw block as `<name>.json` and as the only block of `<name>.car`.
-fn write_raw(space: &Space, dir: &Path, name: &str, document: &str) -> Result<Cid, Fail> {
-    let root = cids::of(cids::RAW, document.as_bytes());
-    space.write(&dir.join(format!("{name}.json")), document.as_bytes())?;
-    // Keep the one-block CAR for RPC import and consumers of the car field.
-    let mut bytes = car::header(&[root]);
-    car::put(&mut bytes, &root, document.as_bytes())?;
-    space.write(&dir.join(format!("{name}.car")), &bytes)?;
-    Ok(root)
-}
-
-/// Export one county CAR, or a directory of packages, as one set of tables.
 pub fn export(
-    input: &Path,
+    file: &Path,
     output: &Path,
     cap: u64,
     atlas: Option<&Atlas>,
@@ -1110,66 +1036,46 @@ pub fn export(
     space: &Space,
     schemas: &mut Schemas,
 ) -> Result<Exported, Fail> {
-    let directory = input.is_dir();
-    let mut sources = if directory { packages(input)? } else { vec![Source::open(input, None)?] };
+    let car = Car::open(file)?;
+    let head = read_head(&car)?;
+    let root = head.root;
+    let fallback: OnceLock<Segment> = OnceLock::new();
 
     // Pass 1: validate index shards, collect ordered data-group schema columns,
     // and identify CIDs that may recur across properties using a bounded Bloom
     // filter (<= 128 MiB) instead of indexing every block or CID in RAM.
     let mut groups: Vec<String> = Vec::new();
+    let mut total_properties = 0u64;
     let mut repeated: HashMap<Cid, bool> = HashMap::new();
     {
-        let mut bloom = Bloom::new(sources.iter().map(|source| source.car.size()).sum());
+        let mut bloom = Bloom::new(car.size());
         let mut local_seen: HashSet<Cid> = HashSet::new();
-        // Which package holds a record. One record in two packages would be counted twice.
-        let mut held: HashMap<Cid, usize> = HashMap::new();
-        let names: Vec<String> = sources.iter().filter_map(|source| source.name.clone()).collect();
-        for (at, source) in sources.iter_mut().enumerate() {
-            let Source { car, head, fallback, count, .. } = source;
-            walk_shards(car, head, fallback, |shard, place, view| {
-                let shard_entries = parse_shard(head, shard, place, view)?;
-                *count += shard_entries.len() as u64;
-                for entry in &shard_entries {
-                    local_seen.clear();
-                    for (schema, data) in &entry.groups {
-                        if directory {
-                            if let Some(other) = held.insert(*data, at).filter(|other| *other != at) {
-                                return Err(format!("record {data} is in packages {} and {}", names[other], names[at]).into());
-                            }
-                        }
-                        if !groups.contains(schema) {
-                            groups.push(schema.clone());
-                        }
-                        census_group(view, data, &mut local_seen, &mut bloom, &mut repeated);
+        walk_shards(&car, &head, &fallback, |shard, place, view| {
+            let shard_entries = parse_shard(&head, shard, place, view)?;
+            total_properties += shard_entries.len() as u64;
+            for entry in &shard_entries {
+                local_seen.clear();
+                for (schema, data) in &entry.groups {
+                    if !groups.contains(schema) {
+                        groups.push(schema.clone());
                     }
+                    census_group(view, data, &mut local_seen, &mut bloom, &mut repeated);
                 }
-                Ok(())
-            })?;
-            if head.declared.as_f64() != Some(*count as f64) {
-                return Err(format!(
-                    "index: index declares {} {} but shards hold {count} ({})",
-                    head.declared,
-                    if head.schema.is_some() { "groups" } else { "properties" },
-                    head.root
-                )
-                .into());
             }
-        }
+            Ok(())
+        })?;
     }
-    let list = match &groups[..] {
-        _ if !directory => None,
-        [schema] => Some(package_list(&sources, schema)),
-        _ => return Err(format!("packages carry {} schemas; one list holds one: {}", groups.len(), groups.join(" ")).into()),
-    };
-    let root = list.as_ref().map_or(sources[0].head.root, |list| cids::of(cids::RAW, list.as_bytes()));
+    if head.declared.as_f64() != Some(total_properties as f64) {
+        return Err(format!(
+            "index: index declares {} {} but shards hold {total_properties} ({root})",
+            head.declared,
+            if head.schema.is_some() { "groups" } else { "properties" }
+        )
+        .into());
+    }
 
     // The Atlas page is checked before anything is written.
-    let read = |atlas: &Atlas| match std::fs::read(&atlas.page) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        read => read.map(Some).map_err(|error| format!("cannot read {}: {error}", atlas.page.display())),
-    };
-    let page = atlas.map(read).transpose()?.flatten();
-    let page: Option<Value> = page.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+    let page = atlas.map(read_page).transpose()?.flatten();
     let mut registered = None;
     if let Some(atlas) = atlas {
         let named = identity(atlas, page.as_ref())?;
@@ -1197,13 +1103,14 @@ pub fn export(
     if decode_source_documents {
         meta.push(("elephant.decode_source_documents".to_string(), "true".to_string()));
     }
+    let dir = staged.path().to_path_buf();
     let mut export = Export {
         schemas,
         classes: HashMap::new(),
         chains: HashMap::new(),
         writers: Vec::new(),
         space,
-        output: staged.path(),
+        output: &dir,
         cap,
         meta,
         local_seen: HashSet::new(),
@@ -1225,98 +1132,127 @@ pub fn export(
     export.writer(&properties)?;
 
     // Pass 2: stream shard by shard, exporting every table with exact deduplication.
-    for Source { car, head, fallback, .. } in &sources {
-        walk_shards(car, head, fallback, |shard, place, view| {
-            let shard_entries = parse_shard(head, shard, place, view)?;
-            for entry in &shard_entries {
-                export.local_seen.clear();
-                // Standalone groups have no row in `properties`.
-                if entry.seeded {
-                    let mut row = vec![Cell::Text(entry.property.clone())];
-                    for group in &groups {
-                        let data = entry.groups.iter().find(|(schema, _)| schema == group);
-                        row.push(data.map_or(Cell::Null, |(_, data)| Cell::Text(data.to_string())));
-                    }
-                    export.writer(&properties)?.push(row)?;
+    walk_shards(&car, &head, &fallback, |shard, place, view| {
+        let shard_entries = parse_shard(&head, shard, place, view)?;
+        for entry in &shard_entries {
+            export.local_seen.clear();
+            // Standalone groups have no row in `properties`.
+            if entry.seeded {
+                let mut row = vec![Cell::Text(entry.property.clone())];
+                for group in &groups {
+                    let data = entry.groups.iter().find(|(schema, _)| schema == group);
+                    row.push(data.map_or(Cell::Null, |(_, data)| Cell::Text(data.to_string())));
                 }
-                for (group, data) in &entry.groups {
-                    export.inline.clear();
-                    // A packed root is exported as the linked root it stands for.
-                    let root = match packed::unpack(Value::Object(export.block(view, data)?)) {
-                        Err(_) if head.schema.is_some() => {
-                            return Err(format!("DataGroupIndex requires a packed data group ({data})").into())
-                        }
-                        Err(root) => root,
-                        Ok(unpacked) => {
-                            let held = unpacked.blocks.into_iter();
-                            export.inline.extend(held.filter_map(|(cid, block)| Some((Cid::try_from(cid).ok()?, block))));
-                            unpacked.root
-                        }
-                    };
-                    // A split root is exported as the linked root its parts join into.
-                    let root = match split::is_split(&root) {
-                        true => join(view, &root).map_err(|reason| format!("data group {data}: {reason}"))?,
-                        false => root,
-                    };
-                    let ends = export.chain(group)?;
-                    let empty = Map::new();
-                    // a list of relationships has no keys the schema could name
-                    let listed: Map<String, Value> = match &root.get("relationships") {
-                        Some(Value::Array(items)) => {
-                            items.iter().enumerate().map(|(at, item)| (at.to_string(), item.clone())).collect()
-                        }
-                        _ => Map::new(),
-                    };
-                    let relationships = match root.get("relationships") {
-                        Some(Value::Object(fields)) => fields,
-                        Some(Value::Array(_)) => &listed,
-                        _ => &empty,
-                    };
-                    for (key, value) in relationships {
-                        let Some((from_class, to_class)) = ends.get(key) else {
-                            return Err(format!("relationship {key} in {data} is not in data group schema {group}").into());
-                        };
-                        let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
-                        for item in items {
-                            let Some(pointer) = link(item) else { continue };
-                            // A shared relationship still delivers its PDF to each property.
-                            let revisit = decode_source_documents
-                                && to_class.name == "source_document"
-                                && !export.local_seen.contains(&pointer);
-                            let first = export.claim(pointer);
-                            if !first && !revisit {
-                                continue;
-                            }
-                            let block = export.block(view, &pointer)?;
-                            let ends = (block.get("from").and_then(link), block.get("to").and_then(link));
-                            let (Some(from), Some(to)) = ends else {
-                                return Err(format!("relationship {pointer} does not link from and to").into());
-                            };
-                            if first {
-                                let table =
-                                    Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
-                                let owner = entry.owner().map_or(Cell::Null, |owner| Cell::Text(owner.to_string()));
-                                let ends = [pointer.to_string(), from.to_string(), to.to_string()].map(Cell::Text);
-                                let row = ends.into_iter().chain([owner, Cell::Text(group.clone())]).collect();
-                                export.writer(&table)?.push(row)?;
-                                export.entity(view, from_class, &from, entry, group)?;
-                            }
-                            export.entity(view, to_class, &to, entry, group)?;
-                        }
-                    }
-                }
-                drain_writers(&mut export.writers)?;
+                export.writer(&properties)?.push(row)?;
             }
-            Ok(())
-        })?;
-    }
+            for (group, data) in &entry.groups {
+                export.inline.clear();
+                // A packed root is exported as the linked root it stands for.
+                let root = match packed::unpack(Value::Object(export.block(view, data)?)) {
+                    Err(_) if head.schema.is_some() => {
+                        return Err(format!("DataGroupIndex requires a packed data group ({data})").into())
+                    }
+                    Err(root) => root,
+                    Ok(unpacked) => {
+                        let held = unpacked.blocks.into_iter();
+                        export.inline.extend(held.filter_map(|(cid, block)| Some((Cid::try_from(cid).ok()?, block))));
+                        unpacked.root
+                    }
+                };
+                // A split root is exported as the linked root its parts join into.
+                let root = match split::is_split(&root) {
+                    true => join(view, &root).map_err(|reason| format!("data group {data}: {reason}"))?,
+                    false => root,
+                };
+                let ends = export.chain(group)?;
+                let empty = Map::new();
+                // a list of relationships has no keys the schema could name
+                let listed: Map<String, Value> = match &root.get("relationships") {
+                    Some(Value::Array(items)) => {
+                        items.iter().enumerate().map(|(at, item)| (at.to_string(), item.clone())).collect()
+                    }
+                    _ => Map::new(),
+                };
+                let relationships = match root.get("relationships") {
+                    Some(Value::Object(fields)) => fields,
+                    Some(Value::Array(_)) => &listed,
+                    _ => &empty,
+                };
+                for (key, value) in relationships {
+                    let Some((from_class, to_class)) = ends.get(key) else {
+                        return Err(format!("relationship {key} in {data} is not in data group schema {group}").into());
+                    };
+                    let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+                    for item in items {
+                        let Some(pointer) = link(item) else { continue };
+                        // A shared relationship still delivers its PDF to each property.
+                        let revisit = decode_source_documents
+                            && to_class.name == "source_document"
+                            && !export.local_seen.contains(&pointer);
+                        let first = export.claim(pointer);
+                        if !first && !revisit {
+                            continue;
+                        }
+                        let block = export.block(view, &pointer)?;
+                        let ends = (block.get("from").and_then(link), block.get("to").and_then(link));
+                        let (Some(from), Some(to)) = ends else {
+                            return Err(format!("relationship {pointer} does not link from and to").into());
+                        };
+                        if first {
+                            let table = Table { name: key.clone(), columns: relation(), source: format!("relationship {key}") };
+                            let owner = entry.owner().map_or(Cell::Null, |owner| Cell::Text(owner.to_string()));
+                            let ends = [pointer.to_string(), from.to_string(), to.to_string()].map(Cell::Text);
+                            let row = ends.into_iter().chain([owner, Cell::Text(group.clone())]).collect();
+                            export.writer(&table)?.push(row)?;
+                            export.entity(view, from_class, &from, entry, group)?;
+                        }
+                        export.entity(view, to_class, &to, entry, group)?;
+                    }
+                }
+            }
+            drain_writers(&mut export.writers)?;
+        }
+        Ok(())
+    })?;
     for writer in &mut export.writers {
         writer.seal()?;
     }
 
+    let sources = export.sources.len();
+    let writers = std::mem::take(&mut export.writers);
+    drop(export);
+    let named = registered.map(|(named, label, schema)| Named { page, county: named, label, schema });
+    finish(staged, &writers, Roots::County(root.to_string()), cap, space, atlas.zip(named), sources)
+}
+
+/// The page an export is registered in, and the group it is registered as.
+struct Named {
+    page: Option<Value>,
+    county: [String; 3],
+    label: String,
+    schema: String,
+}
+
+fn read_page(atlas: &Atlas) -> Result<Option<Value>, Fail> {
+    match std::fs::read(&atlas.page) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", atlas.page.display()).into()),
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    }
+}
+
+/// Write `tables.json`, its one-block CAR and the Atlas page of sealed writers.
+fn finish(
+    staged: tempfile::TempDir,
+    writers: &[Writer<'_>],
+    roots: Roots,
+    cap: u64,
+    space: &Space,
+    atlas: Option<(&Atlas, Named)>,
+    sources: usize,
+) -> Result<Exported, Fail> {
     // A raw block keeps the JSON links out of the recursively pinned DAG.
-    let tables: BTreeMap<&str, Value> = export
-        .writers
+    let tables: BTreeMap<&str, Value> = writers
         .iter()
         .map(|writer| {
             let parts: Vec<Value> = writer
@@ -1327,23 +1263,33 @@ pub fn export(
             (writer.table.name.as_str(), json!({ "parts": parts, "rows": writer.total }))
         })
         .collect();
+    let (key, link, version) = match &roots {
+        Roots::County(root) => ("county_root", json!({ "/": root }), 1),
+        Roots::Packages(packages) => {
+            let links = packages.iter().map(|(name, root)| (name.clone(), json!({ "/": root })));
+            ("county_roots", Value::Object(links.collect()), 2)
+        }
+    };
+    // in key order: the bytes are the CID
     let document = json!({
         "codec": "zstd",
-        "county_root": { "/": root.to_string() },
+        key: link,
         "label": "CountyTables",
         "part_size_bytes": cap,
         "tables": tables,
-        "version": 1,
+        "version": version,
     })
     .to_string();
-    let tables_root = write_raw(space, staged.path(), "tables", &document)?;
-    if let Some(list) = &list {
-        write_raw(space, staged.path(), "packages", list)?;
-    }
+    let tables_root = cids::of(cids::RAW, document.as_bytes());
+    space.write(&staged.path().join("tables.json"), document.as_bytes())?;
+    // Keep the one-block CAR for RPC import and consumers of the car field.
+    let mut bytes = car::header(&[tables_root]);
+    car::put(&mut bytes, &tables_root, document.as_bytes())?;
+    space.write(&staged.path().join("tables.car"), &bytes)?;
 
     let mut group = None;
     let mut written = None;
-    if let (Some(atlas), Some(([county, state, fips], label, schema))) = (atlas, registered) {
+    if let Some((atlas, Named { page, county: [county, state, fips], label, schema })) = atlas {
         let mut page = page.and_then(|page| page.as_object().cloned()).unwrap_or_default();
         page.insert("county".to_string(), json!(county));
         page.insert("state".to_string(), json!(state));
@@ -1355,27 +1301,201 @@ pub fn export(
             .flatten()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        groups.insert(label.clone(), json!({ "cid": root.to_string(), "schema": schema, "tables": tables_root.to_string() }));
+        let tables = tables_root.to_string();
+        let entry = match &roots {
+            Roots::County(root) => json!({ "cid": root, "schema": schema, "tables": tables }),
+            Roots::Packages(packages) => json!({ "packages": packages, "schema": schema, "tables": tables }),
+        };
+        groups.insert(label.clone(), entry);
         // ponytail: byte order of group keys; 1.x used locale collation, the same for snake_case labels
         page.insert("groups".to_string(), Value::Object(groups.into_iter().collect()));
         written = Some(space.output(&atlas.page, format!("{}\n", serde_json::to_string_pretty(&page)?).as_bytes())?);
         group = Some(label);
     }
-    let tables = export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect();
-    let source_files = export.sources.len();
-    drop(export);
-    let packages =
-        list.map(|_| sources.iter().filter_map(|source| Some((source.name.clone()?, source.head.root, source.count))).collect());
-    Ok(Exported {
-        root: tables_root.to_string(),
-        county_root: root.to_string(),
-        tables,
-        group,
-        sources: source_files,
-        packages,
-        staged,
-        page: written,
-    })
+    let tables = writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect();
+    Ok(Exported { root: tables_root.to_string(), roots, tables, group, sources, staged, page: written })
+}
+
+/// The tables directory of one package, as `export` wrote it.
+struct Package {
+    name: String,
+    dir: PathBuf,
+    root: String,
+    tables: Map<String, Value>,
+}
+
+/// The packages in `input`, by name: every directory in it, each with a `tables.json`.
+fn packages(input: &Path) -> Result<Vec<Package>, Fail> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(input)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_';
+        if !name.bytes().all(plain) {
+            return Err(format!("package name {name:?} may hold only a-z, 0-9, - and _").into());
+        }
+        let dir = entry.path();
+        let path = dir.join("tables.json");
+        let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let document: Value = serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        let root = document["county_root"]["/"].as_str().filter(|_| document["label"] == "CountyTables");
+        let (Some(root), Some(tables)) = (root, document["tables"].as_object()) else {
+            return Err(format!("{} is not the CountyTables document of one county CAR", path.display()).into());
+        };
+        found.push(Package { name, root: root.to_string(), tables: tables.clone(), dir });
+    }
+    if found.is_empty() {
+        return Err(format!("{} holds no tables directories", input.display()).into());
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut owners: HashMap<&str, &str> = HashMap::new();
+    for package in &found {
+        if let Some(owner) = owners.insert(&package.root, &package.name) {
+            return Err(format!("packages {owner} and {} have the same root {}", package.name, package.root).into());
+        }
+    }
+    Ok(found)
+}
+
+/// Open a part of a package's table, checked against the CID `tables.json` gives it.
+fn open_part(package: &Package, table: &str, at: usize, part: &Value) -> Result<SerializedFileReader<File>, Fail> {
+    let path = package.dir.join(table).join(format!("part-{at:05}.parquet"));
+    let open = || File::open(&path).map_err(|error| format!("cannot read {}: {error}", path.display()));
+    let cid = unixfs::cid(open()?)?.to_string();
+    if part["cid"]["/"] != cid.as_str() {
+        return Err(format!("{} is {cid}, but tables.json names {}", path.display(), part["cid"]["/"]).into());
+    }
+    Ok(SerializedFileReader::new(open()?)?)
+}
+
+/// The columns of a part `Writer` wrote.
+fn columns(reader: &SerializedFileReader<File>) -> Result<Vec<(String, Kind)>, Fail> {
+    let schema = reader.metadata().file_metadata().schema_descr_ptr();
+    let read = |column: &parquet::schema::types::ColumnDescPtr| {
+        let kind = match column.physical_type() {
+            Physical::BYTE_ARRAY => Kind::Text,
+            Physical::DOUBLE => Kind::Double,
+            Physical::INT64 => Kind::Int,
+            Physical::BOOLEAN => Kind::Bool,
+            other => return Err(format!("column {} has the unknown type {other}", column.name()).into()),
+        };
+        Ok((column.name().to_string(), kind))
+    };
+    schema.columns().iter().map(read).collect()
+}
+
+/// Join the tables of several packages into one set, as if one county CAR held all their records:
+/// a row that several packages have, such as a lender with loans in two years, is written once.
+pub fn combine(
+    input: &Path,
+    output: &Path,
+    cap: u64,
+    atlas: Option<&Atlas>,
+    space: &Space,
+    schemas: &mut Schemas,
+) -> Result<Exported, Fail> {
+    let packages = packages(input)?;
+    let page = atlas.map(read_page).transpose()?.flatten();
+    let county = atlas.map(|atlas| identity(atlas, page.as_ref())).transpose()?;
+    let roots: BTreeMap<String, String> = packages.iter().map(|package| (package.name.clone(), package.root.clone())).collect();
+
+    std::fs::create_dir_all(output)?;
+    let staged = private(output)?;
+    let meta = vec![
+        ("elephant.county_roots".to_string(), serde_json::to_string(&roots)?),
+        ("elephant.manifest_url".to_string(), manifest_url()),
+        ("elephant.part_size_bytes".to_string(), cap.to_string()),
+    ];
+    let names: BTreeSet<&String> = packages.iter().flat_map(|package| package.tables.keys()).collect();
+    let mut writers: Vec<Writer<'_>> = Vec::new();
+    let mut groups: BTreeSet<String> = BTreeSet::new();
+    for name in names {
+        let mut writer = Writer {
+            space,
+            table: Table { name: name.clone(), columns: Vec::new(), source: String::new() },
+            dir: staged.path().to_path_buf(),
+            cap,
+            meta: meta.clone(),
+            rows: Vec::new(),
+            pending: 0,
+            open: None,
+            parts: Vec::new(),
+            total: 0,
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        for package in &packages {
+            let Some(table) = package.tables.get(name) else { continue };
+            let parts = table["parts"].as_array().map_or(&[][..], Vec::as_slice);
+            let mut rows = 0u64;
+            for (at, part) in parts.iter().enumerate() {
+                let reader = open_part(package, name, at, part)?;
+                let columns = columns(&reader)?;
+                if writer.table.columns.is_empty() {
+                    writer.table.columns = columns;
+                    writer.table.source = package.name.clone();
+                } else if writer.table.columns != columns {
+                    return Err(format!(
+                        "table {name} has other columns in package {} than in {}; build both with the same schema",
+                        package.name, writer.table.source
+                    )
+                    .into());
+                }
+                // the first column of relationships and `properties` is their CID
+                let place = |wanted: &str| writer.table.columns.iter().position(|(column, _)| column == wanted);
+                let key = if place("relationship_cid") == Some(0) { 0 } else { place("cid").unwrap_or(0) };
+                let schema = place("data_group_cid");
+                for row in reader.get_row_iter(None)? {
+                    rows += 1;
+                    let cells = row?.into_columns().into_iter().map(|(column, field)| match field {
+                        Field::Null => Ok(Cell::Null),
+                        Field::Str(text) => Ok(Cell::Text(text)),
+                        Field::Double(value) => Ok(Cell::Double(value)),
+                        Field::Long(value) => Ok(Cell::Int(value)),
+                        Field::Bool(value) => Ok(Cell::Bool(value)),
+                        other => Err(format!("column {column} of {name} holds {other}")),
+                    });
+                    let cells = cells.collect::<Result<Vec<_>, _>>()?;
+                    if let Some(Cell::Text(group)) = schema.map(|at| &cells[at]) {
+                        if !groups.contains(group) {
+                            groups.insert(group.clone());
+                        }
+                    }
+                    let Cell::Text(cid) = &cells[key] else {
+                        return Err(format!("table {name} of package {} has a row without a CID", package.name).into());
+                    };
+                    if seen.insert(cid.clone()) {
+                        writer.push(cells)?;
+                        drain_writers(std::slice::from_mut(&mut writer))?;
+                    }
+                }
+            }
+            if table["rows"] != rows {
+                return Err(format!(
+                    "table {name} of package {} has {rows} rows, but tables.json says {}",
+                    package.name, table["rows"]
+                )
+                .into());
+            }
+        }
+        writer.seal()?;
+        writers.push(writer);
+    }
+
+    let named = match county {
+        None => None,
+        Some(county) => {
+            let [group] = &Vec::from_iter(&groups)[..] else {
+                let found = Vec::from_iter(groups).join(", ");
+                return Err(format!("Atlas registers one schema per group, but the packages have [{found}]").into());
+            };
+            let label = snake(schemas.get(group)?.get("title"));
+            Some(Named { page, county, label, schema: group.to_string() })
+        }
+    };
+    finish(staged, &writers, Roots::Packages(roots), cap, space, atlas.zip(named), 0)
 }
 
 #[cfg(test)]
