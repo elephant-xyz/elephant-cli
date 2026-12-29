@@ -35,6 +35,7 @@ mod packed;
 mod prepare;
 mod property;
 mod report;
+mod s3;
 mod schemas;
 mod serve;
 mod signal;
@@ -203,7 +204,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 99 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -229,6 +230,13 @@ struct Upload {
     /// Filebase requires whole CARs, so omit this option there
     #[arg(long, value_name = "BYTES")]
     chunk_bytes: Option<String>,
+    /// Send a CAR larger than this byte count in parts through the S3 API of Filebase, which joins them and
+    /// imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
+    #[arg(long, value_name = "BYTES", default_value = "99g")]
+    s3_above: String,
+    /// S3 API of Filebase [default: https://s3.filebase.com when --api is Filebase's, otherwise none]
+    #[arg(long, value_name = "URL")]
+    s3_api: Option<String>,
     /// Send as fast as TCP does. By default a transfer leaves room on the line for other connections
     #[arg(long, env = "ELEPHANT_UPLOAD_UNPACED", value_parser = clap::builder::BoolishValueParser::new())]
     unpaced: bool,
@@ -822,8 +830,17 @@ fn document(command: &str, input: &Path, record: &Value) -> Value {
 }
 
 fn upload(args: &Upload) -> Result<Done, Fail> {
-    let target =
-        upload::Target::new(args.api.as_deref(), args.token.as_deref(), args.gateway.as_deref(), &args.timeout, args.unpaced)?;
+    let above = size(&args.s3_above)
+        .ok_or_else(|| format!("--s3-above must be a positive byte count such as 99g, got {}", args.s3_above))?;
+    let target = upload::Target::new(
+        args.api.as_deref(),
+        args.token.as_deref(),
+        args.gateway.as_deref(),
+        &args.timeout,
+        args.unpaced,
+        args.s3_api.as_deref(),
+        above,
+    )?;
     let chunk_bytes = match &args.chunk_bytes {
         Some(text) => {
             Some(size(text).ok_or_else(|| format!("--chunk-bytes must be a positive byte count such as 2g, got {text}"))?)

@@ -559,6 +559,8 @@ fn refuses_inputs_and_options_it_cannot_use() {
         (vec!["upload", "in/county.car", "--timeout", "5m"], "--timeout must be a number of seconds greater than zero, got 5m"),
         (vec!["upload", "in/county.car", "--api", "localhost:5001/"], "--api must be a URL with a scheme, got localhost:5001"),
         (vec!["upload", "in/county.car", "--chunk-bytes", "0"], "--chunk-bytes must be a positive byte count"),
+        (vec!["upload", "in/county.car", "--s3-above", "0"], "--s3-above must be a positive byte count"),
+        (vec!["upload", "in/county.car", "--s3-api", "s3.local"], "--s3-api must be a URL with a scheme, got s3.local"),
     ] {
         let ran = scratch.run(&args);
         assert_eq!(ran.code, 2, "{args:?}");
@@ -665,6 +667,323 @@ fn reports_what_the_node_answered_before_it_closed_the_connection() {
         assert!(ran.stderr.contains(expected), "{}", ran.stderr);
         assert!(ran.stderr.contains("the connection broke after "), "{}", ran.stderr);
     }
+}
+
+/// base64 of `access:s3cret:bucket`, as the RPC API of Filebase takes it.
+const TOKEN: &str = "YWNjZXNzOnMzY3JldDpidWNrZXQ=";
+
+/// What goes wrong at the S3 API of Filebase.
+#[derive(Clone, Copy, PartialEq)]
+enum Trouble {
+    None,
+    /// The second part fails once.
+    Part,
+    /// The first part gets no answer, once.
+    Silent,
+    /// The first part came too slowly, once with each of these answers.
+    Slow,
+    /// The keys may not write.
+    Denied,
+    /// The end of the upload fails inside a 200 answer, once.
+    Busy,
+    /// The end of the upload takes effect, but its answer is lost.
+    Lost,
+    /// The parts do not fit together, and the first request to drop them fails.
+    Refused,
+    /// The CAR arrives, and its root is never pinned.
+    Unpinned,
+    /// The CAR arrives, and its root is pinned only when a later run has looked for it.
+    Late,
+    /// The CAR is there, and Filebase could not pin it.
+    Failed,
+}
+
+/// The parts of one unfinished upload.
+type Parts = std::collections::BTreeMap<usize, Vec<u8>>;
+
+/// A stand-in for Filebase: its S3 API, `pin/ls` and its gateway. It imports what the parts join to.
+/// `earlier` are the unfinished uploads that it holds for the first object it is asked for.
+fn filebase(trouble: Trouble, earlier: Vec<(&'static str, Parts)>) -> Server {
+    let uploads: Mutex<Vec<(String, Parts)>> =
+        Mutex::new(earlier.into_iter().map(|(id, parts)| (id.to_string(), parts)).collect());
+    let objects: Mutex<HashMap<String, Vec<u8>>> = Mutex::default();
+    let stored: Mutex<HashMap<String, Vec<u8>>> = Mutex::default();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let nth = move || count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let looked = std::sync::atomic::AtomicBool::new(false);
+    let says = |status: u16, code: &str| Reply { status, ..ok(format!("<Error><Code>{code}</Code><Key>access</Key></Error>")) };
+    serve(move |request| {
+        let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+        if let Some(cid) = path.strip_prefix("/ipfs/") {
+            return stored.lock().unwrap().get(cid).map_or(status(404), |block| ok(block.clone()));
+        }
+        if path == "/api/v0/pin/ls" {
+            let cid = query.strip_prefix("arg=").unwrap().strip_suffix("&type=recursive").unwrap();
+            let there = stored.lock().unwrap().contains_key(cid);
+            let late =
+                trouble == Trouble::Unpinned || trouble == Trouble::Late && !looked.load(std::sync::atomic::Ordering::SeqCst);
+            return if there && !late { ok(json!({"Keys": {cid: {"Type": "recursive"}}}).to_string()) } else { status(500) };
+        }
+        let digest: String = Sha256::digest(&request.body).iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(request.header("x-amz-content-sha256"), Some(digest.as_str()));
+        assert!(request.header("authorization").unwrap().starts_with("AWS4-HMAC-SHA256 Credential=access/"));
+        if trouble == Trouble::Denied {
+            return says(403, "AccessDenied");
+        }
+        let mut uploads = uploads.lock().unwrap();
+        if path == "/bucket" {
+            let key = query.strip_prefix("prefix=").unwrap().strip_suffix("&uploads=").unwrap().replace("%2F", "/");
+            let one = |key: &str, id: &str| format!("<Upload><Key>{key}</Key><UploadId>{id}</UploadId></Upload>");
+            let listed: String = uploads.iter().map(|(id, _)| one(&key, id)).collect();
+            // The prefix also finds other objects.
+            return ok(format!(
+                "<ListMultipartUploadsResult>{}{listed}</ListMultipartUploadsResult>",
+                one(&format!("{key}2"), "other")
+            ));
+        }
+        assert!(path.starts_with("/bucket/import/"), "{path}");
+        let id = query.split_once("uploadId=").map(|(_, id)| id.replace("%2F", "/").replace("%2B", "+"));
+        let at = uploads.iter().position(|(known, _)| Some(known) == id.as_ref());
+        match (request.method.as_str(), at) {
+            ("HEAD", _) if trouble == Trouble::Failed => {
+                Reply { headers: vec![("x-amz-meta-pinning-status".to_string(), "failed".to_string())], ..ok(vec![0; 2_000]) }
+            }
+            ("HEAD", _) => objects.lock().unwrap().get(path).map_or(status(404), |car| {
+                looked.store(true, std::sync::atomic::Ordering::SeqCst);
+                ok(car.clone())
+            }),
+            ("POST", _) if query == "uploads=" => {
+                uploads.push(("a/b+c".to_string(), Parts::new()));
+                ok("<InitiateMultipartUploadResult><UploadId>a/b+c</UploadId></InitiateMultipartUploadResult>")
+            }
+            (_, None) => says(404, "NoSuchUpload"),
+            // One part to a page.
+            ("GET", Some(at)) => {
+                let after: usize = query.strip_prefix("part-number-marker=").unwrap().split_once('&').unwrap().0.parse().unwrap();
+                let mut rest = uploads[at].1.range(after + 1..);
+                let part = rest.next().map_or(String::new(), |(number, bytes)| {
+                    let size = bytes.len();
+                    format!(
+                        "<Part><PartNumber>{number}</PartNumber><ETag>&quot;{number}&quot;</ETag><Size>{size}</Size></Part>\
+                         <NextPartNumberMarker>{number}</NextPartNumberMarker>"
+                    )
+                });
+                ok(format!("<ListPartsResult>{part}<IsTruncated>{}</IsTruncated></ListPartsResult>", rest.next().is_some()))
+            }
+            ("PUT", Some(at)) => {
+                let number: usize = query.strip_prefix("partNumber=").unwrap().split_once('&').unwrap().0.parse().unwrap();
+                match trouble {
+                    Trouble::Part if number == 2 && nth() == 0 => return status(500),
+                    Trouble::Silent if nth() == 0 => std::thread::sleep(std::time::Duration::from_millis(1500)),
+                    Trouble::Slow => match nth() {
+                        0 => return says(400, "RequestTimeout"),
+                        1 => return status(408),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                uploads[at].1.insert(number, request.body.clone());
+                Reply { headers: vec![("ETag".to_string(), format!("\"{number}\""))], ..ok("") }
+            }
+            ("POST", Some(at)) => {
+                if trouble == Trouble::Refused {
+                    return says(400, "InvalidPart");
+                }
+                if trouble == Trouble::Busy && nth() == 0 {
+                    return says(200, "ServiceUnavailable");
+                }
+                let listed: String = (1..=uploads[at].1.len())
+                    .map(|at| format!("<Part><PartNumber>{at}</PartNumber><ETag>\"{at}\"</ETag></Part>"))
+                    .collect();
+                let body = format!("<CompleteMultipartUpload>{listed}</CompleteMultipartUpload>");
+                assert_eq!(String::from_utf8_lossy(&request.body).replace("&quot;", "\""), body);
+                let car: Vec<u8> = uploads.remove(at).1.into_values().flatten().collect();
+                let (root, found) = blocks(&car);
+                assert!(path.starts_with(&format!("/bucket/import/{root}-")), "{path}");
+                stored.lock().unwrap().extend(found.into_iter().map(|(cid, bytes)| (cid.to_string(), bytes)));
+                objects.lock().unwrap().insert(path.to_string(), car);
+                if trouble == Trouble::Lost {
+                    status(504)
+                } else {
+                    ok("<CompleteMultipartUploadResult/>")
+                }
+            }
+            ("DELETE", Some(_)) if trouble == Trouble::Refused && nth() == 0 => status(503),
+            ("DELETE", Some(at)) => {
+                uploads.remove(at);
+                status(204)
+            }
+            _ => status(400),
+        }
+    })
+}
+
+/// Upload `file` to `server` through S3 when it has more than `above` bytes.
+fn send(scratch: &Scratch, server: &Server, file: &str, above: &str) -> support::Ran {
+    let url = server.url.as_str();
+    let to = ["--api", url, "--gateway", url, "--s3-api", url, "--token", TOKEN];
+    scratch.run(&[&["--json", "upload", file, "--timeout", "1", "--s3-above", above][..], &to].concat())
+}
+
+/// The methods of the requests to the S3 API, after the two that look for what an earlier run left.
+fn methods(server: &Server) -> Vec<String> {
+    let asked: Vec<_> = stored(server).into_iter().map(|(method, _)| method).collect();
+    assert_eq!(asked[..2], ["HEAD", "GET"]);
+    asked[2..].to_vec()
+}
+
+/// Method and query of the requests to the S3 API.
+fn stored(server: &Server) -> Vec<(String, String)> {
+    let asked = server.requests().into_iter().filter(|request| request.path.starts_with("/bucket"));
+    asked
+        .map(|request| (request.method, request.path.split_once('?').map_or(String::new(), |(_, query)| query.to_string())))
+        .collect()
+}
+
+#[test]
+fn sends_a_car_too_large_for_one_request_in_parts() {
+    let scratch = Scratch::new();
+    let block = support::text(&"0123456789abcdef-".repeat(9_000_000));
+    support::write_car(&scratch.path("large.car"), &block.cid, std::slice::from_ref(&block));
+    let car = std::fs::read(scratch.path("large.car")).unwrap();
+    let server = filebase(Trouble::Part, vec![]);
+    let ran = send(&scratch, &server, "large.car", "100m");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let summary = ran.json();
+    assert_eq!((&summary["root"], &summary["blocks"]), (&json!(block.cid.to_string()), &json!(1)));
+    let asked = server.requests();
+    let opened = asked.iter().find(|request| request.path.ends_with("?uploads=")).unwrap();
+    assert_eq!(opened.header("x-amz-meta-import"), Some("car"));
+    // Only the part that failed is sent again.
+    let mut parts: Vec<_> =
+        asked.iter().filter(|request| request.method == "PUT").map(|r| (r.path.clone(), r.body.len())).collect();
+    parts.sort();
+    let (whole, rest) = (64 << 20, car.len() - (128 << 20));
+    assert_eq!(parts.iter().map(|(_, size)| *size).collect::<Vec<_>>(), [whole, whole, whole, rest]);
+    assert_eq!(parts[1], parts[2]);
+    assert!(asked.iter().all(|request| !request.path.contains("dag/import")));
+    // The root is pinned now: nothing is sent again.
+    let before = stored(&server).len();
+    assert_eq!(send(&scratch, &server, "large.car", "100m").code, 0);
+    assert_eq!(stored(&server).len(), before);
+}
+
+#[test]
+fn sends_the_parts_of_a_compressed_car_uncompressed() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    let car = std::fs::read(scratch.path("in/county.car")).unwrap();
+    std::fs::write(scratch.path("county.car"), support::frames(&car, 1000, true)).unwrap();
+    let server = filebase(Trouble::None, vec![]);
+    let ran = send(&scratch, &server, "county.car", "1");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!((&ran.json()["root"], &ran.json()["blocks"]), (&json!(COUNTY), &json!(22)));
+    assert!(server.requests().iter().find(|request| request.method == "PUT").unwrap().body == car);
+}
+
+#[test]
+fn a_car_that_fits_one_request_is_imported_as_before() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    let size = std::fs::metadata(scratch.path("in/county.car")).unwrap().len();
+    let node = node(Fault::None);
+    let ran = send(&scratch, &node, "in/county.car", &size.to_string());
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(node.requests()[0].path.starts_with("/api/v0/dag/import") && stored(&node).is_empty());
+}
+
+#[test]
+fn an_upload_in_parts_survives_what_can_pass() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    for (trouble, expected) in [
+        (Trouble::Busy, &["POST", "PUT", "POST", "POST"][..]),
+        (Trouble::Lost, &["POST", "PUT", "POST", "POST"]),
+        (Trouble::Slow, &["POST", "PUT", "PUT", "PUT", "POST"]),
+        (Trouble::Silent, &["POST", "PUT", "PUT", "POST"]),
+    ] {
+        let server = filebase(trouble, vec![]);
+        let ran = send(&scratch, &server, "in/county.car", "1");
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(methods(&server), expected);
+    }
+}
+
+#[test]
+fn an_upload_in_parts_reports_what_cannot_pass() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    for (trouble, expected, asked) in [
+        (Trouble::Denied, "could not start: HTTP 403: <Error><Code>AccessDenied</Code><Key><key></Key>", &["POST"][..]),
+        // Nothing can be done with these parts, so none stays.
+        (
+            Trouble::Refused,
+            "could not be finished: HTTP 400: <Error><Code>InvalidPart</Code>",
+            &["POST", "PUT", "POST", "DELETE", "DELETE"],
+        ),
+        (Trouble::Unpinned, "Timed out waiting for recursive pin of", &["POST", "PUT", "POST"]),
+    ] {
+        let server = filebase(trouble, vec![]);
+        let ran = send(&scratch, &server, "in/county.car", "1");
+        assert_eq!(ran.code, 2);
+        assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+        assert!(!ran.stderr.contains("s3cret") && !ran.stderr.contains(TOKEN), "{}", ran.stderr);
+        assert_eq!(methods(&server), asked);
+    }
+}
+
+#[test]
+fn goes_on_with_the_parts_that_an_earlier_run_sent() {
+    let scratch = Scratch::new();
+    let block = support::text(&"0123456789abcdef-".repeat(9_000_000));
+    support::write_car(&scratch.path("large.car"), &block.cid, std::slice::from_ref(&block));
+    let car = std::fs::read(scratch.path("large.car")).unwrap();
+    // The second part has the size of another CLI's parts.
+    let parts =
+        Parts::from([(1, car[..64 << 20].to_vec()), (2, car[64 << 20..100 << 20].to_vec()), (3, car[128 << 20..].to_vec())]);
+    let server = filebase(Trouble::None, vec![("x/1", parts), ("x/2", Parts::from([(1, vec![0; 9])]))]);
+    let ran = send(&scratch, &server, "large.car", "100m");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let changes: Vec<_> = stored(&server).into_iter().filter(|(method, _)| !matches!(method.as_str(), "GET" | "HEAD")).collect();
+    let expected = [("PUT", "partNumber=2&uploadId=x%2F1"), ("POST", "uploadId=x%2F1"), ("DELETE", "uploadId=x%2F2")];
+    assert_eq!(changes, expected.map(|(method, query)| (method.to_string(), query.to_string())));
+}
+
+#[test]
+fn a_car_that_waits_for_its_pin_is_not_sent_again() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    let server = filebase(Trouble::Late, vec![]);
+    assert_eq!(send(&scratch, &server, "in/county.car", "1").code, 2);
+    let before = stored(&server).len();
+    let ran = send(&scratch, &server, "in/county.car", "1");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(stored(&server)[before..].iter().all(|(method, _)| method == "HEAD"));
+}
+
+#[test]
+fn a_car_that_filebase_could_not_pin_is_sent_again() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    let server = filebase(Trouble::Failed, vec![]);
+    let ran = send(&scratch, &server, "in/county.car", "1");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(methods(&server), ["POST", "PUT", "POST"]);
+}
+
+#[test]
+fn an_upload_in_parts_needs_the_keys_of_filebase() {
+    let scratch = Scratch::new();
+    county(&scratch);
+    let server = filebase(Trouble::None, vec![]);
+    let url = server.url.as_str();
+    for token in [&[][..], &["--token", "secret"], &["--token", "YTpiOg=="]] {
+        let args = ["upload", "in/county.car", "--api", url, "--s3-api", url, "--s3-above", "1"];
+        let ran = scratch.run(&[&args[..], token].concat());
+        assert_eq!(ran.code, 2);
+        assert!(ran.stderr.contains("needs FILEBASE_ACCESS_KEY"), "{}", ran.stderr);
+    }
+    assert!(server.requests().is_empty());
 }
 
 /// The line of a home: 40 Mbit/s, 20 ms there and back, and a router that queues whatever comes. The test
