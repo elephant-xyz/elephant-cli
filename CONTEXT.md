@@ -54,8 +54,12 @@ An archive for one county and one data-group schema. Its **Data Group Index** li
 _Avoid_: Bundle, archive file when the county archive is meant
 
 **Package**:
-The records of a **County CAR** from one year of a date field, such as the recording date of mortgages, published as an archive of their own. `export-tables --by-year` names its root and `upload --package` sends it. It is read out of the **County CAR** and never written to the disk.
+The records of a **County CAR** from one year of a date field, such as the recording date of mortgages, published as an archive of their own. A **Package List** names its root and `upload --package` sends it. It is read out of the **County CAR** and never written to the disk.
 _Avoid_: Part, chunk, yearly CAR
+
+**Package List**:
+The `DataGroupPackages` block that `export-tables --by-year` writes: the root and record count of each **Package**. Its CID stands for the **County CAR** in the **Tables Directory** and on the Atlas page.
+_Avoid_: Manifest, index of packages
 
 **Data Group Index**:
 The `DataGroupIndex` version 2 root of a **County CAR**. It carries the schema CID, record count and links to the **Shards**. Legacy archives use `CountyIndex` version 1.
@@ -137,7 +141,7 @@ A canonical data-group label (such as `County`, `Tax`, or `Property Improvement`
 - A **Data-Group Root** indexes **Relationship Outputs** by **Relationship Key**.
 - A **Packed Data Group** unpacks to the linked **Data-Group Root** of the same data, with the same CID.
 - A **County CAR** has one **County Index**, which links one or more **Shards**; a **Shard** lists properties with their **Data-Group Roots** and standalone groups by their own roots.
-- A **Tables Directory** is exported from exactly one **County CAR**. It names the root of that CAR, or of each of its **Packages**.
+- A **Tables Directory** is exported from exactly one **County CAR**. It names the root of that CAR, or its **Package List**.
 - A **Capture** holds **Source Units**; a **Selector Set** marks some of them as boilerplate **Parts**.
 
 ## Example dialogue

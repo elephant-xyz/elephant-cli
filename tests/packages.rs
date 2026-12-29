@@ -59,6 +59,18 @@ fn export(scratch: &Scratch, output: &str, extra: &[&str]) -> Ran {
     scratch.run(&[&["--json", "export-tables", "whole.car", "--output", output], &county[..], extra].concat())
 }
 
+fn raw(bytes: &[u8]) -> String {
+    let hash = cid::multihash::Multihash::wrap(0x12, &Sha256::digest(bytes)).unwrap();
+    cid::Cid::new_v1(0x55, hash).to_string()
+}
+
+/// The schema that the index of the county CAR names.
+fn schema(scratch: &Scratch) -> String {
+    let (root, blocks) = read_car_blocks(&scratch.path("whole.car"));
+    let index: Value = serde_json::from_slice(&blocks[&root.to_string()].bytes).unwrap();
+    index["schema"]["/"].as_str().or(index["schema"].as_str()).unwrap().to_string()
+}
+
 fn read(scratch: &Scratch, file: &str) -> Value {
     serde_json::from_str(&scratch.text(file)).unwrap()
 }
@@ -68,6 +80,12 @@ fn sent(request: &Request) -> Vec<u8> {
     let start = request.body.windows(4).position(|end| end == b"\r\n\r\n").unwrap() + 4;
     let end = request.body.windows(4).rposition(|end| end == b"\r\n--").unwrap();
     request.body[start..end].to_vec()
+}
+
+fn sent_root(request: &Request) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sent.car"), sent(request)).unwrap();
+    read_car_blocks(&dir.path().join("sent.car")).0.to_string()
 }
 
 /// A node that takes everything, and serves tables and the root of each CAR.
@@ -88,8 +106,7 @@ fn node() -> Server {
             }
             "/api/v0/add" => {
                 let bytes = sent(request);
-                let hash = cid::multihash::Multihash::wrap(0x12, &Sha256::digest(&bytes)).unwrap();
-                let cid = cid::Cid::new_v1(0x55, hash).to_string();
+                let cid = raw(&bytes);
                 stored.insert(cid.clone(), bytes);
                 ok(format!("{}\n", json!({ "Hash": cid })))
             }
@@ -117,17 +134,23 @@ fn names_the_car_that_hash_writes_for_each_year() {
     let (y2025, y2026) = (root(&scratch, "2025.car"), root(&scratch, "2026.car"));
     let summary = ran.json();
     assert_eq!(summary["packages"], json!({ "2025": { "root": y2025, "records": 2 }, "2026": { "root": y2026, "records": 2 } }));
-    let text = scratch.text("tables/tables.json");
-    assert!(text.starts_with(r#"{"codec":"zstd","county_roots":{"2025":{"/":"#), "{text}");
+    // The list is a raw block with these exact bytes, which Atlas reads.
+    let list = scratch.text("tables/packages.json");
+    assert_eq!(
+        list,
+        format!(
+            r#"{{"count":4,"label":"DataGroupPackages","packages":{{"2025":{{"cid":{{"/":"{y2025}"}},"count":2}},"2026":{{"cid":{{"/":"{y2026}"}},"count":2}}}},"schema":"{}","version":1}}"#,
+            schema(&scratch)
+        )
+    );
+    let named = raw(list.as_bytes());
+    assert_eq!(summary["county_root"], named);
+    assert_eq!(summary["car_root"], root(&scratch, "whole.car"));
+    // The tables and the page have the same fields as for one CAR.
     let manifest = read(&scratch, "tables/tables.json");
-    assert_eq!(manifest["version"], 2);
-    assert_eq!(manifest["county_roots"], json!({ "2025": { "/": y2025 }, "2026": { "/": y2026 } }));
-    assert!(manifest.get("county_root").is_none());
+    assert_eq!((&manifest["version"], &manifest["county_root"]), (&json!(1), &json!({ "/": named })));
     let page = read(&scratch, "tables.json");
-    let group = &page["groups"]["mortgage"];
-    assert_eq!(group["packages"], json!({ "2025": y2025, "2026": y2026 }));
-    assert_eq!(group["tables"], summary["root"]);
-    assert!(group.get("cid").is_none());
+    assert_eq!(page["groups"]["mortgage"], json!({ "cid": named, "schema": schema(&scratch), "tables": summary["root"] }));
 
     // One set of tables, with the rows of the whole county.
     let whole = export(&scratch, "whole-tables", &[]);
@@ -156,18 +179,27 @@ fn sends_the_car_that_hash_writes_for_the_year() {
 }
 
 #[test]
-fn uploads_tables_that_name_packages() {
+fn uploads_the_list_with_the_tables() {
     let scratch = scratch();
     let summary = export(&scratch, "tables", &BY_YEAR).json();
     let node = node();
     let sent = upload(&scratch, &node, "tables", &[]);
     assert_eq!(sent.code, 0, "{}", sent.stderr);
-    assert_eq!(sent.json()["root"], summary["root"]);
-    let roots = json!({ "2025": root(&scratch, "2025.car"), "2026": root(&scratch, "2026.car") });
-    assert_eq!(sent.json()["county_roots"], roots);
+    assert_eq!((&sent.json()["root"], &sent.json()["county_root"]), (&summary["root"], &summary["county_root"]));
+    // Last come the list and the tables that name it.
+    let imports: Vec<_> = node.requests().iter().filter(|r| r.path.contains("dag/import")).map(sent_root).collect();
+    assert_eq!(json!(imports), json!([summary["county_root"], summary["root"]]));
+
     let refused = upload(&scratch, &node, "tables", &[&BY_YEAR[..], &["--package", "2025"]].concat());
     assert_eq!(refused.code, 2);
     assert!(refused.stderr.contains("apply to .car uploads only"), "{}", refused.stderr);
+    // Without its list, nothing would lead to the packages.
+    std::fs::copy(scratch.path("2025.car"), scratch.path("tables/packages.car")).unwrap();
+    let node = self::node();
+    let refused = upload(&scratch, &node, "tables", &[]);
+    assert_eq!(refused.code, 2);
+    assert!(refused.stderr.contains("is not the list of packages"), "{}", refused.stderr);
+    assert!(node.requests().is_empty());
 }
 
 #[test]
@@ -200,7 +232,7 @@ fn a_smaller_car_stays_whole() {
     assert_eq!(plain["root"], summary["root"], "the same tables as without the option");
     let (summary, page) = over(size - 1, "above");
     assert!(summary["packages"].is_object());
-    assert!(page["groups"]["mortgage"].get("cid").is_none());
+    assert_eq!(page["groups"]["mortgage"]["cid"], summary["county_root"]);
 }
 
 #[test]

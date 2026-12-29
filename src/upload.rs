@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector, TcpConnector};
@@ -375,8 +375,8 @@ fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Impo
 
 pub struct Tables {
     pub imported: Imported,
-    /// What the tables name: the root of the county CAR, or that of each package. With its name in the summary.
-    pub county: (&'static str, Value),
+    /// The root of the county CAR, or the CID of the list of its packages.
+    pub county_root: Cid,
     pub parts: usize,
 }
 
@@ -400,18 +400,13 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     }
     let document: Value = serde_json::from_slice(bytes).map_err(|error| format!("{root}: {error}"))?;
     let link = |value: &Value| value["/"].as_str().and_then(|text| Cid::try_from(text).ok());
-    let county = match document["county_roots"].as_object().filter(|roots| !roots.is_empty()) {
-        Some(roots) => roots
-            .iter()
-            .map(|(name, root)| Some((name.clone(), Value::String(link(root)?.to_string()))))
-            .collect::<Option<_>>()
-            .map(|roots| ("countyRoots", Value::Object(roots))),
-        None => link(&document["county_root"]).map(|root| ("countyRoot", Value::String(root.to_string()))),
-    };
-    let (Some("CountyTables"), Some(county), Some(listed)) = (document["label"].as_str(), county, document["tables"].as_object())
+    let (Some("CountyTables"), Some(county_root), Some(listed)) =
+        (document["label"].as_str(), link(&document["county_root"]), document["tables"].as_object())
     else {
         return Err(format!("{} does not hold a CountyTables root", index.display()).into());
     };
+    // The root of a CAR is DAG-JSON. Tables that name a raw block name the list of its packages.
+    let list = (county_root.codec() == RAW).then(|| packages(dir, &county_root)).transpose()?;
     // Every part is checked on disk before anything is sent.
     let mut parts = Vec::new();
     for (table, entry) in listed {
@@ -464,6 +459,10 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
             return Err(format!("Gateway bytes for {cid} hash to {served}, not the recorded part").into());
         }
     }
+    if let Some((file, list)) = &list {
+        target.retain(&county_root, || import(file, list, &county_root, None, target, 1).map(drop))?;
+        verify(target, county_root, 1, 1)?;
+    }
     target.retain(root, || match import(&index, &archive, root, None, target, 1) {
         Ok(_) => Ok(()),
         Err(error) if root.codec() == DAG_JSON && error.to_string().contains("dag/import failed: 400") => {
@@ -473,5 +472,20 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         Err(error) => Err(error),
     })?;
     let imported = verify(target, *root, 1, 1)?;
-    Ok(Tables { imported, county, parts: parts.len() })
+    Ok(Tables { imported, county_root, parts: parts.len() })
+}
+
+/// The list of packages beside the tables that name it, checked against their `county_root`.
+fn packages(dir: &Path, county_root: &Cid) -> Result<(PathBuf, Car), Fail> {
+    let file = dir.join("packages.car");
+    let list = Car::open(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let blocks: Vec<_> = list.blocks().collect::<Result<_, _>>()?;
+    let whole = match (&list.roots[..], &blocks[..]) {
+        ([root], [(cid, place)]) => root == county_root && cid == root && cids::of(RAW, &list.bytes(*place)?) == *root,
+        _ => false,
+    };
+    match whole {
+        true => Ok((file, list)),
+        false => Err(format!("{} is not the list of packages {county_root} that the tables name", file.display()).into()),
+    }
 }

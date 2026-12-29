@@ -243,7 +243,7 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nPackages (--by-year):\n  A county CAR can be too large for one upload. With --by-year recording_date, tables.json and the Atlas page name the\n  root of one package per recording year instead of the root of the CAR. The tables stay one set with every record. A\n  record belongs to the year of its earliest date in that field, and to the package undated if it has none. Send each\n  package with upload --by-year <FIELD> --package <YEAR>. A year whose records did not change keeps its root.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root\n  elephant-cli --json export-tables county.car --output ./tables --by-year recording_date | jq .packages"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nPackages (--by-year):\n  A county CAR can be too large for one upload. With --by-year recording_date, it is published as one\n  package per recording year. packages.json lists their roots, and tables.json and the Atlas page name this list instead\n  of the CAR. The tables stay one set with every record. A record belongs to the year of its earliest date in that field, and to the package undated if it has none. Send each\n  package with upload --by-year <FIELD> --package <YEAR>, then the list with the tables directory. A year whose records did not change keeps its root.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root\n  elephant-cli --json export-tables county.car --output ./tables --by-year recording_date | jq .packages"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
@@ -274,7 +274,7 @@ struct ExportTables {
     /// to source_documents/<property or group CID>/<name>.pdf. Number colliding filenames, ignoring case.
     #[arg(long)]
     decode_source_documents: bool,
-    /// Name one package per year of this date field instead of the whole CAR, such as recording_date
+    /// Name a list of one package per year of this date field instead of the whole CAR, such as recording_date
     #[arg(long, value_name = "FIELD")]
     by_year: Option<String>,
     /// Only for a CAR of more than this many bytes, uncompressed, with an optional k, m or g
@@ -817,9 +817,11 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     if let Some(packages) = &exported.packages {
         let listed = packages.iter().map(|(name, (root, records))| (name.clone(), json!({ "root": root, "records": records })));
         summary["packages"] = Value::Object(listed.collect());
+        summary["carRoot"] = json!(exported.car_root);
         for (name, (root, records)) in packages {
             text += &format!("Package {name}: {records} records, root {root}\n");
         }
+        text += &format!("Package list: {}\n", exported.county_root);
     }
     if exported.sources > 0 {
         summary["sourceFiles"] = json!(exported.sources);
@@ -895,7 +897,7 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
             json!({
                 "api": target.api,
                 "root": sent.imported.root.to_string(),
-                sent.county.0: sent.county.1,
+                "countyRoot": sent.county_root.to_string(),
                 "parts": sent.parts,
                 "gatewayUrl": sent.imported.gateway_url,
                 "uploadedAt": sent.imported.uploaded_at,
