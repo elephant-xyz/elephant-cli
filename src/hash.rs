@@ -338,8 +338,19 @@ fn folder(file: &Path) -> &Path {
     file.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-fn linked(cid: &str) -> String {
+pub(crate) fn linked(cid: &str) -> String {
     format!("{{\"/\":\"{cid}\"}}")
+}
+
+/// The JSON of a shard over the linked records.
+pub(crate) fn shard(links: &[String]) -> String {
+    format!("{{\"groups\":[{}]}}", links.join(","))
+}
+
+/// The JSON of the `DataGroupIndex` v2 over the linked shards.
+pub(crate) fn index(count: u64, schema: &str, links: &[String]) -> String {
+    let shards = links.join(",");
+    format!("{{\"count\":{count},\"label\":\"DataGroupIndex\",\"schema\":\"{schema}\",\"shards\":[{shards}],\"version\":2}}")
 }
 
 impl<'a> Archive<'a> {
@@ -493,7 +504,7 @@ impl<'a> Archive<'a> {
     }
 
     fn shard(&mut self) -> Result<(), Fail> {
-        let shard = self.put(format!("{{\"groups\":[{}]}}", self.pending.join(",")))?;
+        let shard = self.put(shard(&self.pending))?;
         self.shards.push(shard);
         self.pending.clear();
         self.written.clear();
@@ -539,11 +550,7 @@ impl<'a> Archive<'a> {
             self.shard()?;
         }
         let shards: Vec<String> = self.shards.iter().map(|shard| linked(shard)).collect();
-        let root = self.put(format!(
-            "{{\"count\":{},\"label\":\"DataGroupIndex\",\"schema\":\"{schema}\",\"shards\":[{}],\"version\":2}}",
-            self.count,
-            shards.join(",")
-        ))?;
+        let root = self.put(index(self.count, schema, &shards))?;
         if let Some(pending) = &self.frames {
             self.out.write_all(&compressed::pack(pending, self.threads)?)?;
         }

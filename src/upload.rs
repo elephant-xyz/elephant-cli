@@ -8,6 +8,7 @@
 
 use crate::car::{self, Car, Place, Stream};
 use crate::cids::{self, DAG_JSON, RAW};
+use crate::packages::Packages;
 use crate::property::Work;
 use crate::report::now;
 use crate::{unixfs, Fail};
@@ -205,9 +206,12 @@ fn retryable_error(error: &Fail) -> bool {
     !error.to_string().starts_with("dag/import failed: 4")
 }
 
+fn dag_import(pin_roots: bool) -> String {
+    format!("dag/import?pin-roots={pin_roots}&stats=true")
+}
+
 fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
-    let pin_roots = unpinned.is_none();
-    let call = format!("dag/import?pin-roots={pin_roots}&stats=true");
+    let call = dag_import(unpinned.is_none());
     let mut attempt = 0;
     let text = loop {
         attempt += 1;
@@ -219,7 +223,12 @@ fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &
             Err(error) => return Err(error),
         }
     };
-    let answers = lines(&text)?;
+    imported(&text, root, unpinned)
+}
+
+/// The block count of an import whose answer names `root`.
+fn imported(text: &str, root: &Cid, unpinned: Option<usize>) -> Result<u64, Fail> {
+    let answers = lines(text)?;
     let reported: Vec<&Value> = answers.iter().filter_map(|answer| answer.get("Root")).collect();
     let count = answers.iter().find_map(|answer| answer["Stats"]["BlockCount"].as_u64());
     // Kubo reports only statistics for chunks imported with pin-roots=false.
@@ -338,6 +347,16 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
     verify(target, root, blocks, chunks)
 }
 
+/// Import one package of a county CAR, read out of that CAR while it is sent.
+pub fn package(file: &Path, target: &Target, field: &str, name: &str) -> Result<Imported, Fail> {
+    let archive = Car::open(file)?;
+    let package = Packages::new(&archive, field)?.stream(name)?;
+    let root = package.root;
+    let text = target.post(&dag_import(true), &file.with_file_name(format!("{name}.car")), package.size, package)?;
+    let blocks = imported(&text, &root, None)?;
+    verify(target, root, blocks, 1)
+}
+
 fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Imported, Fail> {
     let uploaded_at = now();
     let gateway_url = format!("{}/ipfs/{root}", target.gateway);
@@ -356,7 +375,8 @@ fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Impo
 
 pub struct Tables {
     pub imported: Imported,
-    pub county_root: String,
+    /// What the tables name: the root of the county CAR, or that of each package. With its name in the summary.
+    pub county: (&'static str, Value),
     pub parts: usize,
 }
 
@@ -380,8 +400,15 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     }
     let document: Value = serde_json::from_slice(bytes).map_err(|error| format!("{root}: {error}"))?;
     let link = |value: &Value| value["/"].as_str().and_then(|text| Cid::try_from(text).ok());
-    let (Some("CountyTables"), Some(county), Some(listed)) =
-        (document["label"].as_str(), link(&document["county_root"]), document["tables"].as_object())
+    let county = match document["county_roots"].as_object().filter(|roots| !roots.is_empty()) {
+        Some(roots) => roots
+            .iter()
+            .map(|(name, root)| Some((name.clone(), Value::String(link(root)?.to_string()))))
+            .collect::<Option<_>>()
+            .map(|roots| ("countyRoots", Value::Object(roots))),
+        None => link(&document["county_root"]).map(|root| ("countyRoot", Value::String(root.to_string()))),
+    };
+    let (Some("CountyTables"), Some(county), Some(listed)) = (document["label"].as_str(), county, document["tables"].as_object())
     else {
         return Err(format!("{} does not hold a CountyTables root", index.display()).into());
     };
@@ -446,5 +473,5 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         Err(error) => Err(error),
     })?;
     let imported = verify(target, *root, 1, 1)?;
-    Ok(Tables { imported, county_root: county.to_string(), parts: parts.len() })
+    Ok(Tables { imported, county, parts: parts.len() })
 }

@@ -1122,7 +1122,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 - `<output>/tables.car` carries just that raw block for Kubo and Filebase RPC import and for existing CAR readers. Keep both files together.
 - `--output-json` writes the summary (`output`, `manifest`, `car`, `root`, `countyRoot`, `partSizeBytes`, `codec`, `tables`, `parts`, `exportedAt`, `atlas`) to a separate path. The `manifest` and `car` fields point to the two files above.
 - `--json`: the same values under snake_case names (`county_root`, `part_size_bytes`, `exported_at`), with `command` and `input`, like every other command's document.
-- `--atlas-page`: the county page, created or updated with `groups.<label> = { cid, schema, tables }`. Other groups and unknown keys are kept.
+- `--atlas-page`: the county page, created or updated with `groups.<label> = { cid, schema, tables }`, or `{ packages, schema, tables }` for [packages](#packages-by-year). Other groups and unknown keys are kept.
 - stdout: `Tables written: <output> (<n> tables, <n> parts, root <cid>)` and `Atlas page written: <path> group <key>`.
 
 **Options**
@@ -1138,7 +1138,26 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 | `--state <ST>` | Two-letter state code for a new Atlas page. | From the page |
 | `--fips <CODE>` | Five-digit county FIPS code for a new Atlas page. | From the page |
 | `--decode-source-documents` | Decode individual `tar.gz` sources. Text becomes UTF-8 (`identity`) in Parquet. Invalid UTF-8 sequences become the Unicode replacement character in the table. The archive keeps the original bytes. PDF rows retain their stored content, and the CLI writes each PDF once per property or standalone group to `source_documents/<property or standalone group CID>/<name>.pdf`, numbering colliding filenames, including names that differ only in case. Without this flag, the row holds the archive CID as text. Both modes reject inline source documents. | Off |
+| `--by-year <FIELD>` | Name one [package per year](#packages-by-year) of this date field, such as `recording_date`, instead of the whole CAR. | Off |
+| `--by-year-over <BYTES>` | Do that only for a CAR of more than this many bytes, uncompressed. A byte count with an optional `k`, `m` or `g`. | Always |
 | `--keep-free <BYTES>` | Bytes that must stay [free on the disk](#disk-space) of `--output`. A plain integer. | `0` |
+
+#### Packages by year
+
+A county CAR can be too large for one upload. Mortgages hold their scanned documents, and Filebase takes at most 100 GiB in one request. With `--by-year recording_date` the CAR is published as one package per recording year. It stays one file on the disk:
+
+- `export-tables` writes one set of tables with every record. `tables.json` is version 2: `county_roots` holds the root of each package by year, in place of `county_root`. The Atlas page has `packages`, also by year, in place of `cid`. The summary adds `packages`, with the `root` and `records` of each, and keeps `countyRoot`, the root of the CAR on the disk.
+- `upload --by-year recording_date --package 2026` sends one package. The CLI reads it out of the county CAR while it sends it, so it takes no disk space.
+
+A package is the CAR that `hash` would write for the records of that year alone. A year without new or changed records keeps its root and needs no new upload. A record belongs to the year of its earliest date in the field, and to the package `undated` if it has none. A value that is no date fails the command. Only `DataGroupIndex` v2 archives can be split.
+
+```bash
+elephant-cli --json export-tables county.car --output ./tables --by-year recording_date \
+  --atlas-page ./atlas/counties/FL/osceola.json --county osceola --state FL --fips 12097 | jq .packages
+elephant-cli upload county.car --by-year recording_date --package 2025
+elephant-cli upload county.car --by-year recording_date --package 2026
+elephant-cli upload ./tables
+```
 
 **Example**
 
@@ -1172,7 +1191,7 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 
 **Outputs**
 
-- stdout and `--output-json`: `api`, `root`, `blocks` (CAR) or `countyRoot` and `parts` (tables), `gatewayUrl`, `uploadedAt`, under the names 1.x gave them.
+- stdout and `--output-json`: `api`, `root`, `blocks` (CAR, with `package` for one of its packages) or `countyRoot` and `parts` (tables, with `countyRoots` for packages), `gatewayUrl`, `uploadedAt`, under the names 1.x gave them.
 - `--json`: the same values under snake_case names (`county_root`, `gateway_url`, `uploaded_at`), with `command` and `input`.
 
 **Options**
@@ -1186,6 +1205,7 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--timeout <SECONDS>` | How long to wait for each pin or gateway response. For a streaming Parquet part this also limits the wait between reads. | `300` |
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
+| `--by-year <FIELD>` with `--package <YEAR>` | Send one [package](#packages-by-year) of the county CAR. Not with `--chunk-bytes`. | The whole CAR |
 | `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
 
 An upload fills the line without filling the queue of the router in front of it, so other connections keep their response times. The CLI measures the round trip of the upload and aims at about 30 ms of queue; on a slow line (10 Mbit/s or less) it is longer. It needs no setting. When another transfer fills that queue, the upload gives way to it. Through a proxy an upload is not paced.
