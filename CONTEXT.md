@@ -55,6 +55,7 @@ _Avoid_: Bundle, archive file when the county archive is meant
 
 **Package**:
 The records of a **County CAR** from one year of a date field, such as the recording date of mortgages, published as an archive of their own. A **Package List** names its root and `upload --package` sends it. It is read out of the **County CAR** and never written to the disk.
+A **County CAR** can go on without the source archives of a published **Package**; its records always stay.
 _Avoid_: Part, chunk, yearly CAR
 
 **Package List**:

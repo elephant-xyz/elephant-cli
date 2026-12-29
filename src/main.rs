@@ -22,6 +22,7 @@ mod car;
 mod cids;
 mod compressed;
 mod county;
+mod fetched;
 mod frames;
 mod hash;
 mod incremental;
@@ -205,7 +206,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 99 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nWith --by-year and --package, the CAR of one package is read out of the county CAR while it is sent. It takes no disk space.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload county.car --by-year recording_date --package 2026\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 99 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nWith --by-year and --package, the CAR of one package is read out of the county CAR while it is sent. It takes no disk space.\nAfter hash --drop-sources, --fetch-sources first gets the sources that the county CAR lacks from the gateway.\n--read-back sends nothing and proves that a published package can be read in full.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload county.car --by-year recording_date --package 2026\n  elephant-cli upload county.car --by-year recording_date --package 2026 --read-back\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -237,6 +238,17 @@ struct Upload {
     /// The package to send, such as 2026
     #[arg(long, value_name = "YEAR", requires = "by_year")]
     package: Option<String>,
+    /// Send nothing. Read the package from the gateway instead, with every record and all its source archives, and check
+    /// that the bytes are those of their CIDs
+    #[arg(long, requires = "package", conflicts_with = "fetch_sources")]
+    read_back: bool,
+    /// Get source archives that hash --drop-sources left behind from the gateway into this file before sending the
+    /// package. A rerun goes on with the file. It is deleted once the package is sent
+    #[arg(long, value_name = "PATH", requires = "package")]
+    fetch_sources: Option<PathBuf>,
+    /// Bytes that must stay free on the disk of --fetch-sources
+    #[arg(long, value_name = "BYTES", default_value_t = 0)]
+    keep_free: u64,
     /// Send a CAR larger than this byte count in parts through the S3 API of Filebase, which joins them and
     /// imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
     #[arg(long, value_name = "BYTES", default_value = "99g")]
@@ -299,7 +311,7 @@ struct ExportTables {
 )]
 struct Hash {
     /// A directory or ZIP of data groups, or a batch directory
-    #[arg(required_unless_present = "input_list")]
+    #[arg(required_unless_present_any = ["input_list", "drop_sources"])]
     input: Option<PathBuf>,
     /// Instead of a batch directory, a file with one ZIP per line: the name it would have there, a tab and its path
     #[arg(long, value_name = "PATH", conflicts_with = "input")]
@@ -328,6 +340,16 @@ struct Hash {
     /// Expected root CID of --base-car (requires --base-car, --identity-field and --output-car)
     #[arg(long, value_name = "CID", requires_all = ["base_car", "identity_field", "output_car"])]
     base_cid: Option<String>,
+    /// Date field that gives each record its year for --missing-sources and --drop-sources, as in export-tables --by-year
+    #[arg(long, value_name = "FIELD", requires = "base_car")]
+    by_year: Option<String>,
+    /// Years whose --base-car records may lack their source archives, because these are published (repeat or separate with commas)
+    #[arg(long, value_name = "YEAR", value_delimiter = ',', requires = "by_year")]
+    missing_sources: Vec<String>,
+    /// Years whose --base-car records leave their source archives behind. The records and the root stay the same.
+    /// Only for years whose package is published: the output has no copy of these files. Works without an input
+    #[arg(long, value_name = "YEAR", value_delimiter = ',', requires = "by_year")]
+    drop_sources: Vec<String>,
     /// State of the county manifest whose publication_priority applies (such as FL); requires --county, --data-group and --identity-field
     #[arg(long, value_name = "STATE", requires_all = ["county", "data_group", "identity_field"])]
     state: Option<String>,
@@ -344,7 +366,7 @@ struct Hash {
 
 #[derive(Args)]
 #[command(
-    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline;\nwith --expected-root, malformed or truncated CAR files report an integrity finding (exit 1) while local I/O errors still exit 2.\nA schema or linked block that cannot be read is no finding: exit 2, with error_kind dependency_unavailable under --json.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
+    after_help = "A Seed is optional. Accepts DataGroupIndex v2 archives and legacy CountyIndex v1 archives.\nIndividual sources must link to tar.gz archives, even under an older schema.\nIn a CAR, individual sources must be in DAG-JSON blocks.\nCheck archive bytes and filenames in local inputs and CARs.\nPass --expected-root <CID> with a county CAR to verify its root CID matches an expected baseline;\nwith --expected-root, malformed or truncated CAR files report an integrity finding (exit 1) while local I/O errors still exit 2.\nAfter hash --drop-sources, name the years with --by-year and --missing-sources; a source that another year lacks is still a finding.\nA schema or linked block that cannot be read is no finding: exit 2, with error_kind dependency_unavailable under --json.\n\nExamples:\n  elephant-cli validate ./property-dir\n  elephant-cli validate ./county-outputs --output-csv errors.csv\n  elephant-cli validate county.car --output-csv errors.csv\n  elephant-cli validate county.car --expected-root <ROOT_CID> --output-csv errors.csv\n  elephant-cli --json validate county.car | jq .errors\n  elephant-cli validate county.car --output-csv - > findings.csv"
 )]
 struct Validate {
     /// A directory or ZIP of data groups, a batch directory, or a county CAR (`.car`)
@@ -358,6 +380,12 @@ struct Validate {
     /// Expected root CID of a county CAR (verifies the CAR root matches this CID)
     #[arg(long, value_name = "CID")]
     expected_root: Option<String>,
+    /// Date field that gives each record its year for --missing-sources, as in export-tables --by-year
+    #[arg(long, value_name = "FIELD", requires = "missing_sources")]
+    by_year: Option<String>,
+    /// Years whose records may lack their source archives, after hash --drop-sources (repeat or separate with commas)
+    #[arg(long, value_name = "YEAR", value_delimiter = ',', requires = "by_year")]
+    missing_sources: Vec<String>,
 }
 
 #[derive(Args)]
@@ -476,6 +504,9 @@ fn validate(args: &Validate, cli: &Cli, shared: &Mutex<validate::Shared>) -> Res
     if args.expected_root.is_some() {
         return Err("--expected-root applies to county CAR (.car) inputs only".into());
     }
+    if args.by_year.is_some() {
+        return Err("--missing-sources applies to county CAR (.car) inputs only".into());
+    }
     let children = property::children(&args.input);
     if children.is_empty() {
         let opened = property::Property::open(&args.input)?;
@@ -562,7 +593,9 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     let expected_root = args.expected_root.as_deref().map(|raw| cids::parse_exact(raw, "--expected-root")).transpose()?;
     let mut schemas = schemas::Schemas::new(cli.schema_cache.clone(), cli.offline);
     let mut report = report::Report::create(&args.output_csv)?;
-    let summary = county::validate(&args.input, &mut schemas, &mut report, threads(), args.max_archive_uris, expected_root)?;
+    let gone = gone(args.by_year.as_deref(), &args.missing_sources, "--missing-sources")?;
+    let limits = county::Limits { max_archive_uris: args.max_archive_uris, expected_root, gone };
+    let summary = county::validate(&args.input, &mut schemas, &mut report, threads(), &limits)?;
     report.finish()?;
     let failed: u64 = summary.errors.iter().sum();
     let errors: serde_json::Map<String, Value> =
@@ -576,6 +609,9 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     text += &format!("  Data groups validated:  {}\n", summary.groups);
     for (check, count) in county::CHECKS.iter().zip(summary.errors) {
         text += &format!("  {:<24}{count}\n", format!("{check} errors:"));
+    }
+    if !summary.without_sources.is_empty() {
+        text += &format!("  Without their sources:  {}\n", by_name(&summary.without_sources));
     }
     if summary.lookups > 0 {
         text += &format!(
@@ -604,13 +640,34 @@ fn county(args: &Validate, cli: &Cli) -> Result<Done, Fail> {
     if let Some(expected) = expected_root {
         json["expected_root"] = json!(expected.to_string());
     }
+    if args.by_year.is_some() {
+        json["without_sources"] = json!(summary.without_sources);
+    }
     Ok(Done { json, text, passed: failed == 0 })
 }
 
+/// The packages of an option that names records by their year, if any.
+fn gone(field: Option<&str>, names: &[String], flag: &str) -> Result<Option<packages::Gone>, String> {
+    field.filter(|_| !names.is_empty()).map(|field| packages::Gone::new(field, names, flag)).transpose()
+}
+
+/// `2024 (3), 2025 (1)`
+fn by_name(counts: &std::collections::BTreeMap<String, u64>) -> String {
+    counts.iter().map(|(name, count)| format!("{name} ({count})")).collect::<Vec<_>>().join(", ")
+}
+
 fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
-    let input = args.input_list.as_ref().or(args.input.as_ref()).expect("clap requires one of them");
-    if !input.exists() {
+    // Without one, --drop-sources only rewrites its base.
+    let input = args.input_list.as_ref().or(args.input.as_ref());
+    if let Some(input) = input.filter(|input| !input.exists()) {
         return Err(format!("{} is not a readable file", input.display()).into());
+    }
+    let sources = hash::Sources {
+        missing: gone(args.by_year.as_deref(), &args.missing_sources, "--missing-sources")?,
+        drop: gone(args.by_year.as_deref(), &args.drop_sources, "--drop-sources")?,
+    };
+    if args.by_year.is_some() && !sources.partial() {
+        return Err("--by-year needs --missing-sources or --drop-sources".into());
     }
     let base_cid = args.base_cid.as_deref().map(|raw| cids::parse_exact(raw, "--base-cid")).transpose()?;
     let selected = match (&args.state, &args.county, &args.data_group) {
@@ -648,15 +705,22 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         }
         let base = args.base_car.as_deref().zip(base_cid);
         let priority = priority.map(|(label, entries)| incremental::Priority { label: label.clone(), entries: entries.clone() });
-        Some(hash::IdentityOptions { fields: &args.identity_field, base, priority })
+        Some(hash::IdentityOptions { fields: &args.identity_field, base, priority, sources })
     };
     let output_zip = args
         .output_zip
         .as_deref()
         .or_else(|| (!args.no_output_zip && args.output_car.is_none()).then_some(Path::new("hashed-data.zip")));
-    let inputs = hash::inputs(input, args.input_list.is_some(), output_zip)?;
+    let inputs =
+        input.map_or_else(|| Ok(hash::no_inputs()), |input| hash::inputs(input, args.input_list.is_some(), output_zip))?;
     let output_car = args.output_car.as_deref().map(|path| (path, args.compress_car));
-    let space = hash::space(args.keep_free, &inputs, output_car, args.base_car.as_deref(), threads())?;
+    let space = hash::space(
+        args.keep_free,
+        &inputs,
+        output_car,
+        args.base_car.as_deref().map(|base| (base, !args.drop_sources.is_empty())),
+        threads(),
+    )?;
     let shared = validate::Shared::new(schemas::Schemas::new(cli.schema_cache.clone(), cli.offline));
     let outcome = hash::run(&inputs, &args.output_csv, output_car, identity.as_ref(), &space, &shared, threads())
         .map_err(|error| space.explain(error))?;
@@ -683,11 +747,14 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
     if let (Some((blocks, root)), Some(path)) = (&outcome.car, &args.output_car) {
         text += &format!("CAR written: {} ({blocks} blocks, root {root})\n", path.display());
     }
-    if let Some(counts) = outcome.records {
+    if let Some(counts) = &outcome.records {
         text += &format!(
             "Records: {} total ({} added, {} updated, {} unchanged, {} preserved)\n",
             counts.total, counts.added, counts.updated, counts.unchanged, counts.preserved
         );
+        if let Some(without) = counts.without_sources.as_ref().filter(|without| !without.is_empty()) {
+            text += &format!("Records without their sources: {}\n", by_name(without));
+        }
         if counts.duplicates > 0 {
             text += &format!("Duplicate copies left out: {}\n", counts.duplicates);
         }
@@ -737,7 +804,7 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         "output_csv": args.output_csv,
         "car": outcome.car.as_ref().map(|(blocks, root)| json!({ "path": args.output_car, "blocks": blocks, "root": root })),
     });
-    if let Some(counts) = outcome.records {
+    if let Some(counts) = &outcome.records {
         json["identity_fields"] = json!(args.identity_field);
         json["base_cid"] = json!(base_cid.map(|cid| cid.to_string()));
         json["records"] = json!(counts);
@@ -885,11 +952,29 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
         None => None,
     };
     let archive = args.input.to_string_lossy().to_lowercase().ends_with(".car");
+    let package = args.by_year.as_deref().zip(args.package.as_deref());
     let summary = match (archive, args.input.join("tables.car").is_file()) {
+        (true, _) if args.read_back => {
+            let (field, name) = package.ok_or("--read-back requires --package")?;
+            let car = car::Car::open(&args.input)?;
+            let (root, read) = fetched::package(&target, &packages::Packages::new(&car, field)?, name)?;
+            json!({
+                "root": root.to_string(),
+                "package": name,
+                "readBack": true,
+                "records": read.records,
+                "blocks": read.blocks,
+                "bytes": read.bytes,
+                "gatewayUrl": format!("{}/ipfs/{root}", target.gateway),
+            })
+        }
         (true, _) => {
-            let sent = match args.by_year.as_deref().zip(args.package.as_deref()) {
-                Some((field, name)) => upload::package(&args.input, &target, field, name)?,
-                None => upload::car(&args.input, &target, chunk_bytes)?,
+            let (sent, fetched) = match package {
+                Some(package) => {
+                    let fetch = args.fetch_sources.as_deref().map(|path| (path, args.keep_free));
+                    upload::package(&args.input, &target, package, fetch)?
+                }
+                None => (upload::car(&args.input, &target, chunk_bytes)?, 0),
             };
             let mut doc = json!({
                 "api": target.api,
@@ -900,6 +985,9 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
             });
             if let Some(name) = &args.package {
                 doc["package"] = json!(name);
+            }
+            if fetched > 0 {
+                doc["recordsWithFetchedSources"] = json!(fetched);
             }
             if sent.chunks > 1 {
                 doc["chunks"] = json!(sent.chunks);
@@ -932,7 +1020,7 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
         std::fs::write(path, serde_json::to_string_pretty(&summary)?)
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     }
-    let mut text = String::from("Upload completed\n");
+    let mut text = String::from(if args.read_back { "Read back in full\n" } else { "Upload completed\n" });
     for (key, value) in summary.as_object().into_iter().flatten() {
         text += &format!("  {key}: {}\n", value.as_str().map_or_else(|| value.to_string(), str::to_string));
     }

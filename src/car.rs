@@ -155,6 +155,18 @@ fn section(data: &[u8], at: usize, end: usize) -> Result<(Cid, Place), Fail> {
     Ok((cid, (at + head + held - rest.len(), next)))
 }
 
+/// Where the blocks of a whole CAR in memory are.
+pub fn sections(data: &[u8]) -> Result<Vec<(Cid, Place)>, Fail> {
+    let (_, (mut at, end)) = front(data, data.len())?;
+    let mut found = Vec::new();
+    while at < end {
+        let block = section(&data[at..end], at, end)?;
+        at = block.1 .1;
+        found.push(block);
+    }
+    Ok(found)
+}
+
 impl Car {
     pub fn open(path: &Path) -> Result<Car, Fail> {
         let file = File::open(path)?;
@@ -185,6 +197,12 @@ impl Car {
         }
         let front = compressed::front(&header(&self.roots))?;
         Ok(self.map.starts_with(&front).then(|| compressed::slots(&self.map)).flatten())
+    }
+
+    /// The bytes of the file that are holes, not on the disk.
+    pub fn holes(&self) -> std::io::Result<usize> {
+        let file = self.file.metadata()?;
+        Ok((file.len() - space::stored(&file)) as usize)
     }
 
     /// See `space::clone`.

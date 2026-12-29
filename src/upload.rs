@@ -12,7 +12,8 @@ use crate::packages::Packages;
 use crate::property::Work;
 use crate::report::now;
 use crate::s3::{self, Agents, Store};
-use crate::{unixfs, Fail};
+use crate::space::Space;
+use crate::{fetched, unixfs, Fail};
 use cid::Cid;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -27,8 +28,8 @@ use ureq::unversioned::transport::{Connector, TcpConnector};
 pub struct Target {
     pub api: String,
     token: Option<String>,
-    gateway: String,
-    timeout: Duration,
+    pub gateway: String,
+    pub timeout: Duration,
     unpaced: bool,
     /// Where a CAR goes that is too large for one request, and the most bytes of one request.
     parts: Option<(String, u64)>,
@@ -305,8 +306,10 @@ fn write_chunk(path: &Path, archive: &Car, header_root: &Cid, blocks: &[(Cid, Pl
 
 /// Check the whole archive before the first POST, even when importing it in chunks.
 fn sources(car: &Car) -> Result<(), Fail> {
+    let (mut held, mut linked) = (HashSet::new(), Vec::new());
     for entry in car.blocks() {
         let (cid, place) = entry?;
+        held.insert(cid);
         // Raw blocks can hold JSON entities as well as binary data.
         let value = match serde_json::from_slice::<Value>(&car.bytes(place)?) {
             Ok(value) => value,
@@ -318,7 +321,15 @@ fn sources(car: &Car) -> Result<(), Fail> {
             if source.is_some() && cid.codec() != DAG_JSON {
                 return Err(format!("block {cid} contains an individual source and must use dag-json").into());
             }
+            linked.extend(source.map(|source| (cid, source)));
         }
+    }
+    if let Some((record, source)) = linked.iter().find(|(_, source)| !held.contains(source)) {
+        return Err(format!(
+            "record {record} is in the CAR without its source {source}. After hash --drop-sources, a CAR can only be sent as \
+             packages, with --by-year and --package"
+        )
+        .into());
     }
     Ok(())
 }
@@ -415,10 +426,39 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
     verify(target, root, blocks, chunks)
 }
 
-/// Import one package of a county CAR, read out of that CAR while it is sent.
-pub fn package(file: &Path, target: &Target, field: &str, name: &str) -> Result<Imported, Fail> {
+/// Import one package of a county CAR, read out of that CAR while it is sent. Source archives that it lacks are first
+/// brought into the file `fetch`, which is deleted once the package is sent.
+pub fn package(
+    file: &Path,
+    target: &Target,
+    (field, name): (&str, &str),
+    fetch: Option<(&Path, u64)>,
+) -> Result<(Imported, usize), Fail> {
     let archive = Car::open(file)?;
-    let package = Packages::new(&archive, field)?.stream(name)?;
+    let mut packages = Packages::new(&archive, field)?;
+    let lacking = packages.lacking(name)?;
+    let fetched = match fetch.filter(|_| !lacking.is_empty()) {
+        Some((path, keep)) => {
+            if path.exists() && path.canonicalize()? == file.canonicalize()? {
+                return Err("--fetch-sources must not name the county CAR".into());
+            }
+            let space = Space::new(keep, [(path.to_path_buf(), 0)])?;
+            Some(fetched::restore(target, &lacking, path, &space).map_err(|error| space.explain(error))?)
+        }
+        None if lacking.is_empty() => None,
+        None => {
+            return Err(format!(
+                "{} records of package {name} are in the CAR without their sources, as after hash --drop-sources. \
+                 --fetch-sources gets them from the gateway",
+                lacking.len()
+            )
+            .into())
+        }
+    };
+    if let Some(fetched) = &fetched {
+        packages.fetched(fetched)?;
+    }
+    let package = packages.stream(name)?;
     let root = package.root;
     // The S3 API sends parts again, but a package can be read only once and in order.
     if let Some((_, above)) = target.parts.as_ref().filter(|(_, above)| package.size > *above) {
@@ -429,7 +469,11 @@ pub fn package(file: &Path, target: &Target, field: &str, name: &str) -> Result<
     }
     let text = target.post(&dag_import(true), &file.with_file_name(format!("{name}.car")), package.size, package)?;
     let blocks = imported(&text, &root, None)?;
-    verify(target, root, blocks, 1)
+    let sent = verify(target, root, blocks, 1)?;
+    if let Some((path, _)) = fetch.filter(|(path, _)| path.is_file()) {
+        std::fs::remove_file(path).map_err(|error| format!("cannot delete {}: {error}", path.display()))?;
+    }
+    Ok((sent, lacking.len()))
 }
 
 fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Imported, Fail> {

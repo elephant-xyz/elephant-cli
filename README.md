@@ -869,6 +869,7 @@ The CAR is read start to end twice and never indexed as a whole. Both the layout
 | `-o, --output-csv <PATH>` | CSV file for the findings; `-` writes them to stdout. | `submit_errors.csv` |
 | `--max-archive-uris <N>` | Maximum distinct `archive_ipfs_url` values allowed across a county CAR (`0` disables). Guards against accidentally using `scope: "archive"` for 1-object-per-property captures. | `1000` |
 | `--expected-root <CID>` | Expected root CID of a county CAR (`.car` inputs only). Fails with a `root` finding if the actual CAR root differs, and reports malformed or truncated CARs as `integrity` findings (exit `1`) while preserving exit `2` for local I/O or operational errors. | Not checked |
+| `--by-year <FIELD>` with `--missing-sources <YEAR,...>` | Years of this date field whose records [may lack their source archives](#without-the-sources-of-published-years). County CARs only. | Every source is required |
 
 **Examples**
 
@@ -921,6 +922,9 @@ elephant-cli --json validate county.car | jq .errors
 | `--identity-field <FIELD>` | Entity field forming the record identity (repeatable for composite identity, e.g. `parcel_identifier`). Requires `--output-car`. Each field must resolve to one distinct nonblank string or integer across a packed record's `entities` (case sensitive). | None |
 | `--base-car <PATH>` | Existing `DataGroupIndex` v2 county CAR to merge into (never modified). It can be [compressed](#compressed-cars). Requires `--base-cid`, `--identity-field` and `--output-car`. | None |
 | `--base-cid <CID>` | Expected root CID of `--base-car`. Requires `--base-car`, `--identity-field` and `--output-car`. | None |
+| `--by-year <FIELD>` | Date field that gives each record its year for the next two options, as in [`export-tables --by-year`](#packages-by-year). Requires `--base-car`. | None |
+| `--missing-sources <YEAR,...>` | Years whose `--base-car` records [may lack their source archives](#without-the-sources-of-published-years). | None |
+| `--drop-sources <YEAR,...>` | Years whose `--base-car` records leave their source archives behind. The root stays the same. Works without an input. | None |
 | `--state <STATE>` | State of the county manifest whose [publication priority](#publication-priority) applies (such as `FL`). Requires `--county`, `--data-group` and `--identity-field`. | None |
 | `--county <COUNTY>` | County of that manifest (such as `Lee`). | None |
 | `--data-group <LABEL>` | Publication data group of that manifest the records belong to (such as `County`). | None |
@@ -970,6 +974,22 @@ With `--compress-car`, an update does not have to write the records of the basel
 This needs a baseline that `--compress-car` wrote, and `--output-car` on the same filesystem, one that can clone files: APFS on macOS, for example Btrfs or XFS on Linux. In all other cases `hash` writes the new CAR in full. The root CID and the set of blocks are the same either way. The order of the blocks in the file differs, and how often a block is in it that several shards use: after an update in place, `validate` and `export-tables` look some of them up in an index of the whole file, which `validate` mentions.
 
 What the new CAR leaves out of the baseline, such as the old index and replaced records, stays in the file as bytes that every zstd reader skips. Once these and the frames to write again would be more than a tenth of the file, `hash` writes it in full. That is the usual case when records in most parts of the CAR change. The free space is then checked again, for the whole baseline, before the CAR is written.
+
+##### Without the sources of published years
+
+A county CAR of mortgages is nearly all scanned documents. Once a year is [published as a package](#packages-by-year), the CAR on the disk no longer needs them to be updated. `--drop-sources 2024 --by-year recording_date` leaves the source archives of that year behind:
+
+```bash
+elephant-cli hash --base-car county.car --base-cid <ROOT_CID> --identity-field loan_identifier \
+  --by-year recording_date --drop-sources 2023,2024 --compress-car --output-car slim.car
+elephant-cli validate slim.car --expected-root <ROOT_CID> --by-year recording_date --missing-sources 2023,2024
+```
+
+- **What stays.** Every record, and so the root CID, the roots of the packages and the tables. The input is optional; the source archives of input records always stay, and so does one that a record of another year also has. `--base-car` does not change.
+- **The output is no copy of these years.** `hash` cannot know whether they are published. Before you delete the old CAR, read each year back with `upload --by-year recording_date --package 2024 --read-back`.
+- **Later commands.** `--missing-sources` names the years whose records may lack source archives, for `hash` with this CAR as `--base-car` and for `validate`. Without it, a missing source archive is an error, as it is in any other year. `upload` refuses such a CAR as a whole. A package that lacks source archives needs [`--fetch-sources`](#packages-by-year).
+- **Counts.** `records.without_sources` of `hash` and `without_sources` of `validate` give the number of records that lack a source archive, by year.
+- **Disk space.** After an [update in place](#updates-in-place), the new file has holes where the source archives were, and only `ls -s` or `du` show its size on the disk. The space is free once the old file is deleted. Until then both take little more than the old one. Copying the file with a tool that does not know holes fills them.
 
 #### Publication priority
 
@@ -1148,6 +1168,8 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 
 - `export-tables` writes one set of tables with every record. It also writes `packages.json`, a `DataGroupPackages` list with the root and the record count of each package, and `packages.car` with that list as one raw block. The CID of the list takes the place of the CAR's root: in `county_root` of `tables.json`, in `cid` of the Atlas page and in `countyRoot` of the summary. The summary adds `packages`, with the `root` and `records` of each, and `carRoot`, the root of the CAR on the disk.
 - `upload --by-year recording_date --package 2026` sends one package. The CLI reads it out of the county CAR while it sends it, so it takes no disk space. A package must fit into one request: one larger than `--s3-above` is refused.
+- `upload --by-year recording_date --package 2026 --read-back` sends nothing. It reads the package from the gateway, its index and every record with all its source archives, and checks each block against its CID. The result has `read_back`, `records`, `blocks` and `bytes`. The first record that cannot be read within `--timeout` fails the command.
+- `upload --by-year recording_date --package 2024 --fetch-sources year.car` sends a package whose source archives are [no longer in the county CAR](#without-the-sources-of-published-years). It first gets them from the gateway into this file, which then holds up to the whole package. A rerun goes on with the file, and it is deleted once the package is sent.
 - `upload` of the tables directory also sends the list. It is a raw block, so its pin does not need the packages in the same upload. Upload every package as well: neither the tables nor the list brings them along.
 
 ```json
@@ -1211,6 +1233,9 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--output-json <PATH>` | Also write the summary to this file. | Not written |
 | `--chunk-bytes <BYTES>` | Split a CAR larger than this size (for example, `2g`) into unpinned chunks. Retry transient failures and verify the block count when Kubo returns only statistics. Pin the final CAR and verify its root CID. | Off |
 | `--by-year <FIELD>` with `--package <YEAR>` | Send one [package](#packages-by-year) of the county CAR. Not with `--chunk-bytes`. | The whole CAR |
+| `--read-back` | Send nothing, and read the package back from the gateway in full. | Off |
+| `--fetch-sources <PATH>` | Get source archives that the county CAR lacks from the gateway into this file first. | Refuse the package |
+| `--keep-free <BYTES>` | Bytes that must stay [free on the disk](#disk-space) of `--fetch-sources`. | `0` |
 | `--s3-above <BYTES>` | Send a CAR larger than this size in parts through the S3 API of Filebase. | `99g` |
 | `--s3-api <URL>` | S3 API of Filebase. Without one, every CAR goes through `--api`. | `https://s3.filebase.com` when `--api` is Filebase's |
 | `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
