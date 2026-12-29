@@ -231,7 +231,7 @@ struct Upload {
     #[arg(long, value_name = "BYTES")]
     chunk_bytes: Option<String>,
     /// Send a CAR larger than this byte count in parts through the S3 API of Filebase, which joins them and
-    /// imports the CAR. Its RPC API refuses a request over 100 GiB
+    /// imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
     #[arg(long, value_name = "BYTES", default_value = "99g")]
     s3_above: String,
     /// S3 API of Filebase [default: https://s3.filebase.com when --api is Filebase's, otherwise none]

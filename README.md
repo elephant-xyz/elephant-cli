@@ -1194,7 +1194,14 @@ An upload fills the line without filling the queue of the router in front of it,
 
 Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
 
-The RPC API of Filebase refuses a request over 100 GiB with HTTP 413. A larger CAR goes through its S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>.car` in the bucket, imports it and pins its root. The root is the same. A part that fails is sent again on its own. The CLI waits for the recursive pin before it reads the root back; that wait is `--timeout` plus a second for every 50 MB, because Filebase reads the whole CAR first. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them. An upload that fails removes its parts from the bucket. One that is killed cannot, and a rerun starts from the first part.
+The RPC API of Filebase refuses a request over 100 GiB with HTTP 413. A larger CAR goes through its S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>-<layout>.car` in the bucket (`<layout>` stands for the order of the blocks), imports it and pins its root. The root is the same. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them.
+
+Such an upload can take hours, so it survives an interruption:
+
+- A part that fails, or whose connection is silent for `--timeout`, is sent again on its own, for up to 30 minutes. After that the upload fails and its parts stay in the bucket.
+- A rerun goes on with the parts of an unfinished upload, also of one that was killed, and removes other unfinished uploads of the same CAR when it is done. When Filebase refuses a part or their sum, the CLI removes the parts at once.
+- If the answer to the last request is lost, only the pin can tell whether the upload arrived, so the CLI waits for it.
+- The CLI waits for the recursive pin for `--timeout` plus a second for every 10 MB, about 3.5 hours for 125 GB. If it does not come in time, a rerun finds the whole CAR in the bucket and only waits for the pin. It sends the CAR again when Filebase marks the pinning as failed. To send it again without that mark, remove the object from the bucket.
 
 **Examples**
 

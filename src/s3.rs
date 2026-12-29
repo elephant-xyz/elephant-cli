@@ -3,6 +3,9 @@
 //! `rpc.filebase.io` answers a request over 100 GiB with HTTP 413 and takes a CAR only in one request. The
 //! S3 API joins the parts of an upload to one object. With the metadata `import=car` Filebase imports that
 //! object as a CAR and pins its root, as `dag/import` does.
+//!
+//! Such an upload takes hours. So what can pass is waited out, and what arrived is never sent again: the next
+//! run goes on with the parts of an unfinished upload, and only waits for the pin of a finished one.
 
 use crate::car::Car;
 use crate::report::now;
@@ -12,8 +15,8 @@ use cid::Cid;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
-use ureq::http::Request;
+use std::time::{Duration, Instant};
+use ureq::http::{HeaderMap, Request};
 use ureq::Agent;
 
 /// The bytes of one part.
@@ -22,8 +25,14 @@ const PART: u64 = 64 << 20;
 const PARTS: u64 = 10_000;
 /// The parts on their way at the same time. Each one is held in memory when the CAR is compressed.
 const LANES: usize = 4;
-/// The tries of one request. The waits between them add up to about two minutes.
-const TRIES: u32 = 8;
+/// The most bytes read from the CAR at once. A compressed one gives no more.
+const PIECE: u64 = 64 << 20;
+/// How long a request is repeated when little is lost without it.
+const SHORT: Duration = Duration::from_secs(2 * 60);
+/// How long a part and the end of an upload are repeated: a line can be down for a while.
+pub const LONG: Duration = Duration::from_secs(30 * 60);
+/// The longest wait between two tries.
+const PAUSE: u64 = 60;
 
 pub struct Store {
     pub endpoint: String,
@@ -40,20 +49,37 @@ struct Refusal {
 }
 
 impl Refusal {
-    /// Whether the same request can succeed later.
+    /// Whether the same request can succeed later. S3 reports a part that came too slowly as a 400.
     fn passing(&self) -> bool {
-        self.status.is_none_or(|status| status >= 500 || status == 429)
-    }
-
-    /// Whether the server may have done what it was asked for: only its answer is missing.
-    fn unclear(&self) -> bool {
-        matches!(self.status, None | Some(502 | 504))
+        match self.status {
+            None | Some(408 | 429) => true,
+            Some(400) => element(&self.text, "Code") == Some("RequestTimeout"),
+            Some(status) => status >= 500 && status != 501,
+        }
     }
 }
 
 struct Answer {
-    etag: Option<String>,
+    headers: HeaderMap,
     text: String,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+}
+
+/// Number, size and ETag of a part in the bucket.
+type Held = (u64, u64, String);
+
+/// The agents of an upload. Both give up on a connection that is silent for too long.
+pub struct Agents {
+    pub parts: Agent,
+    /// For the end of the upload, which Filebase can answer only after it has read the whole CAR.
+    pub end: Agent,
+    /// How long a part and the end of the upload are repeated while their failure can pass.
+    pub patience: Duration,
 }
 
 fn hmac(key: &[u8], text: &str) -> [u8; 32] {
@@ -77,6 +103,21 @@ fn encode(text: &str) -> String {
 fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = xml.split_once(&format!("<{name}>"))?;
     Some(rest.split_once(&format!("</{name}>"))?.0)
+}
+
+/// The text of every `<name>` element.
+fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    xml.split(&open).skip(1).filter_map(|rest| Some(rest.split_once(&close)?.0)).collect()
+}
+
+/// Part of the uncompressed CAR.
+fn read(car: &Car, from: u64, to: u64) -> Result<Vec<u8>, Fail> {
+    let mut bytes = Vec::with_capacity((to - from) as usize);
+    for at in (from..to).step_by(PIECE as usize) {
+        bytes.extend_from_slice(&car.bytes((at as usize, to.min(at + PIECE) as usize))?);
+    }
+    Ok(bytes)
 }
 
 impl Store {
@@ -127,12 +168,14 @@ impl Store {
             headers.insert("x-amz-meta-import".to_string(), "car".to_string());
         }
         let signed = self.sign(method, path, query, &headers, &stamp);
-        let request = Request::builder().method(method).uri(format!("{}{path}?{query}", self.endpoint));
+        let mark = if query.is_empty() { "" } else { "?" };
+        let request = Request::builder().method(method).uri(format!("{}{path}{mark}{query}", self.endpoint));
         let request = headers.iter().fold(request, |request, (name, value)| request.header(name, value));
         let request = request.header("authorization", signed).body(body).map_err(|error| refuse(None, error.to_string()))?;
-        let mut response = agent.run(request).map_err(|error| refuse(None, error.to_string()))?;
+        let answer = if matches!(method, "GET" | "HEAD") { agent.run(request.map(|_| ())) } else { agent.run(request) };
+        let mut response = answer.map_err(|error| refuse(None, error.to_string()))?;
         let status = response.status();
-        let etag = response.headers().get("etag").and_then(|value| value.to_str().ok()).map(str::to_string);
+        let headers = response.headers().clone();
         let text = response.body_mut().read_to_string().map_err(|error| refuse(None, error.to_string()))?;
         if !status.is_success() {
             return Err(refuse(Some(status.as_u16()), format!("HTTP {}: {text}", status.as_u16())));
@@ -141,80 +184,181 @@ impl Store {
         if text.contains("<Error>") {
             return Err(refuse(Some(503), format!("HTTP 200: {text}")));
         }
-        Ok(Answer { etag, text })
+        Ok(Answer { headers, text })
     }
 
-    /// Repeat `step` while its failure can pass.
-    fn retry<T>(stop: &AtomicBool, mut step: impl FnMut() -> Result<T, Refusal>) -> Result<T, Refusal> {
-        let mut attempt = 0;
+    /// Repeat `step` while its failure can pass, for as long as `patience`.
+    fn retry<T>(patience: Duration, stop: &AtomicBool, mut step: impl FnMut() -> Result<T, Refusal>) -> Result<T, Refusal> {
+        let (mut pause, mut since) = (1, None);
         loop {
-            match step() {
-                Err(refusal) if refusal.passing() && attempt + 1 < TRIES && !stop.load(Ordering::Relaxed) => {
-                    std::thread::sleep(Duration::from_secs(1 << attempt));
-                    attempt += 1;
-                }
+            let refusal = match step() {
+                Err(refusal) if refusal.passing() => refusal,
                 result => return result,
+            };
+            let again = Instant::now() + Duration::from_secs(pause);
+            if again > *since.get_or_insert_with(Instant::now) + patience {
+                return Err(refusal);
+            }
+            while Instant::now() < again {
+                // Another part has ended the upload.
+                if stop.load(Ordering::Relaxed) {
+                    return Err(refusal);
+                }
+                std::thread::sleep(Duration::from_millis(250).min(again.saturating_duration_since(Instant::now())));
+            }
+            pause = (pause * 2).min(PAUSE);
+        }
+    }
+
+    /// Ask for what an earlier run left. A refusal, as for keys that may not ask, means that there is nothing.
+    fn ask(&self, agent: &Agent, method: &str, path: &str, query: &str) -> Result<Option<Answer>, Fail> {
+        match Self::retry(SHORT, &AtomicBool::new(false), || self.call(agent, method, path, query, false, &[])) {
+            Ok(answer) => Ok(Some(answer)),
+            Err(refusal) if refusal.passing() => Err(format!("S3 {method} {path} failed: {}", refusal.text).into()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The object of a CAR. `layout` stands for the order of its blocks: two CARs of one root can differ in it, and
+    /// their parts must not mix.
+    fn key(root: &Cid, layout: &str) -> String {
+        format!("import/{root}-{layout}.car")
+    }
+
+    /// Whether the whole CAR is in the bucket, and Filebase has not failed to pin it.
+    pub fn holds(&self, agents: &Agents, root: &Cid, layout: &str, size: u64) -> Result<bool, Fail> {
+        let path = format!("/{}/{}", encode(&self.bucket), Self::key(root, layout));
+        let Some(found) = self.ask(&agents.parts, "HEAD", &path, "")? else {
+            return Ok(false);
+        };
+        let whole = found.header("content-length").and_then(|value| value.parse().ok()) == Some(size);
+        let other = found.header("x-amz-meta-cid").is_some_and(|cid| cid != root.to_string());
+        Ok(whole && !other && found.header("x-amz-meta-pinning-status") != Some("failed"))
+    }
+
+    /// The unfinished uploads of this object.
+    fn unfinished(&self, agent: &Agent, key: &str) -> Result<Vec<String>, Fail> {
+        let found = self.ask(agent, "GET", &format!("/{}", encode(&self.bucket)), &format!("prefix={}&uploads=", encode(key)))?;
+        let uploads = found.iter().flat_map(|answer| elements(&answer.text, "Upload"));
+        Ok(uploads
+            .filter(|upload| element(upload, "Key") == Some(key))
+            .filter_map(|upload| Some(encode(element(upload, "UploadId")?)))
+            .collect())
+    }
+
+    /// The parts that an unfinished upload holds. None when it is gone.
+    fn held(&self, agent: &Agent, path: &str, id: &str) -> Result<Option<Vec<Held>>, Fail> {
+        let (mut parts, mut after) = (Vec::new(), "0".to_string());
+        loop {
+            let Some(page) = self.ask(agent, "GET", path, &format!("part-number-marker={after}&uploadId={id}"))? else {
+                return Ok(None);
+            };
+            parts.extend(elements(&page.text, "Part").into_iter().filter_map(|part| {
+                let number = |name| element(part, name)?.parse().ok();
+                Some((number("PartNumber")?, number("Size")?, element(part, "ETag")?.to_string()))
+            }));
+            match element(&page.text, "NextPartNumberMarker") {
+                Some(next) if element(&page.text, "IsTruncated") == Some("true") && next != after => after = next.to_string(),
+                _ => return Ok(Some(parts)),
             }
         }
     }
 
     /// Send the uncompressed CAR and have Filebase import it. The caller waits for the pin of `root`.
-    pub fn send(&self, agent: &Agent, root: &Cid, car: &Car) -> Result<(), Fail> {
-        let path = format!("/{}/import/{root}.car", encode(&self.bucket));
+    /// An upload that fails keeps its parts for the next run, unless S3 refused one of them or their sum.
+    pub fn send(&self, agents: &Agents, root: &Cid, layout: &str, car: &Car) -> Result<(), Fail> {
+        let key = Self::key(root, layout);
+        let path = format!("/{}/{key}", encode(&self.bucket));
         let stop = AtomicBool::new(false);
-        let opened = Self::retry(&stop, || self.call(agent, "POST", &path, "uploads=", true, &[]))
-            .map_err(|refusal| format!("S3 upload of {root} could not start: {}", refusal.text))?;
-        let Some(id) = element(&opened.text, "UploadId").map(encode) else {
-            return Err(format!("S3 upload of {root} got no UploadId: {}", opened.text).into());
-        };
+        let agent = &agents.parts;
         let size = car.size();
         let length = PART.max(size.div_ceil(PARTS));
         let count = size.div_ceil(length) as usize;
+        let place = |at: usize| (at as u64 * length, size.min((at as u64 + 1) * length));
+
+        let earlier = self.unfinished(agent, &key)?;
+        let mut kept: BTreeMap<usize, String> = BTreeMap::new();
+        let mut resumed = None;
+        if let Some(id) = earlier.first() {
+            if let Some(parts) = self.held(agent, &path, id)? {
+                let fits = |at: usize, size| at < count && place(at).1 - place(at).0 == size;
+                let parts =
+                    parts.into_iter().filter_map(|(number, size, etag)| Some((number.checked_sub(1)? as usize, size, etag)));
+                kept = parts.filter(|(at, size, _)| fits(*at, *size)).map(|(at, _, etag)| (at, etag)).collect();
+                resumed = Some(id.clone());
+            }
+        }
+        let id = match resumed {
+            Some(id) => id,
+            None => {
+                let opened = Self::retry(SHORT, &stop, || self.call(agent, "POST", &path, "uploads=", true, &[]))
+                    .map_err(|refusal| format!("S3 upload of {root} could not start: {}", refusal.text))?;
+                element(&opened.text, "UploadId")
+                    .map(encode)
+                    .ok_or_else(|| format!("S3 upload of {root} got no UploadId: {}", opened.text))?
+            }
+        };
+        // Filebase keeps the parts of an unfinished upload until it is told to drop them.
+        let abort = |id: &str| {
+            let query = format!("uploadId={id}");
+            drop(Self::retry(SHORT, &AtomicBool::new(false), || self.call(agent, "DELETE", &path, &query, false, &[])));
+        };
+
+        let missing: Vec<usize> = (0..count).filter(|at| !kept.contains_key(at)).collect();
         let next = AtomicUsize::new(0);
+        let refused = AtomicBool::new(false);
         let part = |at: usize| -> Result<String, Fail> {
-            let from = at as u64 * length;
-            let bytes = car.bytes((from as usize, size.min(from + length) as usize))?;
+            let bytes = read(car, place(at).0, place(at).1)?;
             let query = format!("partNumber={}&uploadId={id}", at + 1);
-            Self::retry(&stop, || self.call(agent, "PUT", &path, &query, false, &bytes))
-                .map_err(|refusal| refusal.text)
-                .and_then(|answer| answer.etag.ok_or_else(|| "the answer has no ETag".to_string()))
+            Self::retry(agents.patience, &stop, || self.call(agent, "PUT", &path, &query, false, &bytes))
+                .map_err(|refusal| {
+                    refused.fetch_or(!refusal.passing(), Ordering::Relaxed);
+                    refusal.text
+                })
+                .and_then(|answer| answer.header("etag").map(str::to_string).ok_or_else(|| "the answer has no ETag".to_string()))
                 .map_err(|reason| format!("S3 upload of {root} failed at part {} of {count}: {reason}", at + 1).into())
         };
         let lane = || -> Result<Vec<(usize, String)>, Fail> {
             let mut sent = Vec::new();
-            loop {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                if at >= count || stop.load(Ordering::Relaxed) {
-                    return Ok(sent);
-                }
-                sent.push((at, part(at).inspect_err(|_| stop.store(true, Ordering::Relaxed))?));
+            while let Some(at) = missing.get(next.fetch_add(1, Ordering::Relaxed)).filter(|_| !stop.load(Ordering::Relaxed)) {
+                sent.push((*at, part(*at).inspect_err(|_| stop.store(true, Ordering::Relaxed))?));
             }
+            Ok(sent)
         };
         let sent = std::thread::scope(|scope| {
             let lanes: Vec<_> = (0..LANES).map(|_| scope.spawn(lane)).collect();
             let ended = lanes.into_iter().map(|lane| lane.join().unwrap_or_else(|_| Err("a part's thread panicked".into())));
             ended.collect::<Vec<_>>().into_iter().collect::<Result<Vec<_>, Fail>>()
         });
-        // Filebase keeps the parts of an unfinished upload until it is told to drop them.
-        let abort = || drop(self.call(agent, "DELETE", &path, &format!("uploadId={id}"), false, &[]));
-        let parts: BTreeMap<usize, String> = sent.inspect_err(|_| abort())?.into_iter().flatten().collect();
-        let listed: String = parts
+        let sent = sent.inspect_err(|_| {
+            if refused.load(Ordering::Relaxed) {
+                abort(&id);
+            }
+        })?;
+        kept.extend(sent.into_iter().flatten());
+
+        let listed: String = kept
             .iter()
             .map(|(at, etag)| format!("<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>", at + 1))
             .collect();
         let body = format!("<CompleteMultipartUpload>{listed}</CompleteMultipartUpload>");
-        let unclear = AtomicBool::new(false);
-        let ended = Self::retry(&stop, || {
-            self.call(agent, "POST", &path, &format!("uploadId={id}"), false, body.as_bytes()).inspect_err(|refusal| {
-                unclear.fetch_or(refusal.unclear(), Ordering::Relaxed);
-            })
+        // Whether a try may have finished the upload, or may still do so. Then only the pin can tell.
+        let mut unclear = false;
+        let ended = Self::retry(agents.patience, &stop, || {
+            self.call(&agents.end, "POST", &path, &format!("uploadId={id}"), false, body.as_bytes())
+                .inspect_err(|refusal| unclear |= refusal.passing() && refusal.status != Some(429))
         });
         match ended {
-            Ok(_) => Ok(()),
-            // An earlier try finished the upload, and its answer got lost. The pin will tell.
-            Err(refusal) if unclear.load(Ordering::Relaxed) && (refusal.status == Some(404) || refusal.unclear()) => Ok(()),
+            Ok(_) => {
+                // The CAR is there, so nobody goes on with these.
+                earlier.iter().filter(|other| **other != id).for_each(|other| abort(other));
+                Ok(())
+            }
+            Err(_) if unclear => Ok(()),
             Err(refusal) => {
-                abort();
+                if !refusal.passing() {
+                    abort(&id);
+                }
                 Err(format!("S3 upload of {root} could not be finished: {}", refusal.text).into())
             }
         }
@@ -224,6 +368,97 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Above 625 GiB a part is larger than what a compressed CAR gives at once.
+    #[test]
+    fn reads_a_large_part_of_a_compressed_car() {
+        let mut plain = crate::car::header(&[]);
+        let start = plain.len() as u64;
+        plain.resize(plain.len() + PIECE as usize + 5, 7);
+        plain.push(9);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), crate::compressed::pack(&plain, 4).unwrap()).unwrap();
+        let car = Car::open(file.path()).unwrap();
+        assert!(car.bytes((start as usize, plain.len())).is_err());
+        assert!(read(&car, start, plain.len() as u64).unwrap() == plain[start as usize..]);
+    }
+
+    /// Send a small CAR to an S3 API that gives these answers. The result, and the methods it was asked with.
+    fn sent(answers: &'static [(u16, &str)]) -> (Result<(), Fail>, Vec<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let store = Store {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            access: "access".to_string(),
+            secret: "secret".to_string(),
+            bucket: "bucket".to_string(),
+        };
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut answers = answers.iter();
+            loop {
+                let mut reader = BufReader::new(listener.accept().unwrap().0);
+                let (mut line, mut length) = (String::new(), 0);
+                reader.read_line(&mut line).unwrap();
+                if line == "END\n" {
+                    return asked;
+                }
+                asked.push(line.split(' ').next().unwrap().to_string());
+                let (status, body) = answers.next().unwrap_or(&(204, ""));
+                while line.trim_end() != "" {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let head =
+                    format!("HTTP/1.1 {status} X\r\netag: \"1\"\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+                reader.get_mut().write_all((head + body).as_bytes()).unwrap();
+            }
+        });
+        let (root, block) = (crate::cids::of(crate::cids::RAW, b"block"), b"block");
+        let mut bytes = crate::car::header(&[root]);
+        bytes.push((root.to_bytes().len() + block.len()) as u8);
+        bytes.extend(root.to_bytes());
+        bytes.extend(block);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let agent = || Agent::from(Agent::config_builder().http_status_as_error(false).build());
+        let agents = Agents { parts: agent(), end: agent(), patience: Duration::ZERO };
+        let result = store.send(&agents, &root, "0", &Car::open(file.path()).unwrap());
+        std::net::TcpStream::connect(address).unwrap().write_all(b"END\n").unwrap();
+        (result, server.join().unwrap())
+    }
+
+    const NONE: (u16, &str) = (200, "<ListMultipartUploadsResult/>");
+    const OPENED: (u16, &str) = (200, "<UploadId>1</UploadId>");
+
+    #[test]
+    fn keeps_the_parts_when_the_line_stays_down() {
+        let (result, asked) = sent(&[NONE, OPENED, (503, "")]);
+        assert!(result.unwrap_err().to_string().contains("failed at part 1 of 1"));
+        assert_eq!(asked, ["GET", "POST", "PUT"]);
+    }
+
+    #[test]
+    fn drops_the_parts_when_one_is_refused() {
+        let (result, asked) = sent(&[NONE, OPENED, (403, "")]);
+        assert!(result.is_err());
+        assert_eq!(asked, ["GET", "POST", "PUT", "DELETE"]);
+    }
+
+    /// Each can come after the upload has ended.
+    #[test]
+    fn leaves_an_unclear_end_to_the_pin() {
+        for answers in [&[NONE, OPENED, (200, ""), (503, "")], &[NONE, OPENED, (200, ""), (504, "")]] {
+            let (result, asked) = sent(answers);
+            assert!(result.is_ok());
+            assert_eq!(asked, ["GET", "POST", "PUT", "POST"]);
+        }
+    }
 
     /// "Example: GET Object" of the Amazon S3 documentation of Signature Version 4.
     #[test]

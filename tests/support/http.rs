@@ -115,6 +115,7 @@ fn serve_on(
                 continue;
             };
             let reply = handler(&request);
+            let body = if request.method == "HEAD" { &[][..] } else { &reply.body };
             record.lock().unwrap().push(request);
             let mut head =
                 format!("HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n", reply.status, reply.body.len());
@@ -122,7 +123,7 @@ fn serve_on(
                 head += &format!("{name}: {value}\r\n");
             }
             let _ = stream.write_all(format!("{head}\r\n").as_bytes());
-            let _ = write_body(&mut stream, &reply.body);
+            let _ = write_body(&mut stream, body);
         }
     });
     Server { url, seen }
