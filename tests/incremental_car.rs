@@ -901,13 +901,17 @@ fn download(scratch: &Scratch, batch: &str, name: &str, parcel: &str, legal: &st
     download_from(scratch, batch, name, parcel, legal, download, &request);
 }
 
-/// As `download`, but from another request.
+/// As `download`, but from another request, or from a list of them: the first gave both files.
 fn download_from(scratch: &Scratch, batch: &str, name: &str, parcel: &str, legal: &str, download: u8, request: &Value) {
     let input = scratch.path("prepared");
     let _ = std::fs::remove_dir_all(&input);
     scratch.copy("transform/v2/input", "prepared");
     let write = |file: &str, bytes: &[u8]| std::fs::write(input.join(file), bytes).unwrap();
     write("parcel.json", json!({ "parcel_identifier": parcel }).to_string().as_bytes());
+    let (request, more) = match request.as_array() {
+        Some(requests) => (&requests[0], &requests[1..]),
+        None => (request, &[][..]),
+    };
     write("source_http_request.json", request.to_string().as_bytes());
     let printed = "<p>printed again</p>".repeat(download.into());
     write(
@@ -929,9 +933,15 @@ fn download_from(scratch: &Scratch, batch: &str, name: &str, parcel: &str, legal
         await writeJson('source_http_request', input.source_http_request);
         await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_request',
                                   from: 'property', to: 'source_http_request' });
-    }"#;
+        for (const [at, request] of MORE.entries()) {
+            await writeJson('source_http_request_' + at, request);
+            await writeRelationship({ type: 'property_has_source_http_request', name: 'rel_request_' + at,
+                                      from: 'property', to: 'source_http_request_' + at });
+        }
+    }"#
+    .replace("MORE", &json!(more).to_string());
     support::zip_dir(&input, &scratch.path("prepared.zip"));
-    support::zip_of(&[("handler.js", handler)], &scratch.path("handler.zip"));
+    support::zip_of(&[("handler.js", &handler)], &scratch.path("handler.zip"));
     std::fs::create_dir_all(scratch.path(batch)).unwrap();
     let out = format!("{batch}/{name}.zip");
     let args =
@@ -1198,6 +1208,56 @@ fn refuses_different_facts_under_one_identity_and_names_what_differs_without_val
     download(&scratch, "captures", "b", "P-1", "LOT 2", 2);
     let ran = id_hash(&scratch, "captures", "refused", &["--identity-field", "parcel_identifier"]);
     assert!(ran.code == 2 && ran.stderr.contains("in input batch"), "{}", ran.stderr);
+}
+
+#[test]
+fn replaces_base_records_of_one_document_that_contradict_each_other_only_with_the_input() {
+    let scratch = Scratch::new();
+    scratch.lexicon_source_document();
+    let get = |path: &str| json!({"method": "GET", "url": format!("https://county.example.com/{path}")});
+    let pdf = get("pdf/77001.pdf");
+    // One deed, found by a search and by its number, and another one.
+    let (searched, looked_up) = (json!([pdf, get("documents/search")]), json!([pdf, get("documents/77001")]));
+    download_from(&scratch, "base", "a", "12071:77001", "SEARCHED LOT", 1, &searched);
+    download_from(&scratch, "base", "b", "12071:77001", "LOOKED UP LOT", 2, &looked_up);
+    download_from(&scratch, "base", "c", "12071:77002", "LOT 2", 1, &json!([get("pdf/77002.pdf"), get("documents/search")]));
+    let root = publish(&scratch, "base");
+    let args = ["--identity-field", "parcel_identifier", "--base-car", "base.car", "--base-cid", &root];
+
+    // Nothing tells which of the two is right.
+    download_from(&scratch, "other", "d", "12071:77003", "LOT 3", 1, &get("pdf/77003.pdf"));
+    let ran = id_hash(&scratch, "other", "refused", &args);
+    assert!(ran.code == 2 && ran.stderr.contains("different facts in property\n"), "{}{}", ran.stdout, ran.stderr);
+    assert!(ran.stderr.contains(r#"duplicate identity ("12071:77001") in base CAR"#), "{}", ran.stderr);
+    assert!(!scratch.path("refused.car").exists() && !scratch.path("refused.csv").exists());
+
+    // The input settles it, also when it agrees with one of them.
+    download_from(&scratch, "new", "d", "12071:77001", "NEW LOT", 3, &looked_up);
+    download_from(&scratch, "first", "d", "12071:77001", "SEARCHED LOT", 1, &searched);
+    download_from(&scratch, "second", "d", "12071:77001", "LOOKED UP LOT", 2, &looked_up);
+    for (batch, updated) in [("new", 1), ("first", 0), ("second", 1)] {
+        let out = format!("{batch}-out");
+        let records = merge(&scratch, batch, Some(("base", &root)), &out)["records"].clone();
+        let counted = ["total", "updated", "unchanged", "duplicates"].map(|name| records[name].as_u64().unwrap());
+        assert_eq!(counted, [2, updated, 1 - updated, 1], "{batch}: {records}");
+        let expected = clean(&scratch, &["base/c.zip", &format!("{batch}/d.zip")], &format!("{batch}-expected"));
+        assert!(std::fs::read(scratch.path(&format!("{out}.car"))).unwrap() == expected, "{batch}");
+    }
+    let ran = id_hash(&scratch, "new", "again", &args);
+    let copy = &scratch.rows("base.csv")[1][2];
+    assert!(ran.stderr.contains("warning: ") && ran.stderr.contains(&format!("{copy} replaced by")), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("LOT"), "{}", ran.stderr);
+
+    // A document that also gave another record does not tell that the two are one.
+    std::fs::create_dir_all(scratch.path("bulk")).unwrap();
+    for name in ["a", "b"] {
+        std::fs::copy(scratch.path(&format!("base/{name}.zip")), scratch.path(&format!("bulk/{name}.zip"))).unwrap();
+    }
+    download_from(&scratch, "bulk", "c", "12071:77002", "LOT 2", 1, &pdf);
+    let root = publish(&scratch, "bulk");
+    let args = ["--identity-field", "parcel_identifier", "--base-car", "bulk.car", "--base-cid", &root];
+    let ran = id_hash(&scratch, "new", "refused", &args);
+    assert!(ran.code == 2 && ran.stderr.contains("comes from the same document"), "{}{}", ran.stdout, ran.stderr);
 }
 
 #[test]

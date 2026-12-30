@@ -761,8 +761,8 @@ fn hash(args: &Hash, cli: &Cli) -> Result<Done, Fail> {
         }
         if let Some(superseded) = counts.superseded {
             eprintln!(
-                "warning: {superseded} base records left out, because a later record in the base has the same identity and \
-                 requests: {}",
+                "warning: {superseded} base records left out, because a later record in the base, or one in the input, is of the \
+                 same document: {}",
                 outcome.superseded.join("; ")
             );
         }

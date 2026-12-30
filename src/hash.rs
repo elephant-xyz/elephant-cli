@@ -968,6 +968,7 @@ fn run_identity(
         }
     }
     csv.flush()?;
+    builder.settle()?;
     outcome.superseded = builder.superseded.iter().take(NAMED).cloned().collect();
     let zipped = items.iter().filter_map(|(_, to)| to.as_deref());
     apart(identity.base.map(|(base, _)| base), [output_car.0, output_csv].into_iter().chain(zipped))?;
