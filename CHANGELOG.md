@@ -1,3 +1,9 @@
+# [2.27.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.26.0...v2.27.0) (2026-12-30)
+
+### Features
+
+* `upload --package` sends a package over 1 GiB to Filebase in parts through its S3 API, as `upload` does with a CAR over 99 GiB. A rerun goes on where an interrupted upload stopped, instead of sending the whole year again. `--s3-above` changes the size (#402).
+
 # [2.26.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.25.0...v2.26.0) (2026-12-29)
 
 ### Features
