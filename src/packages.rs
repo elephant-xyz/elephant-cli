@@ -11,6 +11,7 @@ use crate::unixfs::{self, DAG_PB};
 use crate::{fetched, Fail};
 use cid::Cid;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
@@ -152,7 +153,7 @@ impl<'a> Packages<'a> {
     /// The CAR of a package.
     pub fn stream(&self, name: &str) -> Result<Package<'a>, Fail> {
         let (shards, root) = self.head(name)?;
-        let mut package = Package { root: root.0, size: 0, pieces: Vec::new(), next: 0, at: 0 };
+        let mut package = Package { root: root.0, size: 0, blocks: 0, pieces: Vec::new(), starts: Vec::new(), next: 0, at: 0 };
         package.push(Piece::Bytes(car::header(&[root.0])));
         for (records, shard) in self.listed(name)?.chunks(SHARD).zip(shards) {
             let mut written = HashSet::new();
@@ -205,13 +206,17 @@ enum Piece<'a> {
 pub struct Package<'a> {
     pub root: Cid,
     pub size: u64,
+    pub blocks: u64,
     pieces: Vec<Piece<'a>>,
+    /// Where each piece begins in the package.
+    starts: Vec<u64>,
     next: usize,
     at: usize,
 }
 
 impl<'a> Package<'a> {
     fn push(&mut self, piece: Piece<'a>) {
+        self.starts.push(self.size);
         self.size += match &piece {
             Piece::Bytes(bytes) => bytes.len(),
             Piece::Copy(_, place) => place.1 - place.0,
@@ -223,6 +228,7 @@ impl<'a> Package<'a> {
         let mut section = Vec::new();
         car::put(&mut section, cid, bytes)?;
         self.push(Piece::Bytes(section));
+        self.blocks += 1;
         Ok(())
     }
 
@@ -232,6 +238,29 @@ impl<'a> Package<'a> {
         section.extend(id);
         self.push(Piece::Bytes(section));
         self.push(Piece::Copy(car, place));
+        self.blocks += 1;
+    }
+
+    /// The bytes from `from` to `to`, wherever `read` is.
+    pub fn part(&self, from: u64, to: u64) -> Result<Vec<u8>, Fail> {
+        let mut bytes = Vec::with_capacity((to - from) as usize);
+        let first = self.starts.partition_point(|start| *start <= from).saturating_sub(1);
+        for (piece, start) in self.pieces[first..].iter().zip(&self.starts[first..]).take_while(|(_, start)| **start < to) {
+            let (skip, end) = (from.saturating_sub(*start) as usize, (to - start) as usize);
+            match piece {
+                Piece::Bytes(piece) => bytes.extend_from_slice(&piece[skip..end.min(piece.len())]),
+                Piece::Copy(car, place) => bytes.extend_from_slice(&car.bytes((place.0 + skip, place.1.min(place.0 + end)))?),
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// The CID and the length of every block, in their order. With them the bytes of the package are given.
+    pub fn layout(&self) -> Sha256 {
+        self.pieces.iter().fold(Sha256::new(), |layout, piece| match piece {
+            Piece::Bytes(bytes) => layout.chain_update(bytes),
+            Piece::Copy(_, place) => layout.chain_update(((place.1 - place.0) as u64).to_le_bytes()),
+        })
     }
 }
 

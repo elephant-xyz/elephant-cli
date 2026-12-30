@@ -1167,7 +1167,7 @@ elephant-cli validate mortgage.car --output-csv car-errors.csv
 `upload` sends a county CAR as a whole, however little of it is new. Mortgages hold their scanned documents, so theirs can have more than 100 GiB. With `--by-year recording_date` the CAR is published as one package per recording year. It stays one file on the disk:
 
 - `export-tables` writes one set of tables with every record. It also writes `packages.json`, a `DataGroupPackages` list with the root and the record count of each package, and `packages.car` with that list as one raw block. The CID of the list takes the place of the CAR's root: in `county_root` of `tables.json`, in `cid` of the Atlas page and in `countyRoot` of the summary. The summary adds `packages`, with the `root` and `records` of each, and `carRoot`, the root of the CAR on the disk.
-- `upload --by-year recording_date --package 2026` sends one package. The CLI reads it out of the county CAR while it sends it, so it takes no disk space. A package must fit into one request: one larger than `--s3-above` is refused.
+- `upload --by-year recording_date --package 2026` sends one package. The CLI reads it out of the county CAR while it sends it, so it takes no disk space. One larger than 1 GiB goes to Filebase [in parts](#upload), so a rerun goes on where a broken upload stopped.
 - `upload --by-year recording_date --package 2026 --read-back` sends nothing. It reads the package from the gateway, its index and every record with all its source archives, and checks each block against its CID. The result has `read_back`, `records`, `blocks` and `bytes`. The first record that cannot be read within `--timeout` fails the command.
 - `upload --by-year recording_date --package 2024 --fetch-sources year.car` sends a package whose source archives are [no longer in the county CAR](#without-the-sources-of-published-years). It first gets them from the gateway into this file, which then holds up to the whole package. A rerun goes on with the file, and it is deleted once the package is sent.
 - `upload` of the tables directory also sends the list. It is a raw block, so its pin does not need the packages in the same upload. Upload every package as well: neither the tables nor the list brings them along.
@@ -1236,7 +1236,7 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--read-back` | Send nothing, and read the package back from the gateway in full. | Off |
 | `--fetch-sources <PATH>` | Get source archives that the county CAR lacks from the gateway into this file first. | Refuse the package |
 | `--keep-free <BYTES>` | Bytes that must stay [free on the disk](#disk-space) of `--fetch-sources`. | `0` |
-| `--s3-above <BYTES>` | Send a CAR larger than this size in parts through the S3 API of Filebase. | `99g` |
+| `--s3-above <BYTES>` | Send a CAR or package larger than this size in parts through the S3 API of Filebase. | `99g`, with `--package` `1g` |
 | `--s3-api <URL>` | S3 API of Filebase. Without one, every CAR goes through `--api`. | `https://s3.filebase.com` when `--api` is Filebase's |
 | `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
 
@@ -1245,6 +1245,8 @@ An upload fills the line without filling the queue of the router in front of it,
 Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
 
 The RPC API of Filebase refuses a request over 100 GiB with HTTP 413. A larger CAR goes through its S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>-<layout>.car` in the bucket (`<layout>` stands for the order of the blocks), imports it and pins its root. The root is the same. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them.
+
+A package goes this way above 1 GiB. In one request it would start over whenever the connection breaks.
 
 Such an upload can take hours, so it survives an interruption:
 

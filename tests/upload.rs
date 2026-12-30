@@ -950,6 +950,63 @@ fn goes_on_with_the_parts_that_an_earlier_run_sent() {
 }
 
 #[test]
+fn sends_a_large_package_in_parts_and_goes_on_with_them() {
+    let scratch = Scratch::new();
+    scratch.copy("lexicon-mortgage", "schemas");
+    for (seed, number) in [(1, "2025000001"), (3, "2025000002"), (5, "2026000001")] {
+        for dir in ["whole", &number[..4]] {
+            let name = format!("{dir}/{number}");
+            scratch.copy("seedless/mortgage", &name);
+            for file in ["loan.json", "source_http_request.json"] {
+                let path = scratch.path(&name).join(file);
+                let text = std::fs::read_to_string(&path).unwrap().replace("2020000001", number);
+                std::fs::write(path, text.replace("2020-01-01", &format!("{}-01-02", &number[..4]))).unwrap();
+            }
+            let document = scratch.path(&name).join("source_document.json");
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&document).unwrap()).unwrap();
+            value["name"] = json!("deed");
+            value["content_type"] = json!("application/pdf");
+            std::fs::write(document, value.to_string()).unwrap();
+            let pdf = support::make_pdf_tar_gz(&support::incompressible_pdf(seed, 40_000_000));
+            std::fs::write(scratch.path(&name).join("source.tar.gz"), pdf).unwrap();
+        }
+    }
+    let hash = |dir: &str, car: &str, extra: &[&str]| {
+        let ran = scratch.run(&[&["--json", "hash", dir, "--output-csv", "hash.csv", "--output-car", car], extra].concat());
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        ran.json()["car"]["root"].clone()
+    };
+    let root = hash("2025", "2025.car", &[]);
+    hash("whole", "whole.car", &[]);
+    hash("whole", "packed.car", &["--compress-car"]);
+    // The year alone as `hash` writes it: 80 MB, so two parts.
+    let year = std::fs::read(scratch.path("2025.car")).unwrap();
+    let (first, second) = year.split_at(64 << 20);
+    let put = |file: &str, server: &Server| {
+        let url = server.url.as_str();
+        let package = ["--by-year", "recording_date", "--package", "2025", "--s3-above", "1m", "--timeout", "5"];
+        let to = ["--api", url, "--gateway", url, "--s3-api", url, "--token", TOKEN];
+        let ran = scratch.run(&[&["--json", "upload", file][..], &package, &to].concat());
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let count = blocks(&year).1.len();
+        assert_eq!((&ran.json()["root"], &ran.json()["blocks"]), (&root, &json!(count)));
+        assert!(server.requests().iter().all(|request| !request.path.contains("dag/import")));
+        let mut parts: Vec<_> = server.requests().into_iter().filter(|request| request.method == "PUT").collect();
+        parts.sort_by(|a, b| a.path.cmp(&b.path));
+        parts.into_iter().map(|request| request.body).collect::<Vec<_>>()
+    };
+    for file in ["whole.car", "packed.car"] {
+        let server = filebase(Trouble::None, vec![]);
+        assert!(put(file, &server) == [first, second], "{file}");
+        // The root is pinned now: nothing is sent again.
+        assert_eq!(put(file, &server).len(), 2);
+        // An upload that was cut has the first part.
+        let server = filebase(Trouble::None, vec![("x/1", Parts::from([(1, first.to_vec())]))]);
+        assert!(put(file, &server) == [second], "{file}");
+    }
+}
+
+#[test]
 fn a_car_that_waits_for_its_pin_is_not_sent_again() {
     let scratch = Scratch::new();
     county(&scratch);

@@ -111,8 +111,11 @@ fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
     xml.split(&open).skip(1).filter_map(|rest| Some(rest.split_once(&close)?.0)).collect()
 }
 
+/// Reads part of a CAR.
+pub type Bytes<'a> = dyn Fn(u64, u64) -> Result<Vec<u8>, Fail> + Sync + 'a;
+
 /// Part of the uncompressed CAR.
-fn read(car: &Car, from: u64, to: u64) -> Result<Vec<u8>, Fail> {
+pub fn read(car: &Car, from: u64, to: u64) -> Result<Vec<u8>, Fail> {
     let mut bytes = Vec::with_capacity((to - from) as usize);
     for at in (from..to).step_by(PIECE as usize) {
         bytes.extend_from_slice(&car.bytes((at as usize, to.min(at + PIECE) as usize))?);
@@ -266,12 +269,12 @@ impl Store {
 
     /// Send the uncompressed CAR and have Filebase import it. The caller waits for the pin of `root`.
     /// An upload that fails keeps its parts for the next run, unless S3 refused one of them or their sum.
-    pub fn send(&self, agents: &Agents, root: &Cid, layout: &str, car: &Car) -> Result<(), Fail> {
+    /// `read` gives the bytes between two places of the CAR, again and in any order.
+    pub fn send(&self, agents: &Agents, root: &Cid, layout: &str, size: u64, read: &Bytes) -> Result<(), Fail> {
         let key = Self::key(root, layout);
         let path = format!("/{}/{key}", encode(&self.bucket));
         let stop = AtomicBool::new(false);
         let agent = &agents.parts;
-        let size = car.size();
         let length = PART.max(size.div_ceil(PARTS));
         let count = size.div_ceil(length) as usize;
         let place = |at: usize| (at as u64 * length, size.min((at as u64 + 1) * length));
@@ -308,7 +311,7 @@ impl Store {
         let next = AtomicUsize::new(0);
         let refused = AtomicBool::new(false);
         let part = |at: usize| -> Result<String, Fail> {
-            let bytes = read(car, place(at).0, place(at).1)?;
+            let bytes = read(place(at).0, place(at).1)?;
             let query = format!("partNumber={}&uploadId={id}", at + 1);
             Self::retry(agents.patience, &stop, || self.call(agent, "PUT", &path, &query, false, &bytes))
                 .map_err(|refusal| {
@@ -428,7 +431,10 @@ mod tests {
         std::fs::write(file.path(), bytes).unwrap();
         let agent = || Agent::from(Agent::config_builder().http_status_as_error(false).build());
         let agents = Agents { parts: agent(), end: agent(), patience: Duration::ZERO };
-        let result = store.send(&agents, &root, "0", &Car::open(file.path()).unwrap());
+        let result = {
+            let car = Car::open(file.path()).unwrap();
+            store.send(&agents, &root, "0", car.size(), &|from, to| read(&car, from, to))
+        };
         std::net::TcpStream::connect(address).unwrap().write_all(b"END\n").unwrap();
         (result, server.join().unwrap())
     }
