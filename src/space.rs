@@ -78,6 +78,11 @@ impl Space {
         whole.map_or(Ok(()), |whole| Space::new(self.keep, [whole]).map(drop))
     }
 
+    /// Refuse to go on when `most` more bytes do not fit next to the file at `path`.
+    pub fn room(&self, path: &Path, most: u64) -> Result<(), Fail> {
+        Space::new(self.keep, [(path.to_path_buf(), most)]).map(drop)
+    }
+
     /// Count bytes just written, and look at the free space every `STEP` of them. Fails for every writer
     /// once one of them has met a shortage.
     pub fn wrote(&self, bytes: u64) -> Result<(), String> {
@@ -207,6 +212,38 @@ pub fn clone(from: &File, dir: &Path) -> std::io::Result<NamedTempFile> {
         0 => Ok(to),
         _ => Err(std::io::Error::last_os_error()),
     }
+}
+
+/// The size of the pieces in which `hollow` gives space back: a page of APFS, btrfs and XFS, or several.
+pub const PAGE: usize = 1 << 12;
+
+/// Give the disk space of a part of a file back. The file keeps its length and reads as zeros there. Only whole pages
+/// go. Fails where the filesystem cannot do that.
+pub fn hollow(file: &File, (from, to): (usize, usize)) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (from, to) = (from.next_multiple_of(PAGE), to / PAGE * PAGE);
+    if from >= to {
+        return Ok(());
+    }
+    let (at, length) = (from as libc::off_t, (to - from) as libc::off_t);
+    #[cfg(target_os = "macos")]
+    // SAFETY: `file` is open, and the call only reads the struct, which lives through it.
+    let failed = unsafe {
+        let hole = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: at, fp_length: length };
+        libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole)
+    };
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: `file` is open, and the call takes no pointer.
+    let failed = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, at, length) };
+    match failed {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// The bytes of a file that are on the disk, without its holes.
+pub fn stored(file: &std::fs::Metadata) -> u64 {
+    file.len().min(file.blocks() * 512)
 }
 
 /// Not a device or a pipe.

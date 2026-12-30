@@ -14,9 +14,10 @@ use crate::canonical::canonical;
 use crate::car::Car;
 use crate::car::{Index, Place};
 use crate::cids::{self, DAG_JSON, RAW};
-use crate::hash::{Archive, IdentityOptions, Target, SHARD};
+use crate::hash::{Archive, IdentityOptions, Sources, Target, SHARD};
 use crate::ledger;
 use crate::lexicon::{self, Group};
+use crate::packages::Gone;
 use crate::packed::{self, Unpacked};
 use crate::report::Row;
 use crate::space::Space;
@@ -35,7 +36,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Summary counts for an identity-mode CAR build.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
     pub total: u64,
     pub added: u64,
@@ -53,6 +54,10 @@ pub struct Counts {
     /// With a priority: input records left out because no rank can be given to the base record they would replace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protected: Option<u64>,
+    /// With `--missing-sources` or `--drop-sources`: records that are in the CAR without all their source archives, by
+    /// their package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub without_sources: Option<BTreeMap<String, u64>>,
 }
 
 /// The sources of one data group, preferred first.
@@ -317,6 +322,10 @@ struct RecordRef {
     item: Option<usize>,
     /// Why a `--base-car` record fails the current schema. Always `None` when the base already names that one.
     fails: Option<Arc<str>>,
+    /// The package of a `--base-car` record that can lack source archives.
+    gone: Option<Arc<str>>,
+    /// Whether that record leaves its source archives behind.
+    drops: bool,
 }
 
 impl RecordRef {
@@ -357,6 +366,8 @@ struct VerifiedRecord {
     label: String,
     archives: Vec<Cid>,
     fails: Option<String>,
+    gone: Option<String>,
+    drops: bool,
 }
 
 /// The first finding of a packed record against a schema, as `validate` reports it without the value.
@@ -380,6 +391,7 @@ fn load_base(
     expected_root: Cid,
     fields: &[String],
     priority: Option<&Priority>,
+    sources: &Sources,
     shared: &Mutex<Shared>,
     threads: usize,
 ) -> Result<Baseline, Fail> {
@@ -472,6 +484,7 @@ fn load_base(
     let mut mixed: HashSet<(IdentityKey, Tier)> = HashSet::new();
     // After a schema change, millions of records can fail for the same few reasons.
     let mut reasons: HashMap<String, Arc<str>> = HashMap::new();
+    let mut names: HashMap<String, Arc<str>> = HashMap::new();
 
     for batch in located.chunks(1 << 12) {
         let checked: Vec<Result<VerifiedRecord, String>> = crate::spread(batch, threads, |entry| {
@@ -501,7 +514,13 @@ fn load_base(
                 }
             }
             let fails = changed.as_ref().and_then(|group| failure(group, &unpacked));
-            Ok(VerifiedRecord { key, tier, cid, place: entry.1, label, archives: archives.into_values().collect(), fails })
+            let of = |gone: &Option<Gone>| -> Result<Option<String>, String> {
+                let found = gone.as_ref().map(|gone| gone.of(&value)).transpose();
+                Ok(found.map_err(|reason| format!("base CAR record {cid}: {reason}"))?.flatten())
+            };
+            let (gone, drop) = (of(&sources.missing)?, of(&sources.drop)?);
+            let (drops, archives) = (drop.is_some(), archives.into_values().collect());
+            Ok(VerifiedRecord { key, tier, cid, place: entry.1, label, archives, fails, gone: drop.or(gone), drops })
         });
         for item in checked {
             let record = item?;
@@ -515,7 +534,8 @@ fn load_base(
             }
             verified.insert(record.cid, record.place);
             let fails = record.fails.map(|reason| reasons.entry(reason).or_insert_with_key(|new| new.as_str().into()).clone());
-            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None, fails };
+            let gone = record.gone.map(|name| names.entry(name).or_insert_with_key(|new| new.as_str().into()).clone());
+            let copy = RecordRef { cid: record.cid, archives: record.archives, item: None, fails, gone, drops: record.drops };
             match records.entry((record.key, record.tier)) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
@@ -583,8 +603,10 @@ fn load_base(
     // Walk every referenced UnixFS source tree for structural completeness, then verify SHA-256 in parallel.
     let mut unixfs: Vec<(Cid, Place)> = Vec::new();
     let mut seen: HashSet<Cid> = HashSet::new();
-    for root in records.values().chain(&copies).flat_map(|record| &record.archives) {
-        if seen.contains(root) {
+    let listed = records.values().chain(&copies).flat_map(|record| record.archives.iter().map(move |root| (root, record)));
+    for (root, record) in listed {
+        // A source archive is in the CAR as a whole or not at all.
+        if seen.contains(root) || record.gone.is_some() && !raw_index.contains_key(root) {
             continue;
         }
         let mut total_bytes: usize = 0;
@@ -647,6 +669,9 @@ pub struct Builder {
     /// The base records that a later capture replaced, by identity and CIDs.
     pub superseded: Vec<String>,
     outranked: u64,
+    /// See `Sources`.
+    partial: bool,
+    drops: bool,
 }
 
 impl Builder {
@@ -667,6 +692,8 @@ impl Builder {
             duplicates: 0,
             superseded: Vec::new(),
             outranked: 0,
+            partial: false,
+            drops: false,
         };
         let Some((path, expected_root)) = identity.base else {
             return Ok(builder);
@@ -683,7 +710,11 @@ impl Builder {
                 }
             }
         }
-        let base = load_base(path, expected_root, identity.fields, identity.priority.as_ref(), shared, threads)?;
+        let Sources { drop, .. } = &identity.sources;
+        builder.partial = identity.sources.partial();
+        builder.drops = drop.is_some();
+        let base =
+            load_base(path, expected_root, identity.fields, identity.priority.as_ref(), &identity.sources, shared, threads)?;
         builder.base = Some(base.car);
         builder.schema = Some(base.schema);
         builder.records = base.records;
@@ -719,7 +750,7 @@ impl Builder {
         };
         let slot = (key, Some(place));
         let roots = archives.keys().map(|root| Cid::try_from(root.as_str())).collect::<Result<_, _>>()?;
-        let record = RecordRef { cid, archives: roots, item: Some(item), fails: None };
+        let record = RecordRef { cid, archives: roots, item: Some(item), fails: None, gone: None, drops: false };
         if let Some(held) = self.batch.get(&slot) {
             let checked = if held.cid == cid {
                 same_facts(packed_bytes, packed_bytes)
@@ -765,7 +796,7 @@ impl Builder {
     ) -> Result<((u64, String), Counts), Fail> {
         self.cached = None;
         let schema = self.schema.take().ok_or("a CAR requires at least one non-Seed data group")?;
-        if self.batch.is_empty() {
+        if self.batch.is_empty() && !self.drops {
             return Err("a CAR requires at least one non-Seed data group".into());
         }
         let (batch, left) = preferred(self.batch);
@@ -811,13 +842,23 @@ impl Builder {
             .into());
         }
 
-        let records: Vec<RecordRef> = self.records.into_values().map(|(_, record)| record).collect();
+        let mut records: Vec<RecordRef> = self.records.into_values().map(|(_, record)| record).collect();
+        if let Some(base) = self.base.as_ref().filter(|_| self.partial) {
+            counts.without_sources = Some(leave(&mut records, base));
+        }
+        let target = (output_car.0, self.partial);
         let base = self.base.as_ref().filter(|_| output_car.1);
-        let over = base.map(|base| over(base, &records, output_car.0, shard_limit, space)).transpose()?.flatten();
+        let over = base.map(|base| over(base, &records, target, shard_limit, space)).transpose()?.flatten();
         let mut writer = match over {
             Some(writer) => writer,
             None => {
                 space.whole()?;
+                // `whole` has no estimate for a base that loses sources.
+                if let Some(base) = self.base.as_ref().filter(|_| self.drops) {
+                    let kept = staying(&records, base)?;
+                    let bytes = |cid: &Cid| base.verified.get(cid).map_or(0, |place| place.1 - place.0);
+                    space.room(output_car.0, kept.iter().map(bytes).sum::<usize>() as u64)?;
+                }
                 Archive::with_shard_limit(output_car, shard_limit, space)?
             }
         };
@@ -857,14 +898,26 @@ impl Builder {
     }
 }
 
-/// See `Archive::over`: `base` with only the blocks of the `records` that stay from it.
-fn over<'a>(
-    base: &BaseCar,
-    records: &[RecordRef],
-    output_car: &Path,
-    shard_limit: usize,
-    space: &'a Space,
-) -> Result<Option<Archive<'a>>, Fail> {
+/// Take the source archives that will not be in the CAR out of the `records`, and count the records that lack one by
+/// their package. One that another record keeps stays for all.
+fn leave(records: &mut [RecordRef], base: &BaseCar) -> BTreeMap<String, u64> {
+    let stays = |record: &RecordRef, root: &Cid| record.item.is_some() || !record.drops && base.verified.contains_key(root);
+    let kept = records.iter().flat_map(|record| record.archives.iter().filter(|root| stays(record, root)).copied());
+    let kept: HashSet<Cid> = kept.collect();
+    let mut without = BTreeMap::new();
+    for record in records {
+        let Some(name) = &record.gone else { continue };
+        if record.archives.iter().any(|root| !kept.contains(root)) {
+            *without.entry(name.to_string()).or_default() += 1;
+        }
+        // One that only an input record brings is written with that record.
+        record.archives.retain(|root| kept.contains(root) && base.verified.contains_key(root));
+    }
+    without
+}
+
+/// The blocks of the records that stay from the base.
+fn staying(records: &[RecordRef], base: &BaseCar) -> Result<HashSet<Cid>, Fail> {
     let mut keep = HashSet::new();
     for record in records.iter().filter(|record| record.item.is_none()) {
         keep.insert(record.cid);
@@ -872,6 +925,18 @@ fn over<'a>(
             keep.extend(tree(root, base)?.into_iter().flatten());
         }
     }
+    Ok(keep)
+}
+
+/// See `Archive::over`: `base` with only the blocks of the `records` that stay from it.
+fn over<'a>(
+    base: &BaseCar,
+    records: &[RecordRef],
+    output_car: (&Path, bool),
+    shard_limit: usize,
+    space: &'a Space,
+) -> Result<Option<Archive<'a>>, Fail> {
+    let keep = staying(records, base)?;
     // Only the first copy of a block was verified.
     let intact = |cid: &Cid, place: Place| {
         let first = base.verified[cid];
@@ -984,7 +1049,7 @@ mod tests {
         let out = dir.path().join("multi.car");
         let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
         let fields = vec!["id".to_string()];
-        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None, sources: Sources::default() };
         let mut builder = Builder::new(&opts, [], &test_shared(), 1).unwrap();
         let mut stored: Vec<(Cid, Vec<u8>)> = Vec::new();
         for (item, id) in [5i64, 1, 4, 2, 3].into_iter().enumerate() {
@@ -1035,7 +1100,7 @@ mod tests {
         let schema = "bafkreia6tjziby3upxmidymud5iusd32urrztslgrudkwysc7ydmxoekuq";
         let shared = Shared::new(crate::schemas::Schemas::new(None, true));
         let fields = vec!["id".to_string()];
-        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None, sources: Sources::default() };
         let mut builder = Builder::new(&opts, [("--output-car", out.as_path())], &shared, 1).unwrap();
         let val = json!({ "entities": { "e": { "id": 1 } }, "label": "County", "relationships": {} });
         let text = canonical(&val);
@@ -1123,7 +1188,7 @@ mod tests {
         let shared = test_shared();
         let schema = shared.lock().unwrap().schemas.group("County").unwrap().unwrap();
         let fields = vec!["parcel_identifier".to_string()];
-        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None, sources: Sources::default() };
         let pdf_a = make_tar_gz(b"%PDF-1.4\nalpha\n");
         let pdf_b = make_tar_gz(b"%PDF-1.4\nbeta\n");
 
@@ -1163,7 +1228,7 @@ mod tests {
         let shared = test_shared();
         let schema = shared.lock().unwrap().schemas.group("County").unwrap().unwrap();
         let fields = vec!["parcel_identifier".to_string()];
-        let opts = IdentityOptions { fields: &fields, base: None, priority: None };
+        let opts = IdentityOptions { fields: &fields, base: None, priority: None, sources: Sources::default() };
         let dir = tempfile::TempDir::new().unwrap();
         let out = dir.path().join("out.car");
         let zip0 = dir.path().join("p0.zip");
@@ -1186,7 +1251,7 @@ mod tests {
         // One-slot cache: multiple duplicates referencing the same earlier item reload it only once.
         let loads = std::sync::atomic::AtomicUsize::new(0);
         let id_fields = vec!["id".to_string()];
-        let id_opts = IdentityOptions { fields: &id_fields, base: None, priority: None };
+        let id_opts = IdentityOptions { fields: &id_fields, base: None, priority: None, sources: Sources::default() };
         let mut builder = Builder::new(&id_opts, [], &shared, 1).unwrap();
         let make = |id: i64, tag: &str| {
             let doc = json!({"name": "deed", "scope": "individual", "content_type": "application/pdf", "content_encoding": "tar.gz", "content": {"/": unixfs::cid(tag.as_bytes()).unwrap().to_string()}});
@@ -1255,7 +1320,7 @@ mod tests {
         let build = |indices: &[usize], base: Option<(&Path, Cid)>, out: &Path| {
             let names: Vec<String> = indices.iter().map(|i| format!("p{}", i + 1)).collect();
             let load = |item: usize| crate::hash::load_property(&zips[indices[item]], &names[item], &shared);
-            let opts = IdentityOptions { fields: &fields, base, priority: None };
+            let opts = IdentityOptions { fields: &fields, base, priority: None, sources: Sources::default() };
             let mut builder = Builder::new(&opts, [("--output-car", out)], &shared, 2).unwrap();
             for item in 0..indices.len() {
                 add_loaded(&mut builder, &schema, item, load(item).unwrap(), load).unwrap();

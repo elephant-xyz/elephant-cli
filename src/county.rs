@@ -16,6 +16,7 @@
 use crate::car::{Car, Index, Place};
 use crate::cids::{DAG_JSON, RAW};
 use crate::lexicon::{self, Group, Lexicon};
+use crate::packages::Gone;
 use crate::packed;
 use crate::report::{Report, Row};
 use crate::schemas::Schemas;
@@ -23,7 +24,7 @@ use crate::Fail;
 use cid::Cid;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -49,6 +50,17 @@ pub struct Summary {
     /// that links to them; 0 for the two layouts described above.
     pub lookups: u64,
     pub errors: [u64; 6],
+    /// Records of `Limits::gone` that lack a source archive, by their package.
+    pub without_sources: BTreeMap<String, u64>,
+}
+
+/// What a check allows or expects.
+pub struct Limits {
+    /// 0 allows any number.
+    pub max_archive_uris: u64,
+    pub expected_root: Option<Cid>,
+    /// The packages whose records may lack their source archives.
+    pub gone: Option<Gone>,
 }
 
 /// A Bloom filter of every CID in the file, one bit per 16 bytes of file. It
@@ -202,11 +214,13 @@ struct Checked {
     archives: HashSet<String>,
     /// UnixFS roots and the member names their source documents require.
     sources: Vec<(Cid, &'static str)>,
+    /// The package of each record that may lack a source archive and does.
+    without: Vec<String>,
 }
 
 /// Check one shard entry and collect its source links for the whole shard to verify.
 fn property(
-    groups: &HashMap<String, Arc<Group>>,
+    (groups, gone): (&HashMap<String, Arc<Group>>, Option<&Gone>),
     view: &View,
     shard: &Cid,
     item: &Value,
@@ -321,6 +335,9 @@ fn property(
     }
     for cid in &found.reached {
         let Some(value) = values.get(cid) else { continue };
+        // A record without a usable date is held to have its sources.
+        let gone = gone.and_then(|gone| gone.of(value).ok().flatten());
+        let mut without = HashSet::new();
         for doc in crate::archive::documents(value) {
             if doc["scope"] == "archive" {
                 if let Some(uri) = doc["archive_ipfs_url"].as_str().filter(|uri| !uri.is_empty()) {
@@ -328,11 +345,19 @@ fn property(
                 }
             } else if crate::archive::individual(doc) {
                 let Some(root) = link(&doc["content"]) else { continue };
+                if gone.is_some() && matches!(view.find(&root), Found::Absent) {
+                    without.insert(root);
+                }
                 match crate::archive::member(doc) {
                     Ok(member) => found.sources.push((root, member)),
                     Err(message) => found.flagged.push((*cid, message)),
                 }
             }
+        }
+        if let Some(name) = gone.filter(|_| !without.is_empty()) {
+            found.dangling.retain(|(to, from)| from != cid || !without.contains(to));
+            found.sources.retain(|(root, _)| !without.contains(root));
+            found.without.push(name);
         }
     }
     found
@@ -360,6 +385,8 @@ struct Check<'a> {
     groups: u64,
     /// Distinct `archive_ipfs_url` values across all `scope: "archive"` `source_document` entities.
     archives: HashSet<String>,
+    gone: Option<&'a Gone>,
+    without: BTreeMap<String, u64>,
 }
 
 impl Check<'_> {
@@ -540,14 +567,14 @@ impl Check<'_> {
                 groups.insert(schema.clone(), lexicon.group(schema, schemas)?);
             }
         }
-        let groups = &groups;
+        let context = (&groups, self.gone);
         let field = if self.schema.is_some() { "groups" } else { "properties" };
         let items = body.as_ref().and_then(|body| body.get(field)).and_then(Value::as_array);
         let listed = items.map_or(&[][..], Vec::as_slice);
         // Last entry first: the order of one depth-first walk from the shard block.
         let work: Vec<(&Value, Option<&Entry>)> = listed.iter().zip(entries.iter().map(Option::as_ref)).rev().collect();
         let checked = crate::spread(&work, threads, |(item, entry)| {
-            property(groups, view, cid, item, *entry, times, self.schema.is_some())
+            property(context, view, cid, item, *entry, times, self.schema.is_some())
         });
         let mut sources = Vec::new();
         let mut seen = HashSet::new();
@@ -568,6 +595,9 @@ impl Check<'_> {
             self.groups += found.validated;
             self.archives.extend(found.archives);
             sources.extend(found.sources);
+            for name in found.without {
+                *self.without.entry(name).or_default() += 1;
+            }
             for row in found.rows {
                 self.write(LEXICON, row)?;
             }
@@ -714,9 +744,9 @@ pub fn validate(
     schemas: &mut Schemas,
     report: &mut Report,
     threads: usize,
-    max_archive_uris: u64,
-    expected_root: Option<Cid>,
+    limits: &Limits,
 ) -> Result<Summary, Fail> {
+    let Limits { max_archive_uris, expected_root, .. } = *limits;
     // With an expected root the caller can recover a corrupt cached CAR.
     // A malformed header or block is a finding. I/O and schema failures
     // still propagate as operational errors, so they never trigger recovery.
@@ -791,6 +821,8 @@ pub fn validate(
         properties: 0,
         groups: 0,
         archives: HashSet::new(),
+        gone: limits.gone.as_ref(),
+        without: BTreeMap::new(),
     };
     for cid in altered {
         check.note(INTEGRITY, &cid.to_string(), "block bytes do not hash to their cid".to_string())?;
@@ -890,5 +922,6 @@ pub fn validate(
     summary.groups = check.groups;
     summary.lookups = check.far.len() as u64;
     summary.errors = check.errors;
+    summary.without_sources = check.without;
     Ok(summary)
 }

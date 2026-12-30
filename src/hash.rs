@@ -15,8 +15,9 @@ use crate::car::{self, Car};
 use crate::cids::{self, RAW};
 use crate::compressed;
 use crate::incremental;
+use crate::packages::Gone;
 use crate::property::Property;
-use crate::space::{replaceable, target, Output, Space};
+use crate::space::{hollow, replaceable, stored, target, Output, Space, PAGE};
 use crate::validate::{scan, Shared};
 use crate::Fail;
 use serde_json::{Map, Value};
@@ -386,13 +387,14 @@ impl<'a> Archive<'a> {
     }
 
     /// A CAR that starts as a clone of `base` without the blocks that are not in `keep`, so that only what is new takes
-    /// disk space. What it leaves out stays in the file as bytes that no reader looks at. Each copy of a block has to
-    /// pass `intact`. `None` when that is not possible or would keep more than a `SHARE` of dead and rewritten bytes.
+    /// disk space. What it leaves out stays in the file as bytes that no reader looks at, or with `holes` as holes, which
+    /// take no disk space. Each copy of a block has to pass `intact`. `None` when that is not possible or would keep more
+    /// than a `SHARE` of dead and rewritten bytes.
     pub(crate) fn over(
         base: &Car,
         keep: HashSet<cid::Cid>,
         intact: impl Fn(&cid::Cid, car::Place) -> bool,
-        path: &Path,
+        (path, holes): (&Path, bool),
         shard_limit: usize,
         space: &'a Space,
     ) -> Result<Option<Self>, Fail> {
@@ -438,11 +440,18 @@ impl<'a> Archive<'a> {
         let kept = |pieces: &[car::Place]| pieces.iter().map(|piece| piece.1 - piece.0).sum::<usize>();
         let costs = plan.iter().map(|(slot, pieces)| match kept(pieces) == slot.holds {
             true => slot.dead,
+            // What is kept can take a little more space than before, in pages of its own.
+            false if holes => (kept(pieces) + 2 * PAGE).min(slot.place.1 - slot.place.0),
             false => slot.place.1 - slot.place.0,
         });
+        let idle = if holes { base.holes()? } else { 0 };
         // The new index takes about as much as the old one, which is most of what follows.
-        if costs.sum::<usize>() + size - tail.place.0 > size / SHARE {
+        let cost = costs.sum::<usize>().saturating_sub(idle) + size - tail.place.0;
+        if cost > (size - idle) / SHARE {
             return Ok(None);
+        }
+        if holes {
+            space.room(path, cost as u64)?;
         }
         let Ok(file) = base.clone(folder(path)) else {
             return Ok(None);
@@ -453,6 +462,9 @@ impl<'a> Archive<'a> {
             };
             file.as_file().write_all_at(&bytes, slot.place.0 as u64)?;
             space.wrote(bytes.len() as u64)?;
+            if holes && hollow(file.as_file(), (slot.place.0 + bytes.len(), slot.place.1)).is_err() {
+                return Ok(None);
+            }
         }
         file.as_file().set_len(tail.place.0 as u64)?;
         let mut archive = Self::on(file, (path, true), shard_limit, space);
@@ -605,6 +617,21 @@ pub struct IdentityOptions<'a> {
     pub base: Option<(&'a Path, cid::Cid)>,
     /// The `publication_priority` of the selected data group.
     pub priority: Option<incremental::Priority>,
+    pub sources: Sources,
+}
+
+/// Which records of the base may lack their source archives, and which leave them behind.
+#[derive(Default)]
+pub struct Sources {
+    pub missing: Option<Gone>,
+    pub drop: Option<Gone>,
+}
+
+impl Sources {
+    /// The CAR is one that is not published as a whole, so it can have holes.
+    pub fn partial(&self) -> bool {
+        self.missing.is_some() || self.drop.is_some()
+    }
 }
 
 /// Whether there is one input, the names of the inputs, and each input with its hashed ZIP.
@@ -630,6 +657,11 @@ fn listed(list: &Path) -> Result<(Vec<String>, Vec<PathBuf>), Fail> {
     let names = lines.iter().map(|(name, _)| name[..name.len() - ".zip".len()].to_string()).collect();
     let names = crate::property::unique(names, list)?;
     Ok((names, lines.into_iter().map(|(_, path)| PathBuf::from(path)).collect()))
+}
+
+/// The inputs of a run that only leaves source archives of its base behind.
+pub fn no_inputs() -> HashInputs {
+    (false, Vec::new(), Vec::new())
 }
 
 /// `list` tells whether `input` is a list of inputs.
@@ -714,7 +746,7 @@ pub fn space(
     keep: u64,
     (_, _, items): &HashInputs,
     output_car: Option<Target<'_>>,
-    base: Option<&Path>,
+    base: Option<(&Path, bool)>,
     threads: usize,
 ) -> Result<Space, Fail> {
     if output_car.is_none() && items.iter().all(|(_, to)| to.is_none()) {
@@ -723,13 +755,14 @@ pub fn space(
     let compress = output_car.is_some_and(|(_, compress)| compress);
     let sizes = crate::spread(items, threads, |(from, _)| most(from, compress));
     // The kept base blocks are copied, or stay in place in a clone of the base. A base that cannot be read is
-    // reported when it is verified.
-    let kept = output_car.zip(base.filter(|base| base.is_file())).and_then(|((path, _), base)| {
+    // reported when it is verified. How much a base that loses sources keeps is only known then.
+    let base = base.filter(|(base, drops)| base.is_file() && !drops).map(|(base, _)| base);
+    let kept = output_car.zip(base).and_then(|((path, _), base)| {
         let car = Car::open(base).ok()?;
         if !compress {
             return Some((car.size(), car.size()));
         }
-        let all = base.metadata().ok()?.len();
+        let all = stored(&base.metadata().ok()?);
         let dir = folder(path).ancestors().find(|dir| dir.is_dir()).unwrap_or(Path::new("."));
         let stays = car.slots().is_ok_and(|slots| slots.is_some()) && car.clone(dir).is_ok();
         Some((if stays { all / SHARE as u64 } else { all }, all))

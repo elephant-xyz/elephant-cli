@@ -8,25 +8,50 @@ use crate::car::{self, Car, Index, Place};
 use crate::cids::{self, DAG_JSON};
 use crate::hash::{index, linked, shard, SHARD};
 use crate::unixfs::{self, DAG_PB};
-use crate::{archive, Fail};
+use crate::{fetched, Fail};
 use cid::Cid;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 /// The package of the records without a date.
 pub const UNDATED: &str = "undated";
 
+/// The packages whose records may be in a CAR without their source archives, because those are published.
+pub struct Gone {
+    /// The date field that names the package of a record.
+    field: String,
+    names: BTreeSet<String>,
+}
+
+impl Gone {
+    /// `flag` is the option that gave the names.
+    pub fn new(field: &str, names: &[String], flag: &str) -> Result<Self, String> {
+        let valid = |name: &&String| *name != UNDATED && !(name.len() == 4 && name.bytes().all(|byte| byte.is_ascii_digit()));
+        match names.iter().find(valid) {
+            Some(name) => Err(format!("{flag} takes years such as 2025, or {UNDATED}, got '{name}'")),
+            None => Ok(Self { field: field.to_string(), names: names.iter().cloned().collect() }),
+        }
+    }
+
+    /// The package of a record, when it is one of these.
+    pub fn of(&self, record: &Value) -> Result<Option<String>, String> {
+        Ok(Some(year(record, &self.field)?).filter(|name| self.names.contains(name)))
+    }
+}
+
 pub struct Packages<'a> {
     car: &'a Car,
     places: HashMap<Cid, Place>,
+    /// Source archives that the county CAR lacks.
+    fetched: Option<(&'a Car, HashMap<Cid, Place>)>,
     schema: String,
     /// The records of each package, in the order of the county CAR.
     pub records: BTreeMap<String, Vec<Cid>>,
 }
 
 /// The year of the earliest date that the entities of a packed record have in `field`.
-fn year(record: &Value, field: &str) -> Result<String, String> {
+pub fn year(record: &Value, field: &str) -> Result<String, String> {
     let dates = record["entities"].as_object().into_iter().flat_map(|entities| entities.values());
     let mut first: Option<&str> = None;
     for date in dates.map(|entity| &entity[field]).filter(|date| !date.is_null()) {
@@ -46,12 +71,7 @@ impl<'a> Packages<'a> {
             return Err(format!("expected one root, found {}", car.roots.len()).into());
         };
         // ponytail: some 100 bytes for each block of the CAR; a walk by shard would need less for very large counties
-        let mut places = HashMap::new();
-        for block in car.blocks() {
-            let (cid, place) = block?;
-            places.entry(cid).or_insert(place);
-        }
-        let mut packages = Self { car, places, schema: String::new(), records: BTreeMap::new() };
+        let mut packages = Self { car, places: places(car)?, fetched: None, schema: String::new(), records: BTreeMap::new() };
         let head = packages.json(&root)?;
         if head["label"] != "DataGroupIndex" {
             return Err(format!("only a DataGroupIndex v2 archive can be split by year ({root})").into());
@@ -84,13 +104,39 @@ impl<'a> Packages<'a> {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn listed(&self, name: &str) -> Result<&[Cid], Fail> {
+    /// Take what the county CAR lacks from this one.
+    pub fn fetched(&mut self, car: &'a Car) -> Result<(), Fail> {
+        self.fetched = Some((car, places(car)?));
+        Ok(())
+    }
+
+    /// A block of a source archive, and the CAR it is in.
+    fn source(&self, cid: &Cid) -> Result<(&'a Car, Place), Fail> {
+        let fetched = || self.fetched.as_ref().and_then(|(car, places)| Some((*car, *places.get(cid)?)));
+        let place = self.places.get(cid).map(|place| (self.car, *place)).or_else(fetched);
+        Ok(place.ok_or_else(|| format!("block {cid} is not in the car"))?)
+    }
+
+    /// The records of a package that the county CAR has without all their source archives, with the missing ones.
+    pub fn lacking(&self, name: &str) -> Result<Vec<(Cid, Vec<Cid>)>, Fail> {
+        let mut found = Vec::new();
+        for record in self.listed(name)? {
+            let mut roots = fetched::sources(&self.json(record)?).map_err(|error| format!("{record}: {error}"))?;
+            roots.retain(|root| !self.places.contains_key(root));
+            if !roots.is_empty() {
+                found.push((*record, roots));
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn listed(&self, name: &str) -> Result<&[Cid], Fail> {
         let known = || self.records.keys().cloned().collect::<Vec<_>>().join(", ");
         Ok(self.records.get(name).ok_or_else(|| format!("no package {name} in this CAR; it has {}", known()))?)
     }
 
     /// The shards and the index of a package, as blocks.
-    fn head(&self, name: &str) -> Result<(Vec<Block>, Block), Fail> {
+    pub fn head(&self, name: &str) -> Result<(Vec<Block>, Block), Fail> {
         let records = self.listed(name)?;
         let block = |text: String| (cids::of(DAG_JSON, text.as_bytes()), text.into_bytes());
         let links = |cids: &mut dyn Iterator<Item = &Cid>| cids.map(|cid| linked(&cid.to_string())).collect::<Vec<_>>();
@@ -106,33 +152,26 @@ impl<'a> Packages<'a> {
     /// The CAR of a package.
     pub fn stream(&self, name: &str) -> Result<Package<'a>, Fail> {
         let (shards, root) = self.head(name)?;
-        let mut package = Package { car: self.car, root: root.0, size: 0, pieces: Vec::new(), next: 0, at: 0 };
+        let mut package = Package { root: root.0, size: 0, pieces: Vec::new(), next: 0, at: 0 };
         package.push(Piece::Bytes(car::header(&[root.0])));
         for (records, shard) in self.listed(name)?.chunks(SHARD).zip(shards) {
             let mut written = HashSet::new();
             for record in records {
-                package.copy(record, self.place(record)?);
-                let value = self.json(record)?;
-                let mut sources = Vec::new();
-                for document in archive::documents(&value) {
-                    sources.extend(archive::require_link(document).map_err(|error| format!("{record}: {error}"))?);
-                }
-                sources.sort_by_cached_key(Cid::to_string);
-                for source in sources {
+                package.copy(record, (self.car, self.place(record)?));
+                for source in fetched::sources(&self.json(record)?).map_err(|error| format!("{record}: {error}"))? {
                     // The leaves first and the root last, as `hash` writes them.
                     let mut levels = vec![vec![source]];
                     while let Some(level) = levels.last().filter(|level| level.iter().any(|cid| cid.codec() == DAG_PB)) {
                         let mut next = Vec::new();
                         for cid in level.iter().filter(|cid| cid.codec() == DAG_PB) {
-                            next.extend(
-                                unixfs::links(&self.car.bytes(self.place(cid)?)?).map_err(|error| format!("{cid}: {error}"))?,
-                            );
+                            let (car, place) = self.source(cid)?;
+                            next.extend(unixfs::links(&car.bytes(place)?).map_err(|error| format!("{cid}: {error}"))?);
                         }
                         levels.push(next);
                     }
                     for cid in levels.into_iter().rev().flatten() {
                         if written.insert(cid) {
-                            package.copy(&cid, self.place(&cid)?);
+                            package.copy(&cid, self.source(&cid)?);
                         }
                     }
                 }
@@ -144,29 +183,38 @@ impl<'a> Packages<'a> {
     }
 }
 
+/// Where each block of a CAR is.
+fn places(car: &Car) -> Result<HashMap<Cid, Place>, Fail> {
+    let mut places = HashMap::new();
+    for block in car.blocks() {
+        let (cid, place) = block?;
+        places.entry(cid).or_insert(place);
+    }
+    Ok(places)
+}
+
 type Block = (Cid, Vec<u8>);
 
-enum Piece {
+enum Piece<'a> {
     Bytes(Vec<u8>),
-    /// A part of the county CAR.
-    Copy(Place),
+    /// A part of the county CAR, or of the one with fetched sources.
+    Copy(&'a Car, Place),
 }
 
 /// The bytes of one package's CAR, read from the county CAR as they are needed.
 pub struct Package<'a> {
-    car: &'a Car,
     pub root: Cid,
     pub size: u64,
-    pieces: Vec<Piece>,
+    pieces: Vec<Piece<'a>>,
     next: usize,
     at: usize,
 }
 
-impl Package<'_> {
-    fn push(&mut self, piece: Piece) {
+impl<'a> Package<'a> {
+    fn push(&mut self, piece: Piece<'a>) {
         self.size += match &piece {
             Piece::Bytes(bytes) => bytes.len(),
-            Piece::Copy(place) => place.1 - place.0,
+            Piece::Copy(_, place) => place.1 - place.0,
         } as u64;
         self.pieces.push(piece);
     }
@@ -178,12 +226,12 @@ impl Package<'_> {
         Ok(())
     }
 
-    fn copy(&mut self, cid: &Cid, place: Place) {
+    fn copy(&mut self, cid: &Cid, (car, place): (&'a Car, Place)) {
         let (id, mut section) = (cid.to_bytes(), Vec::new());
         car::leb((id.len() + place.1 - place.0) as u64, &mut section);
         section.extend(id);
         self.push(Piece::Bytes(section));
-        self.push(Piece::Copy(place));
+        self.push(Piece::Copy(car, place));
     }
 }
 
@@ -198,9 +246,9 @@ impl Read for Package<'_> {
                     into[filled..filled + end - self.at].copy_from_slice(&bytes[self.at..end]);
                     (end - self.at, bytes.len())
                 }
-                Piece::Copy((from, to)) => {
+                Piece::Copy(car, (from, to)) => {
                     let end = (*to).min(from + self.at + room);
-                    let bytes = self.car.bytes((from + self.at, end)).map_err(std::io::Error::other)?;
+                    let bytes = car.bytes((from + self.at, end)).map_err(std::io::Error::other)?;
                     into[filled..filled + bytes.len()].copy_from_slice(&bytes);
                     (bytes.len(), to - from)
                 }
