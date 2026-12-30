@@ -1,3 +1,10 @@
+# [2.26.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.25.0...v2.26.0) (2026-12-29)
+
+### Features
+
+* `export-tables --by-year <FIELD>` publishes a county CAR as one package per year: it writes a list of the packages, whose CID takes the place of the CAR's root on the Atlas page and in the tables. `--by-year-over` does this only for larger CARs. `upload --by-year <FIELD> --package <YEAR>` sends one year, read out of the county CAR, and `upload` of the tables also sends the list (#397).
+* `hash --drop-sources <YEARS>` writes the same records without the source archives of those years, with the same root, packages and tables. `--missing-sources` lets `hash` and `validate` accept their absence. `upload --package --read-back` checks a package on the gateway, and `upload --fetch-sources` gets missing source archives back first (#400).
+
 # [2.25.0](https://github.com/elephant-xyz/elephant-cli/compare/v2.24.0...v2.25.0) (2026-12-29)
 
 ### Features
