@@ -8,6 +8,7 @@
 
 use crate::car::{self, Car, Place, Stream};
 use crate::cids::{self, DAG_JSON, RAW};
+use crate::packages::Packages;
 use crate::property::Work;
 use crate::report::now;
 use crate::s3::{self, Agents, Store};
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector, TcpConnector};
@@ -247,9 +248,12 @@ fn retryable_error(error: &Fail) -> bool {
     !error.to_string().starts_with("dag/import failed: 4")
 }
 
+fn dag_import(pin_roots: bool) -> String {
+    format!("dag/import?pin-roots={pin_roots}&stats=true")
+}
+
 fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &Target, attempts: usize) -> Result<u64, Fail> {
-    let pin_roots = unpinned.is_none();
-    let call = format!("dag/import?pin-roots={pin_roots}&stats=true");
+    let call = dag_import(unpinned.is_none());
     let mut attempt = 0;
     let text = loop {
         attempt += 1;
@@ -261,7 +265,12 @@ fn import(file: &Path, car: &Car, root: &Cid, unpinned: Option<usize>, target: &
             Err(error) => return Err(error),
         }
     };
-    let answers = lines(&text)?;
+    imported(&text, root, unpinned)
+}
+
+/// The block count of an import whose answer names `root`.
+fn imported(text: &str, root: &Cid, unpinned: Option<usize>) -> Result<u64, Fail> {
+    let answers = lines(text)?;
     let reported: Vec<&Value> = answers.iter().filter_map(|answer| answer.get("Root")).collect();
     let count = answers.iter().find_map(|answer| answer["Stats"]["BlockCount"].as_u64());
     // Kubo reports only statistics for chunks imported with pin-roots=false.
@@ -406,6 +415,23 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
     verify(target, root, blocks, chunks)
 }
 
+/// Import one package of a county CAR, read out of that CAR while it is sent.
+pub fn package(file: &Path, target: &Target, field: &str, name: &str) -> Result<Imported, Fail> {
+    let archive = Car::open(file)?;
+    let package = Packages::new(&archive, field)?.stream(name)?;
+    let root = package.root;
+    // The S3 API sends parts again, but a package can be read only once and in order.
+    if let Some((_, above)) = target.parts.as_ref().filter(|(_, above)| package.size > *above) {
+        let size = package.size;
+        return Err(
+            format!("package {name} has {size} bytes, but one request can send only {above}. Upload the whole CAR").into()
+        );
+    }
+    let text = target.post(&dag_import(true), &file.with_file_name(format!("{name}.car")), package.size, package)?;
+    let blocks = imported(&text, &root, None)?;
+    verify(target, root, blocks, 1)
+}
+
 fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Imported, Fail> {
     let uploaded_at = now();
     let gateway_url = format!("{}/ipfs/{root}", target.gateway);
@@ -424,7 +450,8 @@ fn verify(target: &Target, root: Cid, blocks: u64, chunks: usize) -> Result<Impo
 
 pub struct Tables {
     pub imported: Imported,
-    pub county_root: String,
+    /// The root of the county CAR, or the CID of the list of its packages.
+    pub county_root: Cid,
     pub parts: usize,
 }
 
@@ -448,11 +475,13 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
     }
     let document: Value = serde_json::from_slice(bytes).map_err(|error| format!("{root}: {error}"))?;
     let link = |value: &Value| value["/"].as_str().and_then(|text| Cid::try_from(text).ok());
-    let (Some("CountyTables"), Some(county), Some(listed)) =
+    let (Some("CountyTables"), Some(county_root), Some(listed)) =
         (document["label"].as_str(), link(&document["county_root"]), document["tables"].as_object())
     else {
         return Err(format!("{} does not hold a CountyTables root", index.display()).into());
     };
+    // The root of a CAR is DAG-JSON. Tables that name a raw block name the list of its packages.
+    let list = (county_root.codec() == RAW).then(|| packages(dir, &county_root)).transpose()?;
     // Every part is checked on disk before anything is sent.
     let mut parts = Vec::new();
     for (table, entry) in listed {
@@ -505,6 +534,10 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
             return Err(format!("Gateway bytes for {cid} hash to {served}, not the recorded part").into());
         }
     }
+    if let Some((file, list)) = &list {
+        target.retain(&county_root, target.timeout, || import(file, list, &county_root, None, target, 1).map(drop))?;
+        verify(target, county_root, 1, 1)?;
+    }
     target.retain(root, target.timeout, || match import(&index, &archive, root, None, target, 1) {
         Ok(_) => Ok(()),
         Err(error) if root.codec() == DAG_JSON && error.to_string().contains("dag/import failed: 400") => {
@@ -514,5 +547,20 @@ pub fn tables(dir: &Path, target: &Target) -> Result<Tables, Fail> {
         Err(error) => Err(error),
     })?;
     let imported = verify(target, *root, 1, 1)?;
-    Ok(Tables { imported, county_root: county.to_string(), parts: parts.len() })
+    Ok(Tables { imported, county_root, parts: parts.len() })
+}
+
+/// The list of packages beside the tables that name it, checked against their `county_root`.
+fn packages(dir: &Path, county_root: &Cid) -> Result<(PathBuf, Car), Fail> {
+    let file = dir.join("packages.car");
+    let list = Car::open(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let blocks: Vec<_> = list.blocks().collect::<Result<_, _>>()?;
+    let whole = match (&list.roots[..], &blocks[..]) {
+        ([root], [(cid, place)]) => root == county_root && cid == root && cids::of(RAW, &list.bytes(*place)?) == *root,
+        _ => false,
+    };
+    match whole {
+        true => Ok((file, list)),
+        false => Err(format!("{} is not the list of packages {county_root} that the tables name", file.display()).into()),
+    }
 }

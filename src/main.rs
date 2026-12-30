@@ -31,6 +31,7 @@ mod lexicon;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod ocr;
 mod pace;
+mod packages;
 mod packed;
 mod prepare;
 mod property;
@@ -204,7 +205,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 99 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 99 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nWith --by-year and --package, the CAR of one package is read out of the county CAR while it is sent. It takes no disk space.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload county.car --by-year recording_date --package 2026\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -230,6 +231,12 @@ struct Upload {
     /// Filebase requires whole CARs, so omit this option there
     #[arg(long, value_name = "BYTES")]
     chunk_bytes: Option<String>,
+    /// Send only one package of the CAR: those that export-tables --by-year names for this date field
+    #[arg(long, value_name = "FIELD", requires = "package", conflicts_with = "chunk_bytes")]
+    by_year: Option<String>,
+    /// The package to send, such as 2026
+    #[arg(long, value_name = "YEAR", requires = "by_year")]
+    package: Option<String>,
     /// Send a CAR larger than this byte count in parts through the S3 API of Filebase, which joins them and
     /// imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
     #[arg(long, value_name = "BYTES", default_value = "99g")]
@@ -244,7 +251,7 @@ struct Upload {
 
 #[derive(Args)]
 #[command(
-    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root"
+    after_help = "The tables root is the raw CID of the exact tables.json bytes. The summary names the manifest and CAR paths.\nStandalone data groups have null property_cid and no row in the properties table.\nIndividual sources must link to tar.gz archives, even without --decode-source-documents.\n\nPackages (--by-year):\n  A county CAR can be too large for one upload. With --by-year recording_date, it is published as one\n  package per recording year. packages.json lists their roots, and tables.json and the Atlas page name this list instead\n  of the CAR. The tables stay one set with every record. A record belongs to the year of its earliest date in that field, and to the package undated if it has none. Send each\n  package with upload --by-year <FIELD> --package <YEAR>, then the list with the tables directory. A year whose records did not change keeps its root.\n\nTables are not estimated in advance: the free space is checked before and while writing. Less than --keep-free ends\nthe run with exit 2 and, with --json, error_kind insufficient_disk_space and available_bytes. Existing files stay.\n\nExamples:\n  elephant-cli export-tables county.car --output ./tables --output-json tables-export.json \\\n    --atlas-page ./atlas/counties/IL/rock-island.json --county rock-island --state IL --fips 17161\n  elephant-cli --json export-tables county.car --output ./tables | jq -r .root\n  elephant-cli --json export-tables county.car --output ./tables --by-year recording_date | jq .packages"
 )]
 struct ExportTables {
     /// A county CAR written by `hash --output-car`
@@ -275,6 +282,12 @@ struct ExportTables {
     /// to source_documents/<property or group CID>/<name>.pdf. Number colliding filenames, ignoring case.
     #[arg(long)]
     decode_source_documents: bool,
+    /// Name a list of one package per year of this date field instead of the whole CAR, such as recording_date
+    #[arg(long, value_name = "FIELD")]
+    by_year: Option<String>,
+    /// Only for a CAR of more than this many bytes, uncompressed, with an optional k, m or g
+    #[arg(long, value_name = "BYTES", requires = "by_year")]
+    by_year_over: Option<String>,
     /// Bytes that must stay free on the disk of --output
     #[arg(long, value_name = "BYTES", default_value_t = 0)]
     keep_free: u64,
@@ -757,6 +770,13 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     let Some(cap) = size(&args.part_size) else {
         return Err(format!("--part-size must be a positive byte count such as 1g, got {}", args.part_size).into());
     };
+    let over = match &args.by_year_over {
+        Some(text) => {
+            size(text).ok_or_else(|| format!("--by-year-over must be a positive byte count such as 90g, got {text}"))?
+        }
+        None => 0,
+    };
+    let by_year = args.by_year.clone().map(|field| tables::ByYear { field, over });
     if !args.input.is_file() {
         return Err(format!("{} is not a readable file", args.input.display()).into());
     }
@@ -769,9 +789,17 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
     });
     let space = space::Space::new(args.keep_free, [(args.output.clone(), 0)])?;
     let failed = |error: Fail| space.explain(format!("Failed to export tables: {error}").into());
-    let exported =
-        tables::export(&args.input, &args.output, cap, atlas.as_ref(), args.decode_source_documents, &space, &mut schemas)
-            .map_err(failed)?;
+    let exported = tables::export(
+        &args.input,
+        &args.output,
+        cap,
+        atlas.as_ref(),
+        args.decode_source_documents,
+        by_year.as_ref(),
+        &space,
+        &mut schemas,
+    )
+    .map_err(failed)?;
     let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let listed: serde_json::Map<String, Value> =
         exported.tables.iter().map(|(name, rows, parts)| (name.clone(), json!({ "rows": rows, "parts": parts }))).collect();
@@ -794,6 +822,15 @@ fn export_tables(args: &ExportTables, cli: &Cli) -> Result<Done, Fail> {
         exported.tables.len(),
         exported.root
     );
+    if let Some(packages) = &exported.packages {
+        let listed = packages.iter().map(|(name, (root, records))| (name.clone(), json!({ "root": root, "records": records })));
+        summary["packages"] = Value::Object(listed.collect());
+        summary["carRoot"] = json!(exported.car_root);
+        for (name, (root, records)) in packages {
+            text += &format!("Package {name}: {records} records, root {root}\n");
+        }
+        text += &format!("Package list: {}\n", exported.county_root);
+    }
     if exported.sources > 0 {
         summary["sourceFiles"] = json!(exported.sources);
         let noun = if exported.sources == 1 { "file" } else { "files" };
@@ -850,7 +887,10 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
     let archive = args.input.to_string_lossy().to_lowercase().ends_with(".car");
     let summary = match (archive, args.input.join("tables.car").is_file()) {
         (true, _) => {
-            let sent = upload::car(&args.input, &target, chunk_bytes)?;
+            let sent = match args.by_year.as_deref().zip(args.package.as_deref()) {
+                Some((field, name)) => upload::package(&args.input, &target, field, name)?,
+                None => upload::car(&args.input, &target, chunk_bytes)?,
+            };
             let mut doc = json!({
                 "api": target.api,
                 "root": sent.root.to_string(),
@@ -858,20 +898,23 @@ fn upload(args: &Upload) -> Result<Done, Fail> {
                 "gatewayUrl": sent.gateway_url,
                 "uploadedAt": sent.uploaded_at,
             });
+            if let Some(name) = &args.package {
+                doc["package"] = json!(name);
+            }
             if sent.chunks > 1 {
                 doc["chunks"] = json!(sent.chunks);
             }
             doc
         }
         (false, true) => {
-            if chunk_bytes.is_some() {
-                return Err("--chunk-bytes applies to .car uploads only, not tables directories".into());
+            if chunk_bytes.is_some() || args.package.is_some() {
+                return Err("--chunk-bytes and --package apply to .car uploads only, not tables directories".into());
             }
             let sent = upload::tables(&args.input, &target)?;
             json!({
                 "api": target.api,
                 "root": sent.imported.root.to_string(),
-                "countyRoot": sent.county_root,
+                "countyRoot": sent.county_root.to_string(),
                 "parts": sent.parts,
                 "gatewayUrl": sent.imported.gateway_url,
                 "uploadedAt": sent.imported.uploaded_at,

@@ -13,6 +13,7 @@ use crate::canonical::{self, stringify};
 use crate::capture;
 use crate::car::{self, Car, Place};
 use crate::cids::{self, DAG_JSON};
+use crate::packages::Packages;
 use crate::packed;
 use crate::schemas::{manifest_url, Schemas};
 use crate::space::{self, Checked, Output, Space};
@@ -302,13 +303,59 @@ pub struct Atlas {
     pub fips: Option<String>,
 }
 
+/// `--by-year`: one package per year of the date in `field`, for a CAR of more than `over` bytes.
+pub struct ByYear {
+    pub field: String,
+    pub over: u64,
+}
+
+/// The root of each package and its number of records.
+pub type Roots = BTreeMap<String, (String, usize)>;
+
+fn packages(car: &Car, field: &str) -> Result<Roots, Fail> {
+    let packages = Packages::new(car, field)?;
+    packages.records.iter().map(|(name, records)| Ok((name.clone(), (packages.root(name)?.to_string(), records.len())))).collect()
+}
+
+/// The list that stands for the packages of a CAR. It is a raw block, so that pinning it does not
+/// follow its links: each package is uploaded and pinned on its own.
+fn package_list(packages: &Roots, schema: &str) -> String {
+    let listed: BTreeMap<&str, Value> = packages
+        .iter()
+        .map(|(name, (root, records))| (name.as_str(), json!({ "cid": { "/": root }, "count": records })))
+        .collect();
+    // In the order of the keys: these bytes make the CID.
+    json!({
+        "count": packages.values().map(|(_, records)| records).sum::<usize>(),
+        "label": "DataGroupPackages",
+        "packages": listed,
+        "schema": schema,
+        "version": 1,
+    })
+    .to_string()
+}
+
+/// Write a raw block as `<name>.json`, and as the only block of `<name>.car` for RPC import.
+fn write_raw(space: &Space, dir: &Path, name: &str, document: &str) -> Result<Cid, Fail> {
+    let root = cids::of(cids::RAW, document.as_bytes());
+    space.write(&dir.join(format!("{name}.json")), document.as_bytes())?;
+    let mut bytes = car::header(&[root]);
+    car::put(&mut bytes, &root, document.as_bytes())?;
+    space.write(&dir.join(format!("{name}.car")), &bytes)?;
+    Ok(root)
+}
+
 pub struct Exported {
     /// The finished files, until `publish`.
     staged: tempfile::TempDir,
     page: Option<Output>,
     /// The `CountyTables` root.
     pub root: String,
+    /// What the tables and the Atlas page name: the root of the CAR, or the CID of the list of its packages.
     pub county_root: String,
+    /// The root of the CAR itself.
+    pub car_root: String,
+    pub packages: Option<Roots>,
     /// Each table with its rows and parts, in the order first written.
     pub tables: Vec<(String, u64, usize)>,
     /// The Atlas group key written, when a page was asked for.
@@ -1016,16 +1063,20 @@ impl Exported {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn export(
     file: &Path,
     output: &Path,
     cap: u64,
     atlas: Option<&Atlas>,
     decode_source_documents: bool,
+    by_year: Option<&ByYear>,
     space: &Space,
     schemas: &mut Schemas,
 ) -> Result<Exported, Fail> {
     let car = Car::open(file)?;
+    let packages =
+        by_year.filter(|by_year| car.size() > by_year.over).map(|by_year| packages(&car, &by_year.field)).transpose()?;
     let head = read_head(&car)?;
     let root = head.root;
     let fallback: OnceLock<Segment> = OnceLock::new();
@@ -1089,8 +1140,14 @@ pub fn export(
     std::fs::create_dir_all(output)?;
     // Earlier tables stay until all of these are written.
     let staged = private(output)?;
+    let county_root = match (&packages, &head.schema) {
+        (Some(packages), Some(schema)) => {
+            write_raw(space, staged.path(), "packages", &package_list(packages, &schema.to_string()))?
+        }
+        _ => root,
+    };
     let mut meta = vec![
-        ("elephant.county_root".to_string(), root.to_string()),
+        ("elephant.county_root".to_string(), county_root.to_string()),
         ("elephant.manifest_url".to_string(), manifest_url()),
         ("elephant.part_size_bytes".to_string(), cap.to_string()),
     ];
@@ -1224,21 +1281,17 @@ pub fn export(
             (writer.table.name.as_str(), json!({ "parts": parts, "rows": writer.total }))
         })
         .collect();
+    // In the order of the keys: these bytes make the CID.
     let document = json!({
         "codec": "zstd",
-        "county_root": { "/": root.to_string() },
+        "county_root": { "/": county_root.to_string() },
         "label": "CountyTables",
         "part_size_bytes": cap,
         "tables": tables,
         "version": 1,
     })
     .to_string();
-    let tables_root = cids::of(cids::RAW, document.as_bytes());
-    space.write(&staged.path().join("tables.json"), document.as_bytes())?;
-    // Keep the one-block CAR for RPC import and consumers of the car field.
-    let mut bytes = car::header(&[tables_root]);
-    car::put(&mut bytes, &tables_root, document.as_bytes())?;
-    space.write(&staged.path().join("tables.car"), &bytes)?;
+    let tables_root = write_raw(space, staged.path(), "tables", &document)?;
 
     let mut group = None;
     let mut written = None;
@@ -1254,7 +1307,10 @@ pub fn export(
             .flatten()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        groups.insert(label.clone(), json!({ "cid": root.to_string(), "schema": schema, "tables": tables_root.to_string() }));
+        groups.insert(
+            label.clone(),
+            json!({ "cid": county_root.to_string(), "schema": schema, "tables": tables_root.to_string() }),
+        );
         // ponytail: byte order of group keys; 1.x used locale collation, the same for snake_case labels
         page.insert("groups".to_string(), Value::Object(groups.into_iter().collect()));
         written = Some(space.output(&atlas.page, format!("{}\n", serde_json::to_string_pretty(&page)?).as_bytes())?);
@@ -1263,7 +1319,8 @@ pub fn export(
     let tables = export.writers.iter().map(|writer| (writer.table.name.clone(), writer.total, writer.parts.len())).collect();
     let sources = export.sources.len();
     drop(export);
-    Ok(Exported { root: tables_root.to_string(), county_root: root.to_string(), tables, group, sources, staged, page: written })
+    let [root, county_root, car_root] = [tables_root, county_root, root].map(|cid| cid.to_string());
+    Ok(Exported { root, county_root, car_root, packages, tables, group, sources, staged, page: written })
 }
 
 #[cfg(test)]
