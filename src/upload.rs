@@ -334,6 +334,23 @@ fn sources(car: &Car) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Bring a CAR of `size` bytes to Filebase in parts, and wait for the pin of its root.
+fn in_parts(target: &Target, url: &str, root: &Cid, layout: Sha256, size: u64, read: &s3::Bytes) -> Result<(), Fail> {
+    let store = Store::new(url, target.token.as_deref())?;
+    let layout = cid::multibase::Base::Base16Lower.encode(&layout.finalize()[..8]);
+    let within = |speed| target.timeout + Duration::from_secs(size / speed);
+    let agents =
+        Agents { parts: target.patient(url, target.timeout), end: target.patient(url, within(READ)), patience: s3::LONG };
+    // A pinned root is not sent again.
+    target.retain(root, within(PIN), || {
+        // Neither is a CAR that an earlier run brought there: only its pin is missing.
+        if store.holds(&agents, root, &layout, size)? {
+            return Ok(());
+        }
+        store.send(&agents, root, &layout, size, read)
+    })
+}
+
 /// Import a CAR and read its root block back through the gateway.
 /// A CAR too large for one request to Filebase goes through its S3 API in parts.
 /// When `chunk_bytes` is set and the CAR is larger than that limit, non-root blocks are uploaded in
@@ -354,7 +371,6 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
     sources(&archive)?;
     let large = target.parts.as_ref().filter(|(_, above)| chunk_bytes.is_none() && archive.size() > *above);
     if let Some((url, _)) = large {
-        let store = Store::new(url, target.token.as_deref())?;
         let (mut blocks, mut layout) = (0, Sha256::new());
         for entry in archive.blocks() {
             let (cid, place) = entry?;
@@ -362,19 +378,7 @@ pub fn car(file: &Path, target: &Target, chunk_bytes: Option<u64>) -> Result<Imp
             layout.update((place.0 as u64).to_le_bytes());
             blocks += 1;
         }
-        let layout = cid::multibase::Base::Base16Lower.encode(&layout.finalize()[..8]);
-        let size = archive.size();
-        let within = |speed| target.timeout + Duration::from_secs(size / speed);
-        let agents =
-            Agents { parts: target.patient(url, target.timeout), end: target.patient(url, within(READ)), patience: s3::LONG };
-        // A pinned root is not sent again.
-        target.retain(&root, within(PIN), || {
-            // Neither is a CAR that an earlier run brought there: only its pin is missing.
-            if store.holds(&agents, &root, &layout, size)? {
-                return Ok(());
-            }
-            store.send(&agents, &root, &layout, &archive)
-        })?;
+        in_parts(target, url, &root, layout, archive.size(), &|from, to| s3::read(&archive, from, to))?;
         return verify(target, root, blocks, 1);
     }
     let (blocks, chunks) = match chunk_bytes.filter(|limit| archive.size() > *limit) {
@@ -460,15 +464,16 @@ pub fn package(
     }
     let package = packages.stream(name)?;
     let root = package.root;
-    // The S3 API sends parts again, but a package can be read only once and in order.
-    if let Some((_, above)) = target.parts.as_ref().filter(|(_, above)| package.size > *above) {
-        let size = package.size;
-        return Err(
-            format!("package {name} has {size} bytes, but one request can send only {above}. Upload the whole CAR").into()
-        );
-    }
-    let text = target.post(&dag_import(true), &file.with_file_name(format!("{name}.car")), package.size, package)?;
-    let blocks = imported(&text, &root, None)?;
+    let blocks = match target.parts.as_ref().filter(|(_, above)| package.size > *above) {
+        Some((url, _)) => {
+            in_parts(target, url, &root, package.layout(), package.size, &|from, to| package.part(from, to))?;
+            package.blocks
+        }
+        None => {
+            let name = file.with_file_name(format!("{name}.car"));
+            imported(&target.post(&dag_import(true), &name, package.size, package)?, &root, None)?
+        }
+    };
     let sent = verify(target, root, blocks, 1)?;
     if let Some((path, _)) = fetch.filter(|(path, _)| path.is_file()) {
         std::fs::remove_file(path).map_err(|error| format!("cannot delete {}: {error}", path.display()))?;

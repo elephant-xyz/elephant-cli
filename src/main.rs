@@ -249,10 +249,11 @@ struct Upload {
     /// Bytes that must stay free on the disk of --fetch-sources
     #[arg(long, value_name = "BYTES", default_value_t = 0)]
     keep_free: u64,
-    /// Send a CAR larger than this byte count in parts through the S3 API of Filebase, which joins them and
-    /// imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
-    #[arg(long, value_name = "BYTES", default_value = "99g")]
-    s3_above: String,
+    /// Send a CAR or package larger than this byte count in parts through the S3 API of Filebase, which joins them
+    /// and imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
+    /// [default: 99g, with --package 1g]
+    #[arg(long, value_name = "BYTES")]
+    s3_above: Option<String>,
     /// S3 API of Filebase [default: https://s3.filebase.com when --api is Filebase's, otherwise none]
     #[arg(long, value_name = "URL")]
     s3_api: Option<String>,
@@ -934,8 +935,9 @@ fn document(command: &str, input: &Path, record: &Value) -> Value {
 }
 
 fn upload(args: &Upload) -> Result<Done, Fail> {
-    let above = size(&args.s3_above)
-        .ok_or_else(|| format!("--s3-above must be a positive byte count such as 99g, got {}", args.s3_above))?;
+    // A package takes hours in one request, and starts over when the connection breaks.
+    let above = args.s3_above.as_deref().unwrap_or(if args.package.is_some() { "1g" } else { "99g" });
+    let above = size(above).ok_or_else(|| format!("--s3-above must be a positive byte count such as 99g, got {above}"))?;
     let target = upload::Target::new(
         args.api.as_deref(),
         args.token.as_deref(),
