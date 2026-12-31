@@ -285,6 +285,32 @@ fn recaptured(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<Option<BTre
     Ok(same.then_some(requests))
 }
 
+/// The requests that two records of one identity share and that are for the one document of that identity: the file name
+/// without its extension, or a query value, is the identity. Their other requests can differ. A value can start with the
+/// FIPS code of its county, as in `04013:20260708178`, which no request has.
+fn same_document(key: &IdentityKey, one: &[u8], other: &[u8]) -> Result<BTreeSet<String>, serde_json::Error> {
+    let other = asked(other)?;
+    let one: Value = serde_json::from_slice(one)?;
+    let names = |request: &Value, atom: &IdentityAtom| {
+        let text = match atom {
+            IdentityAtom::Int(number) => number.to_string(),
+            IdentityAtom::Str(text) => text.clone(),
+        };
+        let text = match text.split_once(':') {
+            Some((fips, local)) if fips.len() == 5 && fips.bytes().all(|byte| byte.is_ascii_digit()) => local,
+            _ => &text,
+        };
+        let url = request["url"].as_str().unwrap_or_default();
+        let file = url.split(['?', '#']).next().and_then(|path| path.rsplit('/').next()).unwrap_or_default();
+        let query = request["multiValueQueryString"].as_object().into_iter().flat_map(|query| query.values());
+        file == text
+            || file.rsplit_once('.').is_some_and(|(stem, _)| stem == text)
+            || query.filter_map(Value::as_array).flatten().any(|value| value == text)
+    };
+    let shared = requests(&one).filter(|request| key.0.iter().all(|atom| names(request, atom))).map(canonical);
+    Ok(shared.filter(|request| other.contains(request)).collect())
+}
+
 /// Verified baseline `DataGroupIndex` v2 CAR kept memory-mapped for block reuse, without a copy if it is not compressed.
 struct BaseCar {
     car: Car,
@@ -347,6 +373,15 @@ fn preferred(ranked: BTreeMap<(IdentityKey, Tier), RecordRef>) -> (BTreeMap<Iden
     (kept, left)
 }
 
+/// Two base records of one identity and one document that state different facts. Nothing tells which is right, so only a
+/// new record from the input can take their place.
+struct Conflict {
+    tier: Tier,
+    /// The records besides the one that `records` holds.
+    copies: Vec<Cid>,
+    reason: String,
+}
+
 /// A verified base: its blocks, the current schema of its data group, the one record each identity keeps, and what was
 /// left out.
 struct Baseline {
@@ -355,6 +390,7 @@ struct Baseline {
     records: BTreeMap<IdentityKey, (Tier, RecordRef)>,
     duplicates: u64,
     superseded: Vec<String>,
+    conflicts: BTreeMap<IdentityKey, Conflict>,
     outranked: u64,
 }
 
@@ -480,6 +516,8 @@ fn load_base(
     let mut copies: Vec<RecordRef> = Vec::new();
     let mut superseded: Vec<String> = Vec::new();
     let mut captures: HashMap<BTreeSet<String>, IdentityKey> = HashMap::new();
+    let mut conflicts: BTreeMap<IdentityKey, Conflict> = BTreeMap::new();
+    let mut documents: HashMap<String, IdentityKey> = HashMap::new();
     // Identities with copies from different requests. Which of those a later capture replaces cannot be told.
     let mut mixed: HashSet<(IdentityKey, Tier)> = HashSet::new();
     // After a schema change, millions of records can fail for the same few reasons.
@@ -536,6 +574,7 @@ fn load_base(
             let fails = record.fails.map(|reason| reasons.entry(reason).or_insert_with_key(|new| new.as_str().into()).clone());
             let gone = record.gone.map(|name| names.entry(name).or_insert_with_key(|new| new.as_str().into()).clone());
             let copy = RecordRef { cid: record.cid, archives: record.archives, item: None, fails, gone, drops: record.drops };
+            let copy_tier = record.tier;
             match records.entry((record.key, record.tier)) {
                 Entry::Vacant(free) => {
                     free.insert(copy);
@@ -552,20 +591,29 @@ fn load_base(
                         Err(reason) => {
                             let key = &held.key().0;
                             // Records with the same sources come from one response, not from two captures.
-                            let requests = recaptured(key, one, other)?
-                                .filter(|_| held.get().archives != copy.archives && !mixed.contains(held.key()))
-                                .ok_or_else(|| {
-                                    format!(
-                                        "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
-                                        held.get().cid,
-                                        copy.cid
-                                    )
-                                })?;
-                            captures.insert(requests, key.clone());
-                            // A record does not tell when it was captured. A build without identities adds its inputs in
-                            // order, so the later place in the CAR is the only sign of the newer capture.
-                            superseded.push(format!("({key}): {} replaced by {}", held.get().cid, copy.cid));
-                            true
+                            let apart = held.get().archives != copy.archives && !mixed.contains(held.key());
+                            if let Some(requests) = recaptured(key, one, other)?.filter(|_| apart && !conflicts.contains_key(key))
+                            {
+                                captures.insert(requests, key.clone());
+                                // A record does not tell when it was captured. A build without identities adds its inputs in
+                                // order, so the later place in the CAR is the only sign of the newer capture.
+                                superseded.push(format!("({key}): {} replaced by {}", held.get().cid, copy.cid));
+                                true
+                            } else {
+                                let shared = same_document(key, one, other)?;
+                                let reason = format!(
+                                    "duplicate identity ({key}) in base CAR: records {} and {} {reason}",
+                                    held.get().cid,
+                                    copy.cid
+                                );
+                                if shared.is_empty() || !apart {
+                                    return Err(reason.into());
+                                }
+                                documents.extend(shared.into_iter().map(|request| (request, key.clone())));
+                                let new = || Conflict { tier: copy_tier, copies: Vec::new(), reason };
+                                conflicts.entry(key.clone()).or_insert_with(new).copies.push(copy.cid);
+                                false
+                            }
                         }
                     };
                     copies.push(if replaces { held.insert(copy) } else { copy });
@@ -585,6 +633,18 @@ fn load_base(
                  comes from the same requests"
             )
             .into());
+        }
+    }
+
+    // Nor does a document that also gave records of other identities.
+    for (cid, place) in located.iter().filter(|_| !documents.is_empty()) {
+        let bytes = &*car.bytes(*place)?;
+        let asked = asked(bytes)?;
+        for key in asked.iter().filter_map(|request| documents.get(request)) {
+            if identity(&serde_json::from_slice(bytes)?, fields)? != *key {
+                let reason = &conflicts[key].reason;
+                return Err(format!("{reason}, and record {cid} of another identity comes from the same document").into());
+            }
         }
     }
 
@@ -647,7 +707,8 @@ fn load_base(
     verified.extend(unixfs);
 
     let (records, outranked) = preferred(records);
-    Ok(Baseline { car: BaseCar { car, verified }, schema, records, duplicates: copies.len() as u64, superseded, outranked })
+    let (car, duplicates) = (BaseCar { car, verified }, copies.len() as u64);
+    Ok(Baseline { car, schema, records, duplicates, superseded, conflicts, outranked })
 }
 
 /// Accumulates identity-keyed packed record metadata (optionally over a verified
@@ -666,8 +727,10 @@ pub struct Builder {
     /// One-slot cache of the last reloaded input property during duplicate checks in `add`.
     cached: Option<(usize, Loaded)>,
     duplicates: u64,
-    /// The base records that a later capture replaced, by identity and CIDs.
+    /// The base records that a later capture or, after `settle`, the input replaced, by identity and CIDs.
     pub superseded: Vec<String>,
+    /// What only the input can settle. See `settle`.
+    conflicts: BTreeMap<IdentityKey, Conflict>,
     outranked: u64,
     /// See `Sources`.
     partial: bool,
@@ -691,6 +754,7 @@ impl Builder {
             cached: None,
             duplicates: 0,
             superseded: Vec::new(),
+            conflicts: BTreeMap::new(),
             outranked: 0,
             partial: false,
             drops: false,
@@ -720,6 +784,7 @@ impl Builder {
         builder.records = base.records;
         builder.duplicates = base.duplicates;
         builder.superseded = base.superseded;
+        builder.conflicts = base.conflicts;
         builder.outranked = base.outranked;
         Ok(builder)
     }
@@ -773,6 +838,20 @@ impl Builder {
             }
         }
         self.batch.insert(slot, record);
+        Ok(())
+    }
+
+    /// Check that the input has a record for every identity whose base records contradict each other. Call it after the
+    /// last `add`. With a priority, the input record must not be of a less preferred source than they are.
+    pub fn settle(&mut self) -> Result<(), Fail> {
+        for (key, conflict) in std::mem::take(&mut self.conflicts) {
+            let first = self.batch.range((key.clone(), None)..).next().filter(|((new, _), _)| *new == key);
+            let Some((_, record)) = first.filter(|((_, tier), _)| conflict.tier.is_some() && *tier <= conflict.tier) else {
+                return Err(conflict.reason.into());
+            };
+            let left = conflict.copies.iter().filter(|cid| **cid != record.cid);
+            self.superseded.extend(left.map(|cid| format!("({key}): {cid} replaced by {}", record.cid)));
+        }
         Ok(())
     }
 
