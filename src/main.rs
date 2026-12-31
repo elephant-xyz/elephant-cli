@@ -206,7 +206,7 @@ struct Transform {
 
 #[derive(Args)]
 #[command(
-    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 99 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nWith --by-year and --package, the CAR of one package is read out of the county CAR while it is sent. It takes no disk space.\nAfter hash --drop-sources, --fetch-sources first gets the sources that the county CAR lacks from the gateway.\n--read-back sends nothing and proves that a published package can be read in full.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload county.car --by-year recording_date --package 2026\n  elephant-cli upload county.car --by-year recording_date --package 2026 --read-back\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
+    after_help = "Before uploading a CAR, check that individual sources are in DAG-JSON blocks and link to tar.gz archives by CID.\nRun validate first to verify the archive bytes.\n\nUpload the county CAR separately. Pass the whole tables directory to pin and verify each distinct Parquet part by CID before publishing the manifest. Retries recheck existing pins and bytes. Legacy DAG-JSON tables keep their original root.\n\nA CAR over 1 GiB goes to Filebase in parts through its S3 API, with the same FILEBASE_* keys.\n\nWith --by-year and --package, the CAR of one package is read out of the county CAR while it is sent. It takes no disk space.\nAfter hash --drop-sources, --fetch-sources first gets the sources that the county CAR lacks from the gateway.\n--read-back sends nothing and proves that a published package can be read in full.\n\nEnvironment: IPFS_API, IPFS_API_TOKEN, ELEPHANT_CAR_GATEWAY, or FILEBASE_ACCESS_KEY + FILEBASE_SECRET_KEY + FILEBASE_BUCKET.\n\nExamples:\n  elephant-cli upload county.car --output-json upload.json\n  elephant-cli upload county.car --by-year recording_date --package 2026\n  elephant-cli upload county.car --by-year recording_date --package 2026 --read-back\n  elephant-cli upload ./tables --api https://rpc.filebase.io\n  elephant-cli --json upload county.car | jq -r .gateway_url"
 )]
 struct Upload {
     /// A county CAR (`.car`) or a tables directory written by `export-tables`
@@ -250,10 +250,10 @@ struct Upload {
     #[arg(long, value_name = "BYTES", default_value_t = 0)]
     keep_free: u64,
     /// Send a CAR or package larger than this byte count in parts through the S3 API of Filebase, which joins them
-    /// and imports the CAR. Its RPC API refuses a request over 100 GiB. A rerun goes on where an upload stopped
-    /// [default: 99g, with --package 1g]
-    #[arg(long, value_name = "BYTES")]
-    s3_above: Option<String>,
+    /// and imports the CAR. A rerun goes on where an upload stopped. The RPC API takes a CAR only in one request,
+    /// which starts over when the connection breaks, and refuses one over 100 GiB
+    #[arg(long, value_name = "BYTES", default_value = "1g")]
+    s3_above: String,
     /// S3 API of Filebase [default: https://s3.filebase.com when --api is Filebase's, otherwise none]
     #[arg(long, value_name = "URL")]
     s3_api: Option<String>,
@@ -935,9 +935,8 @@ fn document(command: &str, input: &Path, record: &Value) -> Value {
 }
 
 fn upload(args: &Upload) -> Result<Done, Fail> {
-    // A package takes hours in one request, and starts over when the connection breaks.
-    let above = args.s3_above.as_deref().unwrap_or(if args.package.is_some() { "1g" } else { "99g" });
-    let above = size(above).ok_or_else(|| format!("--s3-above must be a positive byte count such as 99g, got {above}"))?;
+    let above = size(&args.s3_above)
+        .ok_or_else(|| format!("--s3-above must be a positive byte count such as 1g, got {}", args.s3_above))?;
     let target = upload::Target::new(
         args.api.as_deref(),
         args.token.as_deref(),

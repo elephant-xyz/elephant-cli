@@ -1236,7 +1236,7 @@ Older directories with a DAG-JSON `tables.car` keep their original root on nodes
 | `--read-back` | Send nothing, and read the package back from the gateway in full. | Off |
 | `--fetch-sources <PATH>` | Get source archives that the county CAR lacks from the gateway into this file first. | Refuse the package |
 | `--keep-free <BYTES>` | Bytes that must stay [free on the disk](#disk-space) of `--fetch-sources`. | `0` |
-| `--s3-above <BYTES>` | Send a CAR or package larger than this size in parts through the S3 API of Filebase. | `99g`, with `--package` `1g` |
+| `--s3-above <BYTES>` | Send a CAR or package larger than this size in parts through the S3 API of Filebase. | `1g` |
 | `--s3-api <URL>` | S3 API of Filebase. Without one, every CAR goes through `--api`. | `https://s3.filebase.com` when `--api` is Filebase's |
 | `--unpaced` | Send as fast as TCP does. Also `ELEPHANT_UPLOAD_UNPACED=1`. | Off |
 
@@ -1244,9 +1244,7 @@ An upload fills the line without filling the queue of the router in front of it,
 
 Filebase requires whole CARs because its RPC endpoint rejects unpinned imports (`pin-roots=false`). Omit `--chunk-bytes` with Filebase. A whole CAR can still contain many UnixFS blocks for a large source archive.
 
-The RPC API of Filebase refuses a request over 100 GiB with HTTP 413. A larger CAR goes through its S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>-<layout>.car` in the bucket (`<layout>` stands for the order of the blocks), imports it and pins its root. The root is the same. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them.
-
-A package goes this way above 1 GiB. In one request it would start over whenever the connection breaks.
+The RPC API of Filebase takes a CAR only in one request. That one starts over whenever the connection breaks, and over 100 GiB it is refused with HTTP 413. So a CAR or package over 1 GiB goes through the S3 API: the CLI sends parts of 64 MiB, four at a time, and Filebase joins them to one object, `import/<root>-<layout>.car` in the bucket (`<layout>` stands for the order of the blocks), imports it and pins its root. The root is the same. A root that is already pinned is not sent again. This needs the three `FILEBASE_*` variables or the token made of them.
 
 Such an upload can take hours, so it survives an interruption:
 
