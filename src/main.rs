@@ -14,6 +14,7 @@ mod answer;
 mod archive;
 mod assemble;
 mod attached;
+mod batch;
 mod browser;
 mod camoucat;
 mod canonical;
@@ -56,6 +57,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand}
 use elephant_cli::diag;
 use elephant_cli::manifest::Preference;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::io::Write;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -158,7 +160,7 @@ struct Prepare {
     multi_request_flow_file: Option<PathBuf>,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 #[command(
     after_help = "Modes:\n  --input-zip only                 seed.csv -> seed records\n  --transform-zip <zip>            a Transform v2 handler package (handler.js)\n  --state --county --transform     a county manifest v1 transform handler\n  --state --county --data-group --source   a legacy 4-flag county script\n\nA handler reads captures.json. Missing address.json and parcel.json each give null for the corresponding\ninput field. Any data group can be hashed on its own.\nIndividual sources must link to tar.gz archives, including those written directly by a handler.\n\nIn-memory validation (--validate):\n  Validates staged data groups against the lexicon in memory before writing --output-zip, without writing a CSV.\n  When validation passes (exit 0), --output-zip is written and --json includes validation {valid, data_groups, error_count, errors}.\n  When validation fails (exit 1), --output-zip is not written (existing output is preserved) and --json omits output_zip and files\n  while returning structured validation errors. Missing data-group roots or `.car` destinations fail with exit 2; unavailable schemas or linked blocks fail with exit 2 (error_kind: dependency_unavailable).\n  Explicit manifest outcomes (skip/reject/block/retry) bypass validation.\n\nManifest transform outcomes (--state --county --transform only):\n  Handlers receive skip(reason), reject(reason), block(reason), and retry(reason) alongside writeJson.\n  Each reason must match ^[A-Z][A-Z0-9_]{0,63}$ with no PII, secrets, or free-form diagnostics.\n  An explicit no-output decision exits 1 without writing --output-zip (existing output is preserved);\n  --json reports command, mode, input_zip, script, outcome (skipped|rejected|blocked|retryable), and reason.\n  Misuse, conflicting outcomes, mixed output writes, and genuine errors fail closed with exit 2.\n\nHandlers run on QuickJS with selected Node modules (fs, path, vm, crypto's sha256, http.get\nand https.get) and cheerio. File access is confined to the case-sensitive in-memory workspace (up to 65,536 entries and 1 GiB per input or handler ZIP, 1 GiB of logical file contents / 131,072 entries in memory, and 4,096-byte / 64-component paths).\nRelative paths start in the unpacked handler package.\nOnly http.get and https.get can reach the network. --offline disables both.\n\nExamples:\n  elephant-cli transform --input-zip seed.zip --output-zip seed-records.zip\n  elephant-cli transform --input-zip prepared.zip --transform-zip handler.zip --embed-captures --output-zip transformed.zip\n  elephant-cli transform --state AZ --county Pinal --transform property \\\n    --input-zip prepared.zip --embed-captures --offline --validate --output-zip county.zip\n  elephant-cli transform --state FL --county Osceola --data-group County --source search.property-appraiser.org \\\n    --input-zip prepared.zip --embed-captures --output-zip county.zip\n\nWith --state, --county and --transform <ID>, states/<STATE>/<County>/transforms/<ID>/handler.js runs under the\nsingle publication data group bound to that transform in manifest.yaml (omit --data-group and --source).\nWith --state, --county, --data-group and --source, the legacy handler at\nstates/<STATE>/<County>/<Data_group>/<source>/transform runs."
 )]
@@ -1076,8 +1078,22 @@ fn transform(args: &Transform, cli: &Cli) -> Result<Done, Fail> {
 fn transform_with(
     args: &Transform,
     shared: &Mutex<validate::Shared>,
+    configs: (&scripts::ConfigContext, &scripts::StoreCache),
+    timeout_ms: Option<u64>,
+) -> Result<Done, Fail> {
+    if args.output_zip.extension().is_some_and(|kind| kind == property::BATCH) {
+        return batch::transform(args, shared, configs, timeout_ms);
+    }
+    transform_one(args, shared, configs, timeout_ms, None)
+}
+
+/// Transform one prepared ZIP. With `kept` the output ZIP goes there and not to the disk.
+fn transform_one(
+    args: &Transform,
+    shared: &Mutex<validate::Shared>,
     (ctx, cache): (&scripts::ConfigContext, &scripts::StoreCache),
     timeout_ms: Option<u64>,
+    kept: Option<&RefCell<Vec<u8>>>,
 ) -> Result<Done, Fail> {
     let selected = match (&args.state, &args.county, &args.data_group, &args.source, &args.transform) {
         (Some(state), Some(county), None, None, Some(id)) => {
@@ -1124,6 +1140,7 @@ fn transform_with(
     let options = transform::Options {
         input: &args.input_zip,
         output: &args.output_zip,
+        kept,
         package,
         // a manifest handler uses its single bound publication label; a legacy script uses its folder's data group
         group: label.as_deref().or(args.data_group.as_deref()),
@@ -1445,6 +1462,10 @@ pub(crate) fn failure(cli: &Cli, error: &Fail) -> Value {
     if let Command::Prepare(Prepare { operation: Some(operation), .. }) = &cli.command {
         return operation.failure(error);
     }
+    failure_of(error)
+}
+
+fn failure_of(error: &Fail) -> Value {
     let mut report = json!({ "error": error.to_string() });
     if error.downcast_ref::<schemas::Trouble>().is_some_and(|trouble| trouble.unavailable) {
         report["error_kind"] = json!("dependency_unavailable");
