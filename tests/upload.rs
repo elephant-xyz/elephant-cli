@@ -892,6 +892,26 @@ fn a_car_that_fits_one_request_is_imported_as_before() {
     assert!(node.requests()[0].path.starts_with("/api/v0/dag/import") && stored(&node).is_empty());
 }
 
+/// The size is that of the uncompressed CAR: this file has less than 1 MiB.
+#[test]
+fn a_car_over_1_gib_goes_in_parts_without_an_option() {
+    let scratch = Scratch::new();
+    let block = support::text(&"0123456789".repeat(100_000));
+    support::write_car(&scratch.path("one.car"), &block.cid, std::slice::from_ref(&block));
+    let car = std::fs::read(scratch.path("one.car")).unwrap();
+    let (header, section) = car.split_at(1 + car[0] as usize);
+    // The same block 1,100 times.
+    let mut large = support::frames(header, header.len(), true);
+    large.extend(support::frames(section, section.len(), true).repeat(1_100));
+    std::fs::write(scratch.path("large.car"), large).unwrap();
+    let server = filebase(Trouble::Denied, vec![]);
+    let url = server.url.as_str();
+    let ran = scratch.run(&["upload", "large.car", "--api", url, "--s3-api", url, "--token", TOKEN, "--timeout", "1"]);
+    assert_eq!(ran.code, 2);
+    assert!(ran.stderr.contains("S3 upload of"), "{}", ran.stderr);
+    assert_eq!(methods(&server), ["POST"]);
+}
+
 #[test]
 fn an_upload_in_parts_survives_what_can_pass() {
     let scratch = Scratch::new();
